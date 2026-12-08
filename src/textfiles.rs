@@ -1147,7 +1147,7 @@ pub fn info(host: &mut HostState, handle: u32) -> Option<t::FileInfo> {
     gate(host, false).ok()?;
     let info = get(&host.plugin_id, handle)?.info();
     Some(t::FileInfo {
-        path: info.path.to_string_lossy().into_owned(),
+        path: crate::plugins::paths::PluginPath::plugin_path(info.path.as_path()),
         size: info.size,
         lines: info.lines,
         indexed: info.indexed,

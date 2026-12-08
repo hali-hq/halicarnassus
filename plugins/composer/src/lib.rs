@@ -1868,7 +1868,7 @@ impl Composer {
         if self.known_files.contains(abs) {
             return true;
         }
-        if path.starts_with('/') || cwd.is_empty() {
+        if hal_sdk::path::is_absolute(path) || cwd.is_empty() {
             return false;
         }
         let found = host::search_files(cwd, path, 20).iter().any(|p| p == path);
@@ -2316,11 +2316,7 @@ fn open_mention(reference: &str) {
 
 /// `path` as written in a mention, made absolute against `cwd`.
 fn absolute(cwd: &str, path: &str) -> String {
-    if path.starts_with('/') || cwd.is_empty() {
-        path.to_owned()
-    } else {
-        format!("{}/{path}", cwd.trim_end_matches('/'))
-    }
+    hal_sdk::path::join(cwd, path)
 }
 
 fn mention(path: &str) -> String {
@@ -3668,6 +3664,13 @@ export_plugin!(Composer);
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn mentioned_paths_are_made_absolute() {
+        assert_eq!(absolute("/p", "src/a.rs"), "/p/src/a.rs");
+        assert_eq!(absolute("C:/p", r"src\a.rs"), "C:/p/src/a.rs");
+        assert_eq!(absolute("C:/p", "D:/x"), "D:/x");
+    }
+
     use super::*;
 
     #[test]

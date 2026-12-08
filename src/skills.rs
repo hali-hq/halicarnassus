@@ -492,7 +492,7 @@ impl List {
             return;
         }
         let skill = ImportedSkill {
-            path: found.dir.display().to_string(),
+            path: crate::plugins::paths::PluginPath::plugin_path(found.dir.as_path()),
             name: found.name,
             description: found.description,
             kind: kind.to_owned(),

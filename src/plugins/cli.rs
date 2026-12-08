@@ -535,7 +535,7 @@ async fn run(
             };
             let caller = super::runtime::t::Caller { plugin: None,
                 thread,
-                cwd: cwd.display().to_string(),
+                cwd: super::paths::PluginPath::plugin_path(cwd),
             };
             let started = cx.background_executor().now();
             let reply = cx.update(|cx| {

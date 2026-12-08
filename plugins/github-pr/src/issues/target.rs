@@ -55,24 +55,13 @@ fn parent(path: &str) -> Option<&str> {
 
 /// `path` joined to `base` unless it's absolute, with `.`/`..` folded.
 fn join(base: &str, path: &str) -> String {
-    let full = if path.starts_with('/') { path.to_owned() } else { format!("{base}/{path}") };
-    let mut parts: Vec<&str> = Vec::new();
-    for part in full.split('/') {
-        match part {
-            "" | "." => {}
-            ".." => {
-                parts.pop();
-            }
-            p => parts.push(p),
-        }
-    }
-    format!("/{}", parts.join("/"))
+    hal_sdk::path::clean(&hal_sdk::path::join(base, path))
 }
 
 /// The checkout holding `cwd`, if it's in one.
 pub(crate) fn locate(cwd: &str, read: Read<'_>) -> Option<Checkout> {
     let mut dir = cwd.trim_end_matches('/').to_owned();
-    if !dir.starts_with('/') {
+    if !hal_sdk::path::is_absolute(&dir) {
         return None;
     }
     loop {
@@ -242,6 +231,20 @@ mod tests {
         assert_eq!(wt.branch(&read).as_deref(), Some("feature"));
         assert_eq!(wt.terms_path(), "/me/app/.git/hooks/private-terms.txt");
         assert_eq!(locate("/elsewhere", &read), None);
+    }
+
+    #[test]
+    fn windows_checkouts_are_found_too() {
+        let read = fs(&[
+            ("C:/me/app/.git/HEAD", "ref: refs/heads/main\n"),
+            ("C:/me/app/.wt/f/.git", "gitdir: C:/me/app/.git/worktrees/f\n"),
+            ("C:/me/app/.git/worktrees/f/commondir", "../..\n"),
+        ]);
+        let main = locate("C:/me/app/src", &read).unwrap();
+        assert_eq!(main.dir, "C:/me/app");
+        let wt = locate("C:/me/app/.wt/f", &read).unwrap();
+        assert_eq!(wt.common, "C:/me/app/.git");
+        assert_eq!(locate("C:/elsewhere", &read), None);
     }
 
     #[test]

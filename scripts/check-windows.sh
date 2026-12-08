@@ -16,7 +16,22 @@ if [ "${1:-}" = --build ]; then
 fi
 shim=${TMPDIR:-/tmp}/hal-xwin-bin
 mkdir -p "$shim"
-ln -sf /opt/homebrew/opt/llvm/bin/llvm-rc "$shim/rc.exe"
+# llvm-rc reads a path starting /U (/Users/…) as its /U option: the shim puts
+# `--` before the input file, which comes last.
+rm -f "$shim/rc.exe"
+cat >"$shim/rc.exe" <<'EOF'
+#!/bin/sh
+n=$#
+while [ "$n" -gt 1 ]; do
+  set -- "$@" "$1"
+  shift
+  n=$((n - 1))
+done
+file=$1
+shift
+exec /opt/homebrew/opt/llvm/bin/llvm-rc "$@" -- "$file"
+EOF
+chmod +x "$shim/rc.exe"
 export PATH="$shim:/opt/homebrew/opt/llvm/bin:/opt/homebrew/opt/lld/bin:$PATH"
 # Its own target folder: the flags differ from the Mac build's.
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-target/windows}

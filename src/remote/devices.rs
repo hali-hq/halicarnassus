@@ -296,9 +296,10 @@ fn load(path: &Path) -> Devices {
         .unwrap_or_default()
 }
 
-/// Write `json` to `path` through a temporary file of its own (made new,
-/// readable by the user alone from the start), then rename it over.
-pub(super) fn save(path: &Path, json: &str) -> std::io::Result<()> {
+/// Write `data` to `path` through a temporary file of its own (made new,
+/// readable by the user alone from the start), then rename it over: if
+/// that fails, the old file stays as it was.
+pub(super) fn save(path: &Path, data: impl AsRef<[u8]>) -> std::io::Result<()> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let dir = path.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
     super::server::ensure_private_dir(dir).map_err(std::io::Error::other)?;
@@ -313,7 +314,7 @@ pub(super) fn save(path: &Path, json: &str) -> std::io::Result<()> {
         .create_new(true)
         .open(&tmp)
         .and_then(|mut file| {
-            file.write_all(json.as_bytes())?;
+            file.write_all(data.as_ref())?;
             file.sync_all()
         })
         .and_then(|()| std::fs::rename(&tmp, path));

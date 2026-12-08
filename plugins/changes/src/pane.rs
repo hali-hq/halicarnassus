@@ -59,7 +59,7 @@ impl Source {
         if let Some(thread) = id.strip_prefix(THREAD).filter(|t| !t.is_empty()) {
             return Source::Thread(thread.to_owned());
         }
-        if id.starts_with('/') {
+        if hal_sdk::path::is_absolute(id) {
             return Source::Folder(id.to_owned());
         }
         Source::Follow
@@ -650,6 +650,7 @@ mod tests {
         assert_eq!(Source::parse("new"), Source::Launcher);
         assert_eq!(Source::parse(""), Source::Follow);
         assert_eq!(Source::parse("thread:"), Source::Follow);
+        assert_eq!(Source::parse("C:/code/app"), Source::Folder("C:/code/app".into()));
         assert_eq!(Source::parse("relative/path"), Source::Follow);
         assert_eq!(Source::default(), Source::Follow);
     }

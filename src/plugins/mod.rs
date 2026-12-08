@@ -23,6 +23,7 @@
 //! - `skill`: the Claude Code skill that teaches threads to change the app
 //! - `cli`: the socket the `hal` command talks to
 //! - `hal_rules`: thread permission rules for `hal` commands (the `hal` MCP tool)
+//! - `paths`: local paths as plugins get them (forward slashes on Windows)
 
 mod build_info;
 mod by_node;
@@ -54,6 +55,7 @@ pub mod manager;
 pub mod menus;
 pub mod notifications;
 mod output;
+pub mod paths;
 pub mod quit;
 pub mod recent;
 pub mod registry;

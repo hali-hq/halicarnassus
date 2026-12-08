@@ -7,6 +7,7 @@ use std::{
     time::Duration,
 };
 
+use super::paths::PluginPath as _;
 use super::runtime::wit::hal::plugin::host::Topic;
 use gpui::{App, BorrowAppContext as _, ClipboardItem, Global, KeyBinding, Keystroke};
 
@@ -284,14 +285,14 @@ impl PluginEntry {
         let source = self.source_info.as_ref();
         let git = source.and_then(|s| s.git.as_ref());
         Some(t::PluginBuild {
-            wasm: self.wasm_path.display().to_string(),
+            wasm: self.wasm_path.plugin_path(),
             fresh: loaded.fresh,
             from_cache: loaded.from_cache,
             built_at: unix_secs(loaded.wasm_mtime),
             source_modified_at: source.and_then(|s| s.modified).and_then(unix_secs),
             git: git.map(|g| t::SourceGit {
-                root: g.root.display().to_string(),
-                main_checkout: g.main_checkout.as_ref().map(|p| p.display().to_string()),
+                root: g.root.plugin_path(),
+                main_checkout: g.main_checkout.as_ref().map(|p| p.plugin_path()),
                 branch: g.branch.clone(),
                 default_branch: g.default_branch,
                 commit: g.commit.clone(),
@@ -381,7 +382,7 @@ fn computer_panels_of<'a>(entries: impl Iterator<Item = &'a PluginEntry>) -> Vec
     let mut extensions = Vec::new();
     for &(entry, m) in &entries {
         let project =
-            entry.scoped().then(|| entry.project_root().map(|p| p.display().to_string())).flatten();
+            entry.scoped().then(|| entry.project_root().map(|p| p.plugin_path())).flatten();
         let hidden = |name: &str| pane_hidden(m, name);
         let offered = |p: &&t::SurfaceInfo| computer_offered(p);
         // An extension's panel and its summary are offered as that extension
@@ -544,10 +545,8 @@ fn phone_panels_of<'a>(entries: impl Iterator<Item = &'a PluginEntry>) -> Vec<Ph
     let mut out: Vec<PhonePanel> = entries
         .filter_map(|e| Some((e, e.manifest.as_ref()?)))
         .flat_map(|(entry, m)| {
-            let project = entry
-                .scoped()
-                .then(|| entry.project_root().map(|p| p.display().to_string()))
-                .flatten();
+            let project =
+                entry.scoped().then(|| entry.project_root().map(|p| p.plugin_path())).flatten();
             m.panels
                 .iter()
                 // `nested` ones show only inside another panel: not listed.
@@ -1075,7 +1074,7 @@ impl PluginRegistry {
                     kind: kind.to_owned(),
                     panel,
                     title,
-                    project: project.map(|p| p.display().to_string()),
+                    project: project.map(|p| p.plugin_path()),
                 })
             })
             .collect()
@@ -1433,7 +1432,7 @@ impl PluginRegistry {
                 state,
                 error: crash.or_else(|| main.error.clone()),
                 has_source: main.source_dir.is_some(),
-                source_dir: main.source_dir.as_ref().map(|d| d.display().to_string()),
+                source_dir: main.source_dir.as_ref().map(|d| d.plugin_path()),
                 builtin: builtin.is_some(),
                 customized: builtin.is_some() && user.is_some(),
                 paused,
@@ -1470,6 +1469,7 @@ impl PluginRegistry {
                             )
                         })
                         .unwrap_or_default(),
+                    // Native on purpose, as `project_trusts`: keys passed back to the host.
                     project: running.project_root().map(|root| root.to_string_lossy().into_owned()),
                 }
             })
@@ -2332,7 +2332,7 @@ fn call_from_plugin(from: &str, target: &str, method: &str, args: &[String], cx:
         state
             .active_id(cx)
             .and_then(|id| state.thread(&id, cx))
-            .map(|t| t.read(cx).cwd.display().to_string())
+            .map(|t| t.read(cx).cwd.plugin_path())
             .unwrap_or_default()
     };
     let caller = t::Caller { plugin: Some(from.to_owned()), thread: None, cwd };
@@ -2405,7 +2405,7 @@ pub fn call_method(
     {
         return Err(format!(
             "{id} only works in its own project ({}).",
-            entry.project_root().map_or_else(String::new, |p| p.display().to_string())
+            entry.project_root().map_or_else(String::new, |p| p.plugin_path())
         ));
     }
     let outer = CALLING_THREAD.replace(caller.thread.clone());
@@ -3251,7 +3251,7 @@ fn apply_effects_for(plugin_id: &str, effects: Vec<Effect>, thread: Option<&str>
                         Ok(Ok(Some(paths))) => paths
                             .iter()
                             .filter(|p| !images_only || crate::attachments::is_image(p))
-                            .map(|p| p.display().to_string())
+                            .map(|p| p.plugin_path())
                             .collect(),
                         _ => Vec::new(),
                     };
@@ -3276,9 +3276,7 @@ fn apply_effects_for(plugin_id: &str, effects: Vec<Effect>, thread: Option<&str>
                 let id = plugin_id.to_owned();
                 cx.spawn(async move |cx| {
                     let picked: Vec<String> = match paths.await {
-                        Ok(Ok(Some(paths))) => {
-                            paths.iter().map(|p| p.display().to_string()).collect()
-                        }
+                        Ok(Ok(Some(paths))) => paths.iter().map(|p| p.plugin_path()).collect(),
                         _ => Vec::new(),
                     };
                     cx.update(|cx| {

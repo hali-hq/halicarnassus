@@ -372,10 +372,26 @@ pub fn parse_iso_secs(text: &str) -> Option<u64> {
 
 /// A `file://` URL for absolute `path`, for `open_url` (a folder opens in
 /// Finder): every byte but unreserved characters and `/` percent-encoded.
+/// A Windows path is `file:///C:/…`, with forward slashes.
 pub fn file_url(path: &str) -> String {
     use std::fmt::Write;
-    let mut url = String::from("file://");
-    for byte in path.bytes() {
+    let share = path.starts_with(r"\\") || path.starts_with("//");
+    let path = crate::path::normalize(path);
+    let mut url = String::from("file:");
+    let mut rest = path.as_ref();
+    if share {
+        // `\\nas\share\x`: the server is the URL's host (`file://nas/share/x`).
+    } else if let Some((drive, after)) =
+        path.split_at_checked(2).filter(|_| crate::path::is_windows(&path))
+    {
+        // The drive (`C:`) as it is: encoded, its colon would read as a port.
+        url.push_str("///");
+        url.push_str(drive);
+        rest = after;
+    } else {
+        url.push_str("//");
+    }
+    for byte in rest.bytes() {
         if byte.is_ascii_alphanumeric() || b"/-._~".contains(&byte) {
             url.push(char::from(byte));
         } else {
@@ -393,6 +409,9 @@ mod tests {
     fn file_urls_escape_what_a_path_can_hold() {
         assert_eq!(file_url("/Users/me/a b/%x"), "file:///Users/me/a%20b/%25x");
         assert_eq!(file_url("/tmp/a b/ü#1.mp4"), "file:///tmp/a%20b/%C3%BC%231.mp4");
+        assert_eq!(file_url(r"C:\Users\me\a b.txt"), "file:///C:/Users/me/a%20b.txt");
+        assert_eq!(file_url(r"\\nas\share\x"), "file://nas/share/x");
+        assert_eq!(file_url("//nas/share/x"), "file://nas/share/x");
     }
 
     #[test]

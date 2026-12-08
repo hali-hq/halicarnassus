@@ -3,6 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
+use super::paths::PluginPath as _;
 use gpui::App;
 
 use super::{
@@ -95,11 +96,11 @@ impl Host for HostState {
                 // A pin left from a thread that moved away isn't one here.
                 let pinned = p.pinned.iter().filter(|id| threads.contains(id)).cloned().collect();
                 t::Project {
-                    path: p.path.display().to_string(),
+                    path: p.path.plugin_path(),
                     name: p.name.to_string(),
                     threads,
                     pinned,
-                    icon: p.icon().map(|icon| icon.display().to_string()),
+                    icon: p.icon().map(|icon| icon.plugin_path()),
                     icon_picked: p.picked_icon.is_some(),
                 }
             })
@@ -549,7 +550,8 @@ impl Host for HostState {
     }
 
     fn home_dir(&mut self) -> String {
-        std::env::var("HOME").unwrap_or_default()
+        let var = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+        std::env::var_os(var).map(PathBuf::from).unwrap_or_default().plugin_path()
     }
 
     fn cli_version(&mut self) -> Option<String> {
@@ -732,7 +734,7 @@ impl Host for HostState {
             .map(|a| t::ArchivedThread {
                 id: a.id.clone(),
                 title: a.title.clone(),
-                project: a.project.display().to_string(),
+                project: a.project.plugin_path(),
                 project_name: if a.projectless {
                     app_state::PROJECTLESS_NAME.to_owned()
                 } else {
@@ -766,7 +768,7 @@ impl Host for HostState {
         // Its name comes with the title, later: the folder it goes in.
         let folder = git::worktrees_folder(&main);
         self.effects.push(Effect::MoveToWorktree { thread, text });
-        Ok(folder.display().to_string())
+        Ok(folder.plugin_path())
     }
     fn new_worktree_thread(
         &mut self,
@@ -1549,7 +1551,7 @@ impl Host for HostState {
                 state: t::ToolchainState::Ready,
                 managed: tc.managed,
                 version: tc.version,
-                detail: tc.cargo.display().to_string(),
+                detail: tc.cargo.plugin_path(),
             },
             Some(State::Installing(line)) => t::ToolchainInfo {
                 state: t::ToolchainState::Installing,
@@ -1611,7 +1613,7 @@ impl Host for HostState {
     }
     fn legacy_claude_settings(&mut self) -> (bool, Option<String>) {
         crate::settings::get(|s| {
-            (!s.claude_off, s.claude_config_dir.as_ref().map(|p| p.display().to_string()))
+            (!s.claude_off, s.claude_config_dir.as_ref().map(|p| p.plugin_path()))
         })
     }
     fn prompt_cache_1h(&mut self) -> bool {
@@ -1713,9 +1715,7 @@ impl Host for HostState {
             .read(cx)
             .projects
             .iter()
-            .map(|p| {
-                (crate::settings::canonical_project_path(&p.path), p.path.display().to_string())
-            })
+            .map(|p| (crate::settings::canonical_project_path(&p.path), p.path.plugin_path()))
             .collect();
         saved
             .into_iter()
@@ -1726,7 +1726,7 @@ impl Host for HostState {
                 let display_path = known_by_canonical
                     .get(&canonical)
                     .cloned()
-                    .unwrap_or_else(|| path.display().to_string());
+                    .unwrap_or_else(|| path.plugin_path());
                 (display_path, to_wit_project_settings(s))
             })
             .collect()
@@ -2080,7 +2080,7 @@ impl Host for HostState {
         crate::log::disk_until()
     }
     fn log_file(&mut self) -> String {
-        crate::log::disk_path().display().to_string()
+        crate::log::disk_path().plugin_path()
     }
     fn set_menus(&mut self, menus: Vec<h::Menu>) {
         self.effects.push(Effect::SetMenus(menus));
@@ -2092,8 +2092,8 @@ impl Host for HostState {
         use crate::locations::DataChoice;
         h::DataFolderInfo {
             current: crate::data_folder::name(crate::data_folder::current()).to_owned(),
-            own_folder: DataChoice::Own.folder().display().to_string(),
-            other_folder: DataChoice::Other.folder().display().to_string(),
+            own_folder: DataChoice::Own.folder().plugin_path(),
+            other_folder: DataChoice::Other.folder().plugin_path(),
             other_name: crate::locations::OTHER_APP_NAME.to_owned(),
         }
     }
@@ -2818,7 +2818,7 @@ pub fn from_wit_mode(mode: t::PermissionMode) -> PermissionMode {
 
 pub fn to_wit_attachment(a: &Attachment) -> t::Attachment {
     t::Attachment {
-        path: a.path.display().to_string(),
+        path: a.path.plugin_path(),
         media_type: a.media_type.clone(),
         name: a.name.clone(),
     }
@@ -2836,7 +2836,7 @@ fn thread_summary(t: &Thread) -> t::ThreadSummary {
     t::ThreadSummary {
         id: t.id.clone(),
         title: t.title.as_ref().map(|s| s.to_string()),
-        cwd: t.cwd.display().to_string(),
+        cwd: t.cwd.plugin_path(),
         status: status(&t.status),
         updated_at: t.updated_at,
         needs_input: t.needs_user(),
@@ -2852,8 +2852,8 @@ fn work_location(thread: &Thread, cx: &App) -> t::WorkLocation {
     t::WorkLocation {
         worktree_status: crate::worktree_status::of(thread, cx)
             .map(crate::worktree_status::WorktreeStatus::to_wit),
-        dir: thread.work_dir().display().to_string(),
-        checkout: checkout.map(|c| c.root.display().to_string()),
+        dir: thread.work_dir().plugin_path(),
+        checkout: checkout.map(|c| c.root.plugin_path()),
         branch: checkout.and_then(|c| c.branch.clone()),
         commit: checkout.and_then(|c| c.commit.clone()),
         worktree: checkout.is_some_and(git::Checkout::is_linked),
@@ -2877,7 +2877,7 @@ fn background_tasks(thread: &Thread) -> Vec<t::BackgroundTask> {
                 status: task.status.as_str().to_owned(),
                 started_at: task.started_at,
                 ended_at: task.ended_at,
-                output_file: task.output_file.as_ref().map(|f| f.display().to_string()),
+                output_file: task.output_file.as_ref().map(|f| f.plugin_path()),
                 summary: task.summary.clone(),
                 tokens: progress.and_then(|p| p.tokens),
                 tool_uses: progress.and_then(|p| p.tool_uses),
@@ -2924,7 +2924,7 @@ fn thread_info(t: &Thread, model: Option<String>) -> t::ThreadInfo {
     t::ThreadInfo {
         id: t.id.clone(),
         title: t.title.as_ref().map(|s| s.to_string()),
-        cwd: t.cwd.display().to_string(),
+        cwd: t.cwd.plugin_path(),
         status: status(&t.status),
         model_label: thread::model_label(model.as_deref()).to_string(),
         resolved_model: t.resolved_model.clone(),

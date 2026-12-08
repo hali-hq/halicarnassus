@@ -1,8 +1,9 @@
 //! Where a paired computer's key (the device id and token its pairing
 //! returned) is kept: the macOS Keychain, else a file only the user can
-//! read in the data folder's private `remote/` folder (Linux, and test
-//! instances with `HAL_SECRETS_FILE=1`, so they never touch the user's
-//! Keychain). Tests use [`Fake`].
+//! read in the data folder's private `remote/` folder (Linux, Windows, and
+//! test instances with `HAL_SECRETS_FILE=1`, so they never touch the user's
+//! Keychain). On Windows the file is encrypted for the user with DPAPI.
+//! Tests use [`Fake`].
 //!
 //! Keys are found by this data folder (the profile) and the server's
 //! immutable id, never its name. The id and token are kept as one item, so
@@ -94,7 +95,8 @@ pub fn system() -> Box<dyn Secrets> {
 }
 
 /// Keys in a JSON file only the user can read (`{server id: key}`),
-/// rewritten whole through a new file renamed over it.
+/// rewritten whole through a new file renamed over it. On Windows it's
+/// encrypted for the user ([`dpapi`]) before it's written.
 pub struct File {
     path: PathBuf,
     /// One read-change-write at a time.
@@ -108,9 +110,15 @@ impl File {
 
     fn read(&self) -> Result<std::collections::BTreeMap<String, Stored>, SecretError> {
         match std::fs::read(&self.path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|err| {
-                SecretError::Failed(format!("The computers' keys file is damaged: {err}"))
-            }),
+            Ok(bytes) => {
+                #[cfg(windows)]
+                let bytes = dpapi::unprotect(&bytes).map_err(|err| {
+                    SecretError::Failed(format!("Couldn't decrypt the computers' keys: {err}"))
+                })?;
+                serde_json::from_slice(&bytes).map_err(|err| {
+                    SecretError::Failed(format!("The computers' keys file is damaged: {err}"))
+                })
+            }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Default::default()),
             Err(err) => {
                 Err(SecretError::Failed(format!("Couldn't read the computers' keys: {err}")))
@@ -125,8 +133,11 @@ impl File {
         let _held = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut keys = self.read()?;
         change(&mut keys);
-        let json =
-            serde_json::to_string(&keys).map_err(|err| SecretError::Failed(err.to_string()))?;
+        let json = serde_json::to_vec(&keys).map_err(|err| SecretError::Failed(err.to_string()))?;
+        #[cfg(windows)]
+        let json = dpapi::protect(&json).map_err(|err| {
+            SecretError::Failed(format!("Couldn't encrypt the computers' keys: {err}"))
+        })?;
         crate::remote::save_private(&self.path, &json)
             .map_err(|err| SecretError::Failed(format!("Couldn't save the computers' keys: {err}")))
     }
@@ -153,6 +164,92 @@ impl Secrets for File {
         self.change(|keys| {
             keys.remove(server);
         })
+    }
+}
+
+#[cfg(windows)]
+mod dpapi {
+    //! The keys file's encryption on Windows: DPAPI, scoped to the user
+    //! (`CryptProtectData` without `CRYPTPROTECT_LOCAL_MACHINE`), so only
+    //! this Windows account can decrypt it. Never asks the user anything.
+
+    use windows_sys::Win32::{
+        Foundation::LocalFree,
+        Security::Cryptography::{
+            CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
+        },
+    };
+
+    /// `data` encrypted for this user.
+    pub fn protect(data: &[u8]) -> Result<Vec<u8>, String> {
+        run(data, true)
+    }
+
+    /// What [`protect`] encrypted.
+    pub fn unprotect(data: &[u8]) -> Result<Vec<u8>, String> {
+        run(data, false)
+    }
+
+    fn run(data: &[u8], protect: bool) -> Result<Vec<u8>, String> {
+        let input = CRYPT_INTEGER_BLOB {
+            cbData: u32::try_from(data.len()).map_err(|_| "too large".to_owned())?,
+            // Only read: the API takes it as `*const CRYPT_INTEGER_BLOB`.
+            pbData: data.as_ptr().cast_mut(),
+        };
+        let mut output = CRYPT_INTEGER_BLOB { cbData: 0, pbData: std::ptr::null_mut() };
+        use std::ptr::null;
+        // SAFETY: `input` points at `data`, alive for the call; the optional
+        // arguments are null; `output` is a valid out pointer, filled with a
+        // buffer the API allocated with `LocalAlloc` on success.
+        let ok = unsafe {
+            if protect {
+                CryptProtectData(
+                    &input,
+                    null(),
+                    null(),
+                    null(),
+                    null(),
+                    CRYPTPROTECT_UI_FORBIDDEN,
+                    &mut output,
+                )
+            } else {
+                CryptUnprotectData(
+                    &input,
+                    std::ptr::null_mut(),
+                    null(),
+                    null(),
+                    null(),
+                    CRYPTPROTECT_UI_FORBIDDEN,
+                    &mut output,
+                )
+            }
+        };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        if output.pbData.is_null() {
+            return Ok(Vec::new());
+        }
+        // SAFETY: on success `output` holds `cbData` bytes at `pbData`,
+        // ours until freed below.
+        let out =
+            unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize) }.to_vec();
+        // SAFETY: `pbData` came from `LocalAlloc` (the API's contract), freed once.
+        unsafe { LocalFree(output.pbData.cast()) };
+        Ok(out)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        #[test]
+        fn round_trips_and_hides_the_text() {
+            // Long enough that ciphertext can't hold it by chance.
+            let token = b"sixteen-char-tok";
+            let sealed = super::protect(token).unwrap();
+            assert!(!sealed.windows(token.len()).any(|w| w == token));
+            assert_eq!(super::unprotect(&sealed).unwrap(), token);
+            assert!(super::unprotect(b"not sealed").is_err());
+        }
     }
 }
 
@@ -379,7 +476,6 @@ mod tests {
 
     #[test]
     fn the_file_keeps_keys_for_the_user_alone() {
-        use std::os::unix::fs::PermissionsExt as _;
         let dir = std::env::temp_dir().join(format!("hal-keys-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let store = File::new(dir.join("computer-keys.json"));
@@ -387,8 +483,20 @@ mod tests {
         store.save("a", &key("t1")).unwrap();
         store.save("b", &key("t2")).unwrap();
         assert_eq!(store.load("a").unwrap(), Some(key("t1")));
-        let mode = std::fs::metadata(dir.join("computer-keys.json")).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o600);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let file = std::fs::metadata(dir.join("computer-keys.json")).unwrap();
+            assert_eq!(file.permissions().mode() & 0o777, 0o600);
+        }
+        // On Windows it's encrypted: the JSON's `"token"` key isn't in it.
+        #[cfg(windows)]
+        assert!(
+            !std::fs::read(dir.join("computer-keys.json"))
+                .unwrap()
+                .windows(7)
+                .any(|w| w == b"\"token\"")
+        );
         store.save("a", &key("t3")).unwrap();
         assert_eq!(store.load("a").unwrap(), Some(key("t3")));
         store.delete("a").unwrap();

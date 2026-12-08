@@ -96,7 +96,9 @@ impl StartConfig {
             }),
         };
         StartRequest {
-            cwd: self.cwd.display().to_string(),
+            // As plugins get every path: they compare it with the thread's
+            // folder, and Windows runs a process in it all the same.
+            cwd: crate::plugins::paths::PluginPath::plugin_path(self.cwd.as_path()),
             model: self
                 .model
                 .as_deref()

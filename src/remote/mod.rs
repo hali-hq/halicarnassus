@@ -347,11 +347,11 @@ pub(crate) fn private_dir() -> PathBuf {
     crate::store::data_dir().join("remote")
 }
 
-/// Write `json` to `path` in [`private_dir`], readable by the user alone
+/// Write `data` to `path` in [`private_dir`], readable by the user alone
 /// from the start, replacing what was there in one step. Blocks on the
 /// disk: not on the main thread.
-pub(crate) fn save_private(path: &std::path::Path, json: &str) -> std::io::Result<()> {
-    devices::save(path, json)
+pub(crate) fn save_private(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+    devices::save(path, data)
 }
 
 /// The host-internal folders plugins mustn't reach into (remote secrets, the

@@ -107,6 +107,12 @@ uds_windows = "1"
 # Local time (`log::local_time`), which `libc` has no `localtime_r` for there;
 # already in the tree through GPUI.
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
+# DPAPI for the computers' keys file (`src/computers/secrets.rs`); already in
+# the tree through GPUI.
+windows-sys = { version = "0.61", features = [
+  "Win32_Foundation",
+  "Win32_Security_Cryptography",
+] }
 
 [dev-dependencies]
 # A test advertises with it on the Mac and browses with Bonjour.

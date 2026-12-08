@@ -911,15 +911,11 @@ fn remote_image_thread(handle: &str) -> Option<String> {
 /// `path` as an absolute path: relative ones are taken from `cwd`.
 /// Remote picture handles stay untouched.
 fn absolute(path: &str, cwd: &str) -> String {
-    if hal_sdk::is_remote(path) || path.starts_with('/') || cwd.is_empty() {
-        path.to_owned()
-    } else {
-        format!("{}/{}", cwd.trim_end_matches('/'), path.trim_start_matches("./"))
-    }
+    if hal_sdk::is_remote(path) { path.to_owned() } else { hal_sdk::path::join(cwd, path) }
 }
 
 fn file_name(path: &str) -> &str {
-    path.trim_end_matches('/').rsplit('/').next().unwrap_or(path)
+    hal_sdk::path::file_name(path)
 }
 
 fn parent(path: &str) -> &str {
@@ -955,6 +951,10 @@ mod tests {
         assert_eq!(absolute("shot.png", "/w"), "/w/shot.png");
         assert_eq!(absolute("./shot.png", "/w/"), "/w/shot.png");
         assert_eq!(absolute("/abs.png", "/w"), "/abs.png");
+        // Windows: a drive is absolute, and an agent's backslashes are `/`.
+        assert_eq!(absolute(r"C:\w\shot.png", "C:/p"), "C:/w/shot.png");
+        assert_eq!(absolute(r"out\shot.png", "C:/p"), "C:/p/out/shot.png");
+        assert_eq!(file_name(r"C:\w\shot.png"), "shot.png");
         assert_eq!(parent("/a.png"), "/");
         assert_eq!(parent("/x/y/a.png"), "/x/y");
         assert_eq!(file_name("/x/y/a.png"), "a.png");

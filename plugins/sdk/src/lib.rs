@@ -136,6 +136,7 @@ pub mod list_marks;
 pub mod mention;
 pub mod models;
 pub mod panes;
+pub mod path;
 pub mod pending;
 pub mod process;
 mod reference;

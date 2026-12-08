@@ -496,7 +496,7 @@ fn caller(cx: &App) -> t::Caller {
     let cwd = state
         .active_id(cx)
         .and_then(|id| state.thread(&id, cx))
-        .map(|t| t.read(cx).cwd.display().to_string())
+        .map(|t| crate::plugins::paths::PluginPath::plugin_path(t.read(cx).cwd.as_path()))
         .unwrap_or_default();
     t::Caller { plugin: None, thread: None, cwd }
 }

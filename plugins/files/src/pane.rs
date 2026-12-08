@@ -187,13 +187,9 @@ impl Shared {
 /// else, that checkout's top (or the folder, outside git).
 fn thread_folder(home: &str, at: Option<(&str, Option<&str>, bool)>) -> String {
     let Some((dir, checkout, worktree)) = at else { return home.to_owned() };
-    let inside = |root: &str| {
-        let root = root.trim_end_matches('/');
-        dir == root || dir.strip_prefix(root).is_some_and(|rest| rest.starts_with('/'))
-    };
     match checkout {
         Some(top) if worktree => top.to_owned(),
-        _ if inside(home) => home.to_owned(),
+        _ if hal_sdk::path::is_within(dir, home) => home.to_owned(),
         Some(top) => top.to_owned(),
         None => dir.to_owned(),
     }
@@ -1526,9 +1522,7 @@ fn owning_worktree(root: &str, worktrees: &[Worktree]) -> Option<usize> {
         .enumerate()
         .filter_map(|(ix, wt)| {
             let path = wt.path.trim_end_matches('/');
-            let inside =
-                root == path || root.strip_prefix(path).is_some_and(|rest| rest.starts_with('/'));
-            inside.then_some((ix, path.len()))
+            hal_sdk::path::is_within(root, path).then_some((ix, path.len()))
         })
         .max_by_key(|&(_, len)| len)
         .map(|(ix, _)| ix)
@@ -1648,6 +1642,10 @@ mod tests {
         assert_eq!(thread_folder(home, Some(("/tmp/x", None, false))), "/tmp/x");
         // `/rx` isn't inside `/r`.
         assert_eq!(thread_folder(home, Some(("/rx", None, false))), "/rx");
+        // On Windows: drive-rooted, and the drive's case doesn't matter.
+        let home = "C:/code/r";
+        assert_eq!(thread_folder(home, Some(("c:/code/r/src", None, false))), home);
+        assert_eq!(thread_folder(home, Some(("C:/code/rx", None, false))), "C:/code/rx");
     }
 
     #[test]

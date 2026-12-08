@@ -142,7 +142,7 @@ fn thread_of(view: &ViewInfo) -> Option<String> {
 
 /// Whether a subject is a checkout (a pane's), not a thread.
 fn is_checkout(subject: &str) -> bool {
-    subject.starts_with('/')
+    hal_sdk::path::is_absolute(subject)
 }
 
 enum DiffState {
@@ -702,8 +702,9 @@ impl Changes {
                 .as_ref()
                 .and_then(|i| i.get("file_path").or_else(|| i.get("notebook_path")))
                 .and_then(json::Value::as_str);
-            if let Some(path) = path.filter(|p| p.starts_with('/')) {
-                state.edited.insert(path.to_owned());
+            // On Windows the agent may write `C:\…`: kept with `/`, as git's are.
+            if let Some(path) = path.filter(|p| hal_sdk::path::is_absolute(p)) {
+                state.edited.insert(hal_sdk::path::normalize(path).into_owned());
             }
         }
     }
@@ -1702,7 +1703,7 @@ fn no_changes_hint(mode: Mode) -> &'static str {
 /// A folder's heading in the grouped list.
 /// `path` from `top` (both absolute), if it's inside it.
 fn relative_to<'a>(top: &str, path: &'a str) -> Option<&'a str> {
-    path.strip_prefix(top.trim_end_matches('/'))?.strip_prefix('/').filter(|rel| !rel.is_empty())
+    hal_sdk::path::strip_dir(path, top).filter(|rel| !rel.is_empty())
 }
 
 fn folder_row(dir: &str, files: usize) -> El {
@@ -1944,5 +1945,10 @@ mod tests {
         assert_eq!(relative_to("/r/wt", "/r/other/a.rs"), None);
         assert_eq!(relative_to("/r/wt", "/r/wt2/a.rs"), None);
         assert_eq!(relative_to("/r/wt", "/r/wt"), None);
+        // Windows: drive-rooted, either case, backslashes from the agent kept as `/`.
+        let edited = hal_sdk::path::normalize(r"c:\r\wt\src\a.rs");
+        assert_eq!(relative_to("C:/r/wt", &edited), Some("src/a.rs"));
+        assert_eq!(relative_to("C:/r/wt", "C:/r/wt2/a.rs"), None);
+        assert!(is_checkout("C:/r/wt") && is_checkout("/r/wt") && !is_checkout("t-1"));
     }
 }

@@ -10,6 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use super::paths::PluginPath as _;
 use gpui::{
     Anchor, AnyElement, App, AppContext as _, BorrowAppContext as _, Bounds, ClickEvent,
     ClipboardItem, Context, CursorStyle, DefiniteLength, DispatchPhase, Div, DragMoveEvent, Edges,
@@ -1759,8 +1760,7 @@ impl PluginView {
                     let at = at();
                     el.drag_over::<ExternalPaths>(|s, _, _, _| s.bg(theme::accent_soft())).on_drop(
                         cx.listener(move |this, paths: &ExternalPaths, _, cx| {
-                            let paths =
-                                paths.paths().iter().map(|p| p.display().to_string()).collect();
+                            let paths = paths.paths().iter().map(|p| p.plugin_path()).collect();
                             this.fire(
                                 t::UiEvent::FilesDropped((at.action(h).to_owned(), paths)),
                                 cx,

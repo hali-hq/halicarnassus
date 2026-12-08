@@ -247,28 +247,15 @@ pub(crate) fn absolute_in(path: &str, cwd: &str, home: &str) -> String {
         home.to_owned()
     } else if let Some(rest) = path.strip_prefix("~/") {
         format!("{home}/{rest}")
-    } else if path.starts_with('/') {
-        path.to_owned()
     } else {
-        format!("{cwd}/{path}")
+        hal_sdk::path::join(cwd, path)
     };
-    let mut parts: Vec<&str> = Vec::new();
-    for part in joined.split('/') {
-        match part {
-            "" | "." => {}
-            ".." => {
-                parts.pop();
-            }
-            part => parts.push(part),
-        }
-    }
-    format!("/{}", parts.join("/"))
+    hal_sdk::path::clean(&joined)
 }
 
 /// Whether `path` (absolute, normalised) is `folder` or inside it.
 pub fn inside(path: &str, folder: &str) -> bool {
-    let folder = folder.trim_end_matches('/');
-    path == folder || path.strip_prefix(folder).is_some_and(|rest| rest.starts_with('/'))
+    hal_sdk::path::is_within(path, folder)
 }
 
 /// Do a job; `key` names its process, if it needs one.
@@ -487,7 +474,7 @@ fn search_result(
     };
     // search_files names files from `dir`.
     let in_dir = |rel: &str| {
-        if rel.starts_with('/') { rel.to_owned() } else { format!("{dir}/{rel}") }
+        if hal_sdk::path::is_absolute(rel) { rel.to_owned() } else { format!("{dir}/{rel}") }
     };
     let shown = |file: &str| {
         let prefix = format!("{}/", resolved.trim_end_matches('/'));
@@ -701,6 +688,12 @@ mod tests {
         assert!(inside(&abs("src/x"), "/p/app"));
         assert!(!inside(&abs("../app2/x"), "/p/app"));
         assert!(!inside("/p/apple", "/p/app"));
+        // Windows: drive-rooted, an agent's backslashes, never above the drive.
+        let abs = |p: &str| absolute_in(p, "C:/p/app", "C:/Users/me");
+        assert_eq!(abs(r"src\a.rs"), "C:/p/app/src/a.rs");
+        assert_eq!(abs(r"D:\x"), "D:/x");
+        assert_eq!(abs("../../../../x"), "C:/x");
+        assert!(inside(&abs("src/x"), "c:/p/app"));
     }
 
     fn fine(_: &str, _: &Found<'_>) -> Option<String> {

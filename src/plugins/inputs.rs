@@ -9,6 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use super::paths::PluginPath as _;
 use gpui::{App, AppContext as _, Entity, Focusable, Global, Subscription};
 
 use super::{
@@ -237,7 +238,7 @@ fn on_input_event(
             let (images, others): (Vec<_>, Vec<_>) =
                 paths.iter().cloned().partition(|p| attachments::is_image(p));
             if !others.is_empty() {
-                let others = others.iter().map(|p| p.display().to_string()).collect();
+                let others = others.iter().map(|p| p.plugin_path()).collect();
                 dispatch_to_input(
                     plugin,
                     input_id,

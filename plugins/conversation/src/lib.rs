@@ -2477,9 +2477,8 @@ fn resolve_mention(kind: MentionKind<'_>, cwd: &str, sent: &[SentThread]) -> Opt
             Some(Resolved { label, ..Resolved::new(Ref::thread(id)) })
         }
         MentionKind::File(path) if !looks_like_path(path) => None,
-        MentionKind::File(path) if path.starts_with('/') => file(path.to_owned()),
-        MentionKind::File(path) if !cwd.is_empty() => {
-            file(format!("{}/{path}", cwd.trim_end_matches('/')))
+        MentionKind::File(path) if hal_sdk::path::is_absolute(path) || !cwd.is_empty() => {
+            file(hal_sdk::path::join(cwd, path))
         }
         MentionKind::File(_) => None,
     }

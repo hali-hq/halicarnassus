@@ -98,11 +98,7 @@ fn preview_call(words: &[String]) -> Option<PreviewShow> {
 fn resolved(mut show: PreviewShow, cwd: &str) -> PreviewShow {
     for file in &mut show.files {
         let path = file.path.trim();
-        file.path = if path.starts_with('/') || cwd.is_empty() {
-            path.to_owned()
-        } else {
-            format!("{}/{}", cwd.trim_end_matches('/'), path.trim_start_matches("./"))
-        };
+        file.path = hal_sdk::path::join(cwd, path);
     }
     show
 }
@@ -244,7 +240,7 @@ fn short(text: &str, max: usize) -> String {
 }
 
 fn file_name(path: &str) -> &str {
-    path.trim_end_matches('/').rsplit('/').next().unwrap_or(path)
+    hal_sdk::path::file_name(path)
 }
 
 #[cfg(test)]

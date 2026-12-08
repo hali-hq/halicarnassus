@@ -26,6 +26,8 @@ use gpui::{
 };
 use serde_json::Value;
 
+use crate::plugins::paths::PluginPath as _;
+
 /// A plain text tooltip, as `.tooltip(move |_, cx| cx.new(|_| Tooltip(text.clone())).into())`.
 pub struct Tooltip(pub SharedString);
 
@@ -120,11 +122,11 @@ pub fn hal_command_line(input: &Value) -> Option<String> {
     )
 }
 
+/// `path` relative to `cwd` when it's inside it, with forward slashes on
+/// Windows (`src/a.rs`, whichever way the agent wrote it).
 fn relative_path(path: &str, cwd: &Path) -> String {
-    Path::new(path)
-        .strip_prefix(cwd)
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|_| path.to_owned())
+    let path = Path::new(path);
+    path.strip_prefix(cwd).unwrap_or(path).plugin_path()
 }
 
 #[cfg(test)]

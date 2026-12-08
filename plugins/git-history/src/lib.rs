@@ -697,11 +697,7 @@ impl Plugin for History {
                     .filter(|a| !a.is_empty())
                     .cloned()
                     .unwrap_or_else(|| caller.cwd.clone());
-                let dir = if dir.starts_with('/') {
-                    dir
-                } else {
-                    format!("{}/{dir}", caller.cwd.trim_end_matches('/'))
-                };
+                let dir = hal_sdk::path::join(&caller.cwd, &dir);
                 let commit = args.get(1).cloned();
                 if commit.as_ref().is_some_and(|c| c.is_empty() || c.starts_with('-')) {
                     return Err(

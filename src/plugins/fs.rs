@@ -17,6 +17,7 @@ use std::{
     rc::Rc,
 };
 
+use super::paths::PluginPath as _;
 use gpui::{App, Global};
 
 use super::{
@@ -315,7 +316,7 @@ fn changed(plugin: &str, path: &Path, change: Result<Change, String>, cx: &mut A
 }
 
 fn tell(plugin: &str, path: &Path, cx: &mut App) {
-    let event = t::HostEvent::PathChanged(path.to_string_lossy().into_owned());
+    let event = t::HostEvent::PathChanged(path.plugin_path());
     let _ = registry::deliver(plugin, &event, cx);
     // Only it may draw something else.
     interests::bump(interests::Change::plugin(plugin), cx);

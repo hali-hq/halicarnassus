@@ -269,7 +269,7 @@ pub fn decide_trust(output: &str, expect: &str) -> (Option<String>, String) {
     if cwd != expect {
         return (None, format!("the folder resolves to {cwd}, not where its skills were found"));
     }
-    if !cwd.starts_with('/') || !(root.is_empty() || within(cwd, root)) {
+    if !hal_sdk::path::is_absolute(cwd) || !(root.is_empty() || within(cwd, root)) {
         return (None, "the folder's path didn't read".into());
     }
     if let Some(why) = verdict.strip_prefix("UNTRUSTED ") {
@@ -286,7 +286,7 @@ pub fn decide_trust(output: &str, expect: &str) -> (Option<String>, String) {
 
 /// `path` is `root` or inside it.
 pub fn within(path: &str, root: &str) -> bool {
-    path == root || root == "/" || path.strip_prefix(root).is_some_and(|rest| rest.starts_with('/'))
+    path == root || (!root.is_empty() && hal_sdk::path::is_within(path, root))
 }
 
 /// What to do next for a [`Prep`].
@@ -466,7 +466,7 @@ impl Prep {
         let bound = &self.bound;
         eligible.skills.retain(|s| {
             safe_name(&s.name)
-                && s.path.starts_with('/')
+                && hal_sdk::path::is_absolute(&s.path)
                 && (s.scope == "home" || (!bound.is_empty() && within(&s.path, bound)))
         });
         self.chosen = eligible.select(reserved).into_iter().cloned().collect();
@@ -595,6 +595,12 @@ fn reserved(payload: &Value) -> Result<BTreeSet<String>, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn within_takes_windows_paths() {
+        assert!(within("C:/me/app/a", "C:/me/app") && within("/a/b", "/") && within("x", "x"));
+        assert!(!within("C:/me/apple", "C:/me/app") && !within("/a", ""));
+    }
+
     use super::*;
 
     const DIR: &str = "/tmp/gen/s1-1";

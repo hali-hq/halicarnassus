@@ -414,9 +414,9 @@ pub(crate) fn comment(
     let mut fields: Fields = vec![("comment", text.to_owned()), ("operation id", op.to_owned())];
     let text = &model::with_marker(text, op);
     for f in files {
-        let name = f.rsplit('/').next().unwrap_or(f);
+        let name = hal_sdk::path::file_name(f);
         fields.push(("file name", name.to_owned()));
-        if !f.starts_with('/') {
+        if !hal_sdk::path::is_absolute(f) {
             return Err(format!("--file takes an absolute path: {f}"));
         }
     }
