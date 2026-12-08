@@ -333,8 +333,8 @@ current model of the same family if one here is gone.
   way (and re-runs visual review if a code fix changes anything visible). Cap at two fix rounds
   before escalating to the user. Merge only once each reviewer has signed off on the exact
   commit you merge.
-- **Show the user the screenshots as soon as they arrive,** so seeing them doesn't hold up the
-  merge.
+- **Show the user the screenshots as soon as they arrive, and ask whether they approve them**
+  (see "Show visible changes before merging them"), so their answer doesn't hold up the merge.
 - **New screens** (not ports of an existing one) can start with a short design note from the
   visual reviewer, so its review checks the build against something agreed. A design pass
   works the same way: the visual reviewer audits and writes findings, the builder fixes them,
@@ -441,11 +441,15 @@ So waste turns into lag, not just into heat.
   and a `--caption` before each picture saying what changed and what to look at
   (`hal call preview show --title "Tab bar fix" --caption "6 tabs, dark: check the overflow
   fade" a.png --caption "Empty pane, light" b.png`). Reading the PNG yourself shows it to you, not
-  the user. A worker's screenshots count only once the user has seen them: the worker sends
-  the paths to its coordinator, which shows them before merging (a background worker is told
-  this by the app). If `preview show` says the user isn't
-  looking at the thread, they haven't seen it: wait for their reply before merging. Fix
-  rounds after the user tried it count as visible changes too. Before telling the user how to try something,
+  the user.
+  - **Showing isn't approval.** A visible change merges only after the user says in words
+    that they're happy with it. Right after `preview show`, ask with AskUserQuestion (or a
+    plain question where that tool isn't available), naming the screenshots and the change.
+  - **What doesn't count:** opening the preview, silence, a reply about something else, a
+    reviewer's sign-off, or the user approving an earlier round. Each round that changes what's
+    visible needs its own answer, including fix rounds after the user tried it.
+  - **Workers' screenshots** go to the coordinator, which shows them and asks (the app tells a
+    background worker this). Before telling the user how to try something,
   run that exact path yourself. A new pane or command needs search keywords, so ⌘K finds it.
 - **Clean up after yourself.** Remove the `/tmp` copies, target dirs, data dirs and app copies
   you made. Scratch files go in `/tmp`, never in the checkout.
@@ -501,8 +505,9 @@ Restarting in place keeps every conversation and terminal running, so it needs n
    tell the user why one stays, then run the tests again, and have the reviewer check the
    fixes before you merge. Sloppy code shouldn't reach `main`.
    While the work is still on its branch and changing, the review can wait. If the change is
-   visible, the user has seen a screenshot of it in this thread (`hal call preview show`).
-   A worker reading its own PNGs doesn't count (see "Show visible changes before merging them").
+   visible, the user has approved its screenshots in words in this thread, for the exact
+   round you merge. Showing them with `hal call preview show` isn't approval, and neither is a
+   worker reading its own PNGs (see "Show visible changes before merging them").
    Then run the lint yourself on the commit you'll merge, and fix what it finds (see "Lint
    before every merge").
 2. Format with `cargo fmt` at the root and `cargo fmt --all` in `plugins/`. Append today's history
