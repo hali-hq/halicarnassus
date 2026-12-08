@@ -355,10 +355,15 @@ mod tests {
     use super::props;
 
     #[test]
-    #[cfg_attr(windows, ignore = "assumes POSIX paths, symlinks or the Mac's modifiers (#531)")]
     fn props_list_the_held_modifiers_in_order() {
         let held = Modifiers { platform: true, shift: true, control: true, ..Modifiers::default() };
-        assert_eq!(props(held), r#"{"modifiers":["ctrl","shift","cmd"]}"#);
+        // Off the Mac, Ctrl is written `cmd` (`keys::as_written`).
+        let expected = if cfg!(target_os = "macos") {
+            r#"{"modifiers":["ctrl","shift","cmd"]}"#
+        } else {
+            r#"{"modifiers":["shift","cmd"]}"#
+        };
+        assert_eq!(props(held), expected);
         assert_eq!(props(Modifiers::default()), r#"{"modifiers":[]}"#);
     }
 }
