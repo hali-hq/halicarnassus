@@ -199,6 +199,7 @@ fn titles_never_show_bare_ids() {
         recent: OnceCell::new(),
         active: OnceCell::new(),
         threads: OnceCell::new(),
+        subthreads: OnceCell::new(),
         projects: OnceCell::new(),
         now: OnceCell::new(),
         computers: OnceCell::from(hal_sdk::remote::Computers::default()),
@@ -556,6 +557,16 @@ fn a_computers_chip_lists_its_threads_its_projects_first() {
     };
     let catalog =
         vec![item("thread:local", "Local"), item("thread:remote:0123456789abcdef:old", "Seen")];
+    // An idle parent shows its running subthread.
+    let mut family = share.clone();
+    family.threads[2].summary.parent =
+        Some(ThreadParent::Thread("remote:0123456789abcdef:old".into()));
+    let items = remote_thread_items(&family, Some(APP));
+    let old = items.iter().find(|i| i.entry.reference.ends_with(":old")).unwrap();
+    assert_eq!(
+        old.entry.status.as_ref().map(|s| (s.kind, s.label.as_str())),
+        Some((StatusKind::SubthreadsWorking, "1 subthread working"))
+    );
     let theirs = remote_thread_items(&share, Some(APP));
     let offer = |panels| ComputerOffer {
         server: "0123456789abcdef".into(),

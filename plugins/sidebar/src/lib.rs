@@ -346,6 +346,8 @@ impl Plugin for Sidebar {
             host::extensions(SECTIONS)
         };
         let mut threads = host::threads();
+        // What each thread's live subthreads are doing, over every thread.
+        let rollups = hal_sdk::rollup_subthreads(&threads);
         // A section's plugin lists its own threads.
         threads.retain(|t| !owned_by_section(t, &sections));
         let active = host::active_thread();
@@ -522,6 +524,7 @@ impl Plugin for Sidebar {
                         row,
                         pinned: project.pinned().contains(&thread.id),
                         projectless: matches!(project, Group::NoProject(_)),
+                        subthreads: rollups.get(&thread.id).copied().unwrap_or_default(),
                     };
                     if row.subthreads > 0 {
                         thread_folds.push((thread.id.clone(), place.folded()));
@@ -572,6 +575,9 @@ impl Plugin for Sidebar {
                         .as_ref()
                         .map(|s| s.threads.iter().map(|t| (t.summary.id.as_str(), t)).collect())
                         .unwrap_or_default();
+                    let remote_rollups = hal_sdk::rollup_subthreads(
+                        share.iter().flat_map(|s| s.threads.iter().map(|t| &t.summary)),
+                    );
                     let matched_projects: Vec<_> = share
                         .as_ref()
                         .map(|s| {
@@ -729,6 +735,10 @@ impl Plugin for Sidebar {
                                             row,
                                             pinned: pinned_ids.contains(&thread.id),
                                             projectless: false,
+                                            subthreads: remote_rollups
+                                                .get(&thread.id)
+                                                .copied()
+                                                .unwrap_or_default(),
                                         };
                                         if row.subthreads > 0 {
                                             thread_folds.push((thread.id.clone(), place.folded()));
@@ -2339,8 +2349,8 @@ impl Sidebar {
                 thread_need_mark(input_need(&thread.id, thread.pending_question))
             } else if running {
                 thread_working_mark()
-            } else if unseen && !hovered {
-                thread_done_mark()
+            } else if !hovered && let Some(mark) = idle_mark(unseen, place.subthreads) {
+                mark
             } else if hovered {
                 div()
                     .flex_row()
@@ -2528,8 +2538,8 @@ impl Sidebar {
                 thread_need_mark(input_need(&thread.id, thread.pending_question))
             } else if running {
                 thread_working_mark()
-            } else if unseen {
-                thread_done_mark()
+            } else if let Some(mark) = idle_mark(unseen, place.subthreads) {
+                mark
             } else {
                 text(util::short_age(now.saturating_sub(place.row.latest)))
                     .text_xs()
@@ -2546,6 +2556,25 @@ impl Sidebar {
                     caps,
                 ))
             })
+    }
+}
+
+/// The mark for an idle thread's row: its subthreads' mark (see
+/// [`SubthreadRollup::mark`]) and the check for a finished turn the user
+/// hasn't seen, side by side, either one alone, or none (its age shows).
+fn idle_mark(unseen: bool, subthreads: SubthreadRollup) -> Option<El> {
+    match (subthreads.mark(), unseen) {
+        (Some(mark), true) => Some(
+            div()
+                .flex_none()
+                .flex_row()
+                .items_center()
+                .gap(2.)
+                .child(mark)
+                .child(thread_done_mark()),
+        ),
+        (None, true) => Some(thread_done_mark()),
+        (mark, false) => mark,
     }
 }
 
@@ -3071,6 +3100,8 @@ struct Place<'a> {
     /// It's in the "No project" group: it works in a folder the app made
     /// for it, with no git or project of its own to show.
     projectless: bool,
+    /// What its live subthreads (and theirs) are doing.
+    subthreads: SubthreadRollup,
 }
 
 impl Place<'_> {
@@ -3713,6 +3744,49 @@ mod tests {
             parent,
             background: false,
         }
+    }
+
+    fn tooltips(el: Option<El>) -> Vec<String> {
+        (el.into_iter().flat_map(El::into_nodes)).filter_map(|n| n.tooltip).collect()
+    }
+
+    #[test]
+    fn idle_rows_show_subthread_activity_beside_an_unseen_check() {
+        let working = SubthreadRollup { working: 2, needs_input: None };
+        let waiting = SubthreadRollup { working: 1, needs_input: Some(InputNeed::Permission) };
+        // Idle and seen: the subthreads' mark takes the age's place.
+        assert_eq!(tooltips(idle_mark(false, working)), ["2 subthreads working"]);
+        assert_eq!(tooltips(idle_mark(false, waiting)), ["Subthread waiting for permission"]);
+        // Unseen: both, the subthreads' mark first.
+        assert_eq!(tooltips(idle_mark(true, working)), ["2 subthreads working", "Finished"]);
+        assert_eq!(tooltips(idle_mark(true, SubthreadRollup::default())), ["Finished"]);
+        // Nothing going on: the age shows.
+        assert!(idle_mark(false, SubthreadRollup::default()).is_none());
+    }
+
+    #[test]
+    fn remote_and_local_subthreads_roll_up_to_their_parent() {
+        let child = |p: &str| Some(ThreadParent::Thread(p.into()));
+        let running =
+            |id, parent| ThreadSummary { status: ThreadStatus::Running, ..thread(id, parent) };
+        let all = [
+            thread("r:o", None),
+            thread("r:m", child("r:o")),
+            running("r:g", child("r:m")),
+            running("r:o2", None),
+        ];
+        let rollups = rollup_subthreads(&all);
+        assert_eq!(rollups["r:o"].working, 1);
+        assert_eq!(rollups["r:m"].working, 1);
+        assert!(!rollups.contains_key("r:o2"));
+        // A folded parent keeps its busy subthread in sight, and still shows
+        // the rollup on its own row.
+        let refs: Vec<&ThreadSummary> = all.iter().collect();
+        let (nested, pinned) = nest(&refs, &[]);
+        let keep = |t: &ThreadSummary| t.status == ThreadStatus::Running;
+        let (rows, _) = fold(nested, pinned, &["r:o".to_owned()], keep);
+        assert!(rows.iter().any(|r| r.thread.id == "r:g"));
+        assert_eq!(tooltips(rollups["r:o"].mark()), ["1 subthread working"]);
     }
 
     /// `thread`, last active at `at`.

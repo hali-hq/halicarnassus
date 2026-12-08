@@ -65,6 +65,7 @@ fn empty_ctx() -> Ctx {
         recent: OnceCell::new(),
         active: OnceCell::new(),
         threads: OnceCell::new(),
+        subthreads: OnceCell::new(),
         projects: OnceCell::new(),
         now: OnceCell::new(),
         computers: OnceCell::from(hal_sdk::remote::Computers::default()),

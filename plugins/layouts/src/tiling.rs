@@ -27,7 +27,7 @@
 //! (clicks, drags, the pane menu), `undo` (⌘Z reopens what was closed),
 //! `render`, `persist`. `tests/` follows suit.
 
-use std::cell::OnceCell;
+use std::{cell::OnceCell, collections::HashMap};
 
 use hal_sdk::{
     json::{Persist, Value},

@@ -1152,17 +1152,18 @@ impl Workspaces {
     }
 
     /// The most pressing status among what workspace `ix`'s panes show:
-    /// waiting for you, then failed, working, done, waiting on subagents,
-    /// background processes.
+    /// waiting for you, then failed, working, done, subthreads working,
+    /// waiting on subagents, background processes.
     fn badge(&self, ix: usize, catalog: &[CatalogItem]) -> Option<EntryStatus> {
         let rank = |kind: StatusKind| match kind {
             StatusKind::Attention | StatusKind::Question | StatusKind::Decision => 0,
             StatusKind::Failed => 1,
             StatusKind::Working => 2,
             StatusKind::Done => 3,
-            StatusKind::Waiting => 4,
-            StatusKind::Background => 5,
-            StatusKind::Info => 6,
+            StatusKind::SubthreadsWorking => 4,
+            StatusKind::Waiting => 5,
+            StatusKind::Background => 6,
+            StatusKind::Info => 7,
         };
         let refs = self.list[ix].tiling.references();
         catalog
@@ -1631,6 +1632,38 @@ mod tests {
         let repaired = Workspaces::from_json(&Value::Object(saved)).unwrap();
         assert_eq!(repaired.recent, [2, 1]);
         assert_eq!(repaired.others_by_recency().collect::<Vec<_>>(), [1, 0]);
+    }
+
+    #[test]
+    fn workspace_badge_ranks_working_subthreads_after_done_before_subagents() {
+        let mut w = three();
+        let tiling = &mut w.list[0].tiling;
+        for (ix, show) in ["thread:a", "thread:b", "thread:c"].into_iter().enumerate() {
+            let how = if ix == 0 { How::Replace } else { How::Tab };
+            assert!(tiling.put(show, how, None).is_ok());
+        }
+        let item = |reference: &str, kind| CatalogItem {
+            plugin: "hal".into(),
+            entry: CatalogEntry {
+                reference: reference.into(),
+                title: reference.into(),
+                icon: None,
+                detail: None,
+                busy: false,
+                status: Some(EntryStatus { kind, label: String::new() }),
+                keywords: Vec::new(),
+                resolves_in_place: false,
+            },
+        };
+        let badge = |catalog: &[CatalogItem]| w.badge(0, catalog).map(|s| s.kind);
+        let mut catalog = vec![
+            item("thread:a", StatusKind::Background),
+            item("thread:b", StatusKind::Waiting),
+            item("thread:c", StatusKind::SubthreadsWorking),
+        ];
+        assert_eq!(badge(&catalog), Some(StatusKind::SubthreadsWorking));
+        catalog[0] = item("thread:a", StatusKind::Done);
+        assert_eq!(badge(&catalog), Some(StatusKind::Done));
     }
 
     #[test]

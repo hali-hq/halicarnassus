@@ -281,6 +281,7 @@ fn while_something_is_dragged_the_panes_take_no_drops_of_their_own() {
         recent: OnceCell::new(),
         active: OnceCell::new(),
         threads: OnceCell::new(),
+        subthreads: OnceCell::new(),
         projects: OnceCell::new(),
         now: OnceCell::new(),
         computers: OnceCell::from(hal_sdk::remote::Computers::default()),

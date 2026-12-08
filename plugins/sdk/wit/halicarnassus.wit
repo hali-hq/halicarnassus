@@ -856,6 +856,8 @@ interface types {
         failed,
         /// Anything else worth a word: a faint dot.
         info,
+        /// Idle thread with working live subthread(s): blue nested ring.
+        subthreads-working,
     }
 
     record entry-status {

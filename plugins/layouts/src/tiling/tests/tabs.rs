@@ -258,6 +258,7 @@ fn tab_strip_tooltips_show_cmd_digits_up_to_ten() {
         recent: OnceCell::new(),
         active: OnceCell::new(),
         threads: OnceCell::new(),
+        subthreads: OnceCell::new(),
         projects: OnceCell::new(),
         now: OnceCell::new(),
         computers: OnceCell::from(hal_sdk::remote::Computers::default()),
@@ -306,6 +307,7 @@ fn empty_ctx(widths: Vec<(u32, f32)>) -> Ctx {
         recent: OnceCell::new(),
         active: OnceCell::new(),
         threads: OnceCell::new(),
+        subthreads: OnceCell::new(),
         projects: OnceCell::new(),
         now: OnceCell::new(),
         computers: OnceCell::from(hal_sdk::remote::Computers::default()),
@@ -436,4 +438,99 @@ fn tab_with_ancestor_targets_the_new_tab_for_scrolling() {
     let expected = u32::try_from(t.root.pane(3).unwrap().current_tab()).unwrap();
     assert_eq!(t.root.pane(3).unwrap().show, "thread:child");
     assert_eq!(t.tab_strip_scroll_target(3), Some(("tab-strip-scroll-3".into(), expected)));
+}
+
+#[test]
+fn a_finished_thread_with_working_subthreads_shows_both_marks_on_its_tab() {
+    let thread = |id: &str, parent: Option<&str>, running| ThreadSummary {
+        id: id.into(),
+        title: None,
+        cwd: "/p".into(),
+        status: if running { ThreadStatus::Running } else { ThreadStatus::Idle },
+        updated_at: 0,
+        needs_input: false,
+        pending_question: false,
+        plugin_source: None,
+        parent: parent.map(|p| ThreadParent::Thread(p.into())),
+        background: false,
+    };
+    let status = |kind, label: &str| EntryStatus { kind, label: label.into() };
+    let mut cx = empty_ctx(Vec::new());
+    cx.threads = OnceCell::from(vec![
+        thread("p", None, false),
+        thread("c1", Some("p"), true),
+        thread("c2", Some("c1"), true),
+        thread("q", None, false),
+    ]);
+    let tips = |(el, n): (El, usize)| {
+        let tips: Vec<String> = el.into_nodes().into_iter().filter_map(|n| n.tooltip).collect();
+        (tips, n)
+    };
+    let done = status(StatusKind::Done, "Finished");
+    assert_eq!(
+        tips(cx.tab_marks("thread:p", &done)),
+        (vec!["2 subthreads working".to_owned(), "Finished".to_owned()], 2)
+    );
+    // No working subthreads, or not finished: the catalog's mark alone.
+    assert_eq!(tips(cx.tab_marks("thread:q", &done)), (vec!["Finished".to_owned()], 1));
+    let working = status(StatusKind::SubthreadsWorking, "2 subthreads working");
+    assert_eq!(
+        tips(cx.tab_marks("thread:p", &working)),
+        (vec!["2 subthreads working".to_owned()], 1)
+    );
+    assert_eq!(tips(cx.tab_marks("panel:x", &done)), (vec!["Finished".to_owned()], 1));
+}
+
+#[test]
+fn an_unseen_parent_whose_subthread_waits_keeps_its_check_on_tab_and_header() {
+    let tips = |(el, n): (El, usize)| {
+        let tips: Vec<String> = el.into_nodes().into_iter().filter_map(|n| n.tooltip).collect();
+        (tips, n)
+    };
+    let cx = empty_ctx(Vec::new());
+    let waiting = EntryStatus {
+        kind: StatusKind::Attention,
+        label: "Subthread waiting for permission".into(),
+    };
+    // Idle and unseen: the subthread's mark, then the check.
+    assert_eq!(
+        tips(cx.tab_marks_with("thread:p", &waiting, |id| id == "p")),
+        (vec!["Subthread waiting for permission".to_owned(), "Finished".to_owned()], 2)
+    );
+    // Seen, or not a thread: the catalog's mark alone.
+    assert_eq!(
+        tips(cx.tab_marks_with("thread:p", &waiting, |_| false)),
+        (vec!["Subthread waiting for permission".to_owned()], 1)
+    );
+    assert_eq!(
+        tips(cx.tab_marks_with("panel:p", &waiting, |_| true)),
+        (vec!["Subthread waiting for permission".to_owned()], 1)
+    );
+
+    // The header's finished highlight: Done, or a wait over an idle unseen turn.
+    assert!(header_finished(Some(StatusKind::Done), || unreachable!()));
+    assert!(header_finished(Some(StatusKind::Question), || true));
+    assert!(!header_finished(Some(StatusKind::Decision), || false));
+    assert!(!header_finished(Some(StatusKind::SubthreadsWorking), || unreachable!()));
+    assert!(!header_finished(None, || unreachable!()));
+}
+
+#[test]
+fn a_thread_waiting_itself_never_asks_whether_it_is_unseen() {
+    let mut cx = empty_ctx(Vec::new());
+    cx.threads = OnceCell::from(vec![ThreadSummary {
+        id: "busy".into(),
+        title: None,
+        cwd: "/p".into(),
+        status: ThreadStatus::Running,
+        updated_at: 0,
+        needs_input: true,
+        pending_question: false,
+        plugin_source: None,
+        parent: None,
+        background: false,
+    }]);
+    // The host isn't asked (it would panic here): the thread waits itself.
+    assert!(!cx.idle_unseen("busy"));
+    assert!(!cx.idle_unseen("unknown"));
 }

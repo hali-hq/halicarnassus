@@ -333,6 +333,8 @@ pub enum Icon {
     /// Statuses, as for an issue: to do, backlog, in progress, done, canceled.
     Circle,
     CircleDashed,
+    /// A soft dashed ring around a solid dot: subthreads still at work.
+    CircleDashedDot,
     CircleHalf,
     CircleCheck,
     CircleX,
@@ -407,6 +409,7 @@ impl Icon {
             Icon::Glow => "glow",
             Icon::Circle => "circle",
             Icon::CircleDashed => "circle-dashed",
+            Icon::CircleDashedDot => "circle-dashed-dot",
             Icon::CircleHalf => "circle-half",
             Icon::CircleCheck => "circle-check",
             Icon::CircleX => "circle-x",
@@ -547,6 +550,12 @@ impl Icon {
             // each one off and shifts both.
             Icon::Circle => r#"<circle cx="12" cy="12" r="9"/>"#,
             Icon::CircleDashed => return Cow::Owned(circle_dashed_body()),
+            Icon::CircleDashedDot => {
+                return Cow::Owned(format!(
+                    r#"<g stroke-opacity="0.52">{}</g><circle cx="12" cy="12" r="3.3" fill="black" stroke="none"/>"#,
+                    circle_dashed_body()
+                ));
+            }
             Icon::CircleHalf => {
                 r#"<circle cx="12" cy="12" r="9"/><path d="M12 3a9 9 0 0 1 0 18z" fill="black"/>"#
             }
@@ -591,7 +600,7 @@ impl Icon {
         Icon::ALL.iter().copied().find(|i| i.name() == name)
     }
 
-    const ALL: [Icon; 64] = [
+    const ALL: [Icon; 65] = [
         Icon::Plus,
         Icon::ArrowUp,
         Icon::Stop,
@@ -645,6 +654,7 @@ impl Icon {
         Icon::Glow,
         Icon::Circle,
         Icon::CircleDashed,
+        Icon::CircleDashedDot,
         Icon::CircleHalf,
         Icon::CircleCheck,
         Icon::CircleX,
@@ -789,6 +799,17 @@ mod tests {
         assert_eq!(AppIcon::seconds_until_next_boundary(17, 0, 0), 3 * 3600);
         assert_eq!(AppIcon::seconds_until_next_boundary(20, 0, 0), 10 * 3600);
         assert_eq!(AppIcon::seconds_until_next_boundary(23, 59, 59), 6 * 3600 + 1);
+    }
+
+    #[test]
+    fn circle_dashed_dot_is_a_faint_ring_around_a_solid_dot() {
+        let bytes = Assets
+            .load(Icon::CircleDashedDot.path().as_ref())
+            .expect("asset load")
+            .expect("circle-dashed-dot svg");
+        let svg = std::str::from_utf8(&bytes).expect("utf-8 svg");
+        assert!(svg.contains(&format!(r#"<g stroke-opacity="0.52">{}</g>"#, circle_dashed_body())));
+        assert!(svg.contains(r#"<circle cx="12" cy="12" r="3.3" fill="black" stroke="none"/>"#));
     }
 
     #[test]

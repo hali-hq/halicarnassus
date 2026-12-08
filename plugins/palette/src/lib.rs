@@ -1074,6 +1074,8 @@ fn remote_thread_entries(
             .then(|| hal_sdk::remote::state_label(server, unknown));
         let mut threads: Vec<&host::RemoteThread> = share.threads.iter().collect();
         threads.sort_by_key(|rt| std::cmp::Reverse(rt.summary.updated_at));
+        let rollups =
+            hal_sdk::rollup_subthreads_with(share.threads.iter().map(|rt| &rt.summary), &need);
         for rt in threads {
             let project = share
                 .projects
@@ -1100,7 +1102,7 @@ fn remote_thread_entries(
             } else if rt.summary.status == ThreadStatus::Running {
                 Some(EntryStatus { kind: StatusKind::Working, label: "Working".into() })
             } else {
-                None
+                rollups.get(&rt.summary.id).and_then(hal_sdk::SubthreadRollup::status)
             };
             entry.keywords = format!("{name} {project} remote");
             out.push(entry);
@@ -1763,6 +1765,63 @@ mod tests {
         // No computer paired: no chips, everything listed as before.
         palette.device = Some(Device::ThisMac);
         assert_eq!(palette.device_now(&[]), Device::All);
+    }
+
+    #[test]
+    fn remote_parents_show_what_their_subthreads_do() {
+        const SRV: &str = "0123456789abcdef";
+        let servers = vec![host::RemoteServer {
+            id: SRV.into(),
+            name: "Linux box".into(),
+            state: host::RemoteServerState::Connected,
+            initials: None,
+            synced: true,
+        }];
+        let thread = |id: &str, parent: Option<&str>, running, needs_input| host::RemoteThread {
+            summary: ThreadSummary {
+                id: format!("remote:{SRV}:{id}"),
+                title: Some(id.into()),
+                cwd: format!("remote:{SRV}:/srv/api"),
+                status: if running { ThreadStatus::Running } else { ThreadStatus::Idle },
+                updated_at: 0,
+                needs_input,
+                pending_question: false,
+                plugin_source: None,
+                parent: parent.map(|p| ThreadParent::Thread(format!("remote:{SRV}:{p}"))),
+                background: false,
+            },
+            server: SRV.into(),
+            project: format!("remote:{SRV}:/srv/api"),
+            path: "/srv/api".into(),
+            branch: None,
+            worktree_status: None,
+            unseen: false,
+        };
+        let share = |threads| host::RemoteShare { synced: true, projects: Vec::new(), threads };
+        let status = |threads| {
+            let shares = vec![(SRV.to_owned(), share(threads))];
+            let entries = remote_thread_entries(&servers, &[], &shares, test_need);
+            (entries.iter())
+                .find(|e| e.look.title == "root")
+                .and_then(|e| e.look.status.clone())
+                .map(|s| (s.kind, s.label))
+        };
+        let working = vec![
+            thread("root", None, false, false),
+            thread("child", Some("root"), false, false),
+            thread("grandchild", Some("child"), true, false),
+        ];
+        assert_eq!(
+            status(working.clone()),
+            Some((StatusKind::SubthreadsWorking, "1 subthread working".into()))
+        );
+        let mut waiting = working;
+        waiting.push(thread("asks", Some("root"), true, true));
+        assert_eq!(
+            status(waiting),
+            Some((StatusKind::Attention, "Subthread waiting for permission".into()))
+        );
+        assert_eq!(status(vec![thread("root", None, false, false)]), None);
     }
 
     #[test]

@@ -134,6 +134,30 @@ pub struct ParentInfo {
     pub archived: bool,
 }
 
+/// See [`State::header_family`].
+pub struct HeaderFamily {
+    /// The narrow header's pill.
+    pub chip: Option<El>,
+    /// The idle thread's mark for what its subthreads do.
+    pub mark: Option<El>,
+    /// The live family, for the header to subscribe to.
+    pub ids: BTreeSet<String>,
+}
+
+/// What `counts`' live subthreads add to an idle thread's status: the most
+/// pressing wait (a question, a permission, then a message that may have
+/// been delivered), and how many work.
+pub fn header_rollup(counts: &Counts) -> SubthreadRollup {
+    let needs_input = (counts.needs_input > 0).then_some(if counts.has_question {
+        InputNeed::Question
+    } else if counts.has_permission {
+        InputNeed::Permission
+    } else {
+        InputNeed::Decision
+    });
+    SubthreadRollup { working: counts.working, needs_input }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Counts {
     pub live: usize,
@@ -478,6 +502,14 @@ fn family_scope_ids(thread_id: &str, family: &Family) -> BTreeSet<String> {
         }
     }
     ids
+}
+
+/// `thread_id` and its live descendants: what an idle thread's mark goes by
+/// ([`header_rollup`]), without the parent and siblings
+/// [`family_scope_ids`] adds.
+fn descendant_ids(thread_id: &str, family: &Family) -> BTreeSet<String> {
+    let live = family.descendants.iter().filter(|e| e.status != Status::Archived);
+    std::iter::once(thread_id.to_owned()).chain(live.map(|e| e.id.clone())).collect()
 }
 
 /// Collect live and (optionally) archived thread snapshots from the host for
@@ -885,17 +917,24 @@ impl State {
         (Some(btn), live_parent_id)
     }
 
-    /// Compact header fallback pill shown when a pane is too narrow for full
-    /// drawer summaries (`!summaries`), whenever a thread has live subthreads.
-    /// Also returns the live family ids so the narrow header subscribes to them.
-    pub fn narrow_chip(thread_id: &str) -> (Option<El>, BTreeSet<String>) {
+    /// What a conversation header shows of its thread's live subthreads.
+    /// `narrow`: the pane is too narrow for the drawer's summaries, so a
+    /// compact pill stands in for them. `idle`: the thread neither runs nor
+    /// waits, so its subthreads' activity marks it (see [`header_rollup`]).
+    pub fn header_family(thread_id: &str, narrow: bool, idle: bool) -> HeaderFamily {
         let family = load_family(thread_id, false, false);
-        let ids = family_scope_ids(thread_id, &family);
-        if family.counts.live == 0 {
-            return (None, ids);
-        }
-        let open = action("drawer-summary", format!("{thread_id}|hal.conversation/{SECTION}"));
-        (Some(summary_pill_el(&family).cursor_pointer().on_click(open)), ids)
+        let chip = (narrow && family.counts.live > 0).then(|| {
+            let open = action("drawer-summary", format!("{thread_id}|hal.conversation/{SECTION}"));
+            summary_pill_el(&family).cursor_pointer().on_click(open)
+        });
+        let mark = idle.then(|| header_rollup(&family.counts).mark()).flatten();
+        // The pill counts the whole family; the mark only what's below.
+        let ids = if narrow {
+            family_scope_ids(thread_id, &family)
+        } else {
+            descendant_ids(thread_id, &family)
+        };
+        HeaderFamily { chip, mark, ids }
     }
 
     /// Header summary pill mounted via `drawer::header_controls`. Scopes this
@@ -1584,6 +1623,40 @@ mod tests {
             parent: parent.map(|p| ThreadParent::Thread(p.into())),
             background: false,
         }
+    }
+
+    #[test]
+    fn an_idle_header_rolls_up_its_subthreads_and_watches_all_of_them() {
+        let lives = vec![
+            live("root", None, Status::Idle, 100),
+            live("mid", Some("root"), Status::Idle, 100),
+            live("deep", Some("mid"), Status::Working, 100),
+            live("other", None, Status::Working, 100),
+        ];
+        let family = build_family("root", &lives, &[], false);
+        assert_eq!(
+            header_rollup(&family.counts),
+            SubthreadRollup { working: 1, needs_input: None }
+        );
+        // The header hears from the grandchild, not from unrelated threads.
+        let ids = family_scope_ids("root", &family);
+        assert_eq!(ids.iter().map(String::as_str).collect::<Vec<_>>(), ["deep", "mid", "root"]);
+        // An idle subthread's own header hears from below it only, not
+        // from its parent or a streaming sibling.
+        let lives = [lives, vec![live("sib", Some("root"), Status::Working, 100)]].concat();
+        let mid = build_family("mid", &lives, &[], false);
+        let ids = descendant_ids("mid", &mid);
+        assert_eq!(ids.iter().map(String::as_str).collect::<Vec<_>>(), ["deep", "mid"]);
+        assert!(family_scope_ids("mid", &mid).contains("root"));
+
+        let mut counts = family.counts;
+        counts.needs_input = 1;
+        assert_eq!(header_rollup(&counts).needs_input, Some(InputNeed::Decision));
+        counts.has_permission = true;
+        assert_eq!(header_rollup(&counts).needs_input, Some(InputNeed::Permission));
+        counts.has_question = true;
+        assert_eq!(header_rollup(&counts).needs_input, Some(InputNeed::Question));
+        assert_eq!(header_rollup(&Counts::default()), SubthreadRollup::default());
     }
 
     #[test]

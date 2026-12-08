@@ -802,36 +802,81 @@ fn same_status(a: Option<&t::EntryStatus>, b: Option<&t::EntryStatus>) -> bool {
 }
 
 /// A thread's status in lists: waiting for you beats active work, which beats
-/// a finished turn you haven't looked at, which beats idle background work
-/// (subagents, then shell/monitor processes).
-fn thread_status(thread: &crate::thread::Thread) -> Option<t::EntryStatus> {
-    let waiting = match thread.pending_prompts().next() {
-        Some((_, tool)) if tool.name == "AskUserQuestion" => Waiting::Question,
-        Some(_) => Waiting::Permission,
-        None if thread.has_unconfirmed() => Waiting::Unconfirmed,
-        None => Waiting::None,
-    };
+/// a subthread waiting for you, then a finished turn you haven't looked at,
+/// then subthreads at work, then idle background work (subagents, then
+/// shell/monitor processes). `subthreads` is what its live descendants add
+/// (see [`roll_up_subthreads`]), `waiting` its own [`waiting_of`].
+fn thread_status(
+    thread: &crate::thread::Thread,
+    waiting: Waiting,
+    subthreads: Subthreads,
+) -> Option<t::EntryStatus> {
     status_of(ThreadState {
         waiting,
         running: thread.is_running(),
         unseen: thread.finished_unseen(),
+        subthread_waiting: subthreads.waiting,
+        subthreads_working: subthreads.working,
         bg_agents: thread.background_agent_count(),
         bg_commands: thread.background_command_count(),
     })
 }
 
-/// Which prompt, if any, is waiting on the user.
-#[derive(Clone, Copy, Default)]
+fn waiting_of(thread: &crate::thread::Thread) -> Waiting {
+    match thread.pending_prompts().next() {
+        Some((_, tool)) if tool.name == "AskUserQuestion" => Waiting::Question,
+        Some(_) => Waiting::Permission,
+        None if thread.has_unconfirmed() => Waiting::Unconfirmed,
+        None => Waiting::None,
+    }
+}
+
+/// What a thread's live descendants (subthreads, theirs, and so on) add to
+/// its status.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+struct Subthreads {
+    /// The most pressing wait among them.
+    waiting: Waiting,
+    /// How many run a turn.
+    working: u32,
+}
+
+/// Each thread's [`Subthreads`], by index into `threads`, given each one's
+/// parent index, wait and whether it runs. Every busy thread adds itself to
+/// each of its ancestors once; a cycle in the parent links ends the walk.
+fn roll_up_subthreads(threads: &[(Option<usize>, Waiting, bool)]) -> Vec<Subthreads> {
+    let mut out = vec![Subthreads::default(); threads.len()];
+    // The walk (thread index + 1) that last reached each thread.
+    let mut seen = vec![0; threads.len()];
+    for (i, &(parent, waiting, running)) in threads.iter().enumerate() {
+        if waiting == Waiting::None && !running {
+            continue;
+        }
+        seen[i] = i + 1;
+        let mut next = parent;
+        while let Some(up) = next.filter(|&up| seen[up] != i + 1) {
+            seen[up] = i + 1;
+            let acc = &mut out[up];
+            acc.waiting = acc.waiting.max(waiting);
+            acc.working += u32::from(running);
+            next = threads[up].0;
+        }
+    }
+    out
+}
+
+/// Which prompt, if any, is waiting on the user, least pressing first.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Waiting {
     #[default]
     None,
+    /// A queued message may have been delivered: the user sends it again or
+    /// discards it (see `Thread::needs_user`).
+    Unconfirmed,
     /// A tool permission approval waits for the user.
     Permission,
     /// An `AskUserQuestion` card waits for the user's answer.
     Question,
-    /// A queued message may have been delivered: the user sends it again or
-    /// discards it (see `Thread::needs_user`).
-    Unconfirmed,
 }
 
 /// What [`thread_status`] goes by.
@@ -842,6 +887,10 @@ struct ThreadState {
     running: bool,
     /// A finished turn the user hasn't looked at.
     unseen: bool,
+    /// The most pressing wait among its live descendants.
+    subthread_waiting: Waiting,
+    /// Its live descendants that run a turn.
+    subthreads_working: u32,
     /// Background subagents still running.
     bg_agents: u32,
     /// Background shell commands or monitors still running.
@@ -854,24 +903,40 @@ fn status_of(state: ThreadState) -> Option<t::EntryStatus> {
         Waiting::Permission => (t::StatusKind::Attention, "Waiting for permission".into()),
         Waiting::Unconfirmed => (t::StatusKind::Decision, "May have been delivered".into()),
         Waiting::None if state.running => (t::StatusKind::Working, "Working".into()),
-        Waiting::None if state.unseen => (t::StatusKind::Done, "Finished".into()),
-        Waiting::None if state.bg_agents > 0 => {
-            let label = if state.bg_agents == 1 {
-                "Waiting on 1 subagent".into()
-            } else {
-                format!("Waiting on {} subagents", state.bg_agents)
-            };
-            (t::StatusKind::Waiting, label)
-        }
-        Waiting::None if state.bg_commands > 0 => {
-            let label = if state.bg_commands == 1 {
-                "1 background process".into()
-            } else {
-                format!("{} background processes", state.bg_commands)
-            };
-            (t::StatusKind::Background, label)
-        }
-        Waiting::None => return None,
+        Waiting::None => match state.subthread_waiting {
+            Waiting::Question => {
+                (t::StatusKind::Question, "Subthread waiting for your answer".into())
+            }
+            Waiting::Permission => {
+                (t::StatusKind::Attention, "Subthread waiting for permission".into())
+            }
+            Waiting::Unconfirmed => {
+                (t::StatusKind::Decision, "Subthread may have been delivered".into())
+            }
+            Waiting::None => return idle_status(state),
+        },
+    };
+    Some(t::EntryStatus { kind, label })
+}
+
+/// [`status_of`] for a thread where nothing waits on the user and no turn runs.
+fn idle_status(state: ThreadState) -> Option<t::EntryStatus> {
+    let count = |n: u32, one: &str, many: &str| {
+        if n == 1 { format!("1 {one}") } else { format!("{n} {many}") }
+    };
+    let (kind, label) = if state.unseen {
+        (t::StatusKind::Done, "Finished".into())
+    } else if state.subthreads_working > 0 {
+        let label = count(state.subthreads_working, "subthread working", "subthreads working");
+        (t::StatusKind::SubthreadsWorking, label)
+    } else if state.bg_agents > 0 {
+        let label = format!("Waiting on {}", count(state.bg_agents, "subagent", "subagents"));
+        (t::StatusKind::Waiting, label)
+    } else if state.bg_commands > 0 {
+        let label = count(state.bg_commands, "background process", "background processes");
+        (t::StatusKind::Background, label)
+    } else {
+        return None;
     };
     Some(t::EntryStatus { kind, label })
 }
@@ -896,16 +961,28 @@ pub fn catalog(cx: &App) -> Vec<t::CatalogItem> {
     let host = |entry| t::CatalogItem { plugin: "hal".into(), entry };
     let state = app_state::get(cx).read(cx);
     let projects = state.groups().map(|p| (&p.name, p.threads.iter().map(|t| t.read(cx))));
-    let mut out: Vec<_> = newest_first(projects, |t| t.updated_at)
-        .into_iter()
-        .map(|(project, thread)| {
+    let threads = newest_first(projects, |t| t.updated_at);
+    let index: HashMap<&str, usize> =
+        threads.iter().enumerate().map(|(i, (_, t))| (t.id.as_str(), i)).collect();
+    let links: Vec<_> = (threads.iter())
+        .map(|(_, t)| {
+            let parent = match &t.parent {
+                Some(crate::thread::ThreadParent::Thread(p)) => index.get(p.as_str()).copied(),
+                _ => None,
+            };
+            (parent, waiting_of(t), t.is_running())
+        })
+        .collect();
+    let subthreads = roll_up_subthreads(&links);
+    let mut out: Vec<_> = (threads.into_iter().zip(links).zip(subthreads))
+        .map(|(((project, thread), (_, waiting, _)), subthreads)| {
             host(t::CatalogEntry {
                 reference: format!("thread:{}", thread.id),
                 title: thread.title.as_ref().map_or_else(|| "New thread".into(), |s| s.to_string()),
                 icon: Some("message".into()),
                 detail: Some(project.to_string()),
                 busy: thread.is_running(),
-                status: thread_status(thread),
+                status: thread_status(thread, waiting, subthreads),
                 keywords: Vec::new(),
                 resolves_in_place: false,
             })
@@ -1151,6 +1228,85 @@ mod tests {
             kind(ThreadState { waiting: Waiting::Unconfirmed, ..unseen }),
             Some((t::StatusKind::Decision, "May have been delivered".into()))
         );
+    }
+
+    #[test]
+    fn subthread_activity_ranks_between_own_turn_and_background_work() {
+        let kind = |state| status_of(state).map(|s| (s.kind, s.label));
+        let working = |n| ThreadState { subthreads_working: n, ..Default::default() };
+        assert_eq!(
+            kind(working(1)),
+            Some((t::StatusKind::SubthreadsWorking, "1 subthread working".into()))
+        );
+        assert_eq!(
+            kind(working(3)),
+            Some((t::StatusKind::SubthreadsWorking, "3 subthreads working".into()))
+        );
+
+        // Working subthreads beat background subagents and commands.
+        let busy = ThreadState { bg_agents: 1, bg_commands: 1, ..working(2) };
+        assert_eq!(kind(busy).map(|s| s.0), Some(t::StatusKind::SubthreadsWorking));
+        // A finished turn the user hasn't seen beats them.
+        let unseen = ThreadState { unseen: true, ..busy };
+        assert_eq!(kind(unseen).map(|s| s.0), Some(t::StatusKind::Done));
+
+        // A waiting subthread beats the unseen turn, the most pressing one shown.
+        for (waiting, expected) in [
+            (Waiting::Unconfirmed, (t::StatusKind::Decision, "Subthread may have been delivered")),
+            (Waiting::Permission, (t::StatusKind::Attention, "Subthread waiting for permission")),
+            (Waiting::Question, (t::StatusKind::Question, "Subthread waiting for your answer")),
+        ] {
+            let state = ThreadState { subthread_waiting: waiting, ..unseen };
+            assert_eq!(kind(state), Some((expected.0, expected.1.into())));
+            // The thread's own turn and its own prompts beat any subthread.
+            let running = ThreadState { running: true, ..state };
+            assert_eq!(kind(running).map(|s| s.0), Some(t::StatusKind::Working));
+            let own = ThreadState { waiting: Waiting::Permission, ..running };
+            assert_eq!(
+                kind(own),
+                Some((t::StatusKind::Attention, "Waiting for permission".into()))
+            );
+        }
+    }
+
+    #[test]
+    fn subthreads_roll_up_to_every_ancestor_and_survive_cycles() {
+        let idle = |parent| (parent, Waiting::None, false);
+        let up = |w: Waiting, n| Subthreads { waiting: w, working: n };
+
+        // 0 <- 1 <- 2 (running) and 0 <- 3 (asks a question); 4 stands alone.
+        let tree = [
+            idle(None),
+            (Some(0), Waiting::Permission, false),
+            (Some(1), Waiting::None, true),
+            (Some(0), Waiting::Question, true),
+            idle(None),
+        ];
+        assert_eq!(
+            roll_up_subthreads(&tree),
+            [
+                up(Waiting::Question, 2),
+                up(Waiting::None, 1),
+                up(Waiting::None, 0),
+                up(Waiting::None, 0),
+                up(Waiting::None, 0),
+            ]
+        );
+
+        // 0 <-> 1 point at each other, 2 hangs off 1, and 3 is its own parent.
+        let cycle = [
+            (Some(1), Waiting::None, true),
+            idle(Some(0)),
+            (Some(1), Waiting::Unconfirmed, true),
+            idle(Some(3)),
+        ];
+        let out = roll_up_subthreads(&cycle);
+        assert_eq!(out[0], up(Waiting::Unconfirmed, 1));
+        assert_eq!(out[1], up(Waiting::Unconfirmed, 2));
+        assert_eq!(out[2], up(Waiting::None, 0));
+        assert_eq!(out[3], up(Waiting::None, 0));
+
+        assert!(roll_up_subthreads(&[]).is_empty());
     }
 
     #[test]

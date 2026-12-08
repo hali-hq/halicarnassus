@@ -17,7 +17,8 @@
 //! copy, list, bot, shield, message, tool, alert, paperclip, slash, trash,
 //! help, info, puzzle, layout, refresh, command, sidebar, columns, rows, grip,
 //! fork, code, archive, unarchive, pin, sliders, palette, git-branch, git-merge, panel-right,
-//! details (a panel with lines of text), circle, circle-dashed, circle-half,
+//! details (a panel with lines of text), circle, circle-dashed,
+//! circle-dashed-dot (a faint dashed ring around a dot: subthreads working), circle-half,
 //! circle-check, circle-x (statuses), maximize, image, bell, bell-off,
 //! external-link (a box with an arrow out: open in the browser), monitor (a
 //! screen: this device, `remote::this_device_mark`), key (a stored secret). `glow` is a
@@ -504,7 +505,8 @@ pub fn ghost_button(label: impl Into<String>) -> El {
 }
 
 /// A catalog entry's status (`CatalogEntry::status`) as a small static mark:
-/// blue dotted circle while working, amber shield/question when waiting on
+/// blue dotted circle while working (a faint one round a blue dot while only
+/// subthreads work), amber shield/question when waiting on
 /// the user, purple bot for background subagents, muted terminal for
 /// background shell commands, green circled check when done, else a dot in
 /// [`status_color`]. Its label is the tooltip; put the label beside it
@@ -512,6 +514,9 @@ pub fn ghost_button(label: impl Into<String>) -> El {
 pub fn status_mark(status: &crate::EntryStatus) -> El {
     let mark = match status.kind {
         crate::StatusKind::Working => icon("circle-dashed").size(12.5).text_color("info"),
+        crate::StatusKind::SubthreadsWorking => {
+            icon("circle-dashed-dot").size(12.5).text_color("info")
+        }
         crate::StatusKind::Attention => icon("shield").size(12.).text_color("warning"),
         crate::StatusKind::Question => icon("help").size(12.).text_color("warning"),
         crate::StatusKind::Decision => icon("alert").size(12.).text_color("warning"),
@@ -537,7 +542,7 @@ pub fn status_mark(status: &crate::EntryStatus) -> El {
 /// failed, faint otherwise.
 pub fn status_color(kind: crate::StatusKind) -> &'static str {
     match kind {
-        crate::StatusKind::Working => "info",
+        crate::StatusKind::Working | crate::StatusKind::SubthreadsWorking => "info",
         crate::StatusKind::Attention
         | crate::StatusKind::Question
         | crate::StatusKind::Decision => "warning",
@@ -618,6 +623,117 @@ pub fn need_status(need: InputNeed) -> crate::EntryStatus {
         InputNeed::Decision => (crate::StatusKind::Decision, "May have been delivered"),
     };
     crate::EntryStatus { kind, label: label.into() }
+}
+
+/// Idle thread whose live subthreads work: a faint blue ring round a dot.
+pub fn thread_subthreads_working_mark(count: usize) -> El {
+    status_mark(&subthreads_working_status(count))
+}
+
+/// The status for an idle thread with `count` live subthreads at work, as
+/// the host's catalog gives it for local threads.
+fn subthreads_working_status(count: usize) -> crate::EntryStatus {
+    let label = if count == 1 {
+        "1 subthread working".into()
+    } else {
+        format!("{count} subthreads working")
+    };
+    crate::EntryStatus { kind: crate::StatusKind::SubthreadsWorking, label }
+}
+
+/// The status for an idle thread whose live subthread waits on the user
+/// for `need`, as the host's catalog gives it for local threads.
+fn subthread_need_status(need: InputNeed) -> crate::EntryStatus {
+    let label = match need {
+        InputNeed::Question => "Subthread waiting for your answer",
+        InputNeed::Permission => "Subthread waiting for permission",
+        InputNeed::Decision => "Subthread may have been delivered",
+    };
+    crate::EntryStatus { kind: need_status(need).kind, label: label.into() }
+}
+
+/// What a thread's live descendants (subthreads, theirs, and so on) are
+/// doing: see [`rollup_subthreads`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SubthreadRollup {
+    /// How many run a turn.
+    pub working: usize,
+    /// The most pressing wait among them: a question beats a permission
+    /// prompt, which beats a message that may have been delivered.
+    pub needs_input: Option<InputNeed>,
+}
+
+impl SubthreadRollup {
+    /// The status for an idle thread with this rollup, as the host's
+    /// catalog gives it: a waiting subthread beats working ones; none when
+    /// they're all idle.
+    pub fn status(&self) -> Option<crate::EntryStatus> {
+        match (self.needs_input, self.working) {
+            (Some(need), _) => Some(subthread_need_status(need)),
+            (None, 0) => None,
+            (None, working) => Some(subthreads_working_status(working)),
+        }
+    }
+
+    /// [`Self::status`]'s mark.
+    pub fn mark(&self) -> Option<El> {
+        self.status().map(|s| status_mark(&s))
+    }
+}
+
+/// Every thread's [`SubthreadRollup`] by id, for the threads with busy
+/// descendants only. A thread counts toward each of its ancestors (by
+/// `parent` thread) once; a cycle in the links ends the walk. Reads a
+/// thread's queue ([`input_need`]) only when it needs input and isn't
+/// asking a question.
+pub fn rollup_subthreads<'a>(
+    threads: impl IntoIterator<Item = &'a crate::ThreadSummary>,
+) -> std::collections::HashMap<String, SubthreadRollup> {
+    rollup_subthreads_with(threads, |t| input_need(&t.id, t.pending_question))
+}
+
+/// [`rollup_subthreads`], asking `need` what a thread that needs input
+/// waits for: a caller that already has its own answer (the palette's,
+/// which tests stand in for).
+pub fn rollup_subthreads_with<'a>(
+    threads: impl IntoIterator<Item = &'a crate::ThreadSummary>,
+    need: impl Fn(&crate::ThreadSummary) -> InputNeed,
+) -> std::collections::HashMap<String, SubthreadRollup> {
+    use std::collections::{HashMap, HashSet};
+    fn parent_of(t: &crate::ThreadSummary) -> Option<&str> {
+        match &t.parent {
+            Some(crate::ThreadParent::Thread(p)) => Some(p),
+            _ => None,
+        }
+    }
+    let threads: Vec<_> = threads.into_iter().collect();
+    let by_id: HashMap<&str, &crate::ThreadSummary> =
+        threads.iter().map(|t| (t.id.as_str(), *t)).collect();
+    let rank = |n: Option<InputNeed>| match n {
+        None => 0,
+        Some(InputNeed::Decision) => 1,
+        Some(InputNeed::Permission) => 2,
+        Some(InputNeed::Question) => 3,
+    };
+    let mut out: HashMap<String, SubthreadRollup> = HashMap::new();
+    for t in &threads {
+        let running = t.status == crate::ThreadStatus::Running;
+        if !running && !t.needs_input {
+            continue;
+        }
+        let waits = t.needs_input.then(|| need(t));
+        let mut seen = HashSet::from([t.id.as_str()]);
+        let mut next = parent_of(t);
+        while let Some(up) = next.filter(|up| seen.insert(up)) {
+            let acc = out.entry(up.to_owned()).or_default();
+            acc.working += usize::from(running);
+            if rank(waits) > rank(acc.needs_input) {
+                acc.needs_input = waits;
+            }
+            next = by_id.get(up).copied().and_then(parent_of);
+        }
+    }
+    out
 }
 
 /// Finished-unseen thread status mark: green circled check.
@@ -1294,6 +1410,79 @@ pub trait Styled: Sized {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn summary(
+        id: &str,
+        parent: Option<&str>,
+        running: bool,
+        needs_input: bool,
+    ) -> crate::ThreadSummary {
+        crate::ThreadSummary {
+            id: id.into(),
+            title: None,
+            cwd: String::new(),
+            status: if running { crate::ThreadStatus::Running } else { crate::ThreadStatus::Idle },
+            updated_at: 0,
+            needs_input,
+            pending_question: false,
+            plugin_source: None,
+            parent: parent.map(|p| crate::ThreadParent::Thread(p.into())),
+            background: false,
+        }
+    }
+
+    #[test]
+    fn subthread_rollup_counts_every_ancestor_and_keeps_the_most_pressing_need() {
+        let threads = [
+            summary("root", None, false, false),
+            summary("child", Some("root"), false, true),
+            summary("grandchild", Some("child"), true, false),
+            summary("asker", Some("root"), true, true),
+            summary("idle", Some("root"), false, false),
+            summary("plugin", None, true, false),
+        ];
+        let asked = std::cell::RefCell::new(Vec::new());
+        let out = rollup_subthreads_with(&threads, |t| {
+            asked.borrow_mut().push(t.id.clone());
+            if t.id == "asker" { InputNeed::Question } else { InputNeed::Permission }
+        });
+        // Only threads that need input are asked what for.
+        assert_eq!(*asked.borrow(), ["child", "asker"]);
+        let get = |id| out.get(id).copied().unwrap_or_default();
+        assert_eq!(
+            get("root"),
+            SubthreadRollup { working: 2, needs_input: Some(InputNeed::Question) }
+        );
+        assert_eq!(get("child"), SubthreadRollup { working: 1, needs_input: None });
+        assert_eq!(get("grandchild"), SubthreadRollup::default());
+        assert_eq!(out.len(), 2);
+        assert!(get("idle").mark().is_none());
+    }
+
+    #[test]
+    fn subthread_rollup_survives_cycles_and_is_empty_without_busy_threads() {
+        let threads = [
+            summary("a", Some("b"), true, false),
+            summary("b", Some("a"), false, false),
+            summary("c", Some("b"), true, false),
+            summary("self", Some("self"), true, false),
+        ];
+        let out = rollup_subthreads_with(&threads, |_| InputNeed::Permission);
+        assert_eq!(out["b"].working, 2);
+        assert_eq!(out["a"].working, 1);
+        assert!(!out.contains_key("self"));
+        assert!(rollup_subthreads_with(&[], |_| InputNeed::Permission).is_empty());
+        let idle = [summary("x", None, false, false), summary("y", Some("x"), false, false)];
+        assert!(rollup_subthreads_with(&idle, |_| InputNeed::Permission).is_empty());
+    }
+
+    #[test]
+    fn rollup_mark_prefers_a_waiting_subthread() {
+        let waiting = SubthreadRollup { working: 3, needs_input: Some(InputNeed::Decision) };
+        assert!(waiting.mark().is_some());
+        assert!(SubthreadRollup { working: 1, needs_input: None }.mark().is_some());
+        assert!(SubthreadRollup::default().mark().is_none());
+    }
 
     #[test]
     fn project_icon_image_precedence_prefers_picked_then_custom_initials_then_repo_logo() {

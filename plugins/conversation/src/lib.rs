@@ -3505,12 +3505,16 @@ impl Conversation {
         if let Some(pid) = live_parent {
             header_threads.insert(pid);
         }
-        let narrow_sub = if !tiny && !summaries {
-            let (chip, family_ids) = subthreads::State::narrow_chip(&info.id);
-            header_threads.extend(family_ids);
-            chip
+        // An idle thread is marked by what its subthreads do, so the header
+        // hears from all of them; a narrow one shows their pill too.
+        let narrow = !tiny && !summaries;
+        let idle = !running && !info.needs_input;
+        let (narrow_sub, subthreads_mark) = if narrow || idle {
+            let family = subthreads::State::header_family(&info.id, narrow, idle);
+            header_threads.extend(family.ids);
+            (family.chip, family.mark)
         } else {
-            None
+            (None, None)
         };
         subscribe_header_view(view, thread, &header_threads);
         self.subthreads.record_view_threads(view.id, header_threads);
@@ -3536,6 +3540,7 @@ impl Conversation {
                 d.child(thread_need_mark(input_need(&info.id, info.pending_question)))
             })
             .when(running && !info.needs_input, |d| d.child(thread_working_mark()))
+            .when_some(subthreads_mark, El::child)
             .when(info.background, |d| {
                 d.child(
                     div()

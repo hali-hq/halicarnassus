@@ -1022,19 +1022,25 @@ pub(super) fn remote_thread_items(share: &RemoteShare, project: Option<&str>) ->
     threads.sort_by_key(|t| {
         (Some(t.project.as_str()) != project, std::cmp::Reverse(t.summary.updated_at))
     });
+    let rollups = rollup_subthreads(share.threads.iter().map(|t| &t.summary));
     (threads.into_iter())
         .map(|t| {
             let name = (share.projects.iter())
                 .find(|p| p.id == t.project)
                 .map(|p| p.name.clone())
                 .unwrap_or_else(|| hal_sdk::remote::project_name(&t.project).to_owned());
-            remote_thread_item(&t.summary, &name)
+            remote_thread_item(&t.summary, &name, rollups.get(&t.summary.id))
         })
         .collect()
 }
 
-/// A catalog entry for a paired computer's thread, as the host lists its own.
-fn remote_thread_item(thread: &ThreadSummary, project_name: &str) -> CatalogItem {
+/// A catalog entry for a paired computer's thread, as the host lists its
+/// own; an idle one shows what its live `subthreads` are doing.
+fn remote_thread_item(
+    thread: &ThreadSummary,
+    project_name: &str,
+    subthreads: Option<&SubthreadRollup>,
+) -> CatalogItem {
     let running = thread.status == ThreadStatus::Running;
     let status = if thread.pending_question {
         Some((StatusKind::Question, "Waiting for your answer"))
@@ -1045,6 +1051,9 @@ fn remote_thread_item(thread: &ThreadSummary, project_name: &str) -> CatalogItem
     } else {
         None
     };
+    let status = status
+        .map(|(kind, label)| EntryStatus { kind, label: label.into() })
+        .or_else(|| subthreads.and_then(SubthreadRollup::status));
     CatalogItem {
         plugin: "hal".into(),
         entry: CatalogEntry {
@@ -1053,7 +1062,7 @@ fn remote_thread_item(thread: &ThreadSummary, project_name: &str) -> CatalogItem
             icon: Some("message".into()),
             detail: Some(project_name.to_owned()),
             busy: running,
-            status: status.map(|(kind, label)| EntryStatus { kind, label: label.into() }),
+            status,
             keywords: Vec::new(),
             resolves_in_place: false,
         },
