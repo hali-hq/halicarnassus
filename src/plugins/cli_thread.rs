@@ -1025,8 +1025,9 @@ async fn new(
     // What the prompt is from: the thread running `hal` (see `caller_sender`).
     let sender = cx.update(|cx| caller.sender(cx));
     // The thread running `hal`, if it's still here (not archived mid-turn).
-    // Only a local one: another computer's thread gives attribution and
-    // where reports go, not a parent, rules or a place for the tab.
+    // Only a local one: another computer's thread gives attribution, where
+    // reports go and its deny and ask rules, not a parent or a place for the
+    // tab.
     let local = caller.local().and_then(|id| cx.update(|cx| find(id, cx).ok()));
     let caller_id = local.as_ref().map(|t| cx.update(|cx| t.read(cx).id.clone()));
     let reports_to = match remote {
@@ -1051,8 +1052,12 @@ async fn new(
     // parent's own are added by `start_thread_with`): `--parent none` or
     // naming another thread must not be a way around them. A background caller
     // or parent passes background mode down to subthreads it spawns.
-    let mut caller_background =
-        remote.and_then(|r| r.from.as_ref()).is_some_and(|from| from.background);
+    let from = remote.and_then(|r| r.from.as_ref());
+    let mut caller_background = from.is_some_and(|from| from.background);
+    if let Some(from) = from {
+        app_state::inherit(&mut rules.deny, &from.deny);
+        app_state::inherit(&mut rules.ask, &from.ask);
+    }
     if let Some(caller) = &local {
         cx.update(|cx| {
             let caller = caller.read(cx);
@@ -1302,6 +1307,7 @@ async fn send_reply(
             id: from.to_owned(),
             title: found.and_then(|t| t.title.as_ref().map(ToString::to_string)),
             background: found.is_some_and(Thread::background),
+            ..Default::default()
         }
     });
     let sent =
@@ -1718,6 +1724,8 @@ mod tests {
                 id: FROM.into(),
                 title: Some("Coordinator".into()),
                 background,
+                deny: vec!["Bash(rm:*)".into()],
+                ask: vec!["Bash(git push:*)".into()],
             }),
             server: SERVER.into(),
         }
@@ -1765,6 +1773,10 @@ mod tests {
             let worker = worker.read(cx);
             assert_eq!(worker.reports_to.as_deref(), Some(&*format!("reply:{DEVICE}:{FROM}")));
             assert_eq!(worker.parent, None);
+            // The caller's deny and ask rules, as a local caller's would.
+            assert_eq!(worker.rules.deny, ["Bash(rm:*)"]);
+            assert_eq!(worker.rules.ask, ["Bash(git push:*)"]);
+            assert!(worker.rules.allow.is_empty());
             // Background, as its caller is.
             assert!(worker.background());
             let note = worker.worker_prompt().unwrap();

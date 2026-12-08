@@ -59,6 +59,11 @@ pub fn tell(applied: Applied, cx: &mut App) {
         interests::bump(Change::topics(topics), cx);
     } else {
         for thread in applied.threads {
+            // A worker this Mac's thread started there: that thread's views
+            // (its subthreads) may not watch the worker's id yet.
+            if let Some(local) = local_parent(&thread, cx) {
+                interests::bump(Change::thread(Topic::Threads, local), cx);
+            }
             interests::bump(Change { topics, thread: Some(thread), ..Change::default() }, cx);
         }
     }
@@ -66,6 +71,18 @@ pub fn tell(applied: Applied, cx: &mut App) {
         items_changed(thread, count, cx);
     }
     leave_if_gone(cx);
+}
+
+/// The local thread remote thread `thread` is a child of here (see
+/// [`parent`]), if it is one.
+fn local_parent(thread: &str, cx: &App) -> Option<String> {
+    let remote = ids::remote(thread)?;
+    let mirror = mirror(cx)?;
+    let ours = mirror.server(remote.server)?.info.device_id.as_deref();
+    match parent(remote.server, ours, mirror.summary(remote)?)? {
+        t::ThreadParent::Thread(id) if !ids::is_remote(&id) => Some(id),
+        _ => None,
+    }
 }
 
 /// Past this many summaries changed at once, plugins are told the list
@@ -292,7 +309,7 @@ pub fn thread(id: &str, cx: &App) -> Option<h::RemoteThread> {
 fn remote_thread(server: &Server, s: &proto::ThreadSummary) -> h::RemoteThread {
     let id = &server.info.id;
     h::RemoteThread {
-        summary: summary(id, s),
+        summary: summary(id, server.info.device_id.as_deref(), s),
         server: id.clone(),
         project: qualify(id, &s.project),
         path: s.cwd.clone(),
@@ -323,7 +340,8 @@ fn status(status: proto::ThreadStatus) -> t::ThreadStatus {
 }
 
 /// `server`'s thread as a local one's summary: ids and folders qualified.
-pub fn summary(server: &str, s: &proto::ThreadSummary) -> t::ThreadSummary {
+/// `ours`: this Mac's device id there.
+pub fn summary(server: &str, ours: Option<&str>, s: &proto::ThreadSummary) -> t::ThreadSummary {
     t::ThreadSummary {
         id: qualify(server, &s.id),
         title: s.title.clone(),
@@ -333,9 +351,28 @@ pub fn summary(server: &str, s: &proto::ThreadSummary) -> t::ThreadSummary {
         needs_input: s.needs_input,
         pending_question: s.pending_question,
         plugin_source: None,
-        parent: s.parent.as_ref().map(|p| t::ThreadParent::Thread(qualify(server, p))),
+        parent: parent(server, ours, s),
         background: s.background,
     }
+}
+
+/// `server`'s thread's parent here: its own there, qualified, else the
+/// thread of this Mac's it reports to (a worker this Mac's thread started
+/// there with `hal thread new --on`). `ours`: this Mac's device id there.
+fn parent(server: &str, ours: Option<&str>, s: &proto::ThreadSummary) -> Option<t::ThreadParent> {
+    if let Some(parent) = &s.parent {
+        return Some(t::ThreadParent::Thread(qualify(server, parent)));
+    }
+    let local = our_thread(s.reports_to.as_deref()?, ours)?;
+    Some(t::ThreadParent::Thread(local.to_owned()))
+}
+
+/// This Mac's thread a reply address (`reply:<device>:<id>`) names, if
+/// `<device>` is this Mac (`ours`, its device id on that server).
+fn our_thread<'a>(address: &'a str, ours: Option<&str>) -> Option<&'a str> {
+    let (device, id) =
+        address.strip_prefix(crate::plugins::cli_thread::REPLY_PREFIX)?.split_once(':')?;
+    (ours == Some(device)).then_some(id)
 }
 
 /// What `thread-info` says of remote thread `thread`: what its summary
@@ -345,8 +382,10 @@ pub fn info(thread: Remote, cx: &App) -> Option<t::ThreadInfo> {
     if super::sends::is_draft(thread.id) {
         return super::actions::draft_info(&thread.qualified(), cx);
     }
-    let s = mirror(cx)?.summary(thread)?;
+    let mirror = mirror(cx)?;
+    let s = mirror.summary(thread)?;
     let server = thread.server;
+    let ours = mirror.server(server).and_then(|s| s.info.device_id.as_deref());
     Some(t::ThreadInfo {
         id: qualify(server, &s.id),
         title: s.title.clone(),
@@ -416,7 +455,7 @@ pub fn info(thread: Remote, cx: &App) -> Option<t::ThreadInfo> {
             .collect(),
         cache_expires_at: None,
         cache_ttl: None,
-        parent: s.parent.as_ref().map(|p| t::ThreadParent::Thread(qualify(server, p))),
+        parent: parent(server, ours, s),
         instructions: None,
         rules: t::PermissionRules { allow: Vec::new(), deny: Vec::new(), ask: Vec::new() },
         background: s.background,
@@ -461,19 +500,36 @@ pub fn sender(thread: Remote, item: u64, cx: &App) -> Option<t::MessageSender> {
     let held = mirror.transcript(thread)?;
     let item = held.item(item)?;
     let sender = item.meta.as_ref()?.sender.as_ref()?;
-    if let Some(device) = sender.reference.strip_prefix("mobile:")
-        && mirror
-            .server(thread.server)
-            .and_then(|s| s.info.device_id.as_deref())
-            .is_some_and(|ours| ours == device)
-    {
+    let ours = mirror.server(thread.server).and_then(|s| s.info.device_id.as_deref());
+    shown_sender(sender, thread.server, ours)
+}
+
+/// [`sender`] for the server's `sender`, for this device (`ours`, its id
+/// there). The server names threads and sessions as its phones show them,
+/// quoted (“Title”); the conversation view quotes them itself, so the
+/// quotes come off here. A
+/// thread of this Mac (`reply:<our device>:<id>`) is named as the local one.
+fn shown_sender(
+    sender: &proto::SenderInfo,
+    server: &str,
+    ours: Option<&str>,
+) -> Option<t::MessageSender> {
+    let (kind, id) = sender.reference.split_once(':').unwrap_or(("", ""));
+    if kind == "mobile" && ours == Some(id) {
         return None;
     }
-    let reference = match sender.reference.strip_prefix("thread:") {
-        Some(id) => format!("thread:{}", qualify(thread.server, id)),
-        None => sender.reference.clone(),
+    let name = &sender.name;
+    let unquoted = name.strip_prefix('“').and_then(|n| n.strip_suffix('”'));
+    let name = match (kind, unquoted) {
+        ("thread" | "session", Some(unquoted)) => unquoted.to_owned(),
+        _ => name.clone(),
     };
-    Some(t::MessageSender { reference, name: sender.name.clone() })
+    let reference = match (kind, our_thread(id, ours)) {
+        ("thread", Some(local)) => format!("thread:{local}"),
+        ("thread", None) => format!("thread:{}", qualify(server, id)),
+        _ => sender.reference.clone(),
+    };
+    Some(t::MessageSender { reference, name })
 }
 
 /// What the app keeps with item `item` of remote thread `thread` for

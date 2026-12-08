@@ -650,6 +650,7 @@ impl World {
                 background: false,
                 updated_at: now(),
                 parent: parent.map(str::to_owned),
+                reports_to: None,
                 model: None,
                 model_id: None,
                 model_name: None,

@@ -515,6 +515,7 @@ fn plain_summary() -> ThreadSummary {
         background: false,
         updated_at: 1,
         parent: None,
+        reports_to: None,
         model: None,
         model_id: None,
         model_name: None,
@@ -530,6 +531,18 @@ fn plain_summary() -> ThreadSummary {
         archived_at: None,
         archive_gen: None,
     }
+}
+
+#[test]
+fn summaries_say_where_a_worker_reports() {
+    // An older Mac's summary has none, and a summary without one leaves it out.
+    let plain = round_trip(&plain_summary());
+    assert!(plain.get("reports_to").is_none());
+    let old: ThreadSummary = serde_json::from_value(plain).unwrap();
+    assert_eq!(old.reports_to, None);
+    let address = "reply:00112233445566778899aabbccddeeff:t-1";
+    let worker = ThreadSummary { reports_to: Some(address.into()), ..plain_summary() };
+    assert_eq!(round_trip(&worker)["reports_to"], json!(address));
 }
 
 #[test]
@@ -2554,7 +2567,13 @@ fn an_account_without_its_models_reads_as_offering_all() {
 
 #[test]
 fn hal_commands_and_replies_round_trip() {
-    let from = FromThread { id: "t-1".into(), title: Some("Coordinator".into()), background: true };
+    let from = FromThread {
+        id: "t-1".into(),
+        title: Some("Coordinator".into()),
+        background: true,
+        deny: vec!["Bash(rm:*)".into()],
+        ask: vec![],
+    };
     let hal = Request::Hal {
         args: vec!["thread".into(), "list".into()],
         from: Some(from.clone()),
@@ -2563,7 +2582,8 @@ fn hal_commands_and_replies_round_trip() {
     assert_eq!(
         round_trip(&ClientMessage { id: 3, request: hal }),
         json!({"id": 3, "request": "hal", "args": ["thread", "list"],
-               "from": {"id": "t-1", "title": "Coordinator", "background": true},
+               "from": {"id": "t-1", "title": "Coordinator", "background": true,
+                        "deny": ["Bash(rm:*)"]},
                "cwd": "/w/app"})
     );
     // Neither a caller nor a folder: both left out.
@@ -2583,7 +2603,7 @@ fn hal_commands_and_replies_round_trip() {
         thread: "t-1".into(),
         text: "Done.".into(),
         queue: true,
-        from: FromThread { id: "w-9".into(), title: None, background: false },
+        from: FromThread { id: "w-9".into(), ..FromThread::default() },
     };
     assert_eq!(
         round_trip(&ServerMessage::Event(message)),

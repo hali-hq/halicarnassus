@@ -191,6 +191,7 @@ mod tests {
             background: false,
             updated_at: 0,
             parent: None,
+            reports_to: None,
             model: None,
             model_id: None,
             model_name: None,

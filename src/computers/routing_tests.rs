@@ -765,3 +765,87 @@ fn a_remote_turn_counts_from_the_hosts_start() {
     let finished = proto::ThreadSummary { status: proto::ThreadStatus::Idle, ..running };
     assert_eq!(turn_elapsed_ms(&finished, 10_000), None);
 }
+
+#[test]
+fn senders_lose_the_servers_quotes_and_our_replies_name_our_thread() {
+    const OURS: &str = "0123456789abcdef0123456789abcdef";
+    let shown = |name: &str, reference: &str| {
+        let info = proto::SenderInfo { name: name.into(), reference: reference.into() };
+        shown_sender(&info, A, Some(OURS)).map(|s| (s.reference, s.name))
+    };
+    let ours = format!("thread:reply:{OURS}:t-1");
+    assert_eq!(
+        shown("“Plan on Ada's MacBook Pro”", &ours),
+        Some(("thread:t-1".into(), "Plan on Ada's MacBook Pro".into())),
+        "our own thread, quotes off"
+    );
+    let theirs = "thread:reply:ffffffffffffffffffffffffffffffff:t-1";
+    assert_eq!(
+        shown("“Plan”", theirs).unwrap().0,
+        format!("thread:{}", qualify(A, "reply:ffffffffffffffffffffffffffffffff:t-1")),
+        "another device's thread stays theirs"
+    );
+    assert_eq!(
+        shown("“Worker”", "thread:t-2"),
+        Some((format!("thread:{}", qualify(A, "t-2")), "Worker".into()))
+    );
+    assert_eq!(shown("“nightly”", "session:nightly").unwrap().1, "nightly");
+    assert_eq!(shown("Tasks", "plugin:hal.tasks").unwrap().1, "Tasks");
+    assert_eq!(shown("Pixel 9", "mobile:phone").unwrap().1, "Pixel 9");
+    assert_eq!(shown("Ada's MacBook Pro", &format!("mobile:{OURS}")), None, "typed here");
+}
+
+#[test]
+fn a_worker_this_mac_started_there_nests_under_its_local_coordinator() {
+    const OURS: &str = "0123456789abcdef0123456789abcdef";
+    let parent = |parent: Option<&str>, reports_to: Option<&str>| {
+        let s = proto::ThreadSummary {
+            parent: parent.map(Into::into),
+            reports_to: reports_to.map(Into::into),
+            ..crate::computers::mirror::tests::summary("w-1", "/p")
+        };
+        match super::parent(A, Some(OURS), &s) {
+            Some(t::ThreadParent::Thread(id)) => Some(id),
+            Some(t::ThreadParent::Plugin(_)) => panic!("a thread's"),
+            None => None,
+        }
+    };
+    let ours = format!("reply:{OURS}:t-1");
+    assert_eq!(parent(None, Some(&ours)).as_deref(), Some("t-1"), "our coordinator");
+    assert_eq!(parent(None, Some("reply:ffffffffffffffffffffffffffffffff:t-1")), None);
+    assert_eq!(parent(None, Some("p-1")), None, "a thread there it reports to isn't a parent");
+    assert_eq!(parent(None, None), None);
+    // Its own parent there wins.
+    assert_eq!(parent(Some("p-1"), Some(&ours)), Some(qualify(A, "p-1")));
+}
+
+/// A new worker this Mac's thread started there redraws that thread's views
+/// (its subthreads), which don't watch the worker's id yet.
+#[test]
+fn a_new_remote_worker_tells_its_local_coordinators_views() {
+    const OURS: &str = "0123456789abcdef0123456789abcdef";
+    let app = registry::tests::bare_app();
+    app.update(|cx| {
+        let mut mirror = Mirror::default();
+        let ours = ServerInfo { device_id: Some(OURS.into()), ..info(A, ServerState::Connected) };
+        mirror.set_servers(vec![ours]);
+        cx.set_global(Remotes { mirror, ..Remotes::default() });
+        let watching = |thread: &str| h::Interest {
+            topic: Topic::Threads,
+            threads: Some(vec![thread.into()]),
+            channels: None,
+        };
+        interests::declare("user.coordinator", &[watching("t-1")], cx);
+        interests::declare("user.other", &[watching("t-2")], cx);
+        let before = interests::epoch(cx);
+        let worker = proto::ThreadSummary {
+            reports_to: Some(format!("reply:{OURS}:t-1")),
+            ..summary("w-1", "/p")
+        };
+        let changes = Changes { threads: vec![worker], ..Changes::default() };
+        let applied = cx.global_mut::<Remotes>().mirror.apply(A, changes);
+        tell(applied, cx);
+        assert!(interests::changed_since("user.coordinator", 0, before, cx));
+        assert!(!interests::changed_since("user.other", 0, before, cx));
+    });
+}

@@ -254,6 +254,7 @@ fn wire_summary() -> proto::ThreadSummary {
         background: false,
         updated_at: 1,
         parent: None,
+        reports_to: None,
         model: None,
         model_id: None,
         model_name: None,

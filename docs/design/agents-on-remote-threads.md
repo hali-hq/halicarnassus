@@ -142,6 +142,15 @@ coordinator's model (which that computer may not have).
   ambiguous or unknown prefixes are refused, pointing to `hal computers` for the ids.
   `remote:<server>:<id>` qualified ids stay full.
 
+## Rules and nesting travel (with the user, 2026-12-08)
+
+- A worker started from another computer inherits the calling thread's deny and ask rules, as
+  a local worker does (overrides "The caller's deny/ask rules don't travel" above). They ride
+  in `FromThread` (`deny`, `ask`, left out when empty); allow rules don't travel.
+- Such a worker nests under its coordinator on the coordinator's computer (#541):
+  `ThreadSummary.reports_to` carries its reply address, and the client makes a local thread
+  whose reply address it is the remote thread's parent there.
+
 ## Size
 
 About 500–800 lines: the request and event in `crates/remote-proto` (with fixtures), the

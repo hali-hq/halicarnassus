@@ -867,6 +867,13 @@ pub struct FromThread {
     pub title: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub background: bool,
+    /// Its deny and ask permission rules, which a thread it starts there
+    /// inherits as a local one would (allow rules don't travel). Empty in a
+    /// reply, and from older clients.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deny: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ask: Vec<String>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -1529,6 +1536,11 @@ pub struct ThreadSummary {
     /// under that one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<String>,
+    /// Where it reports (`hal thread new` from a thread): a thread's id, or
+    /// `reply:<device>:<id>` for a client's thread that started it, which
+    /// that client nests it under. `None` from an older Mac.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reports_to: Option<String>,
     /// The model it runs, as the Mac stores it (a provider's value, or an
     /// exact id).
     #[serde(default, skip_serializing_if = "Option::is_none")]

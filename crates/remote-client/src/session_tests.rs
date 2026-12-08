@@ -108,6 +108,7 @@ fn summary(id: &str, status: ThreadStatus) -> ThreadSummary {
         background: false,
         updated_at: 1,
         parent: None,
+        reports_to: None,
         model: None,
         model_id: None,
         model_name: None,
@@ -119,6 +120,7 @@ fn summary(id: &str, status: ThreadStatus) -> ThreadSummary {
         mode: None,
         context: None,
         outbox: Vec::new(),
+        secret_requests: Vec::new(),
         archived_at: None,
         archive_gen: None,
     }

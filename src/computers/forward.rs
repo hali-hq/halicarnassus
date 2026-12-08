@@ -257,13 +257,15 @@ fn from_thread(id: &str, cx: &App) -> Option<FromThread> {
             id: t.id.clone(),
             title: t.title.as_ref().map(ToString::to_string),
             background: t.background(),
+            deny: t.rules.deny.clone(),
+            ask: t.rules.ask.clone(),
         });
     }
     let archived = state.archived.iter().find(|a| a.id == id);
     (archived.is_some() || uuid::Uuid::parse_str(id).is_ok()).then(|| FromThread {
         id: id.to_owned(),
         title: archived.and_then(|a| a.title.clone()),
-        background: false,
+        ..FromThread::default()
     })
 }
 
@@ -446,7 +448,12 @@ mod tests {
     fn replies_come_only_from_a_computer_the_thread_wrote_to() {
         let (app, thread) = app_with_writer();
         let id = app.update(|cx| thread.read(cx).id.clone());
-        let from = FromThread { id: "w-1".into(), title: Some("Worker".into()), background: true };
+        let from = FromThread {
+            id: "w-1".into(),
+            title: Some("Worker".into()),
+            background: true,
+            ..FromThread::default()
+        };
         let other = "fedcba9876543210";
         app.update(|cx| {
             deliver(other, "op".into(), id.clone(), "hi".into(), false, from.clone(), cx)

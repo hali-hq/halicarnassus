@@ -332,7 +332,7 @@ pub fn views_declare() -> bool {
     !ignored() && !views_ignored()
 }
 
-fn epoch(cx: &App) -> u64 {
+pub(crate) fn epoch(cx: &App) -> u64 {
     cx.try_global::<RenderEpoch>().map_or(0, |e| e.0)
 }
 

@@ -521,7 +521,7 @@ fn load_family(thread_id: &str, include_archived: bool, need_archived_data: bool
     let raw_live = host::threads();
     let reachable = reachable_family_ids(&raw_live, thread_id, need_archived_data);
     let family = family_ids(&raw_live, thread_id);
-    let live: Vec<LiveNode> = raw_live
+    let mut live: Vec<LiveNode> = raw_live
         .iter()
         .map(|t| {
             let unseen = t.status == ThreadStatus::Idle
@@ -541,6 +541,7 @@ fn load_family(thread_id: &str, include_archived: bool, need_archived_data: bool
             }
         })
         .collect();
+    live.extend(remote_workers(&family));
 
     let archived: Vec<ArchivedNode> = if need_archived_data {
         host::archived_threads()
@@ -557,6 +558,42 @@ fn load_family(thread_id: &str, include_archived: bool, need_archived_data: bool
     };
 
     build_family(thread_id, &live, &archived, include_archived)
+}
+
+/// Threads on paired computers that this Mac's threads started there (`hal
+/// thread new --on`): the host makes the local thread their parent. Named
+/// with their computer. `family`: the local family, whose members' children
+/// are asked what they wait on.
+fn remote_workers(family: &HashSet<&str>) -> Vec<LiveNode> {
+    let mut workers = Vec::new();
+    for server in host::remote_servers() {
+        if let Some(share) = host::remote_threads(&server.id) {
+            workers.extend(workers_on(&server.name, share.threads, family));
+        }
+    }
+    workers
+}
+
+/// [`remote_workers`] of computer `name`, from its `threads`.
+fn workers_on<'a>(
+    name: &'a str,
+    threads: Vec<host::RemoteThread>,
+    family: &'a HashSet<&str>,
+) -> impl Iterator<Item = LiveNode> + 'a {
+    threads.into_iter().filter_map(move |rt| {
+        let parent = parent_thread_id(&rt.summary.parent).filter(|p| !hal_sdk::is_remote(p))?;
+        let s = &rt.summary;
+        Some(LiveNode {
+            status: live_status(s, rt.unseen, family.contains(parent.as_str())),
+            id: s.id.clone(),
+            title: format!("{} on {name}", display_title(s.title.as_deref())),
+            parent_thread: Some(parent),
+            background: s.background,
+            updated_at: s.updated_at,
+            remote_branch: rt.branch,
+            remote_worktree_status: rt.worktree_status,
+        })
+    })
 }
 
 fn summary_pill_el(family: &Family) -> El {
@@ -1547,6 +1584,37 @@ mod tests {
             parent: parent.map(|p| ThreadParent::Thread(p.into())),
             background: false,
         }
+    }
+
+    #[test]
+    fn a_local_threads_workers_on_a_paired_computer_are_its_subthreads() {
+        const SERVER: &str = "remote:0123456789abcdef";
+        let remote = |id: &str, parent: Option<&str>| host::RemoteThread {
+            summary: ThreadSummary {
+                status: ThreadStatus::Running,
+                ..summary(&format!("{SERVER}:{id}"), parent)
+            },
+            server: "0123456789abcdef".into(),
+            project: format!("{SERVER}:/p"),
+            path: "/p".into(),
+            branch: None,
+            worktree_status: None,
+            unseen: false,
+        };
+        let threads = vec![
+            remote("w-1", Some("root")),
+            remote("w-2", Some(&format!("{SERVER}:w-1"))),
+            remote("other", None),
+        ];
+        let family = HashSet::new();
+        let mut lives = vec![live("root", None, Status::Idle, 100)];
+        lives.extend(workers_on("Ada's Mac Studio", threads, &family));
+        let family = build_family("root", &lives, &[], false);
+        assert_eq!(family.counts.live, 1, "only the one this Mac's thread started");
+        assert_eq!(family.counts.working, 1);
+        let worker = &family.descendants[0];
+        assert_eq!(worker.id, format!("{SERVER}:w-1"));
+        assert_eq!(worker.title, "Thread remote:0123456789abcdef:w-1 on Ada's Mac Studio");
     }
 
     #[test]

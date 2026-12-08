@@ -41,6 +41,7 @@ pub(crate) fn summary(id: &str, project: &str) -> proto::ThreadSummary {
         unseen: false,
         updated_at: 1,
         parent: None,
+        reports_to: None,
         model: None,
         model_id: None,
         model_name: None,
