@@ -683,6 +683,7 @@ pub fn draft_info(id: &str, cx: &App) -> Option<t::ThreadInfo> {
         instructions: None,
         rules: t::PermissionRules { allow: Vec::new(), deny: Vec::new(), ask: Vec::new() },
         background: false,
+        unread_from: u64::MAX,
     })
 }
 

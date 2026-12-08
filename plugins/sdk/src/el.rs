@@ -108,6 +108,15 @@ impl El {
         self
     }
 
+    /// On a [`list`]: tell the plugin the lowest row the user sees
+    /// (`host-event::list-seen`). Nothing on other nodes.
+    pub fn report_seen(mut self) -> Self {
+        if let NodeKind::List(spec) = &mut self.kind {
+            spec.report_seen = true;
+        }
+        self
+    }
+
     /// Text shown when the pointer rests on this element.
     pub fn tooltip(mut self, text: impl Into<String>) -> Self {
         self.tooltip = Some(text.into());
@@ -395,7 +404,7 @@ pub const SCROLLBAR_GUTTER: f32 = 16.;
 /// [`crate::Plugin::render_item`] and cached by key — change a row's key to
 /// re-render it.
 pub fn list(id: impl Into<String>, items: Vec<String>, follow_tail: bool) -> El {
-    El::new(NodeKind::List(ListSpec { id: id.into(), items, follow_tail }))
+    El::new(NodeKind::List(ListSpec { id: id.into(), items, follow_tail, report_seen: false }))
 }
 
 /// Mount what a reference names (see [`crate::Ref`]): `panel:<plugin>/<panel>`

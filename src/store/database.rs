@@ -1164,6 +1164,40 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// A thread saved before the read cursor, restored with its history
+    /// deferred, is all read once the history comes in; one saved with a
+    /// cursor keeps it.
+    #[test]
+    fn a_deferred_thread_from_before_the_cursor_is_all_read() {
+        use crate::thread::{ALL_READ, Thread};
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let (db, _, _) = block_on(open(&dir)).unwrap();
+        let items = json!([{"id":0,"kind":{"Notice":{"text":"a","error":false}}},
+                           {"id":1,"kind":{"Notice":{"text":"b","error":false}}}]);
+        for (id, cursor) in [("old", None), ("new", Some(1))] {
+            let mut doc = json!({"id":id,"cwd":"/test","mode":"Ask","total_cost":0.0,
+                "created_at":1,"updated_at":2,"items":items});
+            if let Some(cursor) = cursor {
+                doc["unread_from"] = json!(cursor);
+            }
+            let write = ThreadWrite::new(id.into(), serde_json::to_vec(&doc).unwrap());
+            block_on(commit(&db, &[&write], &[], None)).unwrap();
+        }
+        let restore = |id: &str| {
+            let reader = ThreadReader { id: id.into(), db: db.clone() };
+            Thread::restore(reader, false).unwrap().unwrap()
+        };
+        let mut old = restore("old");
+        assert_eq!(old.unread_from(), ALL_READ, "unknown until the history is in");
+        old.prepare_history().unwrap();
+        assert_eq!(old.unread_from(), 2);
+        let mut new = restore("new");
+        assert_eq!(new.unread_from(), 1);
+        new.prepare_history().unwrap();
+        assert_eq!(new.unread_from(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn cold_metadata_saves_survive_a_failed_read_and_preserve_the_stored_suffix() {
         use crate::thread::{ItemKind, Thread};

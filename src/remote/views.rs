@@ -2245,11 +2245,13 @@ fn on_desktop<'e>(effect: &'e Effect, view: u64, mount: &MountContext) -> OnDesk
             node: node.clone(),
             child: None,
         })),
-        Effect::ScrollToChild(node, child) => OnDesktop::Send(Box::new(proto::Event::ViewScroll {
-            view,
-            node: node.clone(),
-            child: Some(*child),
-        })),
+        Effect::ScrollToChild(node, child, _) => {
+            OnDesktop::Send(Box::new(proto::Event::ViewScroll {
+                view,
+                node: node.clone(),
+                child: Some(*child),
+            }))
+        }
         // The line of its own file view, in that view only (not this
         // Mac's views of the file): the computer pages it in.
         Effect::FileViewScroll(file, line) | Effect::FileViewReveal(file, line) => {
@@ -2519,6 +2521,7 @@ fn on_phone(effect: &Effect) -> OnPhone<'_> {
         | Effect::Remote(_)
         | Effect::Computers(_)
         | Effect::LoadEarlier(_)
+        | Effect::MarkRead(..)
         | Effect::RemoteSend(..) => Keep,
     }
 }

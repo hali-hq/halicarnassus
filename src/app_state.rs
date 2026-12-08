@@ -3327,6 +3327,8 @@ fn as_fork(snapshot: &mut store::ThreadSnapshot, title: &str, now: u64) {
     snapshot.tokens = crate::tokens::TokenLog::default();
     snapshot.turns.clear();
     snapshot.forked_from_item = snapshot.items.last().map(|i| i.id);
+    // What it inherits is read: it starts at the end.
+    snapshot.unread_from = None;
     for item in &mut snapshot.items {
         item.turn_id = None;
     }
@@ -3450,6 +3452,9 @@ mod tests {
         assert!(fork.items.iter().all(|i| i.turn_id.is_none()));
         assert!(fork.fork_pending);
         assert_eq!(fork.parent, Some(ThreadParent::Thread(original.id)));
+        // What it inherits is read, whatever the original had read.
+        assert_eq!(fork.unread_from, None);
+        assert_eq!(Thread::from_snapshot(fork).unread_from(), 4);
     }
 
     #[test]

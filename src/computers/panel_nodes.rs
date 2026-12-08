@@ -53,6 +53,7 @@ fn node(server: &str, node: &wire::ViewNode, events: bool) -> t::Node {
             id: id.clone(),
             items: if *rows { items.clone() } else { Vec::new() },
             follow_tail: *follow_tail,
+            report_seen: false,
         }),
         K::Slot { show, id, props } => t::NodeKind::Slot(t::SlotSpec {
             show: show.clone(),

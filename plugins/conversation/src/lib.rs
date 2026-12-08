@@ -29,6 +29,7 @@ mod remote;
 mod secret;
 mod subthreads;
 mod time;
+mod unread;
 
 const ID: &str = "hal.conversation";
 const CONTENT_MAX_W: f32 = 760.;
@@ -56,7 +57,7 @@ struct Conversation {
     counter: u64,
     /// Per "<thread>|<item>": (rev, what else the row depends on, what it
     /// is to `groups`). Saves refetching unchanged items on every render.
-    live: HashMap<String, (u64, Follows, Kind)>,
+    live: HashMap<String, (u64, Follows, Kind, bool)>,
     /// Per "<thread>|<item>": its landmark on the scrollbar, if it is one;
     /// kept with `live`.
     landmarks: HashMap<String, landmarks::Landmark>,
@@ -113,6 +114,11 @@ struct Conversation {
     earlier_anchor: HashMap<String, remote::EarlierAnchor>,
     /// Subthreads drawer section state (filter, archived toggle, keyboard nav).
     subthreads: subthreads::State,
+    /// Each transcript view's visit: its "New messages" divider and hold.
+    visits: unread::Visits,
+    /// Views whose visit ended as they left the screen (another workspace):
+    /// back on screen, they render again to start a new one.
+    left: HashSet<u64>,
 }
 persist!(Conversation { drafts, counter, drawers, mentions_rev, worktree_default });
 
@@ -339,6 +345,8 @@ impl Plugin for Conversation {
                             && host::thread_items(&info.id).is_empty()
                     });
                 if let Some(info) = fresh {
+                    // Nothing unread: its first rows are read as they come.
+                    self.visits.visit(view.id, &info.id, u64::MAX, 0);
                     self.ensure_worktree_synced();
                     return div()
                         .size_full()
@@ -436,8 +444,13 @@ impl Plugin for Conversation {
         let Some((thread, rest)) = key.split_once('|') else {
             return div();
         };
-        if rest == "end" {
+        if rest.starts_with(unread::END) {
             return div().h(24.);
+        }
+        if rest == unread::DIVIDER {
+            return div().w_full().flex_row().justify_center().px(24.).child(
+                div().w_full().max_w(CONTENT_MAX_W).min_w_0().py(4.).child(unread_divider()),
+            );
         }
         if let Some((earlier, loading, can_load)) = remote::parse_earlier_key(rest) {
             return remote::earlier_row(thread, earlier, loading, can_load);
@@ -627,6 +640,14 @@ impl Plugin for Conversation {
                 let views = host::views();
                 let on_screen: BTreeSet<u64> = views.iter().map(|v| v.id).collect();
                 self.views.retain(|id, _| on_screen.contains(id));
+                // A visit ends as its view leaves the screen; back, it
+                // renders again to start a new one.
+                let back = self.left.iter().any(|id| on_screen.contains(id));
+                self.left.retain(|id| !on_screen.contains(id));
+                self.left.extend(self.visits.ended(|id| on_screen.contains(&id)));
+                if back {
+                    host::request_render();
+                }
                 self.list_marks.retain(&on_screen);
                 self.subthreads.on_views_changed(&on_screen);
                 self.note_views(&views);
@@ -666,6 +687,7 @@ impl Plugin for Conversation {
             HostEvent::ThreadItemsChanged((thread, _)) => {
                 self.restore_earlier_anchor(&thread);
             }
+            HostEvent::ListSeen(seen) => self.list_seen(&seen),
             HostEvent::ChannelChanged(ch) if ch == hal_sdk::remote::SERVERS_CHANNEL => {
                 // Drop pending load-earlier anchors for threads whose server
                 // went offline or disappeared before answering.
@@ -1080,9 +1102,38 @@ impl Conversation {
         }
     }
 
+    /// The host says which row is the lowest on screen in a transcript:
+    /// mark what's above it read, unless the visit still holds.
+    fn list_seen(&mut self, seen: &ListSeenEvent) {
+        let Some(thread) = self.visits.get_mut(seen.view).map(|v| v.thread.clone()) else {
+            return;
+        };
+        let Some(key) = seen.key.strip_prefix(&format!("{thread}|")) else { return };
+        if seen.list != transcript_list(&thread) {
+            return;
+        }
+        let items = host::thread_items(&thread);
+        let rows = self.rows(&thread, &items);
+        let Some(visit) = self.visits.get_mut(seen.view) else { return };
+        let through = unread::read_through(key, &rows, &items, visit.divider);
+        let unread_from = host::thread(&thread).map_or(u64::MAX, |t| t.unread_from);
+        let at_end = key.split('@').next() == Some(unread::END);
+        if let Some(item) = visit.seen(through, seen.scrolled, at_end)
+            && item.checked_add(1).is_some_and(|next| next > unread_from)
+        {
+            host::mark_read(&thread, item);
+        }
+    }
+
     fn transcript(&mut self, view: u64, thread: &str) -> El {
         let is_remote = hal_sdk::is_remote(thread);
         let items = host::thread_items(thread);
+        // A view showing a paired computer's thread, or one with no items
+        // yet, has nothing unread: rows that come while it shows them are
+        // read as they come (the user's first message among them).
+        if is_remote || items.is_empty() {
+            self.visits.visit(view, thread, u64::MAX, 0);
+        }
         if is_remote {
             let presence = host::thread_presence(thread);
             let server = hal_sdk::remote::server_of(thread);
@@ -1110,7 +1161,7 @@ impl Conversation {
                 keys.push(earlier_key);
             }
             // Turns count from the thread's start, which isn't here yet.
-            self.set_marks(view, thread, &items, &rows, keys.len(), !has_earlier);
+            self.set_marks(view, thread, &items, &rows, keys.len(), !has_earlier, None);
             keys.extend(rows.iter().map(|row| match row {
                 &Row::Item(ix) => self.row_key(thread, &items[ix], items.get(ix + 1), running),
                 Row::Header { group, folded } => group_key(thread, &items, group, *folded, running),
@@ -1159,7 +1210,9 @@ impl Conversation {
             }
             return empty_state(info.as_ref(), self.worktree_new());
         }
-        let running = host::thread(thread).is_some_and(|t| t.status == ThreadStatus::Running);
+        let info = host::thread(thread);
+        let running = info.as_ref().is_some_and(|t| t.status == ThreadStatus::Running);
+        let unread_from = info.as_ref().map_or(u64::MAX, |t| t.unread_from);
         let rows = self.rows(thread, &items);
         let mut keys: Vec<String> = rows
             .iter()
@@ -1168,14 +1221,49 @@ impl Conversation {
                 Row::Header { group, folded } => group_key(thread, &items, group, *folded, running),
             })
             .collect();
-        self.set_marks(view, thread, &items, &rows, 0, true);
-        // Breathing room under the last row.
-        keys.push(format!("{thread}|end"));
-        div().size_full().child(list(transcript_list(thread), keys, true))
+        // Only the unread items are looked at: usually a few.
+        let new = unread::count(&items, |ix| self.item_info(thread, &items[ix]).2, unread_from);
+        // A new visit's divider skips the turn's end of a reply already read.
+        let from = if new > 0 && self.visits.starts(view, thread) {
+            let turn_end = |ix: usize| {
+                matches!(host::thread_item(thread, items[ix].id), Some(Item::TurnEnd(_)))
+            };
+            unread::divider_from(&items, turn_end, unread_from)
+        } else {
+            unread_from
+        };
+        let visit = self.visits.visit(view, thread, from, new);
+        let divider = visit.divider.and_then(|d| unread::divider_row(&rows, &items, d));
+        // Open at the divider, not the end.
+        if std::mem::take(&mut visit.fresh) {
+            visit.scroll = divider.and_then(|row| u32::try_from(row).ok());
+        }
+        // From this render, so it's this view's list that scrolls.
+        if let Some(row) = visit.scroll.take() {
+            host::scroll_to_child(&transcript_list(thread), row);
+        }
+        if let Some(row) = divider {
+            keys.insert(row, format!("{thread}|{}", unread::DIVIDER));
+        }
+        self.set_marks(view, thread, &items, &rows, 0, true, divider);
+        // Breathing room under the last row. Its key names the last item,
+        // so the host reports it again as rows arrive at the bottom.
+        let last = items.last().map_or(0, |k| k.id);
+        keys.push(format!("{thread}|{}@{last}", unread::END));
+        div()
+            .size_full()
+            .relative()
+            .child(list(transcript_list(thread), keys, true).report_seen())
+            .when(new > 0, |d| d.child(unread_pill(view, new)))
     }
 
     /// Put the landmarks of `rows` (`first_row` rows down the list) on the
-    /// transcript's scrollbar in `view` (sent only when they change).
+    /// transcript's scrollbar in `view` (sent only when they change), with
+    /// the unread divider's at row `divider` of `rows`, if it has one.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the rows and where they sit in the list, each a plain value"
+    )]
     fn set_marks(
         &mut self,
         view: u64,
@@ -1184,16 +1272,20 @@ impl Conversation {
         rows: &[Row],
         first_row: usize,
         numbered: bool,
+        divider: Option<usize>,
     ) {
         let found = &self.landmarks;
         // One key for every row's lookup: "<thread>|<item>".
         let mut slot = format!("{thread}|");
         let prefix = slot.len();
-        let marks = landmarks::marks(rows, first_row, numbered, |ix| {
+        let mut marks = landmarks::marks(rows, first_row, numbered, |ix| {
             slot.truncate(prefix);
             write!(slot, "{}", items[ix].id).ok()?;
             found.get(&slot)
         });
+        if let Some(row) = divider {
+            landmarks::with_divider(&mut marks, first_row + row);
+        }
         self.list_marks.set(view, &transcript_list(thread), marks);
     }
 
@@ -1209,17 +1301,19 @@ impl Conversation {
         })
     }
 
-    /// What else an item's row depends on, and what it is to `groups`.
+    /// What else an item's row depends on, what it is to `groups`, and
+    /// whether the unread pill counts it (a reply, or a message from
+    /// another thread or session).
     #[cfg_attr(
         dylint_lib = "hal_lints",
         expect(hash_twice, reason = "the slot is read by the cards, images and landmarks first")
     )]
-    fn item_info(&mut self, thread: &str, key: &ItemKey) -> (Follows, Kind) {
+    fn item_info(&mut self, thread: &str, key: &ItemKey) -> (Follows, Kind, bool) {
         let slot = format!("{thread}|{}", key.id);
-        if let Some(&(rev, follows, kind)) = self.live.get(&slot)
+        if let Some(&(rev, follows, kind, counts)) = self.live.get(&slot)
             && rev == key.rev
         {
-            return (follows, kind);
+            return (follows, kind, counts);
         }
         let item = host::thread_item(thread, key.id);
         // A message's sender, and whether it's an automatic compact: read
@@ -1263,8 +1357,13 @@ impl Conversation {
             Some(landmark) => self.landmarks.insert(slot.clone(), landmark),
             None => self.landmarks.remove(&slot),
         };
-        self.live.insert(slot, (key.rev, follows, kind));
-        (follows, kind)
+        let counts = match &item {
+            Some(Item::Assistant(_)) => true,
+            Some(Item::User(_)) => !auto_compact && sender.as_ref().is_some_and(incoming),
+            _ => false,
+        };
+        self.live.insert(slot, (key.rev, follows, kind, counts));
+        (follows, kind, counts)
     }
 
     fn row_key(
@@ -1275,7 +1374,7 @@ impl Conversation {
         running: bool,
     ) -> String {
         let slot = format!("{thread}|{}", key.id);
-        let (follows, _) = self.item_info(thread, key);
+        let (follows, ..) = self.item_info(thread, key);
         let mut out = format!("{slot}@{}", key.rev);
         match follows {
             Follows::Nothing => {}
@@ -1334,6 +1433,19 @@ impl Conversation {
             }
             "load-earlier" => {
                 self.start_load_earlier(arg);
+                return;
+            }
+            // The unread pill: to the end, everything read.
+            "unread-jump" => {
+                let Some(visit) = arg.parse().ok().and_then(|view| self.visits.get_mut(view))
+                else {
+                    return;
+                };
+                visit.jump();
+                if let Some(last) = host::thread_items(&visit.thread).last() {
+                    host::mark_read(&visit.thread, last.id);
+                }
+                host::request_render();
                 return;
             }
             "drawer" => return self.toggle_drawer(arg),
@@ -3044,9 +3156,11 @@ fn turn_end(thread: &str, item: u64, end: &TurnEnd, at: Option<u64>, forkable: b
         .text_xs()
         .text_color(faded("text-faint", 0.))
         .hover(|s| s.text_color("text-faint"))
-        .child(div().flex_none().h(1.).w(16.).bg("border-strong"))
+        // As wide as the fork button at the other end, so the label is centred.
+        .when(forkable, |d| d.child(div().flex_none().w(20.)))
+        .child(rule("border-strong"))
         .child(div().flex_none().text_color(color).child(parts.join("  ·  ")))
-        .child(div().flex_1().h(1.).bg("border"))
+        .child(rule("border-strong"))
         .when(forkable, |d| {
             d.child(div().flex_none().child(fork_button(
                 thread,
@@ -3118,16 +3232,37 @@ fn auto_compact(thread: &str, item: u64) -> El {
         .text_xs()
         .text_color(color)
         .tooltip(tip)
-        .child(div().flex_none().h(1.).w(16.).bg("border-strong"))
+        .child(rule("border-strong"))
         .child(icon("refresh").size(12.).flex_none().text_color(color))
         .child(div().flex_none().child(parts.join("  ·  ")))
-        .child(div().flex_1().h(1.).bg("border"))
+        .child(rule("border-strong"))
 }
 
 /// The app marks a notice where the thread moved to another account or
 /// provider (`hal.divider`): drawn as a divider, like an automatic compact.
 fn is_divider(thread: &str, item: u64) -> bool {
     host::item_meta(thread, item).iter().any(|(key, _)| key == "hal.divider")
+}
+
+/// One side of a divider row's line: the label sits centred between two.
+fn rule(color: &str) -> El {
+    div().flex_1().h(1.).bg(color)
+}
+
+/// Where the messages the user hasn't read start: a divider in the accent
+/// color, so it stands out from the turns' ends.
+fn unread_divider() -> El {
+    div()
+        .flex_row()
+        .items_center()
+        .gap(12.)
+        .py(8.)
+        .text_xs()
+        .medium()
+        .text_color("accent")
+        .child(rule("accent"))
+        .child(div().flex_none().child("New messages"))
+        .child(rule("accent"))
 }
 
 fn divider(text: &str) -> El {
@@ -3138,9 +3273,9 @@ fn divider(text: &str) -> El {
         .py(8.)
         .text_xs()
         .text_color("text-faint")
-        .child(div().flex_none().h(1.).w(16.).bg("border-strong"))
+        .child(rule("border-strong"))
         .child(div().flex_none().child(sel_text(text.to_owned())))
-        .child(div().flex_1().h(1.).bg("border"))
+        .child(rule("border-strong"))
 }
 
 /// The `item-meta` of the notice saying a thread's folder is gone, while it
@@ -3906,7 +4041,7 @@ impl Conversation {
     /// `reveal <thread> <item>`: scroll the transcript to that item (the
     /// drawer's sections use it to go to the tool call that started
     /// something). An item in a folded group unfolds it, and the scroll
-    /// goes to the group's header, which keeps its row.
+    /// goes to the item's row in the opened group.
     fn reveal(&mut self, args: &[String]) -> Result<String, String> {
         let [thread, item] = args else { return Err("Usage: reveal <thread> <item>".into()) };
         let item: u64 = item.parse().map_err(|_| format!("Not an item id: {item}"))?;
@@ -3915,17 +4050,35 @@ impl Conversation {
             .iter()
             .position(|key| key.id == item)
             .ok_or_else(|| format!("Thread {thread} has no item {item}."))?;
-        let rows = self.rows(thread, &items);
-        let row = rows
-            .iter()
-            .position(|row| match row {
+        let find = |rows: &[Row]| {
+            rows.iter().position(|row| match row {
                 Row::Item(ix) => *ix == at,
                 Row::Header { group, folded } => *folded && group.items.contains(&at),
             })
-            .ok_or_else(|| format!("Item {item} isn't in the transcript."))?;
+        };
+        let mut rows = self.rows(thread, &items);
+        let mut row = find(&rows).ok_or_else(|| format!("Item {item} isn't in the transcript."))?;
+        // In a folded group: unfold it and go to the item's own row, as the
+        // rows will be once it's open.
         if let Some(Row::Header { group, folded: true }) = rows.get(row) {
             self.folded_groups.insert(format!("{thread}|{}", items[group.items.start].id), false);
             host::request_render();
+            rows = self.rows(thread, &items);
+            row = find(&rows).ok_or_else(|| format!("Item {item} isn't in the transcript."))?;
+        }
+        // Each view showing it, past its own divider.
+        let mut visits = self.visits.of(thread).peekable();
+        if visits.peek().is_some() {
+            for visit in visits {
+                let divider = visit.divider.and_then(|d| unread::divider_row(&rows, &items, d));
+                let row = row + usize::from(divider.is_some_and(|d| d <= row));
+                let Ok(row) = u32::try_from(row) else {
+                    return Err("The transcript is too long.".into());
+                };
+                visit.scroll = Some(row);
+            }
+            host::request_render();
+            return Ok(format!("Scrolled to item {item}."));
         }
         let has_earlier = remote::has_earlier_row(thread, host::remote_transcript(thread).as_ref());
         let row = u32::try_from(row + usize::from(has_earlier))
@@ -3951,6 +4104,40 @@ fn bottom_fade(token: &str, height: f32) -> El {
     div().h(height).flex_col().children(FADE_CURVE.windows(2).map(|pair| {
         div().h(strip).flex_none().bg_gradient(180., faded(token, pair[0]), faded(token, pair[1]))
     }))
+}
+
+/// "N new messages ↓" over the bottom of view `view`'s transcript: a click
+/// goes to the end and marks everything read.
+fn unread_pill(view: u64, new: usize) -> El {
+    let label = format!("{new} new message{}", plural(new));
+    div().absolute().bottom(12.).left(0.).right(0.).flex_row().justify_center().child(
+        div()
+            .id(format!("unread-pill-{view}"))
+            .flex_row()
+            .items_center()
+            .gap(6.)
+            .px(12.)
+            .py(5.)
+            .rounded_full()
+            .shadow()
+            .bg("accent")
+            // `app-bg`, made opaque: Glass's own is see-through.
+            .text_color("on-accent")
+            .text_xs()
+            .medium()
+            .cursor_pointer()
+            .hover(|s| s.bg("accent-hover"))
+            .on_click(action("unread-jump", view))
+            .child(text(label))
+            // Text, so it grows with the text size as the label does.
+            .child(text("↓")),
+    )
+}
+
+/// A message the unread pill counts: from another thread (a subthread's
+/// report) or another Claude session, not the user's own or a plugin's.
+fn incoming(sender: &MessageSender) -> bool {
+    sender.reference.starts_with("thread:") || sender.reference.starts_with("session:")
 }
 
 /// The transcript's list: one per thread, so `scroll_to_child` reaches the

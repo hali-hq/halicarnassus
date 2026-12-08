@@ -1,0 +1,419 @@
+//! What the user hasn't read yet: the "New messages" divider, the opening
+//! hold and the "N new messages" pill.
+//!
+//! The host keeps one read cursor per thread (`thread-info.unread-from`:
+//! items with an id at or past it are unread) and tells us which row is the
+//! lowest one on screen (`list-seen`). A *visit* is one view showing one
+//! thread: it freezes where the divider goes when it starts, so rows don't
+//! move under the user's eyes, and holds back marking anything read until
+//! the user scrolls down or clicks the pill.
+
+use std::collections::HashMap;
+
+use hal_sdk::ItemKey;
+
+use crate::groups::Row;
+
+/// The divider row's key, after `<thread>|`.
+pub const DIVIDER: &str = "unread";
+/// The end sentinel's key, after `<thread>|`: `end@<last item>` in a local
+/// transcript.
+pub const END: &str = "end";
+
+/// One view showing one thread.
+#[derive(Debug, Default, PartialEq)]
+pub struct Visit {
+    pub thread: String,
+    /// The first unread item id when the visit started: the divider goes
+    /// before its row. None: nothing was unread.
+    pub divider: Option<u64>,
+    /// Opening hold: nothing is marked read until the user scrolls down
+    /// past where they opened, or clicks the pill.
+    pub held: bool,
+    /// While held: what the rows the transcript opened on cover (see
+    /// [`read_through`]), from the latest report the user didn't scroll.
+    pub opened_at: Option<u64>,
+    /// A row to scroll this view's list to as it next renders: `u32::MAX`
+    /// for the end. The host sends a request from a render to that view
+    /// alone, so two panes on one thread scroll on their own.
+    pub scroll: Option<u32>,
+    /// Just started: it opens at the divider once its rows are known.
+    pub fresh: bool,
+    /// The host reported what it shows at least once.
+    reported: bool,
+}
+
+/// Every view's visit, by view id.
+#[derive(Default)]
+pub struct Visits(HashMap<u64, Visit>);
+
+impl Visits {
+    /// View `view` draws `thread`'s transcript, whose cursor is
+    /// `unread_from`, with `new` unread messages: its visit, started now if
+    /// the view showed nothing or another thread.
+    pub fn visit(&mut self, view: u64, thread: &str, unread_from: u64, new: usize) -> &mut Visit {
+        let visit = self.0.entry(view).or_default();
+        if visit.thread != thread {
+            *visit = Visit::start(thread, unread_from, new);
+        }
+        visit
+    }
+
+    /// Whether drawing `thread` in `view` starts a new visit.
+    pub fn starts(&self, view: u64, thread: &str) -> bool {
+        self.0.get(&view).is_none_or(|v| v.thread != thread)
+    }
+
+    pub fn get_mut(&mut self, view: u64) -> Option<&mut Visit> {
+        self.0.get_mut(&view)
+    }
+
+    /// Views on screen now: the visits of the others end. Which ended.
+    pub fn ended(&mut self, on_screen: impl Fn(u64) -> bool) -> Vec<u64> {
+        let gone: Vec<u64> = self.0.keys().copied().filter(|&v| !on_screen(v)).collect();
+        for view in &gone {
+            self.0.remove(view);
+        }
+        gone
+    }
+
+    /// The visits showing `thread`.
+    pub fn of<'a>(&'a mut self, thread: &'a str) -> impl Iterator<Item = &'a mut Visit> + 'a {
+        self.0.values_mut().filter(move |v| v.thread == thread)
+    }
+}
+
+impl Visit {
+    /// A divider only with messages to read: rows such as a turn's end
+    /// left unread under a reply that was read don't make one.
+    fn start(thread: &str, unread_from: u64, new: usize) -> Self {
+        let divider = (new > 0).then_some(unread_from);
+        Visit {
+            thread: thread.to_owned(),
+            divider,
+            held: divider.is_some(),
+            opened_at: None,
+            scroll: None,
+            fresh: true,
+            reported: false,
+        }
+    }
+
+    /// The host says the lowest row on screen covers items up to `through`
+    /// (none: rows above everything), whether the user scrolled since it
+    /// last said, and whether that row is the end. What to mark read, if
+    /// anything. Scrolling ends the hold once it shows more, or when the
+    /// end shows already (rows that all fit can't move).
+    pub fn seen(&mut self, through: Option<u64>, scrolled: bool, at_end: bool) -> Option<u64> {
+        // The first report of a visit is where it opened, whatever the user
+        // did in that list before (on a visit that ended).
+        let first = !std::mem::replace(&mut self.reported, true);
+        let scrolled = scrolled && !first;
+        if self.held {
+            if scrolled && (through > self.opened_at || at_end) {
+                self.held = false;
+            } else {
+                if !scrolled {
+                    self.opened_at = through;
+                }
+                return None;
+            }
+        }
+        through
+    }
+
+    /// The pill was clicked: to the end, everything read.
+    pub fn jump(&mut self) {
+        self.held = false;
+        self.scroll = Some(u32::MAX);
+    }
+}
+
+/// Where the divider row goes among `rows`: before the first row that
+/// shows an item at or past `divider`. A folded group holding it puts it
+/// before its header, as does an open one that starts there.
+pub fn divider_row(rows: &[Row], items: &[ItemKey], divider: u64) -> Option<usize> {
+    rows.iter().position(|row| match row {
+        &Row::Item(ix) => items[ix].id >= divider,
+        Row::Header { group, folded: true } => items[group.items.end - 1].id >= divider,
+        Row::Header { group, folded: false } => items[group.items.start].id >= divider,
+    })
+}
+
+/// The last item read once the user has seen the row keyed `key` (after
+/// `<thread>|`) and those above it: none if no row has that key any more
+/// (the rows changed since), or it's above every item.
+///
+/// An item covers itself; a folded group, the items it folds; an open
+/// group's header, the divider, and anything above the items, none (so the
+/// items above them); the end sentinel, everything.
+pub fn read_through(
+    key: &str,
+    rows: &[Row],
+    items: &[ItemKey],
+    divider: Option<u64>,
+) -> Option<u64> {
+    let before = |id: u64| id.checked_sub(1);
+    // The last item when the row was drawn; a remote transcript's, the
+    // last now.
+    if key == END {
+        return items.last().map(|k| k.id);
+    }
+    if let Some(id) = key.strip_prefix(END).and_then(|end| end.strip_prefix('@')) {
+        return id.parse().ok();
+    }
+    if key == DIVIDER {
+        return divider.and_then(before);
+    }
+    if let Some(first) = key.strip_prefix("g:").and_then(|g| g.split(':').next()) {
+        let first: u64 = first.parse().ok()?;
+        return rows.iter().find_map(|row| match row {
+            Row::Header { group, folded } if items[group.items.start].id == first => {
+                if *folded {
+                    Some(items[group.items.end - 1].id)
+                } else {
+                    before(first)
+                }
+            }
+            _ => None,
+        });
+    }
+    let id: u64 = key.split(['@', '~', '#']).next()?.parse().ok()?;
+    rows.iter().any(|row| matches!(row, &Row::Item(ix) if items[ix].id == id)).then_some(id)
+}
+
+/// Where a new visit's divider goes: the first unread item that isn't a
+/// turn's end (`turn_end`), so the end of a reply already read stays above
+/// it. `unread_from` if every unread item is one.
+pub fn divider_from(
+    items: &[ItemKey],
+    mut turn_end: impl FnMut(usize) -> bool,
+    unread_from: u64,
+) -> u64 {
+    let first = items.partition_point(|k| k.id < unread_from);
+    (first..items.len()).find(|&ix| !turn_end(ix)).map_or(unread_from, |ix| items[ix].id)
+}
+
+/// How many of `counts` (one per item: whether it's a message the pill
+/// counts) are at or past `unread_from`.
+pub fn count(items: &[ItemKey], mut counts: impl FnMut(usize) -> bool, unread_from: u64) -> usize {
+    let first = items.partition_point(|k| k.id < unread_from);
+    (first..items.len()).filter(|&ix| counts(ix)).count()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::groups::{Call, Group};
+
+    fn keys(ids: &[u64]) -> Vec<ItemKey> {
+        ids.iter().map(|&id| ItemKey { id, rev: 0 }).collect()
+    }
+
+    fn items(rows: usize) -> Vec<Row> {
+        (0..rows).map(Row::Item).collect()
+    }
+
+    #[test]
+    fn a_visit_opens_held_at_the_first_unread_item() {
+        let mut visits = Visits::default();
+        let visit = visits.visit(1, "t", 3, 2);
+        assert_eq!((visit.divider, visit.held), (Some(3), true));
+        // Nothing unread: no divider and no hold.
+        let visit = visits.visit(2, "t", 6, 0);
+        assert_eq!((visit.divider, visit.held), (None, false));
+        // A thread with no items.
+        assert_eq!(visits.visit(3, "u", 0, 0).divider, None);
+        // Saved before the cursor: everything read.
+        assert_eq!(visits.visit(4, "v", u64::MAX, 0).divider, None);
+    }
+
+    #[test]
+    fn the_divider_stays_put_while_the_visit_lasts() {
+        let mut visits = Visits::default();
+        visits.visit(1, "t", 3, 2);
+        // The cursor moves on (read here, or on the phone): same divider.
+        assert_eq!(visits.visit(1, "t", 6, 2).divider, Some(3));
+        // Views changing elsewhere keep it.
+        assert!(visits.ended(|v| v == 1).is_empty());
+        assert_eq!(visits.visit(1, "t", 6, 2).divider, Some(3));
+        // Off screen (another workspace) and back: a new visit, from the
+        // cursor as it is then.
+        assert_eq!(visits.ended(|_| false), [1]);
+        assert_eq!(visits.visit(1, "t", 6, 0).divider, None);
+        // The view shows another thread: a new visit too.
+        assert_eq!(visits.visit(1, "u", 2, 1).divider, Some(2));
+    }
+
+    #[test]
+    fn two_views_on_one_thread_have_their_own_visits() {
+        let mut visits = Visits::default();
+        visits.visit(1, "t", 3, 2);
+        visits.visit(2, "t", 3, 2);
+        visits.get_mut(1).unwrap().jump();
+        assert_eq!(visits.get_mut(1).unwrap().scroll, Some(u32::MAX));
+        assert!(visits.get_mut(2).unwrap().held, "the other pane still holds");
+        assert_eq!(visits.get_mut(2).unwrap().scroll, None);
+        assert_eq!(visits.of("t").count(), 2);
+    }
+
+    #[test]
+    fn the_hold_marks_nothing_until_the_user_scrolls_down() {
+        let mut visits = Visits::default();
+        let visit = visits.visit(1, "t", 3, 3);
+        // Opens with everything on screen: nothing read, however long.
+        assert_eq!(visit.seen(Some(9), false, false), None);
+        assert_eq!(visit.seen(Some(9), false, false), None);
+        // A scroll that goes no lower: still held.
+        assert_eq!(visit.seen(Some(9), true, false), None);
+        assert!(visit.held);
+        // Opened partway, scrolled down: read from there on.
+        let visit = visits.visit(2, "t", 3, 3);
+        assert_eq!(visit.seen(Some(4), false, false), None);
+        assert_eq!(visit.seen(Some(6), true, false), Some(6));
+        assert!(!visit.held);
+        assert_eq!(visit.seen(Some(7), false, false), Some(7), "following new rows");
+        // The pill ends the hold too.
+        let visit = visits.visit(3, "t", 3, 3);
+        visit.jump();
+        assert_eq!(visit.seen(Some(9), false, false), Some(9));
+        // Nothing unread: no hold, rows are read as they come.
+        let visit = visits.visit(4, "t", 10, 0);
+        assert_eq!(visit.seen(Some(9), false, false), Some(9));
+    }
+
+    #[test]
+    fn a_scroll_from_before_the_visit_doesnt_end_its_hold() {
+        let mut visits = Visits::default();
+        let visit = visits.visit(1, "t", 3, 3);
+        // The list was scrolled in an earlier visit: the first report says
+        // so, but it's where this one opened.
+        assert_eq!(visit.seen(Some(5), true, false), None);
+        assert!(visit.held);
+        assert_eq!(visit.seen(Some(7), true, false), Some(7));
+        // Everything unread: the divider tops the list, the opening covers
+        // no item, and scrolling down still ends the hold.
+        let visit = visits.visit(2, "t", 0, 5);
+        assert_eq!(visit.seen(None, false, false), None);
+        assert_eq!(visit.seen(Some(2), true, false), Some(2));
+    }
+
+    #[test]
+    fn rows_left_unread_with_no_message_make_no_divider() {
+        let mut visits = Visits::default();
+        // A turn's end left below the cursor under a reply that was read:
+        // no message to count, so no divider, no hold, and it's read as
+        // soon as it shows.
+        let visit = visits.visit(1, "t", 8, 0);
+        assert_eq!((visit.divider, visit.held), (None, false));
+        assert_eq!(visit.seen(Some(8), false, true), Some(8));
+    }
+
+    #[test]
+    fn a_scroll_where_the_end_shows_ends_the_hold() {
+        let mut visits = Visits::default();
+        // Every unread row fits: the end shows, a scroll can't move it.
+        let visit = visits.visit(1, "t", 3, 2);
+        assert_eq!(visit.seen(Some(9), false, true), None);
+        assert_eq!(visit.seen(Some(9), true, true), Some(9));
+        assert!(!visit.held);
+        // Partway down, a scroll that goes no lower still holds.
+        let visit = visits.visit(2, "t", 3, 2);
+        assert_eq!(visit.seen(Some(5), false, false), None);
+        assert_eq!(visit.seen(Some(5), true, false), None);
+        assert!(visit.held);
+    }
+
+    #[test]
+    fn a_thread_that_starts_empty_reads_its_rows_as_they_come() {
+        let mut visits = Visits::default();
+        // The empty state (or a paired computer's thread): nothing unread.
+        visits.visit(1, "t", u64::MAX, 0);
+        // The user's first message arrives with the cursor still at 0.
+        let visit = visits.visit(1, "t", 0, 0);
+        assert_eq!((visit.divider, visit.held), (None, false));
+        assert_eq!(visit.seen(Some(0), false, false), Some(0));
+        // A view leaving an old thread for an empty one starts afresh.
+        visits.visit(2, "old", 3, 2);
+        assert_eq!(visits.visit(2, "new", u64::MAX, 0).divider, None);
+    }
+
+    #[test]
+    fn the_end_row_covers_the_last_item_it_names() {
+        let ids = keys(&[0, 1, 4]);
+        let rows = items(3);
+        assert_eq!(read_through("end@4", &rows, &ids, None), Some(4));
+        // Rows arrived since the key was made: only what it named.
+        let more = keys(&[0, 1, 4, 5]);
+        assert_eq!(read_through("end@4", &items(4), &more, None), Some(4));
+        assert_eq!(read_through("end", &rows, &ids, None), Some(4), "a remote transcript's");
+        assert_eq!(read_through("endless@1", &rows, &ids, None), None);
+    }
+
+    #[test]
+    fn a_new_visits_divider_skips_the_end_of_a_reply_already_read() {
+        let ids = keys(&[0, 1, 2, 3]);
+        // Item 1 is the read reply's turn end; 2 starts the new turn.
+        assert_eq!(divider_from(&ids, |ix| ix == 1, 1), 2);
+        assert_eq!(divider_from(&ids, |ix| ix == 1, 2), 2);
+        // Only turn ends unread: where the cursor is.
+        assert_eq!(divider_from(&ids, |ix| ix == 3, 3), 3);
+    }
+
+    #[test]
+    fn the_divider_goes_before_the_row_that_shows_the_first_unread_item() {
+        let ids = keys(&[0, 1, 2, 3, 4, 5]);
+        assert_eq!(divider_row(&items(6), &ids, 3), Some(3));
+        assert_eq!(divider_row(&items(6), &ids, 6), None);
+        // Items 1–4 folded: the boundary inside puts it before the header.
+        let group = Group { items: 1..5, last_call: 4, count: 3, status: Call::Ok };
+        let folded =
+            [Row::Item(0), Row::Header { group: group.clone(), folded: true }, Row::Item(5)];
+        assert_eq!(divider_row(&folded, &ids, 3), Some(1));
+        assert_eq!(divider_row(&folded, &ids, 5), Some(2));
+        // Open: before the item's own row.
+        let open = [
+            Row::Item(0),
+            Row::Header { group, folded: false },
+            Row::Item(1),
+            Row::Item(2),
+            Row::Item(3),
+            Row::Item(4),
+            Row::Item(5),
+        ];
+        assert_eq!(divider_row(&open, &ids, 3), Some(4));
+        assert_eq!(divider_row(&open, &ids, 1), Some(1), "the whole group: before its header");
+    }
+
+    #[test]
+    fn rows_map_to_the_items_they_show() {
+        let ids = keys(&[0, 1, 2, 3, 4, 7]);
+        let group = Group { items: 1..5, last_call: 3, count: 2, status: Call::Ok };
+        let folded =
+            [Row::Item(0), Row::Header { group: group.clone(), folded: true }, Row::Item(5)];
+        assert_eq!(read_through("0@2", &folded, &ids, None), Some(0));
+        assert_eq!(read_through("7@0~r", &folded, &ids, None), Some(7));
+        // A folded group covers every item it folds, past its last call.
+        assert_eq!(read_through("g:1:3:2:ok:f:0", &folded, &ids, None), Some(4));
+        // Open, its header covers none: the items above it.
+        let open = [Row::Item(0), Row::Header { group, folded: false }, Row::Item(1)];
+        assert_eq!(read_through("g:1:3:2:ok:o:0", &open, &ids, None), Some(0));
+        assert_eq!(read_through(DIVIDER, &open, &ids, Some(3)), Some(2));
+        assert_eq!(read_through(DIVIDER, &open, &ids, Some(0)), None);
+        assert_eq!(read_through("end", &open, &ids, None), Some(7));
+        // Rows changed since the host measured: an item no row shows.
+        assert_eq!(read_through("3@0", &folded, &ids, None), None);
+        assert_eq!(read_through("9@0", &folded, &ids, None), None);
+        assert_eq!(read_through("end", &[], &[], None), None);
+    }
+
+    #[test]
+    fn the_count_is_of_messages_at_or_past_the_cursor() {
+        let ids = keys(&[0, 1, 2, 5, 6]);
+        let messages = [true, false, true, false, true];
+        assert_eq!(count(&ids, |ix| messages[ix], 2), 2);
+        assert_eq!(count(&ids, |ix| messages[ix], 3), 1);
+        assert_eq!(count(&ids, |ix| messages[ix], 7), 0);
+        assert_eq!(count(&[], |_| true, 0), 0);
+    }
+}

@@ -475,6 +475,8 @@ pub fn info(thread: Remote, cx: &App) -> Option<t::ThreadInfo> {
         instructions: None,
         rules: t::PermissionRules { allow: Vec::new(), deny: Vec::new(), ask: Vec::new() },
         background: s.background,
+        // No cursor for a paired computer's threads yet: nothing unread.
+        unread_from: u64::MAX,
     })
 }
 

@@ -398,6 +398,7 @@ mod tests {
             instructions: None,
             rules: PermissionRules { allow: Vec::new(), deny: Vec::new(), ask: Vec::new() },
             background: false,
+            unread_from: u64::MAX,
         }
     }
 

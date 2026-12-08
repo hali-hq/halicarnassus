@@ -69,6 +69,7 @@ macro_rules! colors {
             }
             match name.replace('-', "_").as_str() {
                 "divider" => Some(divider()),
+                "on_accent" => Some(on_accent()),
                 $(stringify!($name) => Some($value.into()),)*
                 _ => None,
             }
@@ -80,6 +81,12 @@ macro_rules! colors {
 /// (the tiling layout makes them transparent when its panes are islands).
 pub fn divider() -> Hsla {
     overridden("divider").unwrap_or_else(border)
+}
+
+/// Text and icons on an `accent` fill: `app-bg` made opaque, unless a theme
+/// sets its own (Glass's `app-bg` is see-through, so text in it would vanish).
+pub fn on_accent() -> Hsla {
+    overridden("on-accent").unwrap_or_else(|| Hsla { a: 1., ..app_bg() })
 }
 
 colors! {
@@ -172,6 +179,15 @@ mod tests {
         assert_eq!(accent(), Hsla::from(rgba(0x7dd3fcff)));
         set_overrides(Vec::new());
         assert_eq!(accent(), Hsla::from(rgb(0xd8bc8c)));
+    }
+
+    #[test]
+    fn text_on_the_accent_is_an_opaque_app_background() {
+        set_overrides(vec![("app-bg".into(), 0x11223344)]);
+        assert_eq!(token("on-accent"), Some(Hsla { a: 1., ..Hsla::from(rgba(0x11223344)) }));
+        set_overrides(vec![("on-accent".into(), 0x000000ff)]);
+        assert_eq!(token("on-accent"), Some(rgb(0x000000).into()));
+        set_overrides(Vec::new());
     }
 
     #[test]

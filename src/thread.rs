@@ -580,6 +580,10 @@ impl PermissionRules {
     }
 }
 
+/// [`Thread::unread_from`] of a thread saved before the read cursor, until
+/// its history is read in: then it becomes the end (all read).
+pub const ALL_READ: u64 = u64::MAX;
+
 pub enum ThreadEvent {
     /// The thread's title, status or settings changed (sidebar should refresh).
     MetadataChanged,
@@ -873,6 +877,10 @@ pub struct Thread {
     turn_usage: Option<Vec<ModelUsage>>,
 
     next_item_id: u64,
+    /// The read cursor: items with `id >= unread_from` are unread (see
+    /// [`Thread::mark_read`]). Only moves up. [`ALL_READ`] until a thread
+    /// saved before the cursor existed has its history read in.
+    unread_from: u64,
     dirty_from: Option<usize>,
     /// Changed since last saved to disk.
     persist_dirty: bool,
@@ -1170,6 +1178,8 @@ impl Thread {
             open_message: OpenMessage::default(),
             turn_usage: None,
             next_item_id: 0,
+            // Everything it gets before its first view is unread.
+            unread_from: 0,
             dirty_from: None,
             persist_dirty: false,
             persist_from: 0,
@@ -1280,6 +1290,8 @@ impl Thread {
         for kind in setup.items {
             thread.push(kind);
         }
+        // What it brings along is read: it starts at the end.
+        thread.unread_from = thread.next_item_id;
         thread.persist_dirty = true;
         thread
     }
@@ -1313,11 +1325,17 @@ impl Thread {
                 snapshot.id
             );
         }
+        // Saved before the read cursor: all read, which is only known
+        // once the deferred history is in (`set_items`).
+        let all_read = snapshot.unread_from.is_none();
         let mut thread = Self::restore_snapshot(snapshot, true);
         if !handed_over {
             thread.settle_interrupted();
         }
         if deferred {
+            if all_read {
+                thread.unread_from = ALL_READ;
+            }
             thread.persisted_empty = false;
             thread.deferred = Some(DeferredItems {
                 reader,
@@ -1444,6 +1462,13 @@ impl Thread {
 
     fn set_items(&mut self, items: Vec<Item>) {
         self.next_item_id = items.iter().map(|i| i.id + 1).max().unwrap_or(0);
+        if self.unread_from == ALL_READ {
+            self.unread_from = self.next_item_id;
+        } else {
+            // A withdrawn item freed its id: never hand one out below the
+            // cursor again, or it would count as read.
+            self.next_item_id = self.next_item_id.max(self.unread_from);
+        }
         self.unnamed_from = self.next_item_id;
         self.items = items;
     }
@@ -1507,6 +1532,8 @@ impl Thread {
         {
             thread.checkout = Some(claude_worktree_checkout(main, name));
         }
+        // Saved before the cursor: everything it has is read.
+        thread.unread_from = snapshot.unread_from.unwrap_or(ALL_READ);
         thread.set_items(snapshot.items);
         if persisted {
             thread.persist_from = usize::MAX;
@@ -1668,6 +1695,7 @@ impl Thread {
             forked_from_item: self.forked_from_item,
             past_sessions: &self.past_sessions,
             handover_pending: self.handover_pending,
+            unread_from: (self.unread_from != ALL_READ).then_some(self.unread_from),
             items,
         }
     }
@@ -1898,6 +1926,31 @@ impl Thread {
         self.finished_unseen = unseen;
         self.persist_dirty = true;
         cx.notify();
+    }
+
+    /// The read cursor: items with `id >= unread_from()` are unread.
+    /// [`ALL_READ`] for a thread saved before the cursor whose history
+    /// hasn't been read in yet.
+    pub fn unread_from(&self) -> u64 {
+        self.unread_from
+    }
+
+    /// The user saw item `item`: everything up to it is read. Only moves the
+    /// cursor up, and never past the items there are. Whether it moved. Saved
+    /// with the thread's next save.
+    pub fn mark_read(&mut self, item: u64, cx: &mut Context<Self>) -> bool {
+        // The end is known once the history is in (its rows drew from it).
+        if self.prepare_history().is_err() {
+            return false;
+        }
+        let to = item.saturating_add(1).min(self.next_item_id);
+        if self.unread_from == ALL_READ || to <= self.unread_from {
+            return false;
+        }
+        self.unread_from = to;
+        self.persist_dirty = true;
+        cx.notify();
+        true
     }
 
     /// Let paired computer `server` send this thread messages back
@@ -8591,6 +8644,117 @@ mod tests {
                 assert_eq!(snap.cache_read_per_m, Some(0.175));
             });
         });
+    }
+
+    fn note(t: &mut Thread, text: &str) -> u64 {
+        let ix = t.push(ItemKind::Notice { text: text.into(), error: false, divider: false });
+        t.items[ix].id
+    }
+
+    fn reload(t: &Thread) -> store::ThreadSnapshot {
+        let bytes = store::encode_thread(&t.snapshot().unwrap()).unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[test]
+    fn the_read_cursor_starts_at_nothing_read_and_only_moves_up() {
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            let thread = cx.new(|_| Thread::new("/repo".into(), None, None, PermissionMode::Auto));
+            thread.update(cx, |t, cx| {
+                // Everything a new thread gets before it's viewed is unread.
+                assert_eq!(t.unread_from(), 0);
+                let (a, b, c) = (note(t, "a"), note(t, "b"), note(t, "c"));
+                assert!(t.mark_read(b, cx));
+                assert_eq!(t.unread_from(), b + 1);
+                // Back, or the same again: nothing.
+                assert!(!t.mark_read(a, cx));
+                assert!(!t.mark_read(b, cx));
+                assert_eq!(t.unread_from(), b + 1);
+                // Past the end: only up to the items there are.
+                assert!(t.mark_read(c + 10, cx));
+                assert_eq!(t.unread_from(), c + 1);
+                // Saved and restored as it was.
+                assert_eq!(Thread::from_snapshot(reload(t)).unread_from(), c + 1);
+            });
+        });
+    }
+
+    #[test]
+    fn a_thread_with_no_items_marks_nothing_read() {
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            let thread = cx.new(|_| Thread::new("/repo".into(), None, None, PermissionMode::Auto));
+            thread.update(cx, |t, cx| {
+                assert!(!t.mark_read(0, cx));
+                assert_eq!(t.unread_from(), 0);
+            });
+        });
+    }
+
+    #[test]
+    fn a_thread_saved_before_the_cursor_loads_all_read() {
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            let thread = cx.new(|_| Thread::new("/repo".into(), None, None, PermissionMode::Auto));
+            thread.update(cx, |t, _| {
+                note(t, "a");
+                note(t, "b");
+                let mut snap = reload(t);
+                assert_eq!(snap.unread_from, Some(0));
+                snap.unread_from = None;
+                let restored = Thread::from_snapshot(snap);
+                assert_eq!(restored.unread_from(), restored.next_item_id);
+                assert_eq!(restored.unread_from(), 2);
+            });
+        });
+    }
+
+    #[test]
+    fn ids_below_the_cursor_are_never_handed_out_again() {
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            let thread = cx.new(|_| Thread::new("/repo".into(), None, None, PermissionMode::Auto));
+            thread.update(cx, |t, cx| {
+                for text in ["a", "b", "c", "d"] {
+                    note(t, text);
+                }
+                assert!(t.mark_read(3, cx));
+                // Saved after the last two were withdrawn.
+                let mut snap = reload(t);
+                snap.items.truncate(2);
+                let mut restored = Thread::from_snapshot(snap);
+                assert_eq!(restored.unread_from(), 4);
+                // The next item is unread.
+                assert_eq!(note(&mut restored, "e"), 4);
+            });
+        });
+    }
+
+    #[test]
+    fn an_imported_thread_starts_with_everything_read() {
+        let thread = Thread::imported(ImportedThread {
+            cwd: "/repo".into(),
+            title: None,
+            model: None,
+            effort: None,
+            mode: PermissionMode::Auto,
+            provider: None,
+            session: None,
+            claude_config_dir: None,
+            created_at: 1,
+            updated_at: 1,
+            origin: crate::import::ImportOrigin {
+                plugin: "hal.import".into(),
+                id: "x".into(),
+                session: None,
+            },
+            items: vec![
+                ItemKind::Notice { text: "a".into(), error: false, divider: false },
+                ItemKind::Notice { text: "b".into(), error: false, divider: false },
+            ],
+        });
+        assert_eq!(thread.unread_from(), 2);
     }
 
     #[test]

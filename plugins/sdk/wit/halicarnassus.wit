@@ -343,6 +343,10 @@ interface types {
         items: list<string>,
         /// Stick to the bottom while new rows arrive (chat transcripts).
         follow-tail: bool,
+        /// Tell the view's plugin which rows the user sees
+        /// (`host-event::list-seen`). Such a list is read top down:
+        /// `scroll-to-child` puts the row at its top.
+        report-seen: bool,
     }
 
     /// How a list's scrollbar draws a mark (`host.set-list-marks`), from
@@ -356,6 +360,10 @@ interface types {
         danger,
         /// A dot in the warning color, shown even while the scrollbar is hidden.
         attention,
+        /// A dot in the accent color, shown even while the scrollbar is
+        /// hidden, that keeps its spot over every other mark: one place to
+        /// go back to (where unread messages start, say). One per list.
+        pinned,
     }
 
     /// A landmark on a list's scrollbar: pointing at it shows its title and
@@ -1041,6 +1049,25 @@ interface types {
         /// `phone-views`. Coalesced: one for everything that changed in the
         /// same pass of the app's work.
         phone-views-changed,
+        /// The lowest row the user sees in a `report-seen` list changed,
+        /// or the user scrolled it. Only to the plugin of the view that
+        /// draws it, and only while the window is active.
+        list-seen(list-seen-event),
+        /// A thread's read cursor moved (`thread-info.unread-from`).
+        thread-read(string),
+    }
+
+    /// See `host-event::list-seen`.
+    record list-seen-event {
+        view: u64,
+        /// The list's `list-spec.id`.
+        %list: string,
+        /// The key of the lowest row with some of it inside the list's
+        /// viewport (not rows measured off screen).
+        key: string,
+        /// The user scrolled the list (wheel, scrollbar) since the last
+        /// report.
+        scrolled: bool,
     }
 
     /// See `host-event::thread-input`.
@@ -1624,6 +1651,9 @@ interface types {
         rules: permission-rules,
         /// Running in the background (see `thread-summary.background`).
         background: bool,
+        /// The read cursor: items with `id >= unread-from` are unread. Only
+        /// moves up (`mark-read`); `host-event::thread-read` says when.
+        unread-from: u64,
     }
 
     /// Where a thread is working now (`thread-location`).
@@ -2505,6 +2535,10 @@ interface host {
     /// or gone to it since. Its next turn clears it too. Show it as done
     /// (`status-kind::done`); `thread-status-changed` says when it changes.
     thread-finished-unseen: func(thread: string) -> bool;
+    /// The user saw item `item` of `thread` (and so everything before it):
+    /// moves `thread-info.unread-from` past it, never back, and never past
+    /// the thread's items.
+    mark-read: func(thread: string, item: u64);
     /// What threads wait on the user for (`thread-activity`), least pressing first.
     enum thread-wait {
         /// A message that may have been delivered: send it again or discard it.
@@ -3673,7 +3707,8 @@ interface host {
     /// lists navigated with the keyboard: call it when the highlight moves.
     /// Also takes a `list` (by its `list-spec.id`): `child` is then a row.
     /// A row past the last one goes to the list's end, and a `follow-tail`
-    /// list follows it again (after the user sends a message, say).
+    /// list follows it again (after the user sends a message, say). Called
+    /// from `render`, it scrolls that view's list only.
     scroll-to-child: func(id: string, child: u32);
     /// Scroll the `list` row or `scroll-y` box your node `id` is in the
     /// least it takes to show that node, when it next draws (its top, if

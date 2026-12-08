@@ -29,6 +29,7 @@ pub fn rank(emphasis: t::ListMarkEmphasis) -> u8 {
         t::ListMarkEmphasis::Accent => 1,
         t::ListMarkEmphasis::Danger => 2,
         t::ListMarkEmphasis::Attention => 3,
+        t::ListMarkEmphasis::Pinned => 4,
     }
 }
 
@@ -181,6 +182,9 @@ fn shape(
         (E::Attention, false, _) => (5., 5., false, true, theme::warning().opacity(0.92)),
         (E::Attention, true, false) => (6., 6., false, true, theme::warning()),
         (E::Attention, true, true) => (8., 8., false, true, theme::warning()),
+        (E::Pinned, false, _) => (5., 5., false, true, theme::accent().opacity(0.92)),
+        (E::Pinned, true, false) => (6., 6., false, true, theme::accent()),
+        (E::Pinned, true, true) => (8., 8., false, true, theme::accent()),
     };
     let left = if flush { right - px(2. + w) } else { centre - px(w / 2.) };
     Some((Bounds::new(point(left, y - px(h / 2.)), size(px(w), px(h))), color, round))
@@ -242,6 +246,7 @@ pub fn card(bin: &Bin, marks: &[Mark], max_w: f32) -> AnyElement {
         t::ListMarkEmphasis::Accent => theme::accent(),
         t::ListMarkEmphasis::Danger => theme::danger(),
         t::ListMarkEmphasis::Attention => theme::warning(),
+        t::ListMarkEmphasis::Pinned => theme::accent(),
     };
     // Laid out on its own, so it takes the interface's font and text size
     // itself.
@@ -305,6 +310,18 @@ mod tests {
         assert_eq!(marks[0].detail.chars().count(), MAX_DETAIL + 1);
         assert_eq!(marks[1].title, "late");
         assert_eq!(marks[1].emphasis, Emphasis::Danger);
+    }
+
+    #[test]
+    fn a_pinned_mark_keeps_its_spot_next_to_urgent_ones() {
+        // An approval and a failure crowd the pinned mark's bin: it shows,
+        // and a click there reaches it.
+        let marks =
+            [mark(2, Emphasis::Attention), mark(3, Emphasis::Pinned), mark(4, Emphasis::Danger)];
+        let bins = bins(&marks, 100, 48., 4.);
+        assert_eq!(bins.len(), 1);
+        assert_eq!(bins[0].mark, 1);
+        assert_eq!(hit(&bins, &marks, bins[0].y, 6., |_| true), Some(0));
     }
 
     #[test]

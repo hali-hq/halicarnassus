@@ -3,7 +3,9 @@
 //! against the WIT with `surface-info.computers` (T-tekg): changing that
 //! record was decided, and plugins built before it need rebuilding. Rebuilt
 //! again that day when `style` gained `line-clamp` (T-xob0), likewise, and
-//! on 2026-12-04 when `surface-info` gained `listed` (`.embedded` panels).
+//! on 2026-12-04 when `surface-info` gained `listed` (`.embedded` panels),
+//! and on 2026-12-08 when `thread-info` gained `unread-from` and `list-spec`
+//! `report-seen` (the unread divider, #559).
 use hal_sdk::*;
 
 #[derive(Default)]

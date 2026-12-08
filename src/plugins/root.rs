@@ -323,6 +323,7 @@ impl Root {
                 cx.observe_window_activation(window, |_, window, cx| {
                     if window.is_window_active() {
                         motion::follow_system(cx);
+                        super::view::window_activated(cx);
                     } else {
                         hint::deactivated(cx);
                     }

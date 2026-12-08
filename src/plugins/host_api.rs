@@ -174,6 +174,12 @@ impl Host for HostState {
             .is_some_and(|t| t.read(cx).finished_unseen())
     }
 
+    fn mark_read(&mut self, thread: String, item: u64) {
+        if !ids::is_remote(&thread) {
+            self.effects.push(Effect::MarkRead(thread, item));
+        }
+    }
+
     fn thread_activity(&mut self, threads: Vec<String>) -> Vec<Option<h::ThreadState>> {
         self.reads("thread-activity", &[Topic::Threads], Read::EveryThread);
         super::screen::thread_activity(&threads, self.app())
@@ -2470,7 +2476,7 @@ impl Host for HostState {
         Ok(())
     }
     fn scroll_to_child(&mut self, id: String, child: u32) {
-        self.effects.push(Effect::ScrollToChild(id, child));
+        self.effects.push(Effect::ScrollToChild(id, child, self.render_view));
     }
 
     fn scroll_to_node(&mut self, id: String) {
@@ -3008,6 +3014,7 @@ fn thread_info(t: &Thread, model: Option<String>) -> t::ThreadInfo {
         instructions: t.instructions.clone(),
         rules: to_wit_rules(&t.rules),
         background: t.background(),
+        unread_from: t.unread_from(),
     }
 }
 

@@ -307,7 +307,8 @@ pub enum Effect {
     /// Soft-wrap the plugin's view of a file, or not.
     FileViewWrap(u32, bool),
     /// `scroll-to-child`: (node id, child index).
-    ScrollToChild(String, u32),
+    /// `scroll-to-child`: (id, child, the view whose render asked).
+    ScrollToChild(String, u32, Option<u64>),
     /// `scroll-to-node`: the node id.
     ScrollToNode(String),
     /// `backdrop-blur`: (node id, the glass, or none to stop).
@@ -358,6 +359,8 @@ pub enum Effect {
     Watch(PathBuf, bool),
     /// `load-earlier`: read further back in a remote thread.
     LoadEarlier(String),
+    /// `mark-read`: (thread, item) the user saw.
+    MarkRead(String, u64),
     /// `remote-send-act`: cancel, retry or forget a send to another
     /// computer, by its id.
     RemoteSend(String, wit::hal::plugin::host::RemoteSendAction),
@@ -975,7 +978,8 @@ mod tests {
     /// A plugin built against the WIT of 2026-12-01, before remote threads
     /// (rebuilt 2026-12-02 when `surface-info` gained `computers`, T-tekg,
     /// and again when `style` gained `line-clamp`, T-xob0, and on 2026-12-04
-    /// when `surface-info` gained `listed`)
+    /// when `surface-info` gained `listed`, and on 2026-12-08 when
+    /// `thread-info` gained `unread-from`)
     /// (`fixtures/compat_probe/`, kept compiled): the host must still link
     /// it, hand it events and take its calls. Additions to the WIT that
     /// change an existing record, variant or function break this.

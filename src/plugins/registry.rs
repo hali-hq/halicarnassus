@@ -2911,6 +2911,8 @@ fn reach(effect: &Effect) -> Reach {
         | Effect::Computers(_)
         // What it loads comes back with `thread-items-changed`.
         | Effect::LoadEarlier(_)
+        // Its handler tells those who show the thread (`thread-read`).
+        | Effect::MarkRead(..)
         // Its handler tells the views showing the thread.
         | Effect::RemoteSend(..)
         // A frame later, `channel-changed` reaches those who listed the
@@ -3612,8 +3614,8 @@ fn apply_effects_for(plugin_id: &str, effects: Vec<Effect>, thread: Option<&str>
                 crate::ui::webview::focus(plugin_id, handle, cx);
                 let _ = handle;
             }
-            Effect::ScrollToChild(id, child) => {
-                super::view::scroll_to_child(plugin_id, id, child, cx)
+            Effect::ScrollToChild(id, child, view) => {
+                super::view::scroll_to_child(plugin_id, id, child, view, cx)
             }
             Effect::ScrollToNode(id) => super::view::scroll_to_node(plugin_id, id, cx),
             Effect::Open(ref reference, _) if let Some(id) = reference.strip_prefix("secret:") => {
@@ -3751,6 +3753,13 @@ fn apply_effects_for(plugin_id: &str, effects: Vec<Effect>, thread: Option<&str>
             Effect::LogToDiskChanged => super::log_to_disk_changed(cx),
             Effect::Remote(action) => crate::remote::act(action, cx),
             Effect::LoadEarlier(thread) => crate::computers::routing::load_earlier(&thread, cx),
+            Effect::MarkRead(thread, item) => {
+                let mut moved = false;
+                with_thread(&thread, cx, |t, cx| moved = t.mark_read(item, cx));
+                if moved {
+                    broadcast(t::HostEvent::ThreadRead(thread), cx);
+                }
+            }
             Effect::RemoteSend(op, action) => {
                 if let Err(err) = crate::computers::actions::act_on_send(&op, action, cx) {
                     plugin_log!(plugin_id, "[remote] remote-send-act: {err}");
@@ -4721,7 +4730,7 @@ pub(crate) mod tests {
             Effect::SetMotion { windows: true, panes: false },
             // Browser: `webview_show`; lists: `scroll_to_child`.
             Effect::WebviewShow("page".into(), Some(1)),
-            Effect::ScrollToChild("rows".into(), 3),
+            Effect::ScrollToChild("rows".into(), 3, None),
             // A plugin without a capability asks each render until granted.
             Effect::RequestCapability(
                 crate::processes::grants::Grantee::User("p".into()),

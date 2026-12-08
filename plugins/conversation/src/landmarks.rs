@@ -100,6 +100,28 @@ pub fn marks<'a>(
     out
 }
 
+/// Put the "New messages" divider in `marks` (sorted by row) at `row`,
+/// moving the marks of the rows at and under it down one, as the divider's
+/// row moves those rows. Its mark is pinned: it keeps its spot, so a click
+/// reaches it even where an approval or a failure crowds it.
+pub fn with_divider(marks: &mut Vec<Mark>, row: usize) {
+    let Ok(row) = u32::try_from(row) else { return };
+    let at = marks.partition_point(|m| m.row < row);
+    for mark in &mut marks[at..] {
+        mark.row += 1;
+    }
+    marks.insert(
+        at,
+        Mark {
+            row,
+            emphasis: ListMarkEmphasis::Pinned,
+            title: "New messages".into(),
+            detail: "First unread message".into(),
+            at: None,
+        },
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -168,6 +190,18 @@ mod tests {
         let marks = marks(&rows, 1, false, |ix| items[ix].as_ref());
         assert_eq!(summary(&marks), [(1, "You".into()), (2, "Compacted".into())]);
         assert!(marks[1].emphasis == ListMarkEmphasis::Muted);
+    }
+
+    #[test]
+    fn the_divider_takes_its_row_and_moves_the_rest_down() {
+        let items = [Some(mark(What::Prompt, "You")), Some(mark(What::Failed, "Failed"))];
+        let mut marks = marks(&[Row::Item(0), Row::Item(1)], 0, true, |ix| items[ix].as_ref());
+        with_divider(&mut marks, 1);
+        assert_eq!(
+            summary(&marks),
+            [(0, "You · Turn 1".into()), (1, "New messages".into()), (2, "Failed".into())]
+        );
+        assert!(marks[1].emphasis == ListMarkEmphasis::Pinned);
     }
 
     #[test]

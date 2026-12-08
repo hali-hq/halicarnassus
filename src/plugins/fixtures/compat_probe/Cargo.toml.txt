@@ -9,7 +9,7 @@ publish = false
 crate-type = ["cdylib"]
 
 [dependencies]
-hal-sdk = { path = "<checkout with surface-info listed>/plugins/sdk" }
+hal-sdk = { path = "<checkout with thread-info unread-from>/plugins/sdk" }
 
 [profile.release]
 opt-level = "s"

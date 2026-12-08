@@ -40,17 +40,165 @@ use crate::ui::{
     spinner, text_input, theme,
 };
 
-/// `scroll-to-child` requests waiting for their box to draw: the child index.
+/// `scroll-to-child` requests waiting for their box to draw.
 #[derive(Default)]
-struct ScrollRequests(ByNode<u32>);
+struct ScrollRequests(ByNode<Vec<ScrollRequest>>);
 
 impl Global for ScrollRequests {}
 
+/// A `scroll-to-child` request: the child (or row) to show, and the view
+/// that asked as it rendered, if one did (none: whichever view has the box).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ScrollRequest {
+    child: u32,
+    view: Option<u64>,
+}
+
+impl ScrollRequests {
+    /// Keep `request`, in place of the one the same view (or no view)
+    /// made for the box before: two panes asking in one pass both scroll.
+    fn add(&mut self, plugin: &str, id: String, request: ScrollRequest) {
+        match self.0.get_mut(plugin, &id) {
+            Some(waiting) => {
+                waiting.retain(|r| r.view != request.view);
+                waiting.push(request);
+            }
+            None => self.0.insert(plugin, id, vec![request]),
+        }
+    }
+
+    /// The child view `view` is to scroll its box `id` to: its own
+    /// request, or one no view made.
+    fn take(&mut self, plugin: &str, id: &str, view: u64) -> Option<u32> {
+        let waiting = self.0.get_mut(plugin, id)?;
+        let ix = waiting.iter().position(|r| r.view.is_none_or(|v| v == view))?;
+        let child = waiting.remove(ix).child;
+        if waiting.is_empty() {
+            self.0.take(plugin, id);
+        }
+        Some(child)
+    }
+}
+
 /// `scroll-to-child`: scroll the plugin's box or list `id` to show child (or
-/// row) `child` when it next draws (whichever of the plugin's views has it).
-pub fn scroll_to_child(plugin: &str, id: String, child: u32, cx: &mut App) {
-    cx.default_global::<ScrollRequests>().0.set(plugin, id, Some(child));
+/// row) `child` when it next draws: in `view` if it's given (the view whose
+/// render asked), else in whichever of the plugin's views has it.
+pub fn scroll_to_child(plugin: &str, id: String, child: u32, view: Option<u64>, cx: &mut App) {
+    cx.default_global::<ScrollRequests>().add(plugin, id, ScrollRequest { child, view });
     notify_views_of(plugin, cx);
+}
+
+/// The window became active: views with `report-seen` lists measure them
+/// again, so their plugins hear what shows now (`list-seen`).
+pub fn window_activated(cx: &mut App) {
+    for view in screen::drawn_views(cx) {
+        if view.read(cx).lists.values().any(|list| list.seen.is_some()) {
+            view.update(cx, |_, cx| cx.notify());
+        }
+    }
+}
+
+/// Where a `report-seen` list was when last measured, after layout: the
+/// lowest row with some of it in the viewport, the scroll position and
+/// whether the window was active.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SeenProbe {
+    row: usize,
+    top: ListOffset,
+    active: bool,
+}
+
+/// What a `report-seen` list told its plugin (`list-seen`), and what
+/// happened since.
+#[derive(Default)]
+struct Seen {
+    /// The key last reported; none before the first report, or since the
+    /// window was inactive (the next report goes even if it's the same).
+    sent: Option<String>,
+    /// That key went again because the user scrolled without changing it
+    /// (a list too short to move): once per key.
+    sent_scrolled: bool,
+    /// The last probe, to tell a measure that changed nothing.
+    probe: Rc<std::cell::Cell<Option<SeenProbe>>>,
+    /// The scroll position at the last probe.
+    top: Option<ListOffset>,
+    /// The user scrolled since the last report.
+    scrolled: bool,
+    /// The wheel turned over the list (its scroll handler).
+    wheeled: Rc<std::cell::Cell<bool>>,
+    /// A `scroll-to-child` request moved it since the last probe: that
+    /// isn't the user's scrolling.
+    requested: bool,
+}
+
+impl Seen {
+    /// A `scroll-to-child` request is moving the list: that isn't the
+    /// user's scrolling, and what they scrolled before is behind them. The
+    /// next probe reports even if the list doesn't move, which clears this.
+    fn requested(&mut self) {
+        // A request starts a visit over: its first probe reports even an
+        // unchanged row, so the plugin hears where the new visit opened.
+        self.sent = None;
+        self.sent_scrolled = false;
+        self.requested = true;
+        self.scrolled = false;
+        self.wheeled.set(false);
+        self.probe.set(None);
+    }
+
+    /// The list, whose rows are `keys`, measured `probe`: what to tell the
+    /// plugin, if anything (the lowest row's key, and whether the user
+    /// scrolled since the last report). Only while the window is active,
+    /// and only when the key changes or the window became active again.
+    fn measured(
+        &mut self,
+        keys: &[String],
+        probe: SeenProbe,
+        following: bool,
+    ) -> Option<(String, bool)> {
+        let moved = self.top.is_some_and(|top| top != probe.top);
+        if self.wheeled.take() || (moved && !following && !self.requested) {
+            self.scrolled = true;
+        }
+        self.top = Some(probe.top);
+        self.requested = false;
+        if !probe.active {
+            // Nothing read behind another app; when it's back, say again.
+            self.sent = None;
+            return None;
+        }
+        let key = keys.get(probe.row)?;
+        if self.sent.as_ref() == Some(key) {
+            // The user scrolled and the lowest row stayed (the list can't
+            // move, or barely moved): say so once.
+            if !self.scrolled || self.sent_scrolled {
+                return None;
+            }
+            self.sent_scrolled = true;
+        } else {
+            self.sent_scrolled = false;
+        }
+        self.sent = Some(key.clone());
+        Some((key.clone(), std::mem::take(&mut self.scrolled)))
+    }
+}
+
+/// The lowest row of `state` with some of its height inside the viewport
+/// as last laid out (rows measured off screen don't count).
+fn lowest_seen(state: &ListState) -> Option<usize> {
+    let viewport = state.viewport_bounds();
+    let mut row = state.logical_scroll_top().item_ix;
+    let mut seen = None;
+    while let Some(b) = state.bounds_for_item(row) {
+        if b.top() >= viewport.bottom() {
+            break;
+        }
+        if b.bottom() > viewport.top() || b.size.height == px(0.) {
+            seen = Some(row);
+        }
+        row += 1;
+    }
+    seen
 }
 
 /// Draw the plugin's views on screen again, and only those: a scroll request
@@ -201,6 +349,8 @@ struct ListEntry {
     /// The `fonts::generation` its rows were measured in: a new font sizes
     /// every row anew.
     fonts_at: u64,
+    /// `report-seen`: what it told its plugin.
+    seen: Option<Seen>,
 }
 
 /// A scrolling box with an id, whose handle `scroll-to-child` moves.
@@ -1477,11 +1627,11 @@ impl PluginView {
                 );
             }
             t::NodeKind::List(spec) => {
-                // `scroll-to-child` on a list: bring that row into view.
+                // `scroll-to-child` on a list: bring that row into view
+                // (in this view, if it was this view that asked).
                 let request = cx
                     .default_global::<ScrollRequests>()
-                    .0
-                    .take(&self.plugin, &spec.id)
+                    .take(&self.plugin, &spec.id, self.view_id)
                     .map(|row| {
                         let row = row as usize;
                         (
@@ -1490,6 +1640,11 @@ impl PluginView {
                         )
                     });
                 let (state, spliced_from) = self.sync_list(spec);
+                if request.is_some()
+                    && let Some(seen) = self.lists.get_mut(&spec.id).and_then(|e| e.seen.as_mut())
+                {
+                    seen.requested();
+                }
                 match request {
                     // Past the last row: the end, following it again if the
                     // list follows its tail (a message just sent).
@@ -1500,10 +1655,13 @@ impl PluginView {
                             state.scroll_to_end();
                         }
                     }
-                    // Rows spliced in have no heights yet.
-                    Some((row, known)) => {
-                        reveal_row(&state, row, known && spliced_from.is_none_or(|from| from > row))
-                    }
+                    // Rows spliced in have no heights yet. A list that reports
+                    // what's read puts the row at its top, where reading starts.
+                    Some((row, known)) => reveal_row(
+                        &state,
+                        row,
+                        known && !spec.report_seen && spliced_from.is_none_or(|from| from > row),
+                    ),
                     None => {}
                 }
                 let list_id = spec.id.clone();
@@ -1517,11 +1675,14 @@ impl PluginView {
                 // A list whose plugin marks it (the transcript) gets them on
                 // its bar, which it keeps with no marks at all.
                 // Others that follow their tail (logs) go without.
+                let probe = self.seen_probe(&spec.id, &state, cx);
                 el = match self.list_marks.get(&spec.id) {
                     Some(marks) => el.child(scrollbar::marked_list(rows, state, marks.clone())),
                     None if spec.follow_tail => el.child(rows),
                     None => el.child(scrollbar::list(rows, state)),
                 };
+                // After the list, so it measures what the list laid out.
+                el = el.children(probe);
             }
             t::NodeKind::Slot(spec) => {
                 // `h-auto` on a slot: as tall as what it shows (a panel in a
@@ -1671,7 +1832,9 @@ impl PluginView {
                     cx.notify();
                 }
             }
-            if let Some(child) = cx.default_global::<ScrollRequests>().0.take(&self.plugin, id) {
+            if let Some(child) =
+                cx.default_global::<ScrollRequests>().take(&self.plugin, id, self.view_id)
+            {
                 scroll.handle.scroll_to_item(child as usize);
             }
         }
@@ -3356,6 +3519,17 @@ impl PluginView {
                 self.next_list_base += 1;
                 let restore =
                     scrolls::take_list(&self.plugin, &self.surface, &self.reference, &spec.id);
+                let seen = spec.report_seen.then(|| {
+                    let seen = Seen::default();
+                    let (wheeled, probe) = (seen.wheeled.clone(), seen.probe.clone());
+                    // Measured again even if the list can't move (all its
+                    // rows fit): the user scrolling still counts.
+                    state.set_scroll_handler(move |_, _, _| {
+                        wheeled.set(true);
+                        probe.set(None);
+                    });
+                    seen
+                });
                 let entry = ListEntry {
                     state,
                     keys: Vec::new(),
@@ -3364,6 +3538,7 @@ impl PluginView {
                     drawn: false,
                     restore,
                     fonts_at: fonts::generation(),
+                    seen,
                 };
                 self.lists.entry(spec.id.clone()).or_insert(entry)
             }
@@ -3402,6 +3577,52 @@ impl PluginView {
             }
         }
         (entry.state.clone(), spliced_from)
+    }
+
+    /// For a `report-seen` list: an element that, once the list is laid
+    /// out, measures what it shows ([`SeenProbe`]), and when that changed,
+    /// has [`PluginView::seen_changed`] tell the plugin. Nothing while the
+    /// list stays put.
+    fn seen_probe(
+        &self,
+        list: &str,
+        state: &ListState,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let last = self.lists.get(list)?.seen.as_ref()?.probe.clone();
+        let (state, list, view) = (state.clone(), list.to_owned(), cx.entity().downgrade());
+        let measure = move |_: Bounds<Pixels>, window: &mut Window, cx: &mut App| {
+            let Some(row) = lowest_seen(&state) else { return };
+            let active = window.is_window_active() || crate::dev::assume_focused();
+            let probe = SeenProbe { row, top: state.logical_scroll_top(), active };
+            if last.replace(Some(probe)) == Some(probe) {
+                return;
+            }
+            let following = state.is_following_tail();
+            cx.defer(move |cx| {
+                view.update(cx, |this, cx| this.seen_changed(&list, probe, following, cx)).ok();
+            });
+        };
+        Some(canvas(measure, |_, (), _, _| {}).absolute().size_0().into_any_element())
+    }
+
+    /// A `report-seen` list shows something else now: tell its plugin the
+    /// lowest row in view, if that changed (`list-seen`). The user scrolled
+    /// if the wheel turned over it, or it moved while not following its
+    /// tail and not asked to by `scroll-to-child`.
+    fn seen_changed(&mut self, list: &str, probe: SeenProbe, following: bool, cx: &mut App) {
+        let Some(entry) = self.lists.get_mut(list) else { return };
+        let Some(seen) = entry.seen.as_mut() else { return };
+        let Some((key, scrolled)) = seen.measured(&entry.keys, probe, following) else { return };
+        let event = t::HostEvent::ListSeen(t::ListSeenEvent {
+            view: self.view_id,
+            list: list.to_owned(),
+            key,
+            scrolled,
+        });
+        if let Err(err) = registry::deliver(&self.plugin, &event, cx) {
+            log!("[plugin {}] list-seen: {err}", self.plugin);
+        }
     }
 
     fn render_row(
@@ -5131,6 +5352,74 @@ mod tests {
     }
 
     use super::*;
+
+    fn probe(row: usize, top: usize, active: bool) -> SeenProbe {
+        SeenProbe { row, top: ListOffset { item_ix: top, offset_in_item: px(0.) }, active }
+    }
+
+    #[test]
+    fn a_seen_list_reports_only_new_keys_and_only_while_active() {
+        let keys: Vec<String> = ["a", "b", "c"].map(String::from).to_vec();
+        let mut seen = Seen::default();
+        // First draw: reported, not scrolled.
+        assert_eq!(seen.measured(&keys, probe(1, 0, true), false), Some(("b".into(), false)));
+        // Same key, even with the list moved by new rows at its tail: nothing.
+        assert_eq!(seen.measured(&keys, probe(1, 0, true), true), None);
+        // Behind another app: nothing, however it moves.
+        assert_eq!(seen.measured(&keys, probe(2, 1, false), false), None);
+        // Active again: the same key goes again, and the move counts.
+        assert_eq!(seen.measured(&keys, probe(2, 1, true), false), Some(("c".into(), true)));
+        // A row past the keys (they changed since): nothing.
+        assert_eq!(seen.measured(&keys, probe(7, 1, true), false), None);
+    }
+
+    #[test]
+    fn scrolling_is_kept_until_reported_and_requests_are_not_scrolling() {
+        let keys: Vec<String> = ["a", "b", "c", "d"].map(String::from).to_vec();
+        let mut seen = Seen::default();
+        assert_eq!(seen.measured(&keys, probe(2, 0, true), false), Some(("c".into(), false)));
+        // The wheel turned and the lowest row stayed (the list can't move):
+        // said once, not again for the same row.
+        seen.wheeled.set(true);
+        assert_eq!(seen.measured(&keys, probe(2, 0, true), false), Some(("c".into(), true)));
+        seen.wheeled.set(true);
+        assert_eq!(seen.measured(&keys, probe(2, 0, true), false), None);
+        // That scroll is kept for the next new row.
+        assert_eq!(seen.measured(&keys, probe(3, 1, true), false), Some(("d".into(), true)));
+        // Scrolled again, then a request moves the list: the request wins,
+        // and the next probe reports even where nothing moved.
+        seen.wheeled.set(true);
+        seen.requested();
+        assert_eq!(seen.probe.get(), None);
+        assert_eq!(seen.measured(&keys, probe(1, 0, true), false), Some(("b".into(), false)));
+        // A revisit asks for the same row on a list that can't move: the
+        // row is said again unscrolled, then a wheel turn says it scrolled.
+        seen.requested();
+        assert_eq!(seen.measured(&keys, probe(1, 0, true), false), Some(("b".into(), false)));
+        seen.wheeled.set(true);
+        assert_eq!(seen.measured(&keys, probe(1, 0, true), false), Some(("b".into(), true)));
+    }
+
+    #[test]
+    fn scroll_requests_go_to_the_view_that_asked() {
+        let mut requests = ScrollRequests::default();
+        let ask = |child, view| ScrollRequest { child, view };
+        // Two panes ask in one pass: each gets its own.
+        requests.add("p", "list".into(), ask(3, Some(1)));
+        requests.add("p", "list".into(), ask(5, Some(2)));
+        assert_eq!(requests.take("p", "list", 3), None, "not another view's");
+        assert_eq!(requests.take("p", "list", 2), Some(5));
+        assert_eq!(requests.take("p", "list", 1), Some(3));
+        assert_eq!(requests.take("p", "list", 1), None);
+        // A view asking again replaces its own; a request no view made goes
+        // to whichever view draws the list first.
+        requests.add("p", "list".into(), ask(3, Some(1)));
+        requests.add("p", "list".into(), ask(4, Some(1)));
+        requests.add("p", "list".into(), ask(9, None));
+        assert_eq!(requests.take("p", "list", 7), Some(9));
+        assert_eq!(requests.take("p", "list", 1), Some(4));
+        assert_eq!(requests.take("p", "list", 1), None);
+    }
 
     #[test]
     fn views_of_remote_threads_are_told_apart() {

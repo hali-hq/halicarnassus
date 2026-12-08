@@ -211,6 +211,8 @@ pub fn name(event: &t::HostEvent) -> &'static str {
         H::ThreadInput(_) => "thread-input",
         H::ThreadStatusChanged(_) => "thread-status-changed",
         H::ThreadItemsChanged(_) => "thread-items-changed",
+        H::ThreadRead(_) => "thread-read",
+        H::ListSeen(_) => "list-seen",
         H::NotificationsChanged => "notifications-changed",
         H::MentionablesChanged => "mentionables-changed",
         H::FilesChanged(_) => "files-changed",

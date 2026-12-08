@@ -280,6 +280,10 @@ pub struct ThreadSnapshot {
     /// Handed over, and the new provider hasn't had the recap yet.
     #[serde(default)]
     pub handover_pending: bool,
+    /// The read cursor (`Thread::unread_from`); `None` for threads saved
+    /// before it, which load with everything read.
+    #[serde(default)]
+    pub unread_from: Option<u64>,
     pub items: Vec<Item>,
 }
 
@@ -361,6 +365,8 @@ pub struct ThreadSnapshotRef<'a> {
     pub past_sessions: &'a [PastSession],
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub handover_pending: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unread_from: Option<u64>,
     pub items: &'a [Item],
 }
 

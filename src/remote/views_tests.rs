@@ -764,6 +764,7 @@ fn panel(keys: &[&str]) -> Vec<t::Node> {
         id: "issues".into(),
         items: keys.iter().map(|k| (*k).to_owned()).collect(),
         follow_tail: false,
+        report_seen: false,
     };
     vec![
         node(t::NodeKind::TextInput(input), vec![], vec![]),
@@ -1558,7 +1559,7 @@ fn a_desktop_views_effects_land_on_its_computer_by_the_dispositions() {
                 Effect::Open("thread:t-1".into(), t::Placement::Auto),
                 Effect::OpenUrl("https://example.com".into()),
                 Effect::ScrollToNode("row-3".into()),
-                Effect::ScrollToChild("list".into(), 4),
+                Effect::ScrollToChild("list".into(), 4, None),
                 Effect::FocusInput("search".into()),
                 Effect::FocusViewItself(77),
                 Effect::FocusView(12),

@@ -490,6 +490,7 @@ pub fn event_change(event: &t::HostEvent) -> Change {
         H::ThreadInput(input) => Change::thread(Topic::Threads, &input.thread),
         H::ThreadStatusChanged(status) => Change::thread(Topic::Threads, &status.thread),
         H::ThreadItemsChanged((id, _)) => Change::thread(Topic::ThreadItems, id),
+        H::ThreadRead(id) => Change::thread(Topic::Threads, id),
         // Plugins bring commands with their keys, panels to the catalog
         // and things to mention.
         H::PluginsChanged => Change {
@@ -515,6 +516,8 @@ pub fn event_change(event: &t::HostEvent) -> Change {
         | H::WorkerMessage(_)
         | H::WorkerError(_)
         | H::PhoneViewsChanged => Change::everything(),
+        // Only ever delivered to the plugin of the view it's about.
+        H::ListSeen(_) => Change::default(),
     }
 }
 
