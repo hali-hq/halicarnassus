@@ -740,7 +740,7 @@ private fun ThreadsTab(
     }
     var activeOnly by rememberSaveable { mutableStateOf(false) }
     val all = remember(project, threads) { threadRows(project, threads) }
-    val activeCount = remember(all) { all.count { isActiveThread(it.thread) } }
+    val activeCount = remember(all) { all.count(::isActiveRow) }
     // Nothing left to filter to: show everything again.
     LaunchedEffect(all, activeCount) { if (all.isNotEmpty() && activeCount == 0) activeOnly = false }
     val rows = remember(project, threads, query, sort, activeOnly, expandedThreads) {
@@ -953,14 +953,15 @@ private fun HubThreadRow(
     val view = LocalView.current
     val thread = row.thread
     val actionsLabel = stringResource(R.string.action_open_thread_actions)
+    // Only the waiting thread itself gets the amber row; a parent shows its subthread's mark and pill.
     val rowBg = when {
         thread.needsInput -> colors.warningSoft
         selected -> colors.selection
         else -> Color.Transparent
     }
-    val hasStatus = isActiveThread(thread)
+    val hasStatus = isActiveRow(row)
     val hasBg = hasBackgroundWork(thread)
-    val hasMeta = thread.needsInput || thread.running ||
+    val hasMeta = thread.needsInput || thread.running || row.subthreadsRollup.hasActivity ||
         !thread.branch.isNullOrBlank() || !thread.modelName.isNullOrBlank()
     Column(
         Modifier
@@ -1006,7 +1007,7 @@ private fun HubThreadRow(
             )
         }
         if (draft != null) {
-            if (hasMeta) HubThreadMeta(thread)
+            if (hasMeta) HubThreadMeta(thread, row.subthreadsRollup)
             Row(
                 Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -1015,7 +1016,7 @@ private fun HubThreadRow(
                 DraftLine(draft, Modifier.weight(1f))
                 if (row.subthreads > 0) SubthreadFoldButton(row, onToggleFold)
                 if (hasBg) BackgroundStatusChips(thread)
-                if (hasStatus) ThreadStatusIcon(thread, size = 16.dp)
+                if (hasStatus) ThreadStatusIcon(thread, size = 16.dp, subthreads = row.subthreadsRollup)
             }
         } else if (hasMeta || hasStatus || hasBg || row.subthreads > 0) {
             Row(
@@ -1024,11 +1025,11 @@ private fun HubThreadRow(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Box(Modifier.weight(1f)) {
-                    if (hasMeta) HubThreadMeta(thread)
+                    if (hasMeta) HubThreadMeta(thread, row.subthreadsRollup)
                 }
                 if (row.subthreads > 0) SubthreadFoldButton(row, onToggleFold)
                 if (hasBg) BackgroundStatusChips(thread)
-                if (hasStatus) ThreadStatusIcon(thread, size = 16.dp)
+                if (hasStatus) ThreadStatusIcon(thread, size = 16.dp, subthreads = row.subthreadsRollup)
             }
         }
     }
@@ -1194,11 +1195,14 @@ private fun HubDraftRow(draft: NewThreadDraft, onOpen: () -> Unit, onDiscard: ()
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun HubThreadMeta(thread: ThreadInfo) {
+private fun HubThreadMeta(thread: ThreadInfo, subthreads: SubthreadCounts = SubthreadCounts()) {
     val colors = HalTheme.colors
     val status = when {
         thread.needsInput -> stringResource(R.string.hub_waiting) to colors.warning
         thread.running -> stringResource(R.string.hub_running) to colors.info
+        subthreads.needsInput > 0 -> stringResource(R.string.hub_subthread_waiting) to colors.warning
+        subthreads.working > 0 ->
+            pluralStringResource(R.plurals.hub_subthreads_working, subthreads.working, subthreads.working) to colors.info
         else -> null
     }
     val branch = thread.branch?.takeIf { it.isNotBlank() }

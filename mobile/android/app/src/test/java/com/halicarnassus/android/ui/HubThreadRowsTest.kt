@@ -23,9 +23,10 @@ class HubThreadRowsTest {
         unseen: Boolean = false,
         branch: String? = null,
         modelName: String? = null,
+        question: Boolean = false,
     ) = ThreadInfo(
         id = id, title = title, project = project, cwd = project, branch = branch, running = running,
-        needsInput = needsInput, pendingQuestion = false, bgAgents = 0, bgCommands = 0,
+        needsInput = needsInput, pendingQuestion = question, bgAgents = 0, bgCommands = 0,
         unseen = unseen, background = false, updatedAt = updatedAt, parent = parent, model = null,
         modelId = null, modelName = modelName, effort = null, effortLevels = emptyList(),
         mode = null, context = null, outbox = emptyList(),
@@ -212,6 +213,112 @@ class HubThreadRowsTest {
             thread("y", "Y", 10, parent = "x"),
         ).associateBy { it.id }
         assertEquals(setOf("x", "y"), updateExpandedThreads(emptySet(), "x", expand = true, threads = cyclic))
+    }
+
+    // A parent "p1" with children, a grandchild and an idle sibling "q".
+    private val family = listOf(
+        thread("p1", "Parent", 10),
+        thread("k1", "Working child", 11, parent = "p1", running = true),
+        thread("k2", "Waiting child", 12, parent = "p1", needsInput = true),
+        thread("g1", "Asking grandchild", 13, parent = "k1", needsInput = true, question = true),
+        thread("g2", "Working grandchild", 14, parent = "k2", running = true),
+        thread("q", "Quiet", 20),
+        thread("q1", "Idle child", 21, parent = "q", unseen = true),
+    ).associateBy { it.id }
+    private val familyProject = project("/p", "p1", "k1", "k2", "g1", "g2", "q", "q1")
+
+    private fun rollups(rows: List<ThreadRow>) = rows.associate { it.thread.id to it.subthreadsRollup }
+
+    @Test
+    fun rowsRollUpEveryLiveDescendant() {
+        val r = rollups(threadRows(familyProject, family))
+        // Every level counts: k1, g2 working; k2, g1 waiting, one with a question.
+        assertEquals(SubthreadCounts(live = 4, needsInput = 2, hasQuestion = true, working = 2), r["p1"])
+        assertEquals(SubthreadCounts(live = 1, needsInput = 1, hasQuestion = true), r["k1"])
+        assertEquals(SubthreadCounts(live = 1, working = 1), r["k2"])
+        // No descendants, or only idle ones: nothing to show.
+        assertEquals(SubthreadCounts(), r["g1"])
+        assertFalse(r.getValue("q").hasActivity)
+        assertEquals(1, r.getValue("q").live)
+        assertTrue(r.getValue("p1").hasActivity)
+    }
+
+    @Test
+    fun aPermissionOnlyWaitHasNoQuestion() {
+        val threads = mapOf(
+            "p1" to thread("p1", "Parent", 1),
+            "k" to thread("k", "Child", 2, parent = "p1", needsInput = true),
+        )
+        val r = rollups(threadRows(project("/p", "p1", "k"), threads))
+        assertEquals(1, r.getValue("p1").needsInput)
+        assertFalse(r.getValue("p1").hasQuestion)
+    }
+
+    @Test
+    fun aParentLoopCountsEachThreadOnce() {
+        val threads = listOf(
+            thread("x", "X", 1, parent = "y", running = true),
+            thread("y", "Y", 2, parent = "z"),
+            thread("z", "Z", 3, parent = "x", needsInput = true),
+            thread("self", "Self", 4, parent = "self", running = true),
+        ).associateBy { it.id }
+        val r = rollups(threadRows(project("/p", "x", "y", "z", "self"), threads))
+        // x's descendants are z and y (not x again).
+        assertEquals(SubthreadCounts(live = 2, needsInput = 1), r["x"])
+        assertEquals(SubthreadCounts(live = 2, needsInput = 1, working = 1), r["y"])
+        assertEquals(SubthreadCounts(live = 2, working = 1), r["z"])
+        assertEquals(SubthreadCounts(), r["self"])
+    }
+
+    @Test
+    fun theRollupSurvivesFoldingAndEveryFlatView() {
+        val expected = rollups(threadRows(familyProject, family))
+        val views = listOf(
+            hubThreadRows(familyProject, family, "", ThreadSort.RECENT, activeOnly = false),
+            hubThreadRows(familyProject, family, "", ThreadSort.RECENT, activeOnly = false, expanded = setOf("p1", "k1")),
+            hubThreadRows(familyProject, family, "Parent", ThreadSort.RECENT, activeOnly = false),
+            hubThreadRows(familyProject, family, "", ThreadSort.RECENT, activeOnly = true),
+        ) + ThreadSort.entries.map { hubThreadRows(familyProject, family, "", it, activeOnly = false) }
+        for (rows in views) {
+            assertTrue(rows.isNotEmpty())
+            for (row in rows) assertEquals(row.thread.id, expected[row.thread.id], row.subthreadsRollup)
+        }
+        // Folded: p1 still carries its rollup with all of it hidden.
+        val folded = hubThreadRows(familyProject, family, "", ThreadSort.RECENT, activeOnly = false)
+        assertEquals(2, folded.first { it.thread.id == "p1" }.subthreadsRollup.working)
+    }
+
+    @Test
+    fun anIdleParentWithBusySubthreadsCountsAsActive() {
+        val threads = listOf(
+            thread("p1", "Parent", 1),
+            thread("k", "Child", 2, parent = "p1", running = true),
+            thread("p2", "Other parent", 3),
+            thread("w", "Waiting child", 4, parent = "p2", needsInput = true),
+            thread("idle", "Idle", 5),
+            thread("i1", "Idle child", 6, parent = "idle"),
+        ).associateBy { it.id }
+        val proj = project("/p", "p1", "k", "p2", "w", "idle", "i1")
+        val active = hubThreadRows(proj, threads, "", ThreadSort.RECENT, activeOnly = true).map { it.thread.id }
+        assertEquals(setOf("p1", "k", "p2", "w"), active.toSet())
+        assertTrue(threadRows(proj, threads).filter(::isActiveRow).none { it.thread.id == "idle" })
+    }
+
+    @Test
+    fun sortsPutOwnStateBeforeASubthreadsState() {
+        val threads = listOf(
+            thread("own-wait", "Own wait", 1, needsInput = true),
+            thread("own-run", "Own run", 2, running = true),
+            thread("sub-wait", "Sub wait", 3),
+            thread("sw", "Child", 0, parent = "sub-wait", needsInput = true, project = "/other"),
+            thread("sub-run", "Sub run", 4),
+            thread("sr", "Child", 0, parent = "sub-run", running = true, project = "/other"),
+            thread("plain", "Plain", 9),
+        ).associateBy { it.id }
+        val proj = project("/p", "own-wait", "own-run", "sub-wait", "sub-run", "plain")
+        fun order(sort: ThreadSort) = hubThreadRows(proj, threads, "", sort, activeOnly = false).map { it.thread.id }
+        assertEquals(listOf("own-wait", "sub-wait", "plain", "sub-run", "own-run"), order(ThreadSort.NEEDS_INPUT))
+        assertEquals(listOf("own-run", "own-wait", "sub-run", "sub-wait", "plain"), order(ThreadSort.RUNNING_FIRST))
     }
 }
 

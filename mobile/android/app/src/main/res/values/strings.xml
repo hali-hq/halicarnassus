@@ -152,6 +152,8 @@
     <string name="cd_working">Working</string>
     <string name="cd_unseen">Finished</string>
     <string name="cd_background_thread">Background thread</string>
+    <string name="cd_subthread_waiting_permission">Subthread waiting for permission</string>
+    <string name="cd_subthread_waiting_answer">Subthread waiting for your answer</string>
     <plurals name="cd_bg_agents">
         <item quantity="one">%1$d background subagent</item>
         <item quantity="other">%1$d background subagents</item>
@@ -385,6 +387,11 @@
     <string name="hub_active_filter">Active (%1$d)</string>
     <string name="hub_waiting">Waiting for you</string>
     <string name="hub_running">Running</string>
+    <string name="hub_subthread_waiting">Subthread waiting</string>
+    <plurals name="hub_subthreads_working">
+        <item quantity="one">%1$d subthread working</item>
+        <item quantity="other">%1$d subthreads working</item>
+    </plurals>
     <string name="worktree_merged">Merged into the default branch</string>
     <string name="worktree_unmerged">Unmerged commits or uncommitted changes</string>
     <string name="worktree_fresh">Fresh worktree, no commits yet</string>

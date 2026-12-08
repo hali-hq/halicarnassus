@@ -45,23 +45,39 @@ internal const val SUBTHREADS_PANEL = "panel:hal.conversation/subthreads"
  * A thread's live subthreads (children, their children…) at a glance, counted
  * as the Mac's header pill counts them: needs input first, then working, then
  * finished but not yet seen (background threads never count as unseen).
+ * Thread rows carry it too, as the Mac's sidebar rolls subthreads up.
  */
 @Immutable
-internal data class SubthreadCounts(
+data class SubthreadCounts(
     val live: Int = 0,
     val needsInput: Int = 0,
     val hasQuestion: Boolean = false,
     val working: Int = 0,
     val unseen: Int = 0,
-)
+) {
+    /** A subthread is waiting on the user or working: an idle parent shows a mark for it. */
+    val hasActivity: Boolean get() = needsInput > 0 || working > 0
+}
 
-/** [SubthreadCounts] for [threadId] over every listed thread, safe against parent loops. */
-internal fun subthreadCounts(threads: Map<String, ThreadInfo>, threadId: String): SubthreadCounts {
+/** Every listed thread's children, by parent id (a thread that names itself as parent has none). */
+internal fun childrenByParent(threads: Collection<ThreadInfo>): Map<String, List<ThreadInfo>> {
     val children = HashMap<String, MutableList<ThreadInfo>>()
-    for (t in threads.values) {
+    for (t in threads) {
         val parent = t.parent?.takeIf { it.isNotEmpty() && it != t.id } ?: continue
         children.getOrPut(parent) { mutableListOf() }.add(t)
     }
+    return children
+}
+
+/** [SubthreadCounts] for [threadId] over every listed thread, safe against parent loops. */
+internal fun subthreadCounts(threads: Map<String, ThreadInfo>, threadId: String): SubthreadCounts =
+    descendantCounts(childrenByParent(threads.values), threadId)
+
+/**
+ * [SubthreadCounts] for [threadId] over [children] (from [childrenByParent]):
+ * each descendant counts once, and a parent loop stops the walk.
+ */
+internal fun descendantCounts(children: Map<String, List<ThreadInfo>>, threadId: String): SubthreadCounts {
     var counts = SubthreadCounts()
     val seen = hashSetOf(threadId)
     val stack = ArrayDeque(children[threadId].orEmpty())

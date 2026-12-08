@@ -9,13 +9,15 @@ import com.halicarnassus.core.ThreadInfo
  *
  * [subthreads] is how many threads sit under this row in the tree; [hidden] is
  * how many of those are currently folded away (by this row's own fold or an
- * ancestor's).
+ * ancestor's). [subthreadsRollup] counts its live descendants, at every depth,
+ * whether or not they're listed, for the mark an idle parent shows.
  */
 data class ThreadRow(
     val thread: ThreadInfo,
     val depth: Int,
     val subthreads: Int = 0,
     val hidden: Int = 0,
+    val subthreadsRollup: SubthreadCounts = SubthreadCounts(),
 ) {
     /** Some of this row's subthreads are folded away. */
     val isFolded: Boolean get() = hidden > 0
@@ -42,11 +44,13 @@ fun threadRows(project: ProjectInfo, all: Map<String, ThreadInfo>): List<ThreadR
         return latest
     }
     val byActivity = compareByDescending<ThreadInfo> { subtreeActivity(it) }
+    val descendants = childrenByParent(all.values)
     val rows = ArrayList<ThreadRow>(listed.size)
     val seen = HashSet<String>()
     fun add(thread: ThreadInfo, depth: Int) {
         if (!seen.add(thread.id)) return
-        rows += ThreadRow(thread, depth)
+        val rollup = if (thread.id in descendants) descendantCounts(descendants, thread.id) else SubthreadCounts()
+        rows += ThreadRow(thread, depth, subthreadsRollup = rollup)
         children[thread.id]?.sortedWith(byActivity)?.forEach { add(it, depth + 1) }
     }
     val ids = listed.map { it.id }.toSet()
@@ -60,6 +64,9 @@ fun threadRows(project: ProjectInfo, all: Map<String, ThreadInfo>): List<ThreadR
 
 /** A thread worth a look: waiting on the user, running, or with news they haven't seen. */
 fun isActiveThread(thread: ThreadInfo): Boolean = thread.needsInput || thread.running || thread.unseen
+
+/** A row worth a look: its thread is active ([isActiveThread]), or a subthread waits or works. */
+fun isActiveRow(row: ThreadRow): Boolean = isActiveThread(row.thread) || row.subthreadsRollup.hasActivity
 
 /** Whether an idle thread still has running background subagents or shell commands. */
 fun hasBackgroundWork(thread: ThreadInfo): Boolean =
@@ -162,7 +169,8 @@ fun updateExpandedThreads(
  * The Project Hub's thread list: the Mac's order with children indented
  * under parents (collapsed by default unless in [expanded], keeping busy
  * threads visible) when nothing narrows or reorders it, else a flat list of
- * the threads matching [query] (and only active ones with [activeOnly]) in
+ * the threads matching [query] (and only active ones with [activeOnly],
+ * counting a waiting or working subthread as activity) in
  * [sort]'s order.
  */
 fun hubThreadRows(
@@ -179,20 +187,28 @@ fun hubThreadRows(
             t.needsInput || t.running
         }
     }
-    val flat = tree.map { it.thread }
-        .filter { threadMatches(it, query) && (!activeOnly || isActiveThread(it)) }
-    val recent = compareByDescending<ThreadInfo> { it.updatedAt }
+    val flat = tree.filter { threadMatches(it.thread, query) && (!activeOnly || isActiveRow(it)) }
+    val recent = compareByDescending<ThreadRow> { it.thread.updatedAt }
+    // A thread's own wait or turn first, then one of its subthreads'.
     val sorted = when (sort) {
         ThreadSort.RECENT -> flat.sortedWith(recent)
-        ThreadSort.NEEDS_INPUT -> flat.sortedWith(compareByDescending<ThreadInfo> { it.needsInput }.then(recent))
+        ThreadSort.NEEDS_INPUT -> flat.sortedWith(
+            compareByDescending<ThreadRow> { it.thread.needsInput }
+                .thenByDescending { it.subthreadsRollup.needsInput > 0 }
+                .then(recent),
+        )
         ThreadSort.RUNNING_FIRST -> flat.sortedWith(
-            compareByDescending<ThreadInfo> { it.running }.thenByDescending { it.needsInput }.then(recent),
+            compareByDescending<ThreadRow> { it.thread.running }
+                .thenByDescending { it.thread.needsInput }
+                .thenByDescending { it.subthreadsRollup.working > 0 }
+                .thenByDescending { it.subthreadsRollup.needsInput > 0 }
+                .then(recent),
         )
         ThreadSort.NAME -> flat.sortedWith(
-            compareBy<ThreadInfo, String>(String.CASE_INSENSITIVE_ORDER) { it.title.orEmpty() }.then(recent),
+            compareBy<ThreadRow, String>(String.CASE_INSENSITIVE_ORDER) { it.thread.title.orEmpty() }.then(recent),
         )
     }
-    return sorted.map { ThreadRow(it, 0) }
+    return sorted.map { it.copy(depth = 0) }
 }
 
 /** The threads waiting on the user across [projects], newest first, with each one's project. */

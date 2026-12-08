@@ -41,12 +41,14 @@ import androidx.compose.foundation.text.input.clearText
 import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.HelpOutline
 import androidx.compose.material.icons.automirrored.outlined.ViewSidebar
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.outlined.AddPhotoAlternate
 import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.outlined.Schedule
+import androidx.compose.material.icons.outlined.Shield
 import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -616,11 +618,37 @@ fun ThreadScreen(
                                             modifier = Modifier.clearAndSetSemantics {},
                                         )
                                     }
+                                    // An idle thread says what its subthreads are doing, as the Mac's header does.
+                                    val idle = !running && thread?.needsInput != true
+                                    val (status, statusColor) = when {
+                                        running -> stringResource(R.string.thread_running) to colors.accent
+                                        idle && subthreads.needsInput > 0 ->
+                                            stringResource(R.string.hub_subthread_waiting) to colors.warning
+                                        idle && subthreads.working > 0 -> pluralStringResource(
+                                            R.plurals.hub_subthreads_working,
+                                            subthreads.working,
+                                            subthreads.working,
+                                        ) to colors.info
+                                        else -> stringResource(R.string.thread_idle) to colors.textFaint
+                                    }
+                                    when {
+                                        !idle -> {}
+                                        subthreads.needsInput > 0 -> Icon(
+                                            if (subthreads.hasQuestion) Icons.AutoMirrored.Outlined.HelpOutline else Icons.Outlined.Shield,
+                                            contentDescription = null,
+                                            tint = colors.warning,
+                                            modifier = Modifier.size(12.dp),
+                                        )
+                                        subthreads.working > 0 -> NestedRingIcon(colors.info, size = 12.dp)
+                                    }
+                                    // Weighted above the branch, so neither is squeezed to nothing.
                                     Text(
-                                        stringResource(if (running) R.string.thread_running else R.string.thread_idle),
+                                        status,
                                         style = MaterialTheme.typography.labelMedium,
-                                        color = if (running) colors.accent else colors.textFaint,
+                                        color = statusColor,
                                         maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1.5f, fill = false),
                                     )
                                 }
                             }

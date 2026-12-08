@@ -32,6 +32,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.outlined.HelpOutline
@@ -75,6 +76,7 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.compositeOver
+import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -418,24 +420,51 @@ fun DottedCircleIcon(
     } else {
         modifier
     }
+    Canvas(semanticsMod.size(size)) { drawDashedRing(color) }
+}
+
+/**
+ * Static ring of dashes around a dot, matching desktop's `circle-dashed-dot`:
+ * an idle thread whose subthreads are working. The dashes are faint, the
+ * centre dot is full [color].
+ */
+@Composable
+fun NestedRingIcon(
+    color: Color,
+    size: Dp,
+    modifier: Modifier = Modifier,
+    contentDescription: String? = null,
+) {
+    val semanticsMod = if (contentDescription != null) {
+        modifier.semantics { this.contentDescription = contentDescription }
+    } else {
+        modifier
+    }
     Canvas(semanticsMod.size(size)) {
-        val stroke = (this.size.minDimension * 0.14f).coerceAtLeast(1.3.dp.toPx())
-        val inset = stroke / 2f
-        val arcSize = Size(this.size.width - stroke, this.size.height - stroke)
-        val segments = 8
-        val step = 360f / segments
-        val sweep = step * 0.30f
-        for (i in 0 until segments) {
-            drawArc(
-                color = color,
-                startAngle = -90f - sweep / 2f + i * step,
-                sweepAngle = sweep,
-                useCenter = false,
-                topLeft = Offset(inset, inset),
-                size = arcSize,
-                style = Stroke(width = stroke, cap = StrokeCap.Round),
-            )
-        }
+        drawDashedRing(color.copy(alpha = 0.52f))
+        // r = 3.3 on the desktop icon's 24×24 grid.
+        drawCircle(color, radius = this.size.minDimension * (3.3f / 24f))
+    }
+}
+
+/** The 8 round-capped dashes of desktop's `circle-dashed` icon, filling the canvas. */
+private fun DrawScope.drawDashedRing(color: Color) {
+    val stroke = (size.minDimension * 0.14f).coerceAtLeast(1.3.dp.toPx())
+    val inset = stroke / 2f
+    val arcSize = Size(size.width - stroke, size.height - stroke)
+    val segments = 8
+    val step = 360f / segments
+    val sweep = step * 0.30f
+    for (i in 0 until segments) {
+        drawArc(
+            color = color,
+            startAngle = -90f - sweep / 2f + i * step,
+            sweepAngle = sweep,
+            useCenter = false,
+            topLeft = Offset(inset, inset),
+            size = arcSize,
+            style = Stroke(width = stroke, cap = StrokeCap.Round),
+        )
     }
 }
 
@@ -501,31 +530,46 @@ fun BackgroundStatusChips(thread: ThreadInfo, modifier: Modifier = Modifier) {
 /**
  * A thread's turn state at a glance, matching desktop `plugins/sidebar`:
  * amber question/shield when waiting on input, static blue dotted circle while
- * working, green circled check when finished unseen.
+ * working, green circled check when finished unseen. An idle thread also shows
+ * its [subthreads]' state: amber question/shield when one waits, else a blue
+ * nested ring when some work, beside the check when it has one.
  */
 @Composable
-fun ThreadStatusIcon(thread: ThreadInfo, modifier: Modifier = Modifier, size: Dp = 22.dp) {
+fun ThreadStatusIcon(
+    thread: ThreadInfo,
+    modifier: Modifier = Modifier,
+    size: Dp = 22.dp,
+    subthreads: SubthreadCounts = SubthreadCounts(),
+) {
     val colors = HalTheme.colors
     val iconSize = if (size <= 16.dp) 14.dp else 16.dp
-    Box(modifier.size(size), contentAlignment = Alignment.Center) {
-        when {
-            thread.needsInput -> {
-                val cd = stringResource(
-                    if (thread.pendingQuestion) R.string.cd_waiting_answer else R.string.cd_waiting_permission,
-                )
-                Icon(
-                    imageVector = if (thread.pendingQuestion) Icons.AutoMirrored.Outlined.HelpOutline else Icons.Outlined.Shield,
-                    contentDescription = cd,
-                    tint = colors.warning,
-                    modifier = Modifier.size(iconSize),
+    if (thread.needsInput || thread.running) {
+        Box(modifier.size(size), contentAlignment = Alignment.Center) {
+            if (thread.needsInput) {
+                InputNeedIcon(thread.pendingQuestion, iconSize, subthread = false)
+            } else {
+                DottedCircleIcon(
+                    color = colors.info,
+                    size = iconSize,
+                    contentDescription = stringResource(R.string.cd_working),
                 )
             }
-            thread.running -> DottedCircleIcon(
-                color = colors.info,
-                size = iconSize,
-                contentDescription = stringResource(R.string.cd_working),
-            )
-            thread.unseen -> Icon(
+        }
+        return
+    }
+    // Two marks side by side need more than the square.
+    Row(
+        modifier.height(size).widthIn(min = size),
+        horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        when {
+            subthreads.needsInput > 0 -> InputNeedIcon(subthreads.hasQuestion, iconSize, subthread = true)
+            // Decorative: callers show "N subthreads working" as text beside it.
+            subthreads.working > 0 -> NestedRingIcon(color = colors.info, size = iconSize)
+        }
+        if (thread.unseen) {
+            Icon(
                 imageVector = Icons.Outlined.CheckCircle,
                 contentDescription = stringResource(R.string.cd_unseen),
                 tint = colors.success,
@@ -533,6 +577,25 @@ fun ThreadStatusIcon(thread: ThreadInfo, modifier: Modifier = Modifier, size: Dp
             )
         }
     }
+}
+
+/** Amber question (a pending question) or shield (a permission), for a thread or one of its subthreads. */
+@Composable
+private fun InputNeedIcon(question: Boolean, size: Dp, subthread: Boolean) {
+    val cd = stringResource(
+        when {
+            subthread && question -> R.string.cd_subthread_waiting_answer
+            subthread -> R.string.cd_subthread_waiting_permission
+            question -> R.string.cd_waiting_answer
+            else -> R.string.cd_waiting_permission
+        },
+    )
+    Icon(
+        imageVector = if (question) Icons.AutoMirrored.Outlined.HelpOutline else Icons.Outlined.Shield,
+        contentDescription = cd,
+        tint = HalTheme.colors.warning,
+        modifier = Modifier.size(size),
+    )
 }
 
 /**
