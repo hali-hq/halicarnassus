@@ -768,6 +768,9 @@ mod tests {
         let src = open_path(&dir).unwrap();
         // Listed as a folder, then swapped for a link before it's opened.
         let listed = stat_at(src.as_fd(), c"sub").unwrap();
+        // Its replacement, made while it exists so it can't reuse its inode
+        // (Linux hands a freed one straight back out).
+        std::fs::create_dir(d.0.join("other")).unwrap();
         std::fs::remove_dir(dir.join("sub")).unwrap();
         std::os::unix::fs::symlink("/etc", dir.join("sub")).unwrap();
         // (macOS says ENOTDIR for a link opened as a folder without
@@ -775,7 +778,7 @@ mod tests {
         assert!(open_dir_checked(src.as_fd(), c"sub", &listed).is_err());
         // Swapped for another folder: not what was listed.
         std::fs::remove_file(dir.join("sub")).unwrap();
-        std::fs::create_dir(dir.join("sub")).unwrap();
+        std::fs::rename(d.0.join("other"), dir.join("sub")).unwrap();
         assert_eq!(open_dir_checked(src.as_fd(), c"sub", &listed).err(), Some("moved"));
         // A file swapped for a FIFO: opened without blocking, then refused.
         let listed = stat_at(src.as_fd(), c"file").unwrap();
