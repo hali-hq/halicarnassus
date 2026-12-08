@@ -365,6 +365,14 @@ So waste turns into lag, not just into heat.
 
 ## Testing changes
 
+- **Test the failure paths, not only the happy ones.** For each action a change adds, test
+  what happens when it fails or can't apply: git refusing, a folder or process that's gone,
+  a target that's missing by the time it's used, the option not being offered. Check that
+  the user sees why, that nothing is lost (a waiting message, unsaved input) and that they
+  can still recover. Briefs list these cases next to the happy path, and reviews flag a
+  change whose tests only cover success. **Why:** on 2026-12-08 the first round of #519
+  (resume a thread whose worktree was removed) tested only its two buttons succeeding; a
+  failed recreate left the user without the buttons, which only came out by asking.
 - **Plugins:** `hal build <id>` builds and hot-swaps the plugin into the running app.
 - **Test instances stay behind the user's work.** Launch one only when a change can't be
   checked any other way: unit tests first, and for plugin-only work, tests and `hal build`.
