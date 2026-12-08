@@ -720,13 +720,15 @@ impl Tiling {
                 )
             });
         // A click on the empty space of the strip focuses the pane (around
-        // `strip`, not on it, so `window_drag` still sees the press first).
-        div()
-            .id("tabs")
-            .flex_none()
-            .on_click(action("tile-focus-pane", id))
-            .cursor(CursorStyle::Arrow)
-            .child(strip)
+        // `strip`, not on it, so `window_drag` still sees the press first on
+        // the Mac). Not in the top row (focus mode, whose only pane has the
+        // focus already): on Windows a clickable ancestor stops the drag.
+        let strip = if top {
+            strip
+        } else {
+            div().flex_none().on_click(action("tile-focus-pane", id)).child(strip)
+        };
+        strip.id("tabs").cursor(CursorStyle::Arrow)
     }
 
     /// Render the mounted `hal.layouts/picker` view for empty pane `id`.
@@ -1000,14 +1002,17 @@ impl Tiling {
         // says so: `focus_view`). The buttons and title stop the press
         // before it gets here. It's on a node around the row, not the row: the
         // host stops a clicked node's press, which would keep the row's
-        // window drag from starting; this way the drag sees it first.
-        let row = match thread {
-            Some(_) => row,
-            None => div()
+        // window drag from starting; this way the drag sees it first on the
+        // Mac. On Windows a clickable ancestor stops the drag too, so not in
+        // the top row (focus mode, whose only pane has the focus already).
+        let row = if top || thread.is_some() {
+            row
+        } else {
+            div()
                 .flex_none()
                 .on_click(action("tile-focus-pane", id))
                 .cursor(CursorStyle::Arrow)
-                .child(row),
+                .child(row)
         };
         row.id("header")
             .when(whole, |d| d.draggable(action("pane", id)))

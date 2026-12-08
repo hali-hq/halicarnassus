@@ -261,8 +261,9 @@ fn headers_of_panes_that_arent_conversations_take_clicks() {
     t.root.insert(3, Pane::new(11, ""), Axis::Vertical, false, &mut next);
     assert_eq!(header_click(&t, 10, false).as_deref(), Some("tile-focus-pane:10"));
     assert_eq!(header_click(&t, 11, false).as_deref(), Some("tile-focus-pane:11"));
-    // Along the window's top too, where the row inside drags the window.
-    assert_eq!(header_click(&t, 10, true).as_deref(), Some("tile-focus-pane:10"));
+    // Not along the window's top (focus mode): there the row drags the
+    // window, and on Windows a clickable ancestor would stop that.
+    assert_eq!(header_click(&t, 10, true), None);
     // A conversation's header view tells the host itself.
     assert_eq!(header_click(&t, 3, false), None);
 }
@@ -446,14 +447,22 @@ fn tab_strip_empty_space_focuses_its_pane_with_the_arrow_cursor() {
         workspace: 0,
         dragging: None,
     };
-    let nodes = t.tab_strip(t.root.pane(10).unwrap(), true, false, &cx).into_nodes();
-    let root = nodes.last().unwrap();
-    assert_eq!(root.id.as_deref(), Some("tabs"));
-    let click = root.on.iter().find(|h| h.event == EventKind::Click).map(|h| h.action.as_str());
-    assert_eq!(click, Some("tile-focus-pane:10"));
-    let cursor = root.style.iter().rev().find_map(|s| match s {
-        Style::Cursor(c) => Some(*c),
-        _ => None,
-    });
-    assert_eq!(cursor, Some(CursorStyle::Arrow));
+    let click_and_cursor = |top: bool| {
+        let nodes = t.tab_strip(t.root.pane(10).unwrap(), top, false, &cx).into_nodes();
+        let root = nodes.last().unwrap();
+        assert_eq!(root.id.as_deref(), Some("tabs"));
+        let click = root.on.iter().find(|h| h.event == EventKind::Click).map(|h| h.action.clone());
+        let cursor = root.style.iter().rev().find_map(|s| match s {
+            Style::Cursor(c) => Some(*c),
+            _ => None,
+        });
+        (click, cursor)
+    };
+    assert_eq!(
+        click_and_cursor(false),
+        (Some("tile-focus-pane:10".to_owned()), Some(CursorStyle::Arrow))
+    );
+    // Along the window's top (focus mode) the strip drags the window, and on
+    // Windows a clickable ancestor would stop that.
+    assert_eq!(click_and_cursor(true), (None, Some(CursorStyle::Arrow)));
 }

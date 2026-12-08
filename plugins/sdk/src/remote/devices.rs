@@ -19,8 +19,8 @@ pub enum Device {
     All,
 }
 
-/// What the This Mac chip says.
-pub const THIS_MAC: &str = "This Mac";
+/// What the chip for this computer says (a Mac, Windows or Linux alike).
+pub const THIS_COMPUTER: &str = "This computer";
 
 impl Device {
     /// The device a workspace about `place` (a thread or project, any
@@ -247,7 +247,7 @@ pub fn chips(
     let chips = devices.into_iter().map(|device| {
         let on = device == *selected;
         let (mark, label) = match &device {
-            Device::ThisMac => (Some(this_device_mark()), THIS_MAC.to_owned()),
+            Device::ThisMac => (Some(this_device_mark()), THIS_COMPUTER.to_owned()),
             Device::Computer(server) => {
                 (computers.mark(server), computers.name(server).unwrap_or(server).to_owned())
             }

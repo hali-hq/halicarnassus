@@ -1646,15 +1646,7 @@ impl PluginView {
                 // into a sideways scroll, so scrolling the page past it would
                 // slide it (as code blocks found).
                 t::Style::ScrollXOnly => el = el.overflow_x_scroll().restrict_scroll_to_axis(),
-                t::Style::WindowDrag => {
-                    el = el.on_mouse_down(MouseButton::Left, |event, window, _| {
-                        if event.click_count == 2 {
-                            window.titlebar_double_click();
-                        } else {
-                            window.start_window_move();
-                        }
-                    })
-                }
+                t::Style::WindowDrag => el = super::root::window_drag(el),
                 _ => {}
             }
         }

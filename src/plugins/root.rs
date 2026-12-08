@@ -1109,20 +1109,9 @@ impl Render for Root {
         // The app owns title bar dragging (see main.rs); layouts draw their own
         // drag areas, the native screens get this strip.
         let drag_strip = native.then(|| {
-            div()
-                .id("native-titlebar")
-                .absolute()
-                .top_0()
-                .left_0()
-                .right_0()
-                .h(px(38.))
-                .on_mouse_down(gpui::MouseButton::Left, |event, window, _| {
-                    if event.click_count == 2 {
-                        window.titlebar_double_click();
-                    } else {
-                        window.start_window_move();
-                    }
-                })
+            window_drag(
+                div().id("native-titlebar").absolute().top_0().left_0().right_0().h(px(38.)),
+            )
         });
         let viewport = window.viewport_size();
         div()
@@ -1179,7 +1168,106 @@ impl Render for Root {
                     .first()
                     .map(|q| deferred(render_approval(q, viewport)).priority(5)),
             )
+            .children(window_controls(window))
     }
+}
+
+/// Makes `el` move the window when dragged, and maximise it (or whatever the
+/// system does) when double-clicked: a title bar, since the app draws its own
+/// (see `main.rs`). Things inside it that stop the press keep it.
+pub(super) fn window_drag<E: InteractiveElement>(el: E) -> E {
+    // Windows asks the app what's under the pointer and does the rest itself
+    // (dragging, snapping, double-click), but only for a press nothing in the
+    // app handled. GPUI's `start_window_move` does nothing there.
+    if cfg!(windows) {
+        return el.window_control_area(gpui::WindowControlArea::Drag);
+    }
+    el.on_mouse_down(gpui::MouseButton::Left, |event, window, _| {
+        if event.click_count == 2 {
+            window.titlebar_double_click();
+        } else {
+            window.start_window_move();
+        }
+    })
+}
+
+/// Minimise, maximise (restore when maximised) and close, at the top right of
+/// the window, in Windows' style: off the Mac the app draws them, since it
+/// owns the title bar. Above modals, as the system's would be, so a window
+/// can always be closed.
+fn window_controls(window: &Window) -> Option<AnyElement> {
+    use crate::ui::icons::{WINDOW_CLOSE, WINDOW_MAXIMIZE, WINDOW_MINIMIZE, WINDOW_RESTORE};
+    use gpui::WindowControlArea as Area;
+
+    if cfg!(target_os = "macos") {
+        return None;
+    }
+    let maximized = window.is_maximized();
+    // Dimmed while another window is active, as Windows dims its own.
+    let glyph = if window.is_window_active() { theme::text() } else { theme::text_muted() };
+    let max_glyph = if maximized { WINDOW_RESTORE } else { WINDOW_MAXIMIZE };
+    let row = div()
+        .absolute()
+        .top_0()
+        .right_0()
+        // The layouts' title row (`TITLEBAR_H` in `hal.layouts`).
+        .h(px(44.))
+        .flex()
+        .child(caption_button("window-minimize", WINDOW_MINIMIZE, Area::Min, glyph))
+        .child(caption_button("window-maximize", max_glyph, Area::Max, glyph))
+        .child(caption_button("window-close", WINDOW_CLOSE, Area::Close, glyph));
+    // The modal's priority, laid out after it on purpose: ties draw in layout order.
+    Some(deferred(row).priority(MODAL_PRIORITY).into_any_element())
+}
+
+/// One of [`window_controls`]: flat, full height, close turning red on hover.
+/// On Windows the system presses it (snap layouts show over maximise); GPUI
+/// does nothing with control areas elsewhere, so there a click does it.
+fn caption_button(
+    id: &'static str,
+    glyph: &'static str,
+    area: gpui::WindowControlArea,
+    color: gpui::Hsla,
+) -> impl IntoElement {
+    use gpui::WindowControlArea as Area;
+
+    let close = area == Area::Close;
+    // Windows 11's caption red.
+    let red = gpui::Hsla::from(gpui::rgb(0xc42b1c));
+    div()
+        .id(id)
+        .group(id)
+        .occlude()
+        .w(px(46.))
+        .h_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .window_control_area(area)
+        .map(|d| {
+            if close {
+                d.hover(|s| s.bg(red)).active(|s| s.bg(red.opacity(0.9)))
+            } else {
+                // A tint over whatever is beneath, as Windows 11's subtle fill.
+                d.hover(|s| s.bg(theme::text().opacity(0.08)))
+                    .active(|s| s.bg(theme::text().opacity(0.12)))
+            }
+        })
+        .when(!cfg!(windows), |d| {
+            d.on_click(move |_, window, _| match area {
+                Area::Min => window.minimize_window(),
+                Area::Max => window.zoom_window(),
+                Area::Close => window.remove_window(),
+                Area::Drag => {}
+            })
+        })
+        .child(
+            gpui::svg()
+                .path(glyph)
+                .size(px(10.))
+                .text_color(color)
+                .when(close, |s| s.group_hover(id, |s| s.text_color(gpui::white()))),
+        )
 }
 
 /// The modal layer's draw priority. Plugins' popups (`overlay`) share it:

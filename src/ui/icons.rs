@@ -696,8 +696,37 @@ pub struct Assets;
 /// icons plugins can name: the host draws it for [`super::spinner`].
 pub const DOT_PATH: &str = "shapes/dot.svg";
 
+/// The window buttons' glyphs off the Mac (`plugins::root`), drawn as
+/// Windows draws them: 10 px, with hairline strokes. Not for plugins either.
+pub const WINDOW_MINIMIZE: &str = "shapes/window-minimize.svg";
+pub const WINDOW_MAXIMIZE: &str = "shapes/window-maximize.svg";
+pub const WINDOW_RESTORE: &str = "shapes/window-restore.svg";
+pub const WINDOW_CLOSE: &str = "shapes/window-close.svg";
+
+/// A [`WINDOW_MINIMIZE`]… glyph's SVG.
+fn window_glyph(path: &str) -> Option<&'static [u8]> {
+    Some(match path {
+        WINDOW_MINIMIZE => {
+            br#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10" viewBox="0 0 10 10"><path d="M0 5.5h10" stroke="black"/></svg>"#
+        }
+        WINDOW_MAXIMIZE => {
+            br#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10" viewBox="0 0 10 10"><rect x=".5" y=".5" width="9" height="9" rx="1" fill="none" stroke="black"/></svg>"#
+        }
+        WINDOW_RESTORE => {
+            br#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="black"><rect x=".5" y="2.5" width="7" height="7" rx="1"/><path d="M2.5 .5h6a1 1 0 0 1 1 1v6"/></svg>"#
+        }
+        WINDOW_CLOSE => {
+            br#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10" viewBox="0 0 10 10"><path d="M.6 .6l8.8 8.8M9.4 .6l-8.8 8.8" stroke="black" stroke-width="1.15"/></svg>"#
+        }
+        _ => return None,
+    })
+}
+
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        if let Some(svg) = window_glyph(path) {
+            return Ok(Some(Cow::Borrowed(svg)));
+        }
         if path == DOT_PATH {
             return Ok(Some(Cow::Borrowed(
                 br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><circle cx="12" cy="12" r="12" fill="black"/></svg>"#,
