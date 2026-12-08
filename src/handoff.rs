@@ -75,7 +75,7 @@ static RESTARTING: AtomicBool = AtomicBool::new(false);
 /// message, press keys, restart…); a restart drops them. Timed hooks that only
 /// observe or answer (`HAL_SCREENSHOTS`, `HAL_EXIT_AFTER`, `HAL_APPROVE_AT`…)
 /// start over, counted from the restart. See `crate::dev`.
-const ONE_SHOT_HOOKS: &[&str] = &[
+pub(crate) const ONE_SHOT_HOOKS: &[&str] = &[
     "HAL_MODEL",
     "HAL_EFFORT",
     "HAL_MODE",
@@ -937,26 +937,41 @@ async fn wait_for_reply(
 /// Restart in place on whatever binary is at the app's path now (e.g. a new
 /// build). Returns once the restart is under way; `Err` if it can't start.
 /// If it fails later, the app carries on as before.
+///
+/// On Windows it quits and starts the app again instead (`relaunch`), which
+/// ends turns and terminals: it refuses while there are any.
 pub fn restart(cx: &mut App) -> Result<(), String> {
-    restart_inner(None, cx)
+    restart_inner(None, false, cx)
 }
 
 /// Like [`restart`], but waits for `reply_flushed` (bounded by
 /// [`REPLY_FLUSH_TIMEOUT`]) before settling and `exec`ing, so a CLI reply
-/// reaches its socket without an unconditional sleep.
+/// reaches its socket without an unconditional sleep. `force`: on Windows,
+/// restart even though that ends running turns and open terminals.
 pub fn restart_after(
     reply_flushed: futures::channel::oneshot::Receiver<()>,
+    force: bool,
     cx: &mut App,
 ) -> Result<(), String> {
-    restart_inner(Some(reply_flushed), cx)
+    restart_inner(Some(reply_flushed), force, cx)
 }
 
 fn restart_inner(
     reply_flushed: Option<futures::channel::oneshot::Receiver<()>>,
+    force: bool,
     cx: &mut App,
 ) -> Result<(), String> {
-    if cfg!(windows) {
-        return Err("Restarting in place isn't supported on Windows yet.".into());
+    // No `exec` on Windows: quit and start again (which waits long enough
+    // for a reply). Written so the code below still compiles there.
+    #[cfg(windows)]
+    let elsewhere = Some(crate::relaunch::restart(force, cx));
+    #[cfg(not(windows))]
+    let elsewhere: Option<Result<(), String>> = {
+        let _ = force;
+        None
+    };
+    if let Some(result) = elsewhere {
+        return result;
     }
     let exe = launched_from()?;
     if !exe.is_file() {

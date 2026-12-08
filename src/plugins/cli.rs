@@ -267,8 +267,10 @@ hal: drive the running Halicarnassus app.
   hal whoami                        this instance: version, build, app path, data dir, and whether
                                     its host is behind its source (host changes need a rebuild and
                                     restart; plugin changes only `hal build`)
-  hal restart                       restart in place on the current binary (e.g. a new build),
-                                    keeping conversations, turns in progress and terminals running
+  hal restart [--force]             restart in place on the current binary (e.g. a new build),
+                                    keeping conversations, turns in progress and terminals running.
+                                    On Windows it quits and opens the app again instead, which ends
+                                    turns and terminals: it lists them and refuses unless --force
   hal update                        whether this copy updates itself from GitHub releases (release
                                     builds only), its channel, and the newer release it found
   hal update check                  look for a newer release now, and wait for the answer
@@ -463,6 +465,8 @@ fn known_options(command: &str) -> &'static [&'static str] {
         "mouse" => &["--fast", "--cmd", "--right", "--middle", "--pressed"],
         "browser" => &["--page"],
         "quota" => &["--json", "--cached"],
+        // On Windows: restart even though it ends turns and terminals.
+        "restart" => &["--force"],
         "notify" => &["--body", "--level", "--open", "--key", "--kind", "--sticky"],
         // `--after` and `--cursor`: how `hal log --follow` asks for what's new.
         "log" => &["--follow", "--lines", "--disk", "--after", "--cursor"],
@@ -592,11 +596,18 @@ async fn run(
             }
             reply
         }
-        (Some("restart"), _) => {
+        (Some("restart"), force) => {
+            if force.is_some_and(|f| f != "--force") {
+                return fail("Usage: hal restart [--force]");
+            }
             let (flushed_tx, flushed_rx) = oneshot::channel();
-            cx.update(|cx| match crate::handoff::restart_after(flushed_rx, cx) {
-                Ok(()) => ok("Restarting in place. Conversations and terminals keep running.")
-                    .with_flushed(flushed_tx),
+            let done = if cfg!(windows) {
+                "Restarting: the app quits and opens again on the current binary."
+            } else {
+                "Restarting in place. Conversations and terminals keep running."
+            };
+            cx.update(|cx| match crate::handoff::restart_after(flushed_rx, force.is_some(), cx) {
+                Ok(()) => ok(done).with_flushed(flushed_tx),
                 Err(err) => fail(err),
             })
         }
@@ -1901,6 +1912,7 @@ mod tests {
         assert!(check("open thread:abc --beside").is_none());
         assert!(check("open thread:abc --workspace 2 --pane pane-3 --tab --focus").is_none());
         assert!(check("mouse move -5 10 --pressed").is_none());
+        assert!(check("restart --force").is_none());
         assert!(check("keys --verbose").is_some());
         // After `--`, it's text.
         assert!(check("keys -- --help").is_none());

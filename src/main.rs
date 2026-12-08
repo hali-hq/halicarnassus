@@ -36,6 +36,9 @@ mod pricing;
 mod processes;
 mod project;
 mod project_icon;
+// Restarting by quitting and starting again, where there's no `exec`.
+#[cfg(windows)]
+mod relaunch;
 mod remote;
 mod scratch;
 mod secrets;
@@ -95,6 +98,14 @@ fn inherit_login_shell_path() {
 fn main() {
     // First: it unsets an environment variable, which needs a single thread.
     handoff::take_from_env();
+    // Started by a restart on Windows: once the old app has let go of the
+    // profile. Also unsets a variable, so before any thread starts.
+    #[cfg(windows)]
+    if let Err(err) = relaunch::wait_for_previous() {
+        log!("[restart] {err}");
+        show_alert("Could not restart the app", &err);
+        std::process::exit(1);
+    }
     // Latched now: what was handed over goes once the app has started.
     let _boot = handoff::boot_id();
     // Before an update can move the install aside (see `launched_from`).
@@ -282,7 +293,7 @@ fn corner_bounds(cx: &App) -> Bounds<gpui::Pixels> {
 /// `--headless`: run without a window, as a server for remote clients
 /// (T-m53m). Threads, plugins, the `hal` socket and remote access run as
 /// usual; nothing draws, and nothing asks the user anything on screen.
-const HEADLESS_ARG: &str = "--headless";
+pub(crate) const HEADLESS_ARG: &str = "--headless";
 
 /// Whether this run is [`HEADLESS_ARG`]. Restarting in place keeps it: the
 /// new build gets the same arguments.
@@ -395,7 +406,14 @@ fn show_alert(title: &str, text: &str) {
     alert.runModal();
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+fn show_alert(title: &str, text: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK};
+    // Headless, it returns at once.
+    relaunch::message_box(title, text, MB_OK | MB_ICONERROR);
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
 fn show_alert(_title: &str, _text: &str) {}
 
 /// The Dock's (and ⌘Tab's) icon while the app runs: the one picked in

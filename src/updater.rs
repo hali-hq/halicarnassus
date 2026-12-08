@@ -329,7 +329,7 @@ fn install_inner(
     match state.phase {
         Phase::Installed => {
             return match reply_flushed {
-                Some(ready) => crate::handoff::restart_after(ready, cx),
+                Some(ready) => crate::handoff::restart_after(ready, false, cx),
                 None => crate::handoff::restart(cx),
             };
         }

@@ -108,8 +108,8 @@ uds_windows = "1"
 # already in the tree through GPUI.
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 # Job Objects and process handles (`src/processes/sys.rs`), and DPAPI for
-# the computers' keys file (`src/computers/secrets.rs`); already in the tree
-# through GPUI.
+# the computers' keys file (`src/computers/secrets.rs`), and a startup error
+# dialog (`show_alert`); already in the tree through GPUI.
 windows-sys = { version = "0.61", features = [
   "Win32_Foundation",
   "Win32_Security",
@@ -118,6 +118,7 @@ windows-sys = { version = "0.61", features = [
   "Win32_System_Diagnostics_ToolHelp",
   "Win32_System_JobObjects",
   "Win32_System_Threading",
+  "Win32_UI_WindowsAndMessaging",
 ] }
 
 [dev-dependencies]
