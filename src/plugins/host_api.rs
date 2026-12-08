@@ -2517,7 +2517,11 @@ impl Host for HostState {
         Ok(())
     }
     fn scroll_to_child(&mut self, id: String, child: u32) {
-        self.effects.push(Effect::ScrollToChild(id, child, self.render_view));
+        self.effects.push(Effect::ScrollToChild(id, child, self.render_view, false));
+    }
+
+    fn scroll_child_to_bottom(&mut self, id: String, child: u32) {
+        self.effects.push(Effect::ScrollToChild(id, child, self.render_view, true));
     }
 
     fn scroll_to_node(&mut self, id: String) {

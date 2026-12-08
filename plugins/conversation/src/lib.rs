@@ -346,7 +346,7 @@ impl Plugin for Conversation {
                     });
                 if let Some(info) = fresh {
                     // Nothing unread: its first rows are read as they come.
-                    self.visits.visit(view.id, &info.id, u64::MAX, 0);
+                    self.visits.visit(view.id, &info.id, u64::MAX, 0, false);
                     self.ensure_worktree_synced();
                     return div()
                         .size_full()
@@ -688,6 +688,23 @@ impl Plugin for Conversation {
                 self.restore_earlier_anchor(&thread);
             }
             HostEvent::ListSeen(seen) => self.list_seen(&seen),
+            // The window went to the background: what arrives now goes
+            // unseen, and starts a new visit (its own divider).
+            HostEvent::ChannelChanged(ch) if ch == WINDOW_CHANNEL => {
+                let away = channels::published(WINDOW_CHANNEL, None)
+                    .iter()
+                    .any(|v| v.key == "active" && v.value == "0");
+                if away {
+                    for view in host::views() {
+                        let Some(thread) = self.visits.get_mut(view.id).map(|v| v.thread.clone())
+                        else {
+                            continue;
+                        };
+                        let next = host::thread_items(&thread).last().map_or(0, |k| k.id + 1);
+                        self.visits.unseen(view.id, next);
+                    }
+                }
+            }
             HostEvent::ChannelChanged(ch) if ch == hal_sdk::remote::SERVERS_CHANNEL => {
                 // Drop pending load-earlier anchors for threads whose server
                 // went offline or disappeared before answering.
@@ -832,8 +849,9 @@ impl Conversation {
             // The Session section's model.
             Interest::all(Topic::Models),
             // Paired computers' state and names (header badge, offline/sync
-            // banners), and secrets agents asked for (cards above the composer).
-            Interest::channels([hal_sdk::remote::SERVERS_CHANNEL, secret::CHANNEL]),
+            // banners), secrets agents asked for (cards above the composer),
+            // and the window going to the background (unread visits).
+            Interest::channels([hal_sdk::remote::SERVERS_CHANNEL, secret::CHANNEL, WINDOW_CHANNEL]),
         ];
         if has_remote {
             // `remote_computers()` (for the `unknown` / "Not recognised" flag),
@@ -1118,7 +1136,16 @@ impl Conversation {
         let through = unread::read_through(key, &rows, &items, visit.divider);
         let unread_from = host::thread(&thread).map_or(u64::MAX, |t| t.unread_from);
         let at_end = key.split('@').next() == Some(unread::END);
-        if let Some(item) = visit.seen(through, seen.scrolled, at_end)
+        // A message of the user's own sent during the visit (here or on
+        // their phone): only looked for while it holds.
+        let replied = visit.held && {
+            let first = items.partition_point(|k| k.id < visit.since);
+            items[first..].iter().rev().any(|k| {
+                matches!(host::thread_item(&thread, k.id), Some(Item::User(_)))
+                    && typed_by_user(host::item_sender(&thread, k.id).as_ref())
+            })
+        };
+        if let Some(item) = visit.seen(through, seen.scrolled, at_end, replied)
             && item.checked_add(1).is_some_and(|next| next > unread_from)
         {
             host::mark_read(&thread, item);
@@ -1132,7 +1159,7 @@ impl Conversation {
         // yet, has nothing unread: rows that come while it shows them are
         // read as they come (the user's first message among them).
         if is_remote || items.is_empty() {
-            self.visits.visit(view, thread, u64::MAX, 0);
+            self.visits.visit(view, thread, u64::MAX, 0, false);
         }
         if is_remote {
             let presence = host::thread_presence(thread);
@@ -1223,8 +1250,14 @@ impl Conversation {
             .collect();
         // Only the unread items are looked at: usually a few.
         let new = unread::count(&items, |ix| self.item_info(thread, &items[ix]).2, unread_from);
+        // Messages that came while the window was in the background start a
+        // new visit; the rows the user had in view stay put otherwise.
+        let came_away = self.visits.away(view).is_some_and(|since| {
+            let since = since.max(unread_from);
+            unread::count(&items, |ix| self.item_info(thread, &items[ix]).2, since) > 0
+        });
         // A new visit's divider skips the turn's end of a reply already read.
-        let from = if new > 0 && self.visits.starts(view, thread) {
+        let from = if new > 0 && self.visits.starts(view, thread, came_away) {
             let turn_end = |ix: usize| {
                 matches!(host::thread_item(thread, items[ix].id), Some(Item::TurnEnd(_)))
             };
@@ -1232,15 +1265,20 @@ impl Conversation {
         } else {
             unread_from
         };
-        let visit = self.visits.visit(view, thread, from, new);
+        let visit = self.visits.visit(view, thread, from, new, came_away);
         let divider = visit.divider.and_then(|d| unread::divider_row(&rows, &items, d));
         // Open at the divider, not the end.
         if std::mem::take(&mut visit.fresh) {
+            visit.since = items.last().map_or(0, |k| k.id + 1);
             visit.scroll = divider.and_then(|row| u32::try_from(row).ok());
         }
         // From this render, so it's this view's list that scrolls.
-        if let Some(row) = visit.scroll.take() {
-            host::scroll_to_child(&transcript_list(thread), row);
+        // The divider goes at the bottom, under what was read, as the user
+        // left it; the pill goes to the end.
+        match visit.scroll.take() {
+            Some(u32::MAX) => host::scroll_to_child(&transcript_list(thread), u32::MAX),
+            Some(row) => host::scroll_child_to_bottom(&transcript_list(thread), row),
+            None => {}
         }
         if let Some(row) = divider {
             keys.insert(row, format!("{thread}|{}", unread::DIVIDER));
@@ -4134,11 +4172,21 @@ fn unread_pill(view: u64, new: usize) -> El {
     )
 }
 
+/// A message the user wrote: typed here (no sender) or on their phone or
+/// another computer's app (`mobile:`).
+fn typed_by_user(sender: Option<&MessageSender>) -> bool {
+    sender.is_none_or(|s| s.reference.starts_with("mobile:"))
+}
+
 /// A message the unread pill counts: from another thread (a subthread's
 /// report) or another Claude session, not the user's own or a plugin's.
 fn incoming(sender: &MessageSender) -> bool {
     sender.reference.starts_with("thread:") || sender.reference.starts_with("session:")
 }
+
+/// The host says on it whether the window is active (key `active`, `1` or
+/// `0`).
+const WINDOW_CHANNEL: &str = "hal.window/v1";
 
 /// The transcript's list: one per thread, so `scroll_to_child` reaches the
 /// view showing that thread.
@@ -4445,6 +4493,18 @@ export_plugin!(Conversation);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_users_messages_are_typed_here_or_on_their_phone() {
+        let from = |reference: &str| MessageSender {
+            reference: reference.to_owned(),
+            name: String::new(),
+        };
+        assert!(typed_by_user(None));
+        assert!(typed_by_user(Some(&from("mobile:phone-1"))));
+        assert!(!typed_by_user(Some(&from("thread:t1"))));
+        assert!(!typed_by_user(Some(&from("plugin:hal.example"))));
+    }
 
     /// Another computer mounts none of the conversation's own panels (a
     /// `thread:` reference it opens is refused there, as not offered): it

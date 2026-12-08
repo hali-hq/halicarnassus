@@ -33,14 +33,23 @@ pub struct Visit {
     /// While held: what the rows the transcript opened on cover (see
     /// [`read_through`]), from the latest report the user didn't scroll.
     pub opened_at: Option<u64>,
-    /// A row to scroll this view's list to as it next renders: `u32::MAX`
-    /// for the end. The host sends a request from a render to that view
-    /// alone, so two panes on one thread scroll on their own.
+    /// A row to put at the bottom of this view's list as it next renders
+    /// (the divider, under what was read): `u32::MAX` for the end. The
+    /// host sends a request from a render to that view alone, so two panes
+    /// on one thread scroll on their own.
     pub scroll: Option<u32>,
     /// Just started: it opens at the divider once its rows are known.
     pub fresh: bool,
-    /// The host reported what it shows at least once.
-    reported: bool,
+    /// The first item id that came after the visit started: a message of
+    /// the user's own from there on ends the hold.
+    pub since: u64,
+    /// What the host last reported: whether the end row was the lowest on
+    /// screen. None before the first report.
+    at_end: Option<bool>,
+    /// The window went to the background, when the thread's next item id
+    /// was this, and hasn't come back (no report since): a message from
+    /// there on starts a new visit, with its divider where the user stopped.
+    away: Option<u64>,
 }
 
 /// Every view's visit, by view id.
@@ -50,18 +59,45 @@ pub struct Visits(HashMap<u64, Visit>);
 impl Visits {
     /// View `view` draws `thread`'s transcript, whose cursor is
     /// `unread_from`, with `new` unread messages: its visit, started now if
-    /// the view showed nothing or another thread.
-    pub fn visit(&mut self, view: u64, thread: &str, unread_from: u64, new: usize) -> &mut Visit {
+    /// the view showed nothing or another thread, or if messages came while
+    /// the user was away (`came_away`, see [`Visits::away`]).
+    pub fn visit(
+        &mut self,
+        view: u64,
+        thread: &str,
+        unread_from: u64,
+        new: usize,
+        came_away: bool,
+    ) -> &mut Visit {
         let visit = self.0.entry(view).or_default();
-        if visit.thread != thread {
+        if visit.thread != thread || came_away {
             *visit = Visit::start(thread, unread_from, new);
         }
         visit
     }
 
     /// Whether drawing `thread` in `view` starts a new visit.
-    pub fn starts(&self, view: u64, thread: &str) -> bool {
-        self.0.get(&view).is_none_or(|v| v.thread != thread)
+    pub fn starts(&self, view: u64, thread: &str, came_away: bool) -> bool {
+        came_away || self.0.get(&view).is_none_or(|v| v.thread != thread)
+    }
+
+    /// The window went to the background with `view` on screen, its
+    /// thread's next item id `next`. A view at the end keeps following what
+    /// comes (the window may still be in sight, on another screen); what
+    /// comes stays unread, as nothing is reported while the window is in
+    /// the background.
+    pub fn unseen(&mut self, view: u64, next: u64) {
+        if let Some(visit) = self.0.get_mut(&view)
+            && visit.at_end != Some(true)
+        {
+            visit.away.get_or_insert(next);
+        }
+    }
+
+    /// Since when `view`'s visit has been away (the first item id that
+    /// came after), if it is.
+    pub fn away(&self, view: u64) -> Option<u64> {
+        self.0.get(&view)?.away
     }
 
     pub fn get_mut(&mut self, view: u64) -> Option<&mut Visit> {
@@ -95,7 +131,9 @@ impl Visit {
             opened_at: None,
             scroll: None,
             fresh: true,
-            reported: false,
+            since: 0,
+            at_end: None,
+            away: None,
         }
     }
 
@@ -103,14 +141,24 @@ impl Visit {
     /// (none: rows above everything), whether the user scrolled since it
     /// last said, and whether that row is the end. What to mark read, if
     /// anything. Scrolling ends the hold once it shows more, or when the
-    /// end shows already (rows that all fit can't move).
-    pub fn seen(&mut self, through: Option<u64>, scrolled: bool, at_end: bool) -> Option<u64> {
+    /// end shows already (rows that all fit can't move). So does a message
+    /// of the user's own below the divider (`replied`): sending one moves
+    /// the list to the end without a scroll, and they read what they
+    /// answered.
+    pub fn seen(
+        &mut self,
+        through: Option<u64>,
+        scrolled: bool,
+        at_end: bool,
+        replied: bool,
+    ) -> Option<u64> {
         // The first report of a visit is where it opened, whatever the user
         // did in that list before (on a visit that ended).
-        let first = !std::mem::replace(&mut self.reported, true);
+        let first = self.at_end.replace(at_end).is_none();
+        self.away = None;
         let scrolled = scrolled && !first;
         if self.held {
-            if scrolled && (through > self.opened_at || at_end) {
+            if replied || (scrolled && (through > self.opened_at || at_end)) {
                 self.held = false;
             } else {
                 if !scrolled {
@@ -217,39 +265,39 @@ mod tests {
     #[test]
     fn a_visit_opens_held_at_the_first_unread_item() {
         let mut visits = Visits::default();
-        let visit = visits.visit(1, "t", 3, 2);
+        let visit = visits.visit(1, "t", 3, 2, false);
         assert_eq!((visit.divider, visit.held), (Some(3), true));
         // Nothing unread: no divider and no hold.
-        let visit = visits.visit(2, "t", 6, 0);
+        let visit = visits.visit(2, "t", 6, 0, false);
         assert_eq!((visit.divider, visit.held), (None, false));
         // A thread with no items.
-        assert_eq!(visits.visit(3, "u", 0, 0).divider, None);
+        assert_eq!(visits.visit(3, "u", 0, 0, false).divider, None);
         // Saved before the cursor: everything read.
-        assert_eq!(visits.visit(4, "v", u64::MAX, 0).divider, None);
+        assert_eq!(visits.visit(4, "v", u64::MAX, 0, false).divider, None);
     }
 
     #[test]
     fn the_divider_stays_put_while_the_visit_lasts() {
         let mut visits = Visits::default();
-        visits.visit(1, "t", 3, 2);
+        visits.visit(1, "t", 3, 2, false);
         // The cursor moves on (read here, or on the phone): same divider.
-        assert_eq!(visits.visit(1, "t", 6, 2).divider, Some(3));
+        assert_eq!(visits.visit(1, "t", 6, 2, false).divider, Some(3));
         // Views changing elsewhere keep it.
         assert!(visits.ended(|v| v == 1).is_empty());
-        assert_eq!(visits.visit(1, "t", 6, 2).divider, Some(3));
+        assert_eq!(visits.visit(1, "t", 6, 2, false).divider, Some(3));
         // Off screen (another workspace) and back: a new visit, from the
         // cursor as it is then.
         assert_eq!(visits.ended(|_| false), [1]);
-        assert_eq!(visits.visit(1, "t", 6, 0).divider, None);
+        assert_eq!(visits.visit(1, "t", 6, 0, false).divider, None);
         // The view shows another thread: a new visit too.
-        assert_eq!(visits.visit(1, "u", 2, 1).divider, Some(2));
+        assert_eq!(visits.visit(1, "u", 2, 1, false).divider, Some(2));
     }
 
     #[test]
     fn two_views_on_one_thread_have_their_own_visits() {
         let mut visits = Visits::default();
-        visits.visit(1, "t", 3, 2);
-        visits.visit(2, "t", 3, 2);
+        visits.visit(1, "t", 3, 2, false);
+        visits.visit(2, "t", 3, 2, false);
         visits.get_mut(1).unwrap().jump();
         assert_eq!(visits.get_mut(1).unwrap().scroll, Some(u32::MAX));
         assert!(visits.get_mut(2).unwrap().held, "the other pane still holds");
@@ -260,42 +308,89 @@ mod tests {
     #[test]
     fn the_hold_marks_nothing_until_the_user_scrolls_down() {
         let mut visits = Visits::default();
-        let visit = visits.visit(1, "t", 3, 3);
+        let visit = visits.visit(1, "t", 3, 3, false);
         // Opens with everything on screen: nothing read, however long.
-        assert_eq!(visit.seen(Some(9), false, false), None);
-        assert_eq!(visit.seen(Some(9), false, false), None);
+        assert_eq!(visit.seen(Some(9), false, false, false), None);
+        assert_eq!(visit.seen(Some(9), false, false, false), None);
         // A scroll that goes no lower: still held.
-        assert_eq!(visit.seen(Some(9), true, false), None);
+        assert_eq!(visit.seen(Some(9), true, false, false), None);
         assert!(visit.held);
         // Opened partway, scrolled down: read from there on.
-        let visit = visits.visit(2, "t", 3, 3);
-        assert_eq!(visit.seen(Some(4), false, false), None);
-        assert_eq!(visit.seen(Some(6), true, false), Some(6));
+        let visit = visits.visit(2, "t", 3, 3, false);
+        assert_eq!(visit.seen(Some(4), false, false, false), None);
+        assert_eq!(visit.seen(Some(6), true, false, false), Some(6));
         assert!(!visit.held);
-        assert_eq!(visit.seen(Some(7), false, false), Some(7), "following new rows");
+        assert_eq!(visit.seen(Some(7), false, false, false), Some(7), "following new rows");
         // The pill ends the hold too.
-        let visit = visits.visit(3, "t", 3, 3);
+        let visit = visits.visit(3, "t", 3, 3, false);
         visit.jump();
-        assert_eq!(visit.seen(Some(9), false, false), Some(9));
+        assert_eq!(visit.seen(Some(9), false, false, false), Some(9));
         // Nothing unread: no hold, rows are read as they come.
-        let visit = visits.visit(4, "t", 10, 0);
-        assert_eq!(visit.seen(Some(9), false, false), Some(9));
+        let visit = visits.visit(4, "t", 10, 0, false);
+        assert_eq!(visit.seen(Some(9), false, false, false), Some(9));
+    }
+
+    #[test]
+    fn the_users_reply_ends_the_hold() {
+        let mut visits = Visits::default();
+        let visit = visits.visit(1, "t", 3, 2, false);
+        assert_eq!(visit.seen(Some(5), false, false, false), None);
+        // They sent a message: the list jumped to the end without a scroll,
+        // and what's above their message is read.
+        assert_eq!(visit.seen(Some(9), false, true, true), Some(9));
+        assert!(!visit.held);
+        assert_eq!(visit.seen(Some(12), false, true, false), Some(12), "the rest of the visit");
+        // A reply alone ends it, short of the end too.
+        let visit = visits.visit(2, "t", 3, 2, false);
+        assert_eq!(visit.seen(Some(5), false, false, false), None);
+        assert_eq!(visit.seen(Some(6), false, false, true), Some(6));
+    }
+
+    #[test]
+    fn messages_that_come_while_the_user_is_away_start_a_new_visit() {
+        let mut visits = Visits::default();
+        let visit = visits.visit(1, "t", 3, 0, false);
+        assert_eq!(visit.seen(Some(5), false, true, false), Some(5));
+        // The window went to the background at the end: it follows.
+        visits.unseen(1, 6);
+        assert_eq!(visits.away(1), None);
+        // Scrolled up, then the window went with the next item at 6.
+        let visit = visits.get_mut(1).unwrap();
+        visit.seen(Some(4), true, false, false);
+        visits.unseen(1, 6);
+        visits.unseen(1, 8);
+        assert_eq!(visits.away(1), Some(6), "from when it first went");
+        // Nothing came: the visit, and where the list is, stay.
+        assert!(!visits.starts(1, "t", false));
+        visits.visit(1, "t", 3, 0, false);
+        assert_eq!(visits.away(1), Some(6), "the same visit");
+        // Messages came: a new visit, its divider where the user stopped.
+        assert!(visits.starts(1, "t", true));
+        let visit = visits.visit(1, "t", 6, 2, true);
+        assert_eq!((visit.divider, visit.held, visit.fresh), (Some(6), true, true));
+        assert_eq!(visits.away(1), None, "it started afresh");
+        // Back: the first report ends the time away.
+        visits.visit(2, "t", 9, 0, false);
+        visits.unseen(2, 9);
+        let visit = visits.get_mut(2).unwrap();
+        visit.seen(Some(9), false, true, false);
+        assert_eq!(visits.away(2), None);
     }
 
     #[test]
     fn a_scroll_from_before_the_visit_doesnt_end_its_hold() {
         let mut visits = Visits::default();
-        let visit = visits.visit(1, "t", 3, 3);
+        let visit = visits.visit(1, "t", 3, 3, false);
         // The list was scrolled in an earlier visit: the first report says
         // so, but it's where this one opened.
-        assert_eq!(visit.seen(Some(5), true, false), None);
+        assert_eq!(visit.seen(Some(5), true, false, false), None);
         assert!(visit.held);
-        assert_eq!(visit.seen(Some(7), true, false), Some(7));
+        assert_eq!(visit.seen(Some(7), true, false, false), Some(7));
         // Everything unread: the divider tops the list, the opening covers
         // no item, and scrolling down still ends the hold.
-        let visit = visits.visit(2, "t", 0, 5);
-        assert_eq!(visit.seen(None, false, false), None);
-        assert_eq!(visit.seen(Some(2), true, false), Some(2));
+        let visit = visits.visit(2, "t", 0, 5, false);
+        assert_eq!(visit.seen(None, false, false, false), None);
+        assert_eq!(visit.seen(Some(2), true, false, false), Some(2));
     }
 
     #[test]
@@ -304,23 +399,23 @@ mod tests {
         // A turn's end left below the cursor under a reply that was read:
         // no message to count, so no divider, no hold, and it's read as
         // soon as it shows.
-        let visit = visits.visit(1, "t", 8, 0);
+        let visit = visits.visit(1, "t", 8, 0, false);
         assert_eq!((visit.divider, visit.held), (None, false));
-        assert_eq!(visit.seen(Some(8), false, true), Some(8));
+        assert_eq!(visit.seen(Some(8), false, true, false), Some(8));
     }
 
     #[test]
     fn a_scroll_where_the_end_shows_ends_the_hold() {
         let mut visits = Visits::default();
         // Every unread row fits: the end shows, a scroll can't move it.
-        let visit = visits.visit(1, "t", 3, 2);
-        assert_eq!(visit.seen(Some(9), false, true), None);
-        assert_eq!(visit.seen(Some(9), true, true), Some(9));
+        let visit = visits.visit(1, "t", 3, 2, false);
+        assert_eq!(visit.seen(Some(9), false, true, false), None);
+        assert_eq!(visit.seen(Some(9), true, true, false), Some(9));
         assert!(!visit.held);
         // Partway down, a scroll that goes no lower still holds.
-        let visit = visits.visit(2, "t", 3, 2);
-        assert_eq!(visit.seen(Some(5), false, false), None);
-        assert_eq!(visit.seen(Some(5), true, false), None);
+        let visit = visits.visit(2, "t", 3, 2, false);
+        assert_eq!(visit.seen(Some(5), false, false, false), None);
+        assert_eq!(visit.seen(Some(5), true, false, false), None);
         assert!(visit.held);
     }
 
@@ -328,14 +423,14 @@ mod tests {
     fn a_thread_that_starts_empty_reads_its_rows_as_they_come() {
         let mut visits = Visits::default();
         // The empty state (or a paired computer's thread): nothing unread.
-        visits.visit(1, "t", u64::MAX, 0);
+        visits.visit(1, "t", u64::MAX, 0, false);
         // The user's first message arrives with the cursor still at 0.
-        let visit = visits.visit(1, "t", 0, 0);
+        let visit = visits.visit(1, "t", 0, 0, false);
         assert_eq!((visit.divider, visit.held), (None, false));
-        assert_eq!(visit.seen(Some(0), false, false), Some(0));
+        assert_eq!(visit.seen(Some(0), false, false, false), Some(0));
         // A view leaving an old thread for an empty one starts afresh.
-        visits.visit(2, "old", 3, 2);
-        assert_eq!(visits.visit(2, "new", u64::MAX, 0).divider, None);
+        visits.visit(2, "old", 3, 2, false);
+        assert_eq!(visits.visit(2, "new", u64::MAX, 0, false).divider, None);
     }
 
     #[test]

@@ -3244,7 +3244,9 @@ fn carry_out(server: &str, effect: Effect, touched: &mut HashSet<u64>, cx: &mut 
             }
             let key = scope_key(server, view);
             match child {
-                Some(child) => crate::plugins::view::scroll_to_child(&key, node, child, None, cx),
+                Some(child) => {
+                    crate::plugins::view::scroll_to_child(&key, node, child, None, false, cx)
+                }
                 None => crate::plugins::view::scroll_to_node(&key, node, cx),
             }
             touched.insert(view);

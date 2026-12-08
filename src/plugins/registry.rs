@@ -3623,8 +3623,8 @@ fn apply_effects_for(plugin_id: &str, effects: Vec<Effect>, thread: Option<&str>
                 crate::ui::webview::focus(plugin_id, handle, cx);
                 let _ = handle;
             }
-            Effect::ScrollToChild(id, child, view) => {
-                super::view::scroll_to_child(plugin_id, id, child, view, cx)
+            Effect::ScrollToChild(id, child, view, bottom) => {
+                super::view::scroll_to_child(plugin_id, id, child, view, bottom, cx)
             }
             Effect::ScrollToNode(id) => super::view::scroll_to_node(plugin_id, id, cx),
             Effect::Open(ref reference, _) if let Some(id) = reference.strip_prefix("secret:") => {
@@ -4739,7 +4739,7 @@ pub(crate) mod tests {
             Effect::SetMotion { windows: true, panes: false },
             // Browser: `webview_show`; lists: `scroll_to_child`.
             Effect::WebviewShow("page".into(), Some(1)),
-            Effect::ScrollToChild("rows".into(), 3, None),
+            Effect::ScrollToChild("rows".into(), 3, None, false),
             // A plugin without a capability asks each render until granted.
             Effect::RequestCapability(
                 crate::processes::grants::Grantee::User("p".into()),

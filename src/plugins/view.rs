@@ -48,10 +48,13 @@ impl Global for ScrollRequests {}
 
 /// A `scroll-to-child` request: the child (or row) to show, and the view
 /// that asked as it rendered, if one did (none: whichever view has the box).
+/// `bottom`: a list row goes at the bottom of the view
+/// (`scroll-child-to-bottom`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct ScrollRequest {
     child: u32,
     view: Option<u64>,
+    bottom: bool,
 }
 
 impl ScrollRequests {
@@ -70,21 +73,34 @@ impl ScrollRequests {
     /// The child view `view` is to scroll its box `id` to: its own
     /// request, or one no view made.
     fn take(&mut self, plugin: &str, id: &str, view: u64) -> Option<u32> {
+        self.take_request(plugin, id, view).map(|r| r.child)
+    }
+
+    /// [`Self::take`], with where the row goes.
+    fn take_request(&mut self, plugin: &str, id: &str, view: u64) -> Option<ScrollRequest> {
         let waiting = self.0.get_mut(plugin, id)?;
         let ix = waiting.iter().position(|r| r.view.is_none_or(|v| v == view))?;
-        let child = waiting.remove(ix).child;
+        let request = waiting.remove(ix);
         if waiting.is_empty() {
             self.0.take(plugin, id);
         }
-        Some(child)
+        Some(request)
     }
 }
 
 /// `scroll-to-child`: scroll the plugin's box or list `id` to show child (or
 /// row) `child` when it next draws: in `view` if it's given (the view whose
-/// render asked), else in whichever of the plugin's views has it.
-pub fn scroll_to_child(plugin: &str, id: String, child: u32, view: Option<u64>, cx: &mut App) {
-    cx.default_global::<ScrollRequests>().add(plugin, id, ScrollRequest { child, view });
+/// render asked), else in whichever of the plugin's views has it. `bottom`:
+/// a list's row goes at the bottom of the view (`scroll-child-to-bottom`).
+pub fn scroll_to_child(
+    plugin: &str,
+    id: String,
+    child: u32,
+    view: Option<u64>,
+    bottom: bool,
+    cx: &mut App,
+) {
+    cx.default_global::<ScrollRequests>().add(plugin, id, ScrollRequest { child, view, bottom });
     notify_views_of(plugin, cx);
 }
 
@@ -96,6 +112,18 @@ pub fn window_activated(cx: &mut App) {
             view.update(cx, |_, cx| cx.notify());
         }
     }
+}
+
+/// Whether the window is active, as the host's value on this channel: key
+/// `active`, `1` or `0`. A channel, not a `host-event` case, so plugins
+/// built against an older WIT still load. A transcript starts a new visit
+/// for what arrives while the user is in another app.
+pub const WINDOW_CHANNEL: &str = "hal.window/v1";
+
+/// The window became active or went to the background: say so on
+/// [`WINDOW_CHANNEL`].
+pub fn window_active(active: bool, cx: &mut App) {
+    super::channels::host_publish(WINDOW_CHANNEL, "active", if active { "1" } else { "0" }, cx);
 }
 
 /// Where a `report-seen` list was when last measured, after layout: the
@@ -129,6 +157,31 @@ struct Seen {
     /// A `scroll-to-child` request moved it since the last probe: that
     /// isn't the user's scrolling.
     requested: bool,
+}
+
+/// Wrap `element`, the row a list was asked to put at its bottom
+/// (`scroll-child-to-bottom`), so that as it's laid out it asks the list to
+/// end at its bottom, with the rows before it filling the view. The list
+/// measures the rows above to do it, which a plain scroll can't, as it
+/// doesn't know their heights yet. Once. The list clips its rows to what it
+/// shows as it lays them out, which gives its height.
+fn at_bottom(element: AnyElement, pending: Rc<std::cell::Cell<Option<usize>>>) -> AnyElement {
+    let ask = move |bounds: Bounds<Pixels>, window: &mut Window, _: &mut App| {
+        if pending.take().is_none() {
+            return;
+        }
+        let view = window.content_mask().bounds.size.height;
+        window.request_autoscroll(Bounds::from_corners(
+            point(bounds.left(), bounds.bottom() - view),
+            point(bounds.right(), bounds.bottom()),
+        ));
+    };
+    div()
+        .relative()
+        .w_full()
+        .child(element)
+        .child(canvas(ask, |_, (), _, _| {}).absolute().top_0().left_0().size_full())
+        .into_any_element()
 }
 
 impl Seen {
@@ -351,6 +404,9 @@ struct ListEntry {
     fonts_at: u64,
     /// `report-seen`: what it told its plugin.
     seen: Option<Seen>,
+    /// A row asked to go at the bottom (`scroll-child-to-bottom`), until
+    /// it's laid out ([`at_bottom`]).
+    bottom: Rc<std::cell::Cell<Option<usize>>>,
 }
 
 /// A scrolling box with an id, whose handle `scroll-to-child` moves.
@@ -1629,16 +1685,16 @@ impl PluginView {
             t::NodeKind::List(spec) => {
                 // `scroll-to-child` on a list: bring that row into view
                 // (in this view, if it was this view that asked).
-                let request = cx
-                    .default_global::<ScrollRequests>()
-                    .take(&self.plugin, &spec.id, self.view_id)
-                    .map(|row| {
-                        let row = row as usize;
-                        (
-                            row,
-                            self.lists.get(&spec.id).is_some_and(|e| heights_known(&e.state, row)),
-                        )
-                    });
+                let request = cx.default_global::<ScrollRequests>().take_request(
+                    &self.plugin,
+                    &spec.id,
+                    self.view_id,
+                );
+                let bottom = request.is_some_and(|r| r.bottom);
+                let request = request.map(|r| {
+                    let row = r.child as usize;
+                    (row, self.lists.get(&spec.id).is_some_and(|e| heights_known(&e.state, row)))
+                });
                 let (state, spliced_from) = self.sync_list(spec);
                 if request.is_some()
                     && let Some(seen) = self.lists.get_mut(&spec.id).and_then(|e| e.seen.as_mut())
@@ -1656,12 +1712,22 @@ impl PluginView {
                         }
                     }
                     // Rows spliced in have no heights yet. A list that reports
-                    // what's read puts the row at its top, where reading starts.
-                    Some((row, known)) => reveal_row(
-                        &state,
-                        row,
-                        known && !spec.report_seen && spliced_from.is_none_or(|from| from > row),
-                    ),
+                    // what's read puts the row at its top, where reading
+                    // starts. One asked to put it at the bottom does, as the
+                    // row is laid out (`at_bottom`).
+                    Some((row, known)) => {
+                        reveal_row(
+                            &state,
+                            row,
+                            known
+                                && !bottom
+                                && !spec.report_seen
+                                && spliced_from.is_none_or(|from| from > row),
+                        );
+                        if let Some(entry) = self.lists.get(&spec.id) {
+                            entry.bottom.set(bottom.then_some(row));
+                        }
+                    }
                     None => {}
                 }
                 let list_id = spec.id.clone();
@@ -3539,6 +3605,7 @@ impl PluginView {
                     restore,
                     fonts_at: fonts::generation(),
                     seen,
+                    bottom: Rc::default(),
                 };
                 self.lists.entry(spec.id.clone()).or_insert(entry)
             }
@@ -3689,9 +3756,15 @@ impl PluginView {
         // scope its rows' ids, so with 0 for every row their elements would
         // all have the same ids, and share one state: hovering one row would
         // light them all, and only the last row's pointer would count.
-        let row = self.build(&tree, tree.root(), row, &mut sel, &Inherited::default(), window, cx);
+        let element =
+            self.build(&tree, tree.root(), row, &mut sel, &Inherited::default(), window, cx);
         self.scroller = outer;
-        row
+        match self.lists.get(list_id) {
+            Some(entry) if entry.bottom.get() == Some(row) => {
+                at_bottom(element, entry.bottom.clone())
+            }
+            _ => element,
+        }
     }
 
     // ---- Selection & keys ------------------------------------------------------------
@@ -5403,7 +5476,7 @@ mod tests {
     #[test]
     fn scroll_requests_go_to_the_view_that_asked() {
         let mut requests = ScrollRequests::default();
-        let ask = |child, view| ScrollRequest { child, view };
+        let ask = |child, view| ScrollRequest { child, view, bottom: false };
         // Two panes ask in one pass: each gets its own.
         requests.add("p", "list".into(), ask(3, Some(1)));
         requests.add("p", "list".into(), ask(5, Some(2)));

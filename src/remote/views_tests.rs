@@ -1559,7 +1559,7 @@ fn a_desktop_views_effects_land_on_its_computer_by_the_dispositions() {
                 Effect::Open("thread:t-1".into(), t::Placement::Auto),
                 Effect::OpenUrl("https://example.com".into()),
                 Effect::ScrollToNode("row-3".into()),
-                Effect::ScrollToChild("list".into(), 4, None),
+                Effect::ScrollToChild("list".into(), 4, None, false),
                 Effect::FocusInput("search".into()),
                 Effect::FocusViewItself(77),
                 Effect::FocusView(12),

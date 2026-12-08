@@ -314,9 +314,9 @@ pub enum Effect {
     FileViewLanguage(u32, Option<String>),
     /// Soft-wrap the plugin's view of a file, or not.
     FileViewWrap(u32, bool),
-    /// `scroll-to-child`: (node id, child index).
-    /// `scroll-to-child`: (id, child, the view whose render asked).
-    ScrollToChild(String, u32, Option<u64>),
+    /// `scroll-to-child` / `scroll-child-to-bottom`: (id, child, the view
+    /// whose render asked, whether the row goes at the bottom).
+    ScrollToChild(String, u32, Option<u64>, bool),
     /// `scroll-to-node`: the node id.
     ScrollToNode(String),
     /// `backdrop-blur`: (node id, the glass, or none to stop).

@@ -2245,7 +2245,8 @@ fn on_desktop<'e>(effect: &'e Effect, view: u64, mount: &MountContext) -> OnDesk
             node: node.clone(),
             child: None,
         })),
-        Effect::ScrollToChild(node, child, _) => {
+        // A paired computer scrolls the row into view; it has no "bottom".
+        Effect::ScrollToChild(node, child, _, _) => {
             OnDesktop::Send(Box::new(proto::Event::ViewScroll {
                 view,
                 node: node.clone(),

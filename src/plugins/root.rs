@@ -324,8 +324,10 @@ impl Root {
                     if window.is_window_active() {
                         motion::follow_system(cx);
                         super::view::window_activated(cx);
+                        super::view::window_active(true, cx);
                     } else {
                         hint::deactivated(cx);
+                        super::view::window_active(false, cx);
                     }
                 }),
                 focus_lost,

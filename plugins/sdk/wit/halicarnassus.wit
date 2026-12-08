@@ -3723,6 +3723,10 @@ interface host {
     /// list follows it again (after the user sends a message, say). Called
     /// from `render`, it scrolls that view's list only.
     scroll-to-child: func(id: string, child: u32);
+    /// For a `list`: like `scroll-to-child`, with the row at the bottom of
+    /// the view and the rows before it filling the view above (where a
+    /// reader stopped, with what comes after out of sight).
+    scroll-child-to-bottom: func(id: string, child: u32);
     /// Scroll the `list` row or `scroll-y` box your node `id` is in the
     /// least it takes to show that node, when it next draws (its top, if
     /// it's taller than the box). For a highlight moving inside one tall row
