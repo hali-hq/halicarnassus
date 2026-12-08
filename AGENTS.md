@@ -72,6 +72,20 @@ piece of guidance they all read. Claude's skills and memory don't reach the othe
   review either. A review covers the diff it saw: after fixing its must or should findings,
   or resolving a merge conflict in reviewed code, get the reviewer's sign-off on the new
   commit, and read its result, before merging. That goes for coordinators too.
+- **Lint before every merge.** Whoever merges Rust code into `main` runs
+  `.claude/skills/rust-lint/scripts/lint.py --base <commit the branch left main at>` on the
+  exact commit being merged, and reads the result. A review that "runs rust-lint too" doesn't
+  replace this. It runs clippy, our own Dylint lints (`lints/`) and rustfmt over the branch's
+  changed lines, on the host and the plugins.
+  - Baseline clippy (defaults plus the `[lints]` tables) and rustfmt: fix every finding.
+  - Our own lints and the review tier: fix each finding, or keep it with a narrow
+    `#[expect(.., reason = "..")]`. `.claude/skills/rust-lint/lints.md` says which are
+    accepted idioms here.
+  - If it says Dylint was skipped (no `cargo-dylint`), the lint hasn't run: install it or
+    stop. Put the final count in the history entry.
+  - **Why:** on 2026-12-08 a full run found 12 baseline warnings on `main`, 10 of them from
+    that week, and three new blocking calls on the main thread. Reviews were trusted to run
+    the lint, and nobody checked that they had.
 - **Sandboxed shells.** A command that fails with a sandbox or permission error has told you
   nothing: rerun it outside the sandbox before reporting a result. Git writes from a worktree
   (`git worktree add`, `git merge-tree` included), cargo, gradle, `rg`, adb, `hal` on a test
@@ -489,6 +503,8 @@ Restarting in place keeps every conversation and terminal running, so it needs n
    While the work is still on its branch and changing, the review can wait. If the change is
    visible, the user has seen a screenshot of it in this thread (`hal call preview show`).
    A worker reading its own PNGs doesn't count (see "Show visible changes before merging them").
+   Then run the lint yourself on the commit you'll merge, and fix what it finds (see "Lint
+   before every merge").
 2. Format with `cargo fmt` at the root and `cargo fmt --all` in `plugins/`. Append today's history
    entry and commit it alongside the code and tests on the branch so they land together.
    `issue-close` the issue from the branch with a comment describing the change; it's closed
