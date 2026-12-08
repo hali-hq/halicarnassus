@@ -60,7 +60,9 @@ pub const SOURCE: &str = "hal.remote";
 #[derive(Debug)]
 enum Models {
     Loading,
-    Ready(Vec<proto::Model>),
+    /// The models, and the effort a new thread starts at with none given
+    /// ([`Response::Models::effort`]).
+    Ready(Vec<proto::Model>, Option<String>),
     Failed,
 }
 
@@ -624,7 +626,8 @@ pub fn new_draft(plugin: &str, folder: Remote, cx: &mut App) {
     }
     let Some(acting) = acting_of(cx) else { return };
     let id = acting.sends.new_draft(folder.server, folder.id);
-    want_models(folder.server, folder.id, cx);
+    // Asked again: the default follows the thread the computer used last.
+    want_models(folder.server, folder.id, true, cx);
     app_state::get(cx).update(cx, |s, cx| s.select_remote(id, cx));
 }
 
@@ -655,9 +658,18 @@ pub fn is_unlisted_started_draft(thread: Remote, cx: &App) -> bool {
         .is_some_and(|r| r.acting.sends.has_unlisted_started(thread.server, thread.id))
 }
 
-/// Draft `id` as a thread's info: what plugins showing a thread read.
+/// Draft `id` as a thread's info: what plugins showing a thread read. On
+/// its computer's default model, the effort it starts at is that
+/// computer's pick unless one was chosen.
 pub fn draft_info(id: &str, cx: &App) -> Option<t::ThreadInfo> {
     let d = draft(id, cx)?;
+    let effort = d.effort.or_else(|| {
+        let remotes = cx.try_global::<Remotes>()?;
+        match remotes.acting.models.get(&(d.server.clone(), d.path.clone()))? {
+            Models::Ready(_, effort) if d.model.is_none() => effort.clone(),
+            _ => None,
+        }
+    });
     Some(t::ThreadInfo {
         id: d.id,
         title: None,
@@ -666,7 +678,7 @@ pub fn draft_info(id: &str, cx: &App) -> Option<t::ThreadInfo> {
         model: d.model.clone(),
         model_label: d.model.unwrap_or_default(),
         resolved_model: None,
-        effort: d.effort,
+        effort,
         effort_levels: Vec::new(),
         mode: d.mode.unwrap_or(t::PermissionMode::Auto),
         total_cost: 0.0,
@@ -915,29 +927,41 @@ fn detail_parts(item: &proto::Item) -> Vec<DetailPart> {
 }
 
 /// Ask server `server` for the models of folder `cwd` there, unless they
-/// came (or are coming) on this connection.
-pub fn want_models(server: &str, cwd: &str, cx: &mut App) {
+/// came (or are coming) on this connection; `again`: even if they came
+/// (what came stays until the answer does).
+pub fn want_models(server: &str, cwd: &str, again: bool, cx: &mut App) {
     let connected = super::mirror(cx)
         .and_then(|m| m.server(server))
         .is_some_and(|s| s.info.state == ServerState::Connected);
     let key = (server.to_owned(), cwd.to_owned());
     let Some(acting) = acting_of(cx) else { return };
-    if !connected || matches!(acting.models.get(&key), Some(Models::Loading | Models::Ready(_))) {
-        return;
+    match acting.models.get(&key) {
+        _ if !connected => return,
+        Some(Models::Loading) => return,
+        Some(Models::Ready(..)) if !again => return,
+        Some(Models::Ready(..)) => {}
+        Some(Models::Failed) | None => {
+            acting.models.insert(key.clone(), Models::Loading);
+        }
     }
-    acting.models.insert(key.clone(), Models::Loading);
     let request = Request::Models { cwd: Some(cwd.to_owned()) };
     ask(
         server,
         request,
         None,
         move |result, cx| {
-            let models = match result {
-                Ok(Response::Models { models, .. }) => Models::Ready(models),
-                _ => Models::Failed,
-            };
-            if let Some(acting) = acting_of(cx) {
-                acting.models.insert(key, models);
+            let Some(acting) = acting_of(cx) else { return };
+            match result {
+                Ok(Response::Models { models, effort, .. }) => {
+                    acting.models.insert(key, Models::Ready(models, effort));
+                }
+                _ => {
+                    let models = acting.models.entry(key).or_insert(Models::Failed);
+                    // A list that came before stays.
+                    if !matches!(models, Models::Ready(..)) {
+                        *models = Models::Failed;
+                    }
+                }
             }
             interests::bump(Change::topics(Topics::of(Topic::Models).with(Topic::Threads)), cx);
         },
@@ -953,7 +977,8 @@ pub fn models(thread: &str, cx: &App) -> Option<Vec<h::RemoteModel>> {
         Some(d) => d.project.clone(),
         None => remotes.mirror.summary(remote)?.cwd.clone(),
     };
-    let Models::Ready(models) = remotes.acting.models.get(&(remote.server.to_owned(), cwd))? else {
+    let Models::Ready(models, _) = remotes.acting.models.get(&(remote.server.to_owned(), cwd))?
+    else {
         return None;
     };
     Some(
@@ -977,7 +1002,7 @@ pub fn shown(server: &str, thread: &str, cx: &mut App) {
         .and_then(|m| m.summary(Remote { server, id: thread }))
         .map(|s| s.cwd.clone());
     if let Some(cwd) = cwd {
-        want_models(server, &cwd, cx);
+        want_models(server, &cwd, false, cx);
     }
 }
 
@@ -999,7 +1024,7 @@ pub fn drained(server: &str, extra: Extra, applied: &Applied, cx: &mut App) {
     if extra.connected {
         // Models, and pictures that failed, are asked again on this connection.
         if let Some(acting) = acting_of(cx) {
-            acting.models.retain(|(s, _), m| s != server || matches!(m, Models::Ready(_)));
+            acting.models.retain(|(s, _), m| s != server || matches!(m, Models::Ready(..)));
         }
         cx.global_mut::<Remotes>().pictures.reconnected(server);
     }

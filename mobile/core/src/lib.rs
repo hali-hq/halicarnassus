@@ -487,7 +487,9 @@ impl HalClient {
     /// may have its own default, marked [`ModelInfo::default`]).
     pub async fn models(&self, cwd: Option<String>) -> Result<Vec<ModelInfo>, ClientError> {
         match self.call(Request::Models { cwd }).await? {
-            Response::Models { models, accounts } => Ok(views::models_by_account(models, accounts)),
+            Response::Models { models, accounts, .. } => {
+                Ok(views::models_by_account(models, accounts))
+            }
             _ => Err(ClientError::Unexpected),
         }
     }

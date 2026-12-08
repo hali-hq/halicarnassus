@@ -3762,14 +3762,12 @@ fn parse_hidden_models(saved: Option<&str>) -> Vec<String> {
 
 /// The models a new thread can use, as the desktop's picker shows them
 /// ([`convert::picker_models`]), each under the exact id it uses (so a phone's choice and the Mac's settings name a model the
-/// same way), and the default marked as the desktop's new-thread composer
-/// would pick it there: in `dir`'s project ([`crate::agent::plugins::
-/// default_model_for`]), else the global default.
+/// same way), and the default marked, with its effort, as a new thread
+/// there would get them with none given ([`app_state::AppState::new_thread_defaults`]):
+/// `dir`'s project's, else Settings', else the thread used last.
 fn models(dir: Option<&std::path::Path>, hidden: &[String], cx: &mut App) -> Response {
-    let default = match dir {
-        Some(dir) => crate::agent::plugins::default_model_for(dir, cx),
-        None => crate::agent::plugins::default_model(cx),
-    };
+    let project = dir.map(|dir| app_state::project_root_in_memory(dir, cx));
+    let (default, effort) = app_state::get(cx).read(cx).new_thread_defaults(project.as_deref(), cx);
     let listed = crate::agent::plugins::providers(cx)
         .into_iter()
         .filter(|(_, info)| !info.off && info.available)
@@ -3794,7 +3792,7 @@ fn models(dir: Option<&std::path::Path>, hidden: &[String], cx: &mut App) -> Res
         .collect::<Vec<_>>();
     let accounts = crate::claude::accounts::for_remote(cx, convert::account_model_value(&listed));
     let models = convert::picker_models(listed, default.as_deref(), hidden);
-    Response::Models { models, accounts }
+    Response::Models { models, accounts, effort }
 }
 
 async fn new_thread(

@@ -1575,7 +1575,7 @@ fn request_ready(world: &Shared, conn: u64, request: Request) -> (ReplyResult, b
                     m.default = m.value == "hal.claude:sonnet";
                 }
             }
-            ok(Response::Models { models: list, accounts: accounts() })
+            ok(Response::Models { models: list, accounts: accounts(), effort: None })
         }
         Request::Archived { query, project, limit, offset } => {
             ok(w.archived_page(query.as_deref(), project.as_deref(), limit, offset))

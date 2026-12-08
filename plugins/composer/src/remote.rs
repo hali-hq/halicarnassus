@@ -431,7 +431,7 @@ mod tests {
     }
 
     #[test]
-    fn remote_model_resolution_uses_server_default_and_never_invents_effort() {
+    fn remote_model_resolution_uses_server_default_and_falls_back_to_the_pinned_effort() {
         let catalog = vec![
             hal_sdk::host::RemoteModel {
                 value: "hal.local:fake".into(),
@@ -469,6 +469,14 @@ mod tests {
             hal_sdk::remote::effort(&picked, &choice.effort_levels).as_deref(),
             Some("medium")
         );
+        // Nothing chosen (or a level the model doesn't take): what its
+        // computer pins, high, else the model's top level.
+        let unset = info(Some("hal.claude:claude-opus-5-5"), None, &[]);
+        assert_eq!(hal_sdk::remote::effort(&unset, &choice.effort_levels).as_deref(), Some("high"));
+        let other = info(Some("hal.claude:claude-opus-5-5"), Some("max"), &[]);
+        assert_eq!(hal_sdk::remote::effort(&other, &choice.effort_levels).as_deref(), Some("high"));
+        let low_medium = ["low".to_owned(), "medium".to_owned()];
+        assert_eq!(hal_sdk::remote::effort(&unset, &low_medium).as_deref(), Some("medium"));
     }
 
     #[test]

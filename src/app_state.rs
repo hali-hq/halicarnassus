@@ -1412,8 +1412,7 @@ impl AppState {
     ) -> ResolvedDefaults {
         let project = project_path.map(crate::settings::project_settings).unwrap_or_default();
         let (active_model, active_effort) = self
-            .active
-            .as_ref()
+            .last_used(cx)
             .map(|t| {
                 let t = t.read(cx);
                 (t.model.clone(), t.effort.clone())
@@ -1449,8 +1448,35 @@ impl AppState {
     /// [`project_folder_for`] finds it) would get with no model given
     /// (`hal models` marks it). Adds no project.
     pub fn new_thread_model(&self, project: &Path, cx: &App) -> Option<String> {
-        let project = Some(project).filter(|p| !crate::scratch::is_inside(p));
-        self.resolve_parentless(project, None, None, None, cx).model
+        self.new_thread_defaults(Some(project), cx).0
+    }
+
+    /// The model and effort a new parentless thread in the project at
+    /// `project` (none: no project) would get with neither given: what a
+    /// paired device's picker shows before the user picks.
+    pub fn new_thread_defaults(
+        &self,
+        project: Option<&Path>,
+        cx: &App,
+    ) -> (Option<String>, Option<String>) {
+        let project = project.filter(|p| !crate::scratch::is_inside(p));
+        let resolved = self.resolve_parentless(project, None, None, None, cx);
+        (resolved.model, resolved.effort)
+    }
+
+    /// The thread whose model and effort a new one takes when no default is
+    /// set: the one on screen, else (no window, as on a headless server) the
+    /// last one the user worked in: a top-level, foreground thread.
+    fn last_used(&self, cx: &App) -> Option<&Entity<Thread>> {
+        self.active.as_ref().or_else(|| {
+            (self.projects.iter().chain([&self.projectless]))
+                .flat_map(|p| &p.threads)
+                .filter(|t| {
+                    let t = t.read(cx);
+                    t.parent.is_none() && !t.background()
+                })
+                .max_by_key(|t| t.read(cx).updated_at)
+        })
     }
 
     /// A new thread in `cwd`'s project (added if needed), created in the
@@ -3418,6 +3444,41 @@ fn same_path(a: &Path, b: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// With no thread on screen (a headless server), a new thread takes the
+    /// model of the last top-level, foreground thread the user worked in;
+    /// the one on screen wins when there is one.
+    #[test]
+    fn a_new_thread_without_a_window_takes_the_last_used_ones_model() {
+        let app = crate::plugins::registry::tests::bare_app();
+        app.update(|cx| {
+            let thread = |id: &str, model: &str, updated_at: u64, cx: &mut App| {
+                cx.new(|_| {
+                    let mut t =
+                        Thread::new("/repo".into(), Some(model.into()), None, PermissionMode::Auto);
+                    t.id = id.into();
+                    t.updated_at = updated_at;
+                    t
+                })
+            };
+            let older = thread("older", "hal.claude:sonnet", 10, cx);
+            let used = thread("used", "hal.claude:opus", 20, cx);
+            let worker = thread("worker", "hal.codex:gpt", 30, cx);
+            worker.update(cx, |t, _| t.init_background(true));
+            let child = thread("child", "hal.codex:gpt", 40, cx);
+            child.update(cx, |t, _| t.parent = Some(ThreadParent::Thread("used".into())));
+            let state = get(cx);
+            state.update(cx, |s, cx| {
+                for t in [&older, &used, &worker, &child] {
+                    s.insert_for_test(t.clone(), cx);
+                }
+            });
+            let last = |cx: &App| state.read(cx).last_used(cx).map(|t| t.read(cx).id.clone());
+            assert_eq!(last(cx).as_deref(), Some("used"));
+            state.update(cx, |s, cx| s.activate(older.clone(), cx));
+            assert_eq!(last(cx).as_deref(), Some("older"));
+        });
+    }
 
     #[test]
     fn a_fork_starts_without_the_originals_cost_and_tokens() {

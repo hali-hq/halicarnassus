@@ -619,13 +619,18 @@ pub fn resolve_model(info: &ThreadInfo, remote_models: Option<&[RemoteModel]>) -
     ModelChoice { id: None, name, effort_levels: info.effort_levels.clone() }
 }
 
-/// Chosen effort for a remote thread or draft: only what's explicitly set and
-/// accepted by the model's `levels` (never invents a local default).
+/// The effort a remote thread or draft runs at on a model taking `levels`:
+/// its chosen one if the model takes it, else what its computer pins (high,
+/// else the model's top level), as the phone shows it. None for a model
+/// without levels.
 pub fn effort(info: &ThreadInfo, levels: &[String]) -> Option<String> {
-    if levels.is_empty() {
-        return None;
+    if let Some(effort) = info.effort.as_ref().filter(|e| levels.contains(e)) {
+        return Some(effort.clone());
     }
-    info.effort.as_ref().filter(|e| levels.contains(e)).cloned()
+    if levels.iter().any(|l| l == "high") {
+        return Some("high".to_owned());
+    }
+    levels.last().cloned()
 }
 
 #[cfg(test)]

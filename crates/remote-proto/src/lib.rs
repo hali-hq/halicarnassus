@@ -995,6 +995,12 @@ pub enum Response {
         /// older host.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         accounts: Vec<Account>,
+        /// The effort a new thread here starts at when none is given, as
+        /// the host picks it for the [`Model::default`] one (the project's,
+        /// Settings', or the thread it used last). None when it has no
+        /// pick, and from an older host.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effort: Option<String>,
     },
     Archived {
         threads: Vec<ThreadSummary>,

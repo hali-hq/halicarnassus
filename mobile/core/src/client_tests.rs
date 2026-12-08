@@ -260,7 +260,11 @@ fn pairs_then_answers_requests() {
     let models = start(client.models(None));
     let request = mac.last(&fake.take());
     assert_eq!(request.request, Request::Models { cwd: None });
-    mac.reply(&client, request.id, Response::Models { models: vec![], accounts: vec![] });
+    mac.reply(
+        &client,
+        request.id,
+        Response::Models { models: vec![], accounts: vec![], effort: None },
+    );
     assert_eq!(futures_executor::block_on(models).unwrap(), vec![]);
 
     let image = start(client.image("img".into()));
