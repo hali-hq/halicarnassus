@@ -248,6 +248,19 @@ impl Host for HostState {
             Some(ItemKind::Notice { divider: true, .. }) => {
                 vec![(crate::thread::DIVIDER_META.to_owned(), String::new())]
             }
+            // The folder is gone: what can be done, for its buttons.
+            Some(ItemKind::Notice { .. }) => {
+                let Some(offer) = thread.folder_gone_offer(item) else { return Vec::new() };
+                let recreate = offer
+                    .recreate
+                    .as_ref()
+                    .map(|(_, name)| (crate::folder_gone::RECREATE_META.to_owned(), name.clone()));
+                let elsewhere = offer
+                    .elsewhere
+                    .as_ref()
+                    .map(|to| (crate::folder_gone::CONTINUE_META.to_owned(), to.plugin_path()));
+                recreate.into_iter().chain(elsewhere).collect()
+            }
             _ => Vec::new(),
         }
     }

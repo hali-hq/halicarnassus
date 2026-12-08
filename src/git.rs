@@ -402,6 +402,20 @@ pub fn add_worktree(main: &Path, name: &str) -> Result<AddedWorktree, String> {
     Ok(AddedWorktree { path, created_at })
 }
 
+/// Forget worktrees of the repository with main checkout `main` whose
+/// folders were deleted (`git worktree prune`), so one can be added at the
+/// same path again. Best effort: `add_worktree` says what's wrong if it
+/// still can't. Runs git: not on the main thread.
+pub fn prune_worktrees(main: &Path) {
+    match git_in(main).args(["worktree", "prune"]).output() {
+        Ok(out) if !out.status.success() => {
+            log!("[git] worktree prune: {}", String::from_utf8_lossy(&out.stderr).trim());
+        }
+        Ok(_) => {}
+        Err(err) => log!("[git] couldn't run git worktree prune: {err}"),
+    }
+}
+
 /// `git -C dir`, free of `GIT_*` variables the app may have been started
 /// with, which would point it at another repository.
 fn git_in(dir: &Path) -> Command {

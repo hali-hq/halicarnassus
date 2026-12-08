@@ -94,6 +94,9 @@ struct Conversation {
     /// Long messages from other threads, sessions or plugins the user
     /// unfolded, by "<thread>|<item>" (not persisted: they start folded).
     unfolded: HashSet<String>,
+    /// Why the last button of a "folder is gone" notice didn't work, by
+    /// "<thread>|<item>": shown under its buttons.
+    folder_errors: HashMap<String, String>,
     /// Groups of tool calls the user folded (true) or unfolded (false), by
     /// "<thread>|<first item>". Others fold as `groups` says.
     folded_groups: HashMap<String, bool>,
@@ -494,7 +497,10 @@ impl Plugin for Conversation {
                 host::item_forkable(thread, id),
             ),
             Item::Notice((text, false)) if is_divider(thread, id) => divider(&text),
-            Item::Notice((text, error)) => notice(text, error),
+            Item::Notice((text, error)) => {
+                let failed = self.folder_errors.get(&format!("{thread}|{id}"));
+                notice(text, error, folder_gone_actions(thread, id, failed.map(String::as_str)))
+            }
         };
         div()
             .w_full()
@@ -1281,6 +1287,9 @@ impl Conversation {
         if self.unfolded.contains(&slot) {
             out.push_str("#u");
         }
+        if let Some(err) = self.folder_errors.get(&slot) {
+            out.push_str(&format!("#f{}", err.len()));
+        }
         out
     }
 
@@ -1370,6 +1379,30 @@ impl Conversation {
             "fold" => {
                 if !self.unfolded.remove(&slot) {
                     self.unfolded.insert(slot);
+                }
+            }
+            // The notice that the thread's folder is gone: make the
+            // worktree again (a move to the same folder), or carry on in
+            // the folder it offers.
+            "folder-recreate" | "folder-continue" => {
+                let meta = host::item_meta(thread, id);
+                let key = if name == "folder-recreate" { RECREATE_META } else { CONTINUE_META };
+                if !meta.iter().any(|(k, _)| k == key) {
+                    return;
+                }
+                let to = match name {
+                    "folder-recreate" => host::thread(thread).map(|t| t.cwd),
+                    _ => meta.into_iter().find(|(k, _)| k == key).map(|(_, v)| v),
+                };
+                let Some(to) = to else { return };
+                match host::move_thread_to_folder(thread, &to) {
+                    Ok(()) => {
+                        self.folder_errors.remove(&slot);
+                    }
+                    Err(err) => {
+                        host::log(&format!("couldn't move thread {thread} to {to}: {err}"));
+                        self.folder_errors.insert(slot, err);
+                    }
                 }
             }
             "allow" | "always" | "deny" => {
@@ -3093,20 +3126,90 @@ fn divider(text: &str) -> El {
         .child(div().flex_1().h(1.).bg("border"))
 }
 
-fn notice(text: String, error: bool) -> El {
+/// The `item-meta` of the notice saying a thread's folder is gone, while it
+/// waits for a choice: the worktree's name if it can be made again, and the
+/// folder it can carry on in.
+const RECREATE_META: &str = "hal.folder-gone.recreate";
+const CONTINUE_META: &str = "hal.folder-gone.continue";
+
+/// The buttons under the notice saying the thread's folder is gone, if it
+/// still offers any.
+fn folder_gone_actions(thread: &str, item: u64, failed: Option<&str>) -> Option<El> {
+    let meta = host::item_meta(thread, item);
+    let get = |key: &str| meta.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str());
+    let (recreate, to) = (get(RECREATE_META), get(CONTINUE_META));
+    if recreate.is_none() && to.is_none() {
+        return None;
+    }
+    let slot = format!("{thread}|{item}");
+    let buttons = div()
+        .flex_row()
+        .flex_wrap()
+        .justify_end()
+        .gap(8.)
+        .pt(10.)
+        .when_some(to, |d, to| {
+            let label = if recreate.is_some() {
+                "Continue in main checkout".to_owned()
+            } else {
+                format!("Continue in {}", to.rsplit('/').find(|s| !s.is_empty()).unwrap_or(to))
+            };
+            // A long folder name is cut short; the tooltip has the path.
+            d.child(
+                button(label)
+                    .with(Style::MaxW(Length::Fraction(1.)))
+                    .min_w_0()
+                    .truncate()
+                    .tooltip(format!("Move this thread to {to} and send your message there"))
+                    .on_click(action("folder-continue", &slot)),
+            )
+        })
+        .when_some(recreate, |d, name| {
+            d.child(
+                primary_button("Recreate worktree")
+                    .tooltip(format!(
+                        "Make the worktree again from the branch {name} (or a new branch of \
+                         that name) and send your message there"
+                    ))
+                    .on_click(action("folder-recreate", &slot)),
+            )
+        });
+    Some(div().flex_col().child(buttons).when_some(failed, |d, err| {
+        d.child(
+            div()
+                .pt(6.)
+                .text_xs()
+                .text_color("danger")
+                .text_right()
+                .child(sel_text(format!("Couldn't move it: {err}"))),
+        )
+    }))
+}
+
+/// A notice from the app, with `actions` (buttons) under its text.
+fn notice(text: String, error: bool, actions: Option<El>) -> El {
     let color = if error { "danger" } else { "text-muted" };
+    // With buttons it's a card, like a permission prompt's.
+    let card = actions.is_some();
     div()
         .flex_row()
         .gap(8.)
-        .px(12.)
-        .py(8.)
-        .rounded(8.)
+        .when(card, |d| d.p(12.).rounded(12.))
+        .when(!card, |d| d.px(12.).py(8.).rounded(8.))
         .border_1()
         .when(error, |d| d.border_color(faded("danger", 0.3)).bg("danger-soft"))
         .when(!error, |d| d.border_color("border").bg("surface"))
         .text_sm()
         .child(icon("alert").size(16.).mt(2.).flex_none().text_color(color))
-        .child(div().flex_1().min_w_0().text_color("text").child(sel_text(text)))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex_col()
+                .text_color("text")
+                .child(sel_text(text))
+                .when_some(actions, El::child),
+        )
 }
 
 fn empty_state(thread: Option<&ThreadInfo>, worktree_new: bool) -> El {

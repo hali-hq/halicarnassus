@@ -2057,7 +2057,9 @@ impl AppState {
     /// need be), at the top. A folder in the same project (a worktree of it)
     /// leaves it where it is in the list. The subthreads it started that
     /// work where it did go with it. See [`Thread::move_to_folder`]. Errors,
-    /// moving nothing, if any of them can't move now.
+    /// moving nothing, if any of them can't move now. A thread whose
+    /// worktree is gone "moved" to that same folder makes it again instead
+    /// ([`Thread::recreate_folder`]).
     pub fn move_thread_to_folder(
         &mut self,
         id: &str,
@@ -2066,6 +2068,13 @@ impl AppState {
     ) -> Result<(), String> {
         // Every check first, so either all of them move or none does.
         let (movers, folder) = self.check_move(id, folder, cx)?;
+        // Its own folder, gone: made again (see `check_move`).
+        if let [thread] = movers.as_slice()
+            && recreates(thread.read(cx), &folder)
+        {
+            thread.update(cx, |t, cx| t.recreate_folder(cx));
+            return Ok(());
+        }
         for thread in &movers {
             thread.update(cx, |t, _| t.prepare_history())?;
         }
@@ -2190,6 +2199,11 @@ impl AppState {
             .find(|p| p.threads.contains(&thread))
             .ok_or("The thread isn't in any project.")?;
         let here = &thread.read(cx).cwd;
+        // Moving a thread whose worktree is gone to that same folder makes
+        // the worktree again (the notice saying it's gone offers that).
+        if recreates(thread.read(cx), &folder) {
+            return Ok((vec![thread.clone()], folder));
+        }
         // `/tmp/x` is `/private/tmp/x`.
         if same_path(here, &folder) {
             return Err(format!("It's in {} already.", here.display()));
@@ -3131,7 +3145,7 @@ fn pending_prompts(thread: &Thread) -> Vec<Pending> {
 /// say), its repository's main checkout, found by walking up; outside git,
 /// `fallback`, else the nearest folder that's left. A thread can't start in a
 /// folder that isn't there, and a project shouldn't be named after one.
-fn live_folder(path: PathBuf, fallback: Option<&Path>) -> PathBuf {
+pub(crate) fn live_folder(path: PathBuf, fallback: Option<&Path>) -> PathBuf {
     if path.is_dir() {
         return path;
     }
@@ -3369,6 +3383,12 @@ fn cut_at(snapshot: &mut store::ThreadSnapshot, item: u64) -> Result<(), String>
     snapshot.resume_pending = None;
     snapshot.skills_pending = None;
     Ok(())
+}
+
+/// Whether moving `thread` to `folder` makes its gone worktree again
+/// rather than moving it: `folder` is its own, gone, and can be made again.
+fn recreates(thread: &Thread, folder: &Path) -> bool {
+    thread.cwd == folder && thread.can_recreate_folder()
 }
 
 /// Whether two folders are the same, through symlinks (`/tmp` and
@@ -4588,6 +4608,43 @@ mod scratch_tests {
             assert!(state.read(cx).projectless.threads.contains(&child));
             assert!(state.read(cx).project_paths().is_empty());
         });
+    }
+
+    /// A thread whose worktree is gone "moves" to that same folder to make
+    /// it again; once that's settled, the same move is refused again.
+    #[test]
+    fn moving_to_its_own_gone_worktree_makes_it_again() {
+        use crate::folder_gone::{Options, testing};
+        let (_dir, main) = testing::repo();
+        let gone = testing::removed_worktree(&main, "fix");
+        let app = gpui::TestAppContext::single();
+        let state = fresh(&app);
+        app.update(|cx| state.update(cx, |s, cx| s.new_thread(Some(main.clone()), cx)));
+        let thread = app.update(|cx| state.read(cx).projects[0].threads[0].clone());
+        let id = app.update(|cx| {
+            thread.update(cx, |t, cx| {
+                t.cwd.clone_from(&gone);
+                let options = Options {
+                    recreate: Some((main.clone(), "fix".into())),
+                    elsewhere: Some(main.clone()),
+                };
+                t.offer_folder_choices_for_test(options, cx);
+                t.id.clone()
+            })
+        });
+        app.update(|cx| {
+            let (movers, folder) = state.read(cx).check_move(&id, &gone, cx).unwrap();
+            assert_eq!(movers, [thread.clone()]);
+            assert_eq!(folder, gone);
+            state.update(cx, |s, cx| s.move_thread_to_folder(&id, &gone, cx)).unwrap();
+            let t = thread.read(cx);
+            assert!(!t.can_recreate_folder() && t.has_pending_dispatch(), "git is making it");
+            assert_eq!(t.cwd, gone);
+            assert!(state.read(cx).check_move(&id, &gone, cx).is_err());
+        });
+        app.run_until_parked();
+        assert!(gone.is_dir());
+        app.update(|cx| assert!(state.read(cx).check_move(&id, &gone, cx).is_err()));
     }
 
     #[test]

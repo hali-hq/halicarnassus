@@ -308,6 +308,14 @@ impl From<Outgoing> for Message {
 /// Claude: (key, value). Keys starting `hal.` are the app's own.
 pub type Meta = BTreeMap<String, String>;
 
+/// A thread's folder is gone (see [`crate::folder_gone`]): the notice
+/// saying so, and what it offers.
+#[derive(Clone, Debug)]
+struct FolderGone {
+    notice: u64,
+    options: crate::folder_gone::Options,
+}
+
 /// The `item-meta` key that marks a divider notice (a move to another
 /// account or provider), for a local thread's or a mirrored one's.
 pub const DIVIDER_META: &str = "hal.divider";
@@ -656,6 +664,19 @@ pub struct Thread {
     /// ([`Thread::move_to_titled_worktree`]): the repository's main checkout.
     /// `cwd` is still the folder it was in.
     worktree_naming: Option<PathBuf>,
+    /// Whether `cwd` is there is being checked before a session starts in
+    /// it ([`Thread::prepare_folder`]): the outbox id of the message that
+    /// will start it. Others wait behind it.
+    folder_pending: Option<u64>,
+    /// `cwd` was found there, for the session about to start.
+    folder_checked: bool,
+    /// `cwd` is gone: the notice that says so, which offers what can be
+    /// done ([`crate::folder_gone`]). Messages wait until one is picked.
+    folder_gone: Option<FolderGone>,
+    /// Tests' threads work in made-up folders: only the tests of the check
+    /// above turn it on.
+    #[cfg(test)]
+    check_folder: bool,
     /// The session's transcript is being brought into the current Claude
     /// config folder in the background (see [`Thread::prepare_resume`]): the
     /// outbox id of the message that will start it. Others wait behind it.
@@ -1067,6 +1088,11 @@ impl Thread {
             transcript: None,
             worktree_pending: None,
             worktree_naming: None,
+            folder_pending: None,
+            folder_checked: false,
+            folder_gone: None,
+            #[cfg(test)]
+            check_folder: false,
             resume_pending: None,
             resume_prepared: None,
             skills_pending: None,
@@ -2535,6 +2561,8 @@ impl Thread {
         // A new message waits behind one that may have been delivered.
         let behind_unconfirmed = place == Place::Last && self.has_unconfirmed();
         let preparing = self.worktree_pending.is_some()
+            || self.folder_pending.is_some()
+            || self.folder_gone.is_some()
             || self.resume_pending.is_some()
             || self.skills_pending.is_some()
             || self.scratch_pending.is_some()
@@ -2596,6 +2624,15 @@ impl Thread {
                             self.prepare_scratch(first, cx);
                         }
                         return None;
+                    } else if self.session.is_none() && self.folder_unchecked() {
+                        // The process this starts needs its folder there.
+                        let ids: Vec<u64> =
+                            messages.into_iter().map(|m| self.hold(m, foreground, cx)).collect();
+                        self.held_first(&ids, place);
+                        if let Some(&first) = ids.first() {
+                            self.prepare_folder(first, cx);
+                        }
+                        return None;
                     } else if self.session.is_none()
                         && let Some(session_id) = self.resume_to_prepare(cx)
                     {
@@ -2637,6 +2674,7 @@ impl Thread {
     /// waits to send message `id` once it's done.
     pub fn preparing_for(&self, id: u64) -> bool {
         [
+            self.folder_pending,
             self.resume_pending,
             self.skills_pending,
             self.scratch_pending,
@@ -3159,6 +3197,7 @@ impl Thread {
     /// folder being made, or provider readiness).
     pub fn has_pending_dispatch(&self) -> bool {
         self.worktree_pending.is_some()
+            || self.folder_pending.is_some()
             || self.resume_pending.is_some()
             || self.skills_pending.is_some()
             || self.scratch_pending.is_some()
@@ -3384,7 +3423,10 @@ impl Thread {
         {
             return Err(why);
         }
-        if let Some(busy) = self.busy(store::now_unix()) {
+        // Its messages wait for this move.
+        if self.folder_gone.is_none()
+            && let Some(busy) = self.busy(store::now_unix())
+        {
             return Err(busy.move_refusal());
         }
         Ok(())
@@ -3435,6 +3477,15 @@ impl Thread {
         }
         if self.has_started() || self.item_count() != 0 {
             self.notice(format!("Moved here from {}.", from.display()), false);
+        }
+        self.folder_checked = false;
+        if self.settle_folder_gone().is_some() {
+            // What waited goes now, once the move is done (the app state
+            // that moves it is busy until then).
+            cx.spawn(async move |this, cx| {
+                let _ = this.update(cx, |thread, cx| thread.send_waiting(cx));
+            })
+            .detach();
         }
         self.persist_dirty = true;
         cx.emit(ThreadEvent::MetadataChanged);
@@ -3583,7 +3634,8 @@ impl Thread {
         if let Some(ix) = self.outbox.iter().position(Outgoing::sendable) {
             let next = self.outbox.remove(ix);
             self.persist_dirty = true;
-            self.dispatch_all(vec![next.into()], Place::Last, Foreground::Keep, cx);
+            // Still first, should it wait again (for its folder, say).
+            self.dispatch_all(vec![next.into()], Place::First, Foreground::Keep, cx);
         }
     }
 
@@ -3614,6 +3666,146 @@ impl Thread {
         }
         cx.emit(ThreadEvent::MetadataChanged);
         cx.notify();
+    }
+
+    /// Whether `cwd` should be checked before a session starts in it.
+    fn folder_unchecked(&self) -> bool {
+        #[cfg(test)]
+        if !self.check_folder {
+            return false;
+        }
+        !self.folder_checked
+    }
+
+    /// See whether `cwd` is there before a session starts in it (off the
+    /// main thread), then send message `id`, which waits in the outbox
+    /// meanwhile, as do messages sent after it.
+    fn prepare_folder(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.folder_pending = Some(id);
+        let cwd = self.cwd.clone();
+        let task = cx.background_spawn({
+            let cwd = cwd.clone();
+            async move { crate::folder_gone::check(&cwd) }
+        });
+        cx.spawn(async move |this, cx| {
+            let gone = task.await;
+            let _ = this.update(cx, |thread, cx| thread.folder_ready(&cwd, gone, cx));
+        })
+        .detach();
+    }
+
+    /// [`Thread::prepare_folder`] is done: send what waited, or, if the
+    /// folder is gone, say so and keep it waiting for the user to pick
+    /// what to do (see [`crate::folder_gone`]).
+    fn folder_ready(
+        &mut self,
+        checked: &Path,
+        gone: Option<crate::folder_gone::Options>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(id) = self.folder_pending.take() else { return };
+        // Moved meanwhile: sending checks the new folder.
+        let Some(options) = gone.filter(|_| checked == self.cwd) else {
+            self.folder_checked = checked == self.cwd;
+            self.send_held(id, cx);
+            return;
+        };
+        log!("[thread {}] its folder {} is gone", self.id, checked.display());
+        self.offer_folder_choices(crate::folder_gone::notice(checked, &options), options, cx);
+    }
+
+    /// Say `text` in a notice offering what `options` can do for a folder
+    /// that's gone; messages wait until one is picked.
+    fn offer_folder_choices(
+        &mut self,
+        text: String,
+        options: crate::folder_gone::Options,
+        cx: &mut Context<Self>,
+    ) {
+        self.notice(text, true);
+        if let Some(notice) = self.items.last().map(|item| item.id) {
+            self.folder_gone = Some(FolderGone { notice, options });
+        }
+        self.persist_dirty = true;
+        cx.emit(ThreadEvent::MetadataChanged);
+        cx.notify();
+    }
+
+    /// Its folder is gone, and its messages wait for the user to pick what
+    /// to do.
+    pub fn waits_for_folder(&self) -> bool {
+        self.folder_gone.is_some()
+    }
+
+    /// What notice `item` offers, if it's the one saying the folder is gone
+    /// and it still waits for a choice.
+    pub fn folder_gone_offer(&self, item: u64) -> Option<&crate::folder_gone::Options> {
+        self.folder_gone.as_ref().filter(|g| g.notice == item).map(|g| &g.options)
+    }
+
+    /// [`Thread::offer_folder_choices`], for tests elsewhere.
+    #[cfg(test)]
+    pub fn offer_folder_choices_for_test(
+        &mut self,
+        options: crate::folder_gone::Options,
+        cx: &mut Context<Self>,
+    ) {
+        self.offer_folder_choices("gone".into(), options, cx);
+    }
+
+    /// Whether its folder is gone and can be made again
+    /// ([`Thread::recreate_folder`]).
+    pub fn can_recreate_folder(&self) -> bool {
+        self.folder_gone.as_ref().is_some_and(|g| g.options.recreate.is_some())
+    }
+
+    /// The folder is gone no longer (or the thread moved): the notice
+    /// stops offering anything (its row is drawn again).
+    fn settle_folder_gone(&mut self) -> Option<FolderGone> {
+        let gone = self.folder_gone.take()?;
+        if let Some(ix) = self.items.iter().position(|item| item.id == gone.notice) {
+            self.mark_dirty(ix);
+        }
+        Some(gone)
+    }
+
+    /// Make the worktree that was gone again, at the same path, and send
+    /// what waited once git is done (as [`Thread::make_worktree`] does).
+    /// If git can't, the notice says why and offers the same choices again.
+    pub fn recreate_folder(&mut self, cx: &mut Context<Self>) {
+        let Some(options) = self.settle_folder_gone().map(|g| g.options) else { return };
+        let Some((main, name)) = options.recreate.clone() else { return };
+        self.worktree_pending = Some(self.cwd.clone());
+        self.folder_checked = false;
+        self.persist_dirty = true;
+        let task = cx.background_spawn(async move { crate::folder_gone::recreate(&main, &name) });
+        cx.spawn(async move |this, cx| {
+            let made = task.await;
+            let _ = this.update(cx, |thread, cx| thread.folder_recreated(made, options, cx));
+        })
+        .detach();
+        cx.emit(ThreadEvent::MetadataChanged);
+        cx.notify();
+    }
+
+    /// [`Thread::recreate_folder`]'s git is done: send what waited, or say
+    /// why not and offer the choices again, the messages still waiting.
+    fn folder_recreated(
+        &mut self,
+        made: Result<git::AddedWorktree, String>,
+        options: crate::folder_gone::Options,
+        cx: &mut Context<Self>,
+    ) {
+        let err = match made {
+            Ok(_) => return self.worktree_made(made, cx),
+            Err(err) => err,
+        };
+        if self.worktree_pending.take().is_none() {
+            return;
+        }
+        log!("[thread {}] couldn't make its worktree again: {err}", self.id);
+        let text = crate::folder_gone::failed_notice(&err, &options);
+        self.offer_folder_choices(text, options, cx);
     }
 
     /// Send a queued message now (it steers while a turn runs), still from
@@ -4422,6 +4614,8 @@ impl Thread {
 
     fn start_session(&mut self, cx: &mut Context<Self>) -> anyhow::Result<()> {
         self.turn_took_input = false;
+        // The next one checks again: the folder may go meanwhile.
+        self.folder_checked = false;
         if self.provider.is_none() && self.model.is_none() {
             self.model = self.effective_model(cx);
             self.provider = self.model.as_deref().and_then(agent::plugins::provider_of);
@@ -7033,6 +7227,235 @@ mod tests {
                     t.outbox.iter().map(|o| o.text.as_str()).collect::<Vec<_>>(),
                     ["then do this"]
                 );
+            });
+        });
+    }
+
+    /// A thread whose folder is gone holds its messages under a notice
+    /// offering what to do; moving elsewhere sends them there.
+    #[test]
+    fn a_gone_folder_holds_messages_until_the_thread_moves() {
+        let provider = "test.folder-gone";
+        agent::plugins::provide(provider, r#"{"name": "T", "available": true}"#).unwrap();
+        agent::plugins::load_for_test(provider);
+        let app = gpui::TestAppContext::single();
+        let main = std::env::temp_dir();
+        let gone = main.join(format!("hal-gone-{}/.hal/worktrees/fix", uuid::Uuid::new_v4()));
+        let thread = app.update(|cx| {
+            cx.new(|_| {
+                let mut t = Thread::with_provider(
+                    gone.clone(),
+                    None,
+                    None,
+                    PermissionMode::Auto,
+                    Some(provider.into()),
+                );
+                t.check_folder = true;
+                t
+            })
+        });
+        app.update(|cx| {
+            thread.update(cx, |t, cx| {
+                t.send("Hi".into(), Vec::new(), cx);
+                let first = t.outbox[0].id;
+                assert_eq!(t.folder_pending, Some(first));
+                let options = crate::folder_gone::Options {
+                    recreate: Some((main.clone(), "fix".into())),
+                    elsewhere: Some(main.clone()),
+                };
+                t.folder_ready(&gone, Some(options.clone()), cx);
+                assert_eq!(t.folder_pending, None);
+                let notice = t.items.last().unwrap().id;
+                assert_eq!(t.folder_gone_offer(notice), Some(&options));
+                assert!(t.can_recreate_folder());
+                // Another waits too, under the same notice.
+                t.send("More".into(), Vec::new(), cx);
+                assert_eq!(t.outbox.len(), 2);
+                assert_eq!(t.items.len(), 1);
+                assert!(users(t).is_empty());
+                // Waiting messages don't stop it moving.
+                assert_eq!(t.can_move_to(&main), Ok(()));
+                t.move_to_folder(main.clone(), cx);
+                assert_eq!(t.folder_gone_offer(notice), None);
+            });
+        });
+        // The move done, what waited goes, once the new folder is found.
+        app.run_until_parked();
+        app.update(|cx| {
+            thread.update(cx, |t, _| {
+                assert_eq!(users(t), ["Hi"]);
+                assert_eq!(t.outbox.len(), 1);
+            });
+        });
+    }
+
+    /// A test thread of a provider that's there, working in `cwd`, that
+    /// checks its folder before starting.
+    fn checking_thread(
+        app: &gpui::TestAppContext,
+        provider: &str,
+        cwd: PathBuf,
+    ) -> gpui::Entity<Thread> {
+        agent::plugins::provide(provider, r#"{"name": "T", "available": true}"#).unwrap();
+        agent::plugins::load_for_test(provider);
+        app.update(|cx| {
+            cx.new(|_| {
+                let mut t = Thread::with_provider(
+                    cwd,
+                    None,
+                    None,
+                    PermissionMode::Auto,
+                    Some(provider.into()),
+                );
+                t.check_folder = true;
+                t
+            })
+        })
+    }
+
+    fn outbox_texts(t: &Thread) -> Vec<&str> {
+        t.outbox.iter().map(|o| o.text.as_str()).collect()
+    }
+
+    /// Git refuses to make the worktree again (its branch is out in another
+    /// worktree): the notice says why and offers the same choices at once,
+    /// the messages still waiting; carrying on in the main checkout sends
+    /// them there.
+    #[test]
+    fn a_failed_recreate_offers_the_choices_again() {
+        use crate::folder_gone::testing::{git as run_git, removed_worktree, repo};
+        let (dir, main) = repo();
+        let gone = removed_worktree(&main, "fix");
+        git::prune_worktrees(&main);
+        run_git(&main, &["worktree", "add", dir.0.join("other").to_str().unwrap(), "fix"]);
+        let app = gpui::TestAppContext::single();
+        let thread = checking_thread(&app, "test.recreate-fails", gone.clone());
+        app.update(|cx| {
+            thread.update(cx, |t, cx| {
+                t.send("Hi".into(), Vec::new(), cx);
+                t.send("More".into(), Vec::new(), cx);
+            });
+        });
+        app.run_until_parked();
+        let options = app.update(|cx| {
+            let t = thread.read(cx);
+            assert!(t.can_recreate_folder());
+            assert!(crate::plugins::cli_thread::needs_you(t).unwrap().contains("folder is gone"));
+            t.folder_gone.clone().unwrap().options
+        });
+        app.update(|cx| thread.update(cx, |t, cx| t.recreate_folder(cx)));
+        app.run_until_parked();
+        app.update(|cx| {
+            thread.update(cx, |t, cx| {
+                let notice = t.items.last().unwrap().id;
+                assert_eq!(t.folder_gone_offer(notice), Some(&options), "the same choices");
+                assert!(matches!(
+                    &t.items.last().unwrap().kind,
+                    ItemKind::Notice { text, error: true, .. }
+                        if text.starts_with("Couldn't make the worktree again: 'fix' is")
+                ));
+                assert!(!t.has_pending_dispatch());
+                assert!(t.session.is_none() && users(t).is_empty());
+                assert_eq!(outbox_texts(t), ["Hi", "More"]);
+                assert_eq!(t.cwd, gone);
+                // Carry on in the main checkout.
+                assert_eq!(t.can_move_to(&main), Ok(()));
+                t.move_to_folder(main.clone(), cx);
+            });
+        });
+        app.run_until_parked();
+        app.update(|cx| {
+            let t = thread.read(cx);
+            assert_eq!(users(t), ["Hi"]);
+            assert_eq!(outbox_texts(t), ["More"]);
+        });
+    }
+
+    /// The folder picked to carry on in is gone too by the time the thread
+    /// moves: nothing starts there, a notice says so and offers what's
+    /// left, and the message still waits.
+    #[test]
+    fn carrying_on_in_a_folder_gone_meanwhile_starts_nothing() {
+        let tmp = std::env::temp_dir().join(format!("hal-gone-{}", uuid::Uuid::new_v4()));
+        let app = gpui::TestAppContext::single();
+        let thread = checking_thread(&app, "test.continue-gone", tmp.join("first"));
+        app.update(|cx| thread.update(cx, |t, cx| t.send("Hi".into(), Vec::new(), cx)));
+        app.run_until_parked();
+        let target = tmp.join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        app.update(|cx| {
+            thread.update(cx, |t, cx| {
+                assert!(t.waits_for_folder());
+                assert_eq!(t.can_move_to(&target), Ok(()));
+                std::fs::remove_dir_all(&tmp).unwrap();
+                t.move_to_folder(target.clone(), cx);
+            });
+        });
+        app.run_until_parked();
+        app.update(|cx| {
+            let t = thread.read(cx);
+            assert!(t.session.is_none() && users(t).is_empty());
+            assert_eq!(outbox_texts(t), ["Hi"]);
+            let notice = t.items.last().unwrap().id;
+            let offer = t.folder_gone_offer(notice).expect("offers the choices again");
+            assert_eq!(offer.recreate, None);
+            assert!(matches!(
+                &t.items.last().unwrap().kind,
+                ItemKind::Notice { text, .. } if text.contains(&target.display().to_string())
+            ));
+        });
+    }
+
+    /// Messages held for a new worktree go out in their order once it's
+    /// made, even when the first waits again (here for its folder check).
+    #[test]
+    fn messages_held_for_a_worktree_keep_their_order() {
+        let (_dir, main) = crate::folder_gone::testing::repo();
+        let app = gpui::TestAppContext::single();
+        let thread = checking_thread(&app, "test.worktree-order", main.clone());
+        app.update(|cx| {
+            thread.update(cx, |t, cx| {
+                t.make_worktree(main.clone(), "w".into(), cx);
+                t.send("One".into(), Vec::new(), cx);
+                t.send("Two".into(), Vec::new(), cx);
+                assert!(users(t).is_empty());
+            });
+        });
+        app.run_until_parked();
+        app.update(|cx| {
+            let t = thread.read(cx);
+            assert_eq!(t.cwd, git::worktree_path(&main, "w"));
+            assert_eq!(users(t), ["One"]);
+            assert_eq!(outbox_texts(t), ["Two"]);
+        });
+    }
+
+    /// A folder found there lets the message that waited for the check go.
+    #[test]
+    fn a_folder_thats_there_sends_what_waited() {
+        let provider = "test.folder-there";
+        agent::plugins::provide(provider, r#"{"name": "T", "available": true}"#).unwrap();
+        agent::plugins::load_for_test(provider);
+        let app = gpui::TestAppContext::single();
+        let here = std::env::temp_dir();
+        app.update(|cx| {
+            let thread = cx.new(|_| {
+                let mut t = Thread::with_provider(
+                    here.clone(),
+                    None,
+                    None,
+                    PermissionMode::Auto,
+                    Some(provider.into()),
+                );
+                t.check_folder = true;
+                t
+            });
+            thread.update(cx, |t, cx| {
+                t.send("Hi".into(), Vec::new(), cx);
+                assert!(users(t).is_empty());
+                t.folder_ready(&here, None, cx);
+                assert_eq!(users(t), ["Hi"]);
+                assert!(t.folder_gone.is_none());
             });
         });
     }

@@ -19,6 +19,7 @@ mod computers;
 mod data_folder;
 mod dev;
 mod dev_terminals;
+mod folder_gone;
 // Watches AppKit's display link; other platforms have no such stall.
 #[cfg(target_os = "macos")]
 mod frames;

@@ -1344,6 +1344,27 @@ async fn load_history(thread: &Entity<Thread>, cx: &mut AsyncApp) -> Result<(), 
     Ok(())
 }
 
+/// Why a thread waits for the user, if it does: the rest of "Needs the
+/// user:".
+pub(crate) fn needs_you(t: &Thread) -> Option<&'static str> {
+    if t.has_pending_permission() {
+        Some("")
+    } else if t.has_unconfirmed() {
+        // The queue, the message just sent included, waits on it.
+        Some(
+            " a queued message may have been delivered before its agent stopped. \
+             Nothing more is sent until the user sends it again or removes it.",
+        )
+    } else if t.waits_for_folder() {
+        Some(
+            " its folder is gone; the message waits until the user recreates the worktree \
+             or moves the thread.",
+        )
+    } else {
+        None
+    }
+}
+
 /// Wait until the thread is idle or needs the user, then report. `None`:
 /// no time limit.
 async fn wait(
@@ -1366,18 +1387,7 @@ async fn wait(
             // hasn't started its turn yet.
             let steering =
                 t.outbox.iter().any(|o| o.state == crate::thread::OutgoingState::Steering);
-            let needs_you = if t.has_pending_permission() {
-                Some("")
-            } else if t.has_unconfirmed() {
-                // The queue, the message just sent included, waits on it.
-                Some(
-                    " a queued message may have been delivered before its agent stopped. \
-                     Nothing more is sent until the user sends it again or removes it.",
-                )
-            } else {
-                None
-            };
-            (t.is_running() || steering || t.has_pending_dispatch(), needs_you)
+            (t.is_running() || steering || t.has_pending_dispatch(), needs_you(t))
         });
         if let Some(why) = needs_you {
             return cx.update(|cx| {
