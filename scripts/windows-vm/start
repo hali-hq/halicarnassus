@@ -1,0 +1,15 @@
+#!/bin/sh
+# Boot the Windows test VM headless and wait until SSH answers. A no-op when
+# it's already running.
+set -eu
+. "$(dirname "$0")/lib.sh"
+
+vm_exists || die "no VM in $VM_DIR (scripts/windows-vm/create makes one)"
+if vm_running; then
+    say "already running (pid $(vm_pid))"
+    exit 0
+fi
+started=$(date +%s)
+qemu_start
+wait_ssh "${HAL_WINVM_BOOT_TIMEOUT:-300}" || die "SSH didn't answer; scripts/windows-vm/screenshot shows the screen"
+say "up in $(($(date +%s) - started)) s: ssh on 127.0.0.1:$VM_SSH_PORT${VM_VNC:+, VNC on 127.0.0.1:$((5900 + VM_VNC))}"

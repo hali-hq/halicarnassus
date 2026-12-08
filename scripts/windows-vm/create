@@ -1,0 +1,116 @@
+#!/bin/sh
+# Create the Windows test VM from nothing: download Windows 11 IoT Enterprise
+# LTSC 2024 (ARM64, evaluation) from Microsoft, the virtio drivers, OpenSSH and
+# Git for Windows, then install Windows unattended into a new disk and wait
+# until SSH answers with Git on the PATH. Leaves the VM stopped.
+#
+# Needs: brew install qemu xorriso. Takes about 50 minutes; the downloads are
+# kept in $HAL_WINVM_DIR/downloads, so a second `create` (after deleting
+# disk.qcow2 and created) skips them.
+set -eu
+. "$(dirname "$0")/lib.sh"
+here=$(cd "$(dirname "$0")" && pwd)
+
+# Pinned downloads: name, URL, SHA-256. Microsoft and Fedora don't publish a
+# checksum file we can fetch (the evaluation center's hash PDF link goes
+# nowhere), so those two are pinned to the hash of the file their HTTPS
+# servers gave us; GitHub's are the release assets' published digests.
+WIN_ISO=win11-iot-ltsc-2024-arm64-eval.iso
+WIN_URL='https://go.microsoft.com/fwlink/?linkid=2269595&clcid=0x409&culture=en-us&country=us'
+WIN_SHA=3dcdba9c9c0aa0430d4332b60c9afcb3cd613d648a49cbba2d4ef7b5978f32e8
+VIRTIO_ISO=virtio-win-0.1.302.iso
+VIRTIO_URL=https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/archive-virtio/virtio-win-0.1.302-1/virtio-win-0.1.302.iso
+VIRTIO_SHA=303f7ae40dad495d6ae474fdc571df58958a4dbc5c37a522d80f9a203867949d
+SSH_MSI=OpenSSH-ARM64-v10.4.0.0.msi
+SSH_URL=https://github.com/PowerShell/Win32-OpenSSH/releases/download/10.4.0.0p1-Preview/OpenSSH-ARM64-v10.4.0.0.msi
+SSH_SHA=75fa139d8975eedb706d9180f454e2148af09d417692825f383fe00610b00e21
+GIT_EXE=Git-2.56.1.2-arm64.exe
+GIT_URL=https://github.com/git-for-windows/git/releases/download/v2.56.1.windows.2/Git-2.56.1.2-arm64.exe
+GIT_SHA=5ff5bb442ad5cfead030b4a3e490dc7e7d74b83f3a6b1ed85c8e66529c36cbff
+
+# How long the install may take before we give up.
+INSTALL_TIMEOUT=${HAL_WINVM_INSTALL_TIMEOUT:-7200}
+
+vm_exists && die "a VM already exists in $VM_DIR (delete it to start over)"
+vm_running && die "a VM is running from $VM_DIR; stop it first"
+for tool in "$QEMU" qemu-img xorriso ssh-keygen nc; do
+    command -v "$tool" >/dev/null || die "$tool not found (brew install qemu xorriso)"
+done
+
+mkdir -p "$VM_DIR/downloads"
+# The ISOs, a disk that grows to ~25 GB during the install, and some room.
+free_gb=$(df -g "$VM_DIR" | awk 'NR==2 {print $4}')
+[ "$free_gb" -ge 40 ] || die "only ${free_gb} GB free on the disk holding $VM_DIR; need 40"
+
+start=$(date +%s)
+
+fetch() { # name url sha256
+    file="$VM_DIR/downloads/$1"
+    if [ -f "$file" ] && [ "$(openssl dgst -sha256 -r "$file" | cut -d' ' -f1)" = "$3" ]; then
+        return 0
+    fi
+    say "downloading $1"
+    curl -fL --retry 5 --progress-bar -o "$file.part" "$2"
+    got=$(openssl dgst -sha256 -r "$file.part" | cut -d' ' -f1)
+    [ "$got" = "$3" ] || die "$1: SHA-256 is $got, expected $3"
+    mv "$file.part" "$file"
+}
+fetch "$WIN_ISO" "$WIN_URL" "$WIN_SHA"
+fetch "$VIRTIO_ISO" "$VIRTIO_URL" "$VIRTIO_SHA"
+fetch "$SSH_MSI" "$SSH_URL" "$SSH_SHA"
+fetch "$GIT_EXE" "$GIT_URL" "$GIT_SHA"
+
+# A fresh key and password for this VM.
+rm -f "$VM_DIR/id_ed25519" "$VM_DIR/id_ed25519.pub" "$VM_DIR/known_hosts"
+ssh-keygen -q -t ed25519 -N '' -C hal-windows-vm -f "$VM_DIR/id_ed25519"
+# Letters and digits only, so it needs no escaping in XML or the registry.
+password="Hal-$(LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c 20)"
+(umask 077 && printf '%s\n' "$password" >"$VM_DIR/password")
+
+# The setup ISO: autounattend.xml at its root, the rest under hal\.
+media="$VM_DIR/setup-media"
+rm -rf "$media" && mkdir -p "$media/hal/drivers"
+sed -e "s/@USER@/$VM_USER/g" -e "s/@PASSWORD@/$password/g" \
+    "$here/autounattend.xml" >"$media/autounattend.xml"
+cp "$here/setup.ps1" "$media/hal/setup.ps1"
+cp "$VM_DIR/password" "$media/hal/password"
+cp "$VM_DIR/id_ed25519.pub" "$media/hal/authorized_keys"
+cp "$VM_DIR/downloads/$SSH_MSI" "$media/hal/OpenSSH-ARM64.msi"
+cp "$VM_DIR/downloads/$GIT_EXE" "$media/hal/Git-arm64.exe"
+xorriso -osirrox on -indev "$VM_DIR/downloads/$VIRTIO_ISO" \
+    -extract /NetKVM/w11/ARM64 "$media/hal/drivers/NetKVM" >/dev/null 2>&1
+chmod -R u+w "$media"
+rm -f "$VM_DIR/setup.iso"
+xorriso -as mkisofs -quiet -J -joliet-long -r -V HALSETUP -o "$VM_DIR/setup.iso" "$media"
+rm -rf "$media"
+
+rm -f "$VM_DIR/disk.qcow2" "$VM_DIR/created"
+qemu-img create -q -f qcow2 "$VM_DIR/disk.qcow2" "$VM_DISK_SIZE"
+cp "$(dirname "$EDK2_CODE")/edk2-arm-vars.fd" "$VM_DIR/efivars.fd"
+chmod u+w "$VM_DIR/efivars.fd"
+
+say "installing Windows (headless${VM_VNC:+; VNC on 127.0.0.1:$((5900 + VM_VNC)) for a look})"
+qemu_start \
+    -drive "if=none,id=win,media=cdrom,readonly=on,file=$VM_DIR/downloads/$WIN_ISO" \
+    -device usb-storage,drive=win,bootindex=0 \
+    -drive "if=none,id=setup,media=cdrom,readonly=on,file=$VM_DIR/setup.iso" \
+    -device usb-storage,drive=setup
+
+# Windows' boot loader on the ISO waits for "Press any key to boot from CD".
+i=0
+while [ $i -lt 30 ]; do
+    monitor 'sendkey ret' >/dev/null 2>&1 || true
+    sleep 1
+    i=$((i + 1))
+done
+
+say "waiting for setup to finish (up to $((INSTALL_TIMEOUT / 60)) min)"
+wait_ssh "$INSTALL_TIMEOUT" || die "SSH didn't answer within $INSTALL_TIMEOUT s; VNC or scripts/windows-vm/screenshot shows where it stuck"
+vm_ssh 'type C:\hal\setup-done' >/dev/null || die "setup.ps1 didn't finish (C:\\hal\\setup.log in the VM)"
+vm_ssh 'git --version'
+
+# Windows is still busy just after setup; give it longer to shut down.
+HAL_WINVM_STOP_TIMEOUT=600 "$here/stop"
+rm -f "$VM_DIR/setup.iso"
+touch "$VM_DIR/created"
+say "created in $(( ($(date +%s) - start) / 60 )) min; scripts/windows-vm/start boots it"

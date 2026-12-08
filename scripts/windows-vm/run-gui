@@ -1,0 +1,37 @@
+#!/bin/sh
+# Start a program on the Windows test VM's desktop, in the auto-logged-on
+# user's session (programs started over plain SSH get no desktop and draw
+# nowhere). A scheduled task does the launching; this returns once it started.
+# A bare name means C:\hal\deploy\<name>. Its stdout and stderr go to
+# C:\hal\logs\<name>.log (`scripts/windows-vm/ssh type C:\hal\logs\<name>.log`).
+# It refuses while the program is still running; stop it with
+# `scripts/windows-vm/ssh 'taskkill /im <name>.exe /f'`.
+#   scripts/windows-vm/run-gui app.exe --flag
+set -eu
+. "$(dirname "$0")/lib.sh"
+
+[ $# -ge 1 ] || die "usage: scripts/windows-vm/run-gui <exe> [args…] (arguments are joined with spaces, so one containing a space is split)"
+vm_running || die "the VM isn't running (scripts/windows-vm/start)"
+exe=$1
+shift
+case "$exe" in *\\* | *:*) ;; *) exe="$VM_DEPLOY_DIR\\$exe" ;; esac
+
+# PowerShell single-quoted literals: double any single quote.
+q() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/''/g")"; }
+ps="\$ProgressPreference = 'SilentlyContinue'; \$exe = $(q "$exe"); \$argv = $(q "$*")
+\$name = [IO.Path]::GetFileNameWithoutExtension(\$exe)
+\$log = \"C:\\hal\\logs\\\$name.log\"
+# conhost --headless gives cmd (and a console program) no visible window.
+\$cmd = '/c \"\"' + \$exe + '\" ' + \$argv + ' > \"' + \$log + '\" 2>&1\"'
+\$action = New-ScheduledTaskAction -Execute conhost.exe -Argument ('--headless cmd.exe ' + \$cmd) -WorkingDirectory (Split-Path \$exe)
+\$task = Get-ScheduledTask -TaskName \"hal-\$name\" -ErrorAction SilentlyContinue
+if (\$task -and \$task.State -eq 'Running') {
+    [Console]::Error.WriteLine(\"\$name is still running; stop it with: scripts/windows-vm/ssh 'taskkill /im \$name.exe /f'\")
+    exit 1
+}
+\$principal = New-ScheduledTaskPrincipal -UserId \$env:USERNAME -LogonType Interactive
+Register-ScheduledTask -TaskName \"hal-\$name\" -Action \$action -Principal \$principal -Force | Out-Null
+Start-ScheduledTask -TaskName \"hal-\$name\"
+\"started \$exe; log: \$log\""
+encoded=$(printf '%s' "$ps" | iconv -f UTF-8 -t UTF-16LE | base64 | tr -d '\n')
+vm_ssh "powershell -NoProfile -NonInteractive -EncodedCommand $encoded"

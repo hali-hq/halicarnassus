@@ -1,0 +1,8 @@
+#!/bin/sh
+# Run a command in the Windows test VM, or open a shell with no arguments.
+# The remote shell is cmd.exe: `scripts/windows-vm/ssh powershell -c "Get-Date"`.
+set -eu
+. "$(dirname "$0")/lib.sh"
+
+vm_running || die "the VM isn't running (scripts/windows-vm/start)"
+vm_ssh "$@"

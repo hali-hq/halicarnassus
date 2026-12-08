@@ -1,0 +1,23 @@
+#!/bin/sh
+# Shut the Windows test VM down: ask Windows over SSH (or ACPI, if SSH is
+# down), wait up to HAL_WINVM_STOP_TIMEOUT seconds (120), then kill QEMU.
+set -eu
+. "$(dirname "$0")/lib.sh"
+
+pid=$(vm_pid) || { say "not running"; exit 0; }
+if ! vm_ssh -o BatchMode=yes 'shutdown /s /f /t 0' >/dev/null 2>&1; then
+    monitor system_powerdown >/dev/null 2>&1 || true
+fi
+deadline=$(($(date +%s) + ${HAL_WINVM_STOP_TIMEOUT:-120}))
+while kill -0 "$pid" 2>/dev/null; do
+    if [ "$(date +%s)" -ge "$deadline" ]; then
+        say "Windows didn't shut down in time; killing QEMU"
+        kill "$pid" 2>/dev/null || true
+        sleep 2
+        kill -9 "$pid" 2>/dev/null || true
+        break
+    fi
+    sleep 2
+done
+rm -f "$VM_DIR/qemu.pid" "$VM_DIR/monitor.sock"
+say "stopped"

@@ -287,6 +287,54 @@ Key hooks (see the top of [`src/dev.rs`](src/dev.rs) for the full list):
 - `HAL_AS_INSTALLED=1` — simulate a downloaded release bundle for testing built-in customization and three-way merges
 - `HAL_RESTART_AT`, `HAL_CRASH`, `HAL_RELOAD`, `HAL_INSTALL_TOOLCHAIN_AT`, `HAL_NO_SYSTEM_RUST=1`, `HAL_GRANT_ALL=1`
 
+### Testing on Windows
+
+`scripts/windows-vm/` runs a Windows 11 IoT Enterprise LTSC 2024 (ARM64, evaluation) VM on an
+Apple Silicon Mac under QEMU with HVF, headless, with no human steps. Builds are cross-compiled
+on the Mac and copied in; x86_64 builds run under Windows' x64 emulation.
+
+```sh
+brew install qemu xorriso
+scripts/windows-vm/create            # downloads and installs unattended (~50 min, once)
+scripts/windows-vm/start             # boots headless, returns when SSH answers
+RUSTFLAGS="-C target-feature=+crt-static" cargo xwin build --target x86_64-pc-windows-msvc
+scripts/windows-vm/deploy target/x86_64-pc-windows-msvc/debug/app.exe   # to C:\hal\deploy
+scripts/windows-vm/ssh 'C:\hal\deploy\app.exe --version'
+scripts/windows-vm/run-gui app.exe   # on the desktop; output in C:\hal\logs\app.log
+scripts/windows-vm/ssh 'taskkill /im app.exe /f'   # stops it
+scripts/windows-vm/screenshot /tmp/win.png
+scripts/windows-vm/stop
+```
+
+- **Cross-compiling** needs `cargo install cargo-xwin`, `rustup target add
+  x86_64-pc-windows-msvc` and `brew install llvm lld`, with an `rc.exe` on the `PATH` for build
+  scripts that compile resources: `mkdir -p /tmp/xwin-bin && ln -sf
+  /opt/homebrew/opt/llvm/bin/llvm-rc /tmp/xwin-bin/rc.exe` and
+  `PATH="/tmp/xwin-bin:/opt/homebrew/opt/llvm/bin:/opt/homebrew/opt/lld/bin:$PATH"`.
+- **Static CRT:** link with `-C target-feature=+crt-static`. `cargo xwin` links the MSVC runtime
+  dynamically by default, and LTSC has no VC++ runtime installed, so such an exe exits with
+  0xC0000135 (a DLL is missing).
+- **GPUI shaders:** a release cross-build of `gpui_windows` fails (its build script runs
+  `fxc.exe` only on a Windows host). A debug build compiles its HLSL at run time from
+  `CARGO_MANIFEST_DIR`, a Mac path, so copy the crate's `src/*.hlsl` to that same path in the VM
+  before `run-gui` (for testing only).
+- **Where it lives:** `${HAL_WINVM_DIR:-~/.local/share/hal-windows-vm}` holds the downloads, the
+  sparse 80 GB disk, the SSH key and the VM user's generated password; nothing is in the repo.
+  Delete `disk.qcow2` and `created` there to install again (the downloads are kept).
+- **Inside:** user `hal` (an administrator, logged on automatically), OpenSSH Server with
+  key-only logins (the remote shell is `cmd.exe`), Git for Windows, no Windows Update, no sleep
+  or screen lock. The display is QEMU's `ramfb` (800×600, no GPU), so GPUI draws with WARP.
+- **Settings** (environment variables, defaults in brackets): `HAL_WINVM_DIR`
+  [`~/.local/share/hal-windows-vm`], `HAL_WINVM_SSH_PORT` [2222, on 127.0.0.1], `HAL_WINVM_VNC`
+  [5, the VNC display number, so port 5905 on 127.0.0.1; empty turns VNC off],
+  `HAL_WINVM_CPUS` [6], `HAL_WINVM_MEM` [12G], `HAL_WINVM_DISK` [80G, read by `create`],
+  `HAL_WINVM_INSTALL_TIMEOUT` [7200 s], `HAL_WINVM_BOOT_TIMEOUT` [300 s],
+  `HAL_WINVM_STOP_TIMEOUT` [120 s], `HAL_WINVM_EDK2` [Homebrew QEMU's `edk2-aarch64-code.fd`].
+- **`run-gui`** goes through a scheduled task in the logged-on user's session: a program started
+  over SSH gets no desktop and draws nowhere. It refuses while the same program is still
+  running; stop it with `scripts/windows-vm/ssh 'taskkill /im <name>.exe /f'`. Arguments are
+  joined with spaces, so one that contains a space is split in two.
+
 ## Releases and updates
 
 Releases are built by GitHub Actions:

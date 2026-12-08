@@ -1,0 +1,10 @@
+#!/bin/sh
+# Copy files or folders into the Windows test VM's C:\hal\deploy (which
+# `run-gui` and `ssh` commands can then use, e.g. C:\hal\deploy\app.exe).
+set -eu
+. "$(dirname "$0")/lib.sh"
+
+[ $# -gt 0 ] || die "usage: scripts/windows-vm/deploy <file or folder>…"
+vm_running || die "the VM isn't running (scripts/windows-vm/start)"
+# shellcheck disable=SC2046
+scp -q -r $(ssh_opts | sed 's/-p /-P /') "$@" "$VM_USER@127.0.0.1:/C:/hal/deploy/"

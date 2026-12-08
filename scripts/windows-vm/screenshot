@@ -1,0 +1,13 @@
+#!/bin/sh
+# Save the Windows test VM's screen as a PNG, from QEMU's monitor (so it works
+# whatever runs inside the VM).
+set -eu
+. "$(dirname "$0")/lib.sh"
+
+[ $# -eq 1 ] || die "usage: scripts/windows-vm/screenshot <file.png>"
+vm_running || die "the VM isn't running (scripts/windows-vm/start)"
+case "$1" in /*) out=$1 ;; *) out="$(pwd)/$1" ;; esac
+rm -f "$out"
+reply=$(monitor "screendump $out -f png")
+[ -s "$out" ] || die "screendump failed: $reply"
+echo "$out"
