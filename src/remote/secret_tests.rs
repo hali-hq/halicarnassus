@@ -128,7 +128,7 @@ impl Setup {
         self.out[&conn]
             .try_iter()
             .filter_map(|out| match out {
-                server::Out::Message(text, _) => Some(text.to_string()),
+                server::Out::Message(text, _) => Some(text),
                 _ => None,
             })
             .collect()

@@ -748,7 +748,6 @@ impl Proc {
 
 // ---- Starting ------------------------------------------------------------------------
 
-#[expect(clippy::too_many_lines, reason = "one spawn, piped or on a PTY, step by step")]
 fn start(
     key: Key,
     serial: u64,

@@ -101,10 +101,9 @@ fn refresh_found_in(home: PathBuf, cx: &mut App) {
 /// Candidate roots for finding a transcript when resuming a thread.
 fn found() -> Vec<PathBuf> {
     let mut dirs = scan_home(&home());
-    for extra in [default_dir()] {
-        if !dirs.contains(&extra) && extra.is_dir() {
-            dirs.push(extra);
-        }
+    let extra = default_dir();
+    if !dirs.contains(&extra) && extra.is_dir() {
+        dirs.push(extra);
     }
     dirs.sort();
     dirs

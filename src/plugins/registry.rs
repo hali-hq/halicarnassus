@@ -4818,7 +4818,7 @@ pub(crate) mod tests {
             e
         };
         let pr = "https://github.com/*/*/pull/*";
-        let entries = vec![
+        let entries = [
             claiming("github-pr", Origin::Builtin, "hal.github-pr", pr, Some("prs")),
             claiming(
                 "issues",

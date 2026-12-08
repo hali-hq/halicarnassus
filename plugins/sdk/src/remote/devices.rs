@@ -420,7 +420,7 @@ mod tests {
         let site = format!("remote:{MAC_BOOK}:/Users/me/site");
         assert_eq!(
             new_thread_on(&on_it(), || Device::ThisMac, None, |_| Some(site.clone())),
-            Some(NewThread::Project(site.clone()))
+            Some(NewThread::Project(site))
         );
         assert_eq!(
             new_thread_on(&on_it(), || Device::ThisMac, None, |_| None),

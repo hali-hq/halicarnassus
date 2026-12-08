@@ -6350,12 +6350,12 @@ mod tests {
             let t = thread.read(cx);
             assert_eq!(t.account.as_deref(), Some("work"));
             assert_eq!(t.claude_config_dir.as_deref(), Some(work.as_path()));
-            assert!(work.join("projects/-repo/s1.jsonl").is_file());
             assert!(t.resume_to_prepare(cx).is_none(), "the next message resumes there");
             let last = t.history().unwrap().last().map(|i| &i.kind);
             assert!(matches!(last, Some(ItemKind::Notice { text, divider: true, .. })
                     if text.starts_with("Moved to ") && text.ends_with(" · Work")));
         });
+        assert!(work.join("projects/-repo/s1.jsonl").is_file());
         // The session is gone from where it last ran: it stays on Work.
         std::fs::remove_dir_all(&work).unwrap();
         app.update(|cx| thread.update(cx, |t, cx| t.set_account(Some("main".into()), cx)));
@@ -7399,13 +7399,12 @@ mod tests {
         let target = tmp.join("target");
         std::fs::create_dir_all(&target).unwrap();
         app.update(|cx| {
-            thread.update(cx, |t, cx| {
-                assert!(t.waits_for_folder());
-                assert_eq!(t.can_move_to(&target), Ok(()));
-                std::fs::remove_dir_all(&tmp).unwrap();
-                t.move_to_folder(target.clone(), cx);
-            });
+            let t = thread.read(cx);
+            assert!(t.waits_for_folder());
+            assert_eq!(t.can_move_to(&target), Ok(()));
         });
+        std::fs::remove_dir_all(&tmp).unwrap();
+        app.update(|cx| thread.update(cx, |t, cx| t.move_to_folder(target.clone(), cx)));
         app.run_until_parked();
         app.update(|cx| {
             let t = thread.read(cx);

@@ -1491,7 +1491,7 @@ mod tests {
         use super::super::mirror::ServerState;
         connected("boot-1", cx);
         let props = CreateProps::fresh(Some("boot-1".into()));
-        let pane = pane_for(Some(props.clone()), panels::RemoteProps::default(), cx);
+        let pane = pane_for(Some(props), panels::RemoteProps::default(), cx);
         let elsewhere = pane_for(
             Some(CreateProps::fresh(Some("boot-1".into()))),
             panels::RemoteProps::default(),

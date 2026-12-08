@@ -1388,25 +1388,24 @@ mod tests {
             assert!(!fresh);
         });
         fs::remove_dir_all(dir).unwrap();
-        for key in ["requires:future-feature"] {
-            let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
-            block_on(async {
-                let (db, _, fresh) = open(&dir).await.unwrap();
-                assert!(fresh);
-                drop(db);
+        let key = "requires:future-feature";
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        block_on(async {
+            let (db, _, fresh) = open(&dir).await.unwrap();
+            assert!(fresh);
+            drop(db);
 
-                let (db, _, fresh) = open(&dir).await.unwrap();
-                assert!(!fresh, "an existing unmarked database still opens");
-                record_requirement(&db, key).await.unwrap();
-                record_requirement(&db, key).await.unwrap();
-                drop(db);
+            let (db, _, fresh) = open(&dir).await.unwrap();
+            assert!(!fresh, "an existing unmarked database still opens");
+            record_requirement(&db, key).await.unwrap();
+            record_requirement(&db, key).await.unwrap();
+            drop(db);
 
-                let err = open(&dir).await.err().expect("marked database opened");
-                assert!(err.to_string().contains("This data needs a newer Halicarnassus"));
-                assert!(err.to_string().contains(key.strip_prefix("requires:").unwrap()));
-            });
-            fs::remove_dir_all(dir).unwrap();
-        }
+            let err = open(&dir).await.err().expect("marked database opened");
+            assert!(err.to_string().contains("This data needs a newer Halicarnassus"));
+            assert!(err.to_string().contains(key.strip_prefix("requires:").unwrap()));
+        });
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

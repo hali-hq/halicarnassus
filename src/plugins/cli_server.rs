@@ -440,6 +440,100 @@ fn remove_project(which: &str, given: &Path, cx: &mut App) -> Reply {
     }
 }
 
+/// `hal computers …`: the computers this one is a client of. Listing is
+/// for anyone. Pairing and the rest are Settings → Remote's (pairing
+/// trusts another computer), except on a test instance started with
+/// `HAL_DEV_COMPUTERS=1`, where they let tests pair without the UI:
+///
+/// - `add <file>`: pair with the link in `<file>` (read here, so the link
+///   is never in the command, its output or the log);
+/// - `confirm <id> <digits> yes|no`, `cancel|forget|retry <id>`,
+///   `rename <id> <name…>`.
+pub async fn computers(args: &[String], cx: &mut AsyncApp) -> Reply {
+    use crate::computers::Action;
+    let dev = std::env::var_os("HAL_DEV_COMPUTERS").is_some();
+    let arg = |i: usize| args.get(i).map(String::as_str);
+    let action = match (arg(0), arg(1)) {
+        (None | Some("list"), None) => {
+            return ok(cx.update(|cx| describe_computers(&crate::computers::list(cx), dev)));
+        }
+        _ if !dev => {
+            return fail("Pair, rename and forget computers in Settings → Remote.");
+        }
+        (Some("add"), Some(file)) => {
+            let file = PathBuf::from(file);
+            let read = cx.background_spawn(async move { std::fs::read_to_string(file) }).await;
+            match read {
+                Ok(link) => Action::Add(link.trim().to_owned()),
+                Err(err) => return fail(format!("Couldn't read the link's file: {err}")),
+            }
+        }
+        (Some("confirm"), Some(id)) => match (arg(2), arg(3)) {
+            (Some(digits), Some(answer @ ("yes" | "no"))) => Action::Confirm {
+                server: id.to_owned(),
+                digits: digits.to_owned(),
+                matches: answer == "yes",
+            },
+            _ => return fail("Usage: hal computers confirm <id> <digits> yes|no"),
+        },
+        (Some("cancel"), Some(id)) => Action::Cancel(id.to_owned()),
+        (Some("forget"), Some(id)) => Action::Forget(id.to_owned()),
+        (Some("retry"), Some(id)) => Action::Retry(id.to_owned()),
+        (Some("rename"), Some(id)) if args.len() > 2 => {
+            Action::Rename { server: id.to_owned(), name: args[2..].join(" "), initials: None }
+        }
+        _ => {
+            return fail(
+                "Usage: hal computers [add <file> | confirm <id> <digits> yes|no | cancel|forget|retry <id> | rename <id> <name>]",
+            );
+        }
+    };
+    match cx.update(|cx| crate::computers::act(action, cx)) {
+        Ok(id) => ok(id),
+        Err(err) => fail(err),
+    }
+}
+
+/// What `hal computers` prints: a line per computer. `digits`: show a
+/// pairing's digits (a test instance only).
+fn describe_computers(list: &[crate::computers::Listed], digits: bool) -> String {
+    use crate::computers::State;
+    if list.is_empty() {
+        return "No computers: pair one in Settings → Remote.".to_owned();
+    }
+    let lines = list.iter().map(|c| {
+        let state = match &c.state {
+            State::Loading | State::Connecting => "connecting".to_owned(),
+            State::Comparing { digits: d, confirmed: false } if digits && !d.is_empty() => {
+                format!("pairing: compare {d}")
+            }
+            State::Comparing { confirmed: false, .. } => "pairing: compare the digits".to_owned(),
+            State::Comparing { confirmed: true, .. } => {
+                "pairing: waiting for the other computer".to_owned()
+            }
+            State::Connected => "connected".to_owned(),
+            State::Offline { note, retrying, unknown } => format!(
+                "offline{}{}{}",
+                if *retrying { ", retrying" } else { "" },
+                if *unknown { ", not recognised" } else { "" },
+                note_text(Some(note)),
+            ),
+            State::Unpaired { note } => format!("unpaired{}", note_text(Some(note))),
+        };
+        let kind = if c.pairing { " (pairing)" } else { "" };
+        let problem = c.problem.as_deref().map(|p| format!("  ({p})")).unwrap_or_default();
+        format!(
+            "{}  {}{kind}  {state}  {} projects, {} threads{problem}",
+            c.id, c.name, c.projects, c.threads
+        )
+    });
+    lines.collect::<Vec<_>>().join("\n")
+}
+
+fn note_text(note: Option<&str>) -> String {
+    note.filter(|n| !n.is_empty()).map(|n| format!(": {n}")).unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -560,98 +654,4 @@ mod tests {
             );
         }
     }
-}
-
-/// `hal computers …`: the computers this one is a client of. Listing is
-/// for anyone. Pairing and the rest are Settings → Remote's (pairing
-/// trusts another computer), except on a test instance started with
-/// `HAL_DEV_COMPUTERS=1`, where they let tests pair without the UI:
-///
-/// - `add <file>`: pair with the link in `<file>` (read here, so the link
-///   is never in the command, its output or the log);
-/// - `confirm <id> <digits> yes|no`, `cancel|forget|retry <id>`,
-///   `rename <id> <name…>`.
-pub async fn computers(args: &[String], cx: &mut AsyncApp) -> Reply {
-    use crate::computers::Action;
-    let dev = std::env::var_os("HAL_DEV_COMPUTERS").is_some();
-    let arg = |i: usize| args.get(i).map(String::as_str);
-    let action = match (arg(0), arg(1)) {
-        (None | Some("list"), None) => {
-            return ok(cx.update(|cx| describe_computers(&crate::computers::list(cx), dev)));
-        }
-        _ if !dev => {
-            return fail("Pair, rename and forget computers in Settings → Remote.");
-        }
-        (Some("add"), Some(file)) => {
-            let file = PathBuf::from(file);
-            let read = cx.background_spawn(async move { std::fs::read_to_string(file) }).await;
-            match read {
-                Ok(link) => Action::Add(link.trim().to_owned()),
-                Err(err) => return fail(format!("Couldn't read the link's file: {err}")),
-            }
-        }
-        (Some("confirm"), Some(id)) => match (arg(2), arg(3)) {
-            (Some(digits), Some(answer @ ("yes" | "no"))) => Action::Confirm {
-                server: id.to_owned(),
-                digits: digits.to_owned(),
-                matches: answer == "yes",
-            },
-            _ => return fail("Usage: hal computers confirm <id> <digits> yes|no"),
-        },
-        (Some("cancel"), Some(id)) => Action::Cancel(id.to_owned()),
-        (Some("forget"), Some(id)) => Action::Forget(id.to_owned()),
-        (Some("retry"), Some(id)) => Action::Retry(id.to_owned()),
-        (Some("rename"), Some(id)) if args.len() > 2 => {
-            Action::Rename { server: id.to_owned(), name: args[2..].join(" "), initials: None }
-        }
-        _ => {
-            return fail(
-                "Usage: hal computers [add <file> | confirm <id> <digits> yes|no | cancel|forget|retry <id> | rename <id> <name>]",
-            );
-        }
-    };
-    match cx.update(|cx| crate::computers::act(action, cx)) {
-        Ok(id) => ok(id),
-        Err(err) => fail(err),
-    }
-}
-
-/// What `hal computers` prints: a line per computer. `digits`: show a
-/// pairing's digits (a test instance only).
-fn describe_computers(list: &[crate::computers::Listed], digits: bool) -> String {
-    use crate::computers::State;
-    if list.is_empty() {
-        return "No computers: pair one in Settings → Remote.".to_owned();
-    }
-    let lines = list.iter().map(|c| {
-        let state = match &c.state {
-            State::Loading | State::Connecting => "connecting".to_owned(),
-            State::Comparing { digits: d, confirmed: false } if digits && !d.is_empty() => {
-                format!("pairing: compare {d}")
-            }
-            State::Comparing { confirmed: false, .. } => "pairing: compare the digits".to_owned(),
-            State::Comparing { confirmed: true, .. } => {
-                "pairing: waiting for the other computer".to_owned()
-            }
-            State::Connected => "connected".to_owned(),
-            State::Offline { note, retrying, unknown } => format!(
-                "offline{}{}{}",
-                if *retrying { ", retrying" } else { "" },
-                if *unknown { ", not recognised" } else { "" },
-                note_text(Some(note)),
-            ),
-            State::Unpaired { note } => format!("unpaired{}", note_text(Some(note))),
-        };
-        let kind = if c.pairing { " (pairing)" } else { "" };
-        let problem = c.problem.as_deref().map(|p| format!("  ({p})")).unwrap_or_default();
-        format!(
-            "{}  {}{kind}  {state}  {} projects, {} threads{problem}",
-            c.id, c.name, c.projects, c.threads
-        )
-    });
-    lines.collect::<Vec<_>>().join("\n")
-}
-
-fn note_text(note: Option<&str>) -> String {
-    note.filter(|n| !n.is_empty()).map(|n| format!(": {n}")).unwrap_or_default()
 }

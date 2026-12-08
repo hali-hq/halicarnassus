@@ -1043,7 +1043,7 @@ mod tests {
         let other = BTreeMap::from([("API_TOKEN".into(), "secret".into())]);
         assert_eq!(settings_with_env(Some("{}"), &other).as_deref(), Some("{}"));
         // A mix: only the Claude Code variable reaches the env block.
-        let mut mixed = env.clone();
+        let mut mixed = env;
         mixed.extend(other);
         let merged = Value::parse(&settings_with_env(None, &mixed).unwrap()).unwrap();
         let block = merged.get("env").unwrap();

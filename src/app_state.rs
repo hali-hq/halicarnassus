@@ -4564,18 +4564,19 @@ mod scratch_tests {
         let app = gpui::TestAppContext::single();
         let state = fresh(&app);
         let thread = chat(&state, &app);
-        app.update(|cx| {
+        let folder = app.update(|cx| {
             let t = thread.read(cx);
             let id = t.scratch.clone().expect("a scratch id");
             let folder = scratch::folder(&id).unwrap();
             assert_eq!(t.cwd, folder);
-            assert!(folder.is_dir(), "made before the thread shows");
             assert!(t.scratch_ready && t.may_start_here());
             assert_eq!(state.read(cx).active.as_ref(), Some(&thread));
             // No project, and the root is no project's folder.
             assert!(state.read(cx).project_paths().is_empty());
             assert_eq!(scratch::place(&t.cwd), scratch::Place::Folder(id));
+            folder
         });
+        assert!(folder.is_dir(), "made before the thread shows");
         // ⌘N again reuses the untouched one rather than making a folder.
         app.update(|cx| state.update(cx, |s, cx| s.new_thread(None, cx)));
         app.run_until_parked();
