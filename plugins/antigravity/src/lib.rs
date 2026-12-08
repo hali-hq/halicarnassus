@@ -543,9 +543,10 @@ impl Sess {
     /// Whether to allow a request without asking: in full access, and the
     /// `hal` tool unless the thread's rules ask before it.
     fn allows_by_itself(&self, params: &Value) -> bool {
-        let name = params.get("toolCall").and_then(|c| str_field(c, "name")).unwrap_or_default();
+        let servers = std::slice::from_ref(&self.hal);
+        let server = params.get("toolCall").and_then(|c| acp::mcp_tool(c, servers));
         self.mode == Some(PermissionMode::FullAccess)
-            || (!self.hal_asks && name.starts_with(&format!("mcp_{}_", self.hal)))
+            || (!self.hal_asks && server.is_some_and(|(s, _)| !s.is_empty() && s == self.hal))
     }
 }
 
@@ -3562,12 +3563,21 @@ mod tests {
     #[test]
     fn hal_calls_go_through_unless_the_rules_ask() {
         let hal = parse(r#"{"toolCall":{"name":"mcp_hal_hal"}}"#);
+        let generic = parse(
+            r#"{"toolCall":{"name":"call_mcp_tool","rawInput":{"ServerName":"hal","ToolName":"hal","Arguments":{"args":["whoami"]}}}}"#,
+        );
+        let other_server = parse(
+            r#"{"toolCall":{"name":"call_mcp_tool","rawInput":{"ServerName":"github","ToolName":"merge"}}}"#,
+        );
         let other = parse(r#"{"toolCall":{"name":"run_command"}}"#);
         let mut s = sess();
         assert!(s.allows_by_itself(&hal));
+        assert!(s.allows_by_itself(&generic));
+        assert!(!s.allows_by_itself(&other_server));
         assert!(!s.allows_by_itself(&other));
         s.hal_asks = true;
         assert!(!s.allows_by_itself(&hal));
+        assert!(!s.allows_by_itself(&generic));
         s.mode = Some(PermissionMode::FullAccess);
         assert!(s.allows_by_itself(&other));
     }

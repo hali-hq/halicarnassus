@@ -397,8 +397,23 @@ pub fn tier(result: &Value) -> Option<String> {
         .filter(|n| !n.is_empty())
 }
 
-/// A tool call as the app shows it: (name, input). `servers` are the MCP
-/// servers we gave the agent: it names their tools `mcp_<server>_<tool>`.
+/// The (server, tool) of an MCP tool call. Antigravity calls them through
+/// `call_mcp_tool` (`ServerName`, `ToolName`, `Arguments`); older builds named
+/// them `mcp_<server>_<tool>`, which only `servers` (ours) can split.
+pub fn mcp_tool(call: &Value, servers: &[String]) -> Option<(String, String)> {
+    let name = str_field(call, "name").unwrap_or_default();
+    if name == "call_mcp_tool" {
+        let args = call.get("rawInput").or_else(|| call.get("args"))?;
+        return Some((str_field(args, "ServerName")?, str_field(args, "ToolName")?));
+    }
+    servers.iter().filter(|s| !s.is_empty()).find_map(|s| {
+        let tool = name.strip_prefix(&format!("mcp_{s}_"))?;
+        Some((s.clone(), tool.to_owned()))
+    })
+}
+
+/// A tool call as the app shows it: (name, input). MCP tools become
+/// `mcp__<server>__<tool>` ([`mcp_tool`]; `servers` are the ones we gave it).
 pub fn tool(call: &Value, servers: &[String]) -> (String, Value) {
     let name = str_field(call, "name").unwrap_or_default();
     let kind = str_field(call, "kind").unwrap_or_default();
@@ -413,12 +428,12 @@ pub fn tool(call: &Value, servers: &[String]) -> (String, Value) {
             .or_else(|| arg(&["Path", "AbsolutePath", "TargetFile", "File", "path"]))
             .unwrap_or_default()
     };
-    let mcp = servers
-        .iter()
-        .filter(|s| !s.is_empty())
-        .find_map(|s| Some((s, name.strip_prefix(&format!("mcp_{s}_"))?)));
-    if let Some((server, tool)) = mcp {
-        return (format!("mcp__{server}__{tool}"), without_summary(args));
+    if let Some((server, tool)) = mcp_tool(call, servers) {
+        let input = match name.as_str() {
+            "call_mcp_tool" => args.get("Arguments").cloned().unwrap_or(Value::Null),
+            _ => args,
+        };
+        return (format!("mcp__{server}__{tool}"), without_summary(input));
     }
     match name.as_str() {
         "grep_search" => {
@@ -1235,6 +1250,19 @@ mod tests {
         assert_eq!(tool(&call, &hal()), ("mcp__hal__hal".into(), parse(r#"{"args":["whoami"]}"#)));
         // Another server's keeps Antigravity's name.
         assert_eq!(tool(&call, &[]).0, "mcp_hal_hal");
+
+        // Antigravity 1.5.26 calls every MCP tool through `call_mcp_tool`.
+        let generic = parse(
+            r#"{"toolCallId":"c","name":"call_mcp_tool","kind":"execute","title":"MCP Tool hal","rawInput":{"Arguments":{"args":["whoami"]},"ServerName":"hal","ToolName":"hal"}}"#,
+        );
+        assert_eq!(
+            tool(&generic, &hal()),
+            ("mcp__hal__hal".into(), parse(r#"{"args":["whoami"]}"#))
+        );
+        // Any server's: the call names it.
+        assert_eq!(tool(&generic, &[]).0, "mcp__hal__hal");
+        let broken = parse(r#"{"name":"call_mcp_tool","kind":"execute","title":"MCP Tool"}"#);
+        assert_eq!(mcp_tool(&broken, &hal()), None);
     }
 
     #[test]
