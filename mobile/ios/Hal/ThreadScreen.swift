@@ -271,6 +271,30 @@ final class ThreadModel: TranscriptSource {
         call { [self] in try await machine.answerQuestion(thread: thread, item: item, answers: answers) }
     }
 
+    /// Why the Mac refused a folder-gone notice's choice, by notice.
+    private(set) var folderErrors: [Int64: String] = [:]
+
+    func folderError(item: Int64) -> String? { folderErrors[item] }
+
+    func moveToFolder(item: Int64, folder: String?) {
+        // No folder: its own, which makes the worktree again.
+        guard let to = folder ?? machine.threads[thread]?.cwd else {
+            // Not listed (any more): say so, and the buttons come back.
+            failures += 1
+            folderErrors[item] = Strings.folderGoneUnlisted
+            return
+        }
+        folderErrors[item] = nil
+        Task {
+            do {
+                try await machine.moveThreadToFolder(thread: thread, folder: to)
+            } catch {
+                failures += 1
+                folderErrors[item] = clientMessage(error)
+            }
+        }
+    }
+
     private func call(_ action: @escaping @MainActor () async throws -> Void) {
         Task {
             do {

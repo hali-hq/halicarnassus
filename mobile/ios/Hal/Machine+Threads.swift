@@ -248,6 +248,12 @@ extension Machine {
         try await client.setEffort(thread: thread, effort: effort)
     }
 
+    /// A folder-gone notice's choice: its own folder makes the worktree again.
+    func moveThreadToFolder(thread: String, folder: String) async throws {
+        try live()
+        try await client.moveThreadToFolder(thread: thread, folder: folder)
+    }
+
     func answerPermission(thread: String, item: Int64, allow: Bool, remember: Bool) async throws {
         try live()
         try await client.answerPermission(thread: thread, item: item, allow: allow, remember: remember)

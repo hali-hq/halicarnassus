@@ -311,7 +311,12 @@ pub(crate) mod tests {
             id,
             ix,
             at: None,
-            kind: proto::ItemKind::Notice { text: text.into(), error: false, divider: false },
+            kind: proto::ItemKind::Notice {
+                text: text.into(),
+                error: false,
+                divider: false,
+                folder_gone: None,
+            },
             meta: None,
         }
     }

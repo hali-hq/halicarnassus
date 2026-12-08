@@ -102,6 +102,11 @@ extension Strings {
     static let permissionsTitle = String(localized: "Permissions")
 
     static func permissionAsk(_ tool: String) -> String { String(localized: "Allow \(tool)?") }
+    static let folderGoneRecreate = String(localized: "Recreate worktree")
+    static let folderGoneUnlisted = String(localized: "The computer no longer lists this thread.")
+    static func folderGoneRefused(_ reason: String) -> String {
+        String(localized: "Couldn't move it: \(reason)")
+    }
     static func toolCalls(_ count: Int) -> String {
         count == 1 ? String(localized: "1 call") : String(localized: "\(count) calls")
     }

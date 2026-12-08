@@ -9,12 +9,19 @@ protocol TranscriptActions: AnyObject {
     var stoppedTurnEnd: Int64? { get }
     func answerPermission(item: Int64, allow: Bool, remember: Bool)
     func answerQuestion(item: Int64, answers: [AnswerInfo])
+    /// A folder-gone notice's choice: move the thread to `folder`, or to its
+    /// own folder (nil), which makes the worktree again.
+    func moveToFolder(item: Int64, folder: String?)
+    /// Why the Mac refused notice `item`'s choice, if it did.
+    func folderError(item: Int64) -> String?
     /// An archived thread, read only: its approvals and questions can't be answered.
     var readOnly: Bool { get }
 }
 
 extension TranscriptActions {
     var readOnly: Bool { false }
+    func moveToFolder(item: Int64, folder: String?) {}
+    func folderError(item: Int64) -> String? { nil }
 }
 
 /// What a transcript list reads and asks of its thread: a live one's
@@ -80,10 +87,13 @@ struct TranscriptItemView: View {
                     at: item.at, stoppedByUser: actions.stoppedTurnEnd == item.id
                 )
                 .padding(.vertical, 4)
-            case .notice(let text, _, true):
+            case .notice(let text, _, true, _):
                 DividerRow(text: text).padding(.vertical, 4)
-            case .notice(let text, let error, false):
-                NoticeRow(text: text, error: error)
+            case .notice(let text, let error, false, let folderGone):
+                NoticeRow(
+                    id: item.id, text: text, error: error,
+                    offer: actions.readOnly ? nil : folderGone, actions: actions
+                )
             case .unknown:
                 EmptyView()
             }
@@ -561,6 +571,83 @@ private struct PermissionButtons: View {
     }
 }
 
+/// A folder-gone notice's choices, labelled as on the Mac: "Continue in …"
+/// secondary, "Recreate worktree" primary. `onPick` gets the folder to move
+/// to, or nil for the thread's own (making the worktree again).
+private struct FolderGoneButtons: View {
+    let offer: FolderGoneView
+    let failures: Int
+    let onPick: (String?) -> Void
+    /// Picked: disabled until the Mac's update replaces the card (or it says no).
+    @State private var pickedAt: Int?
+
+    var body: some View {
+        let picked = pickedAt == failures
+        // Side by side when they fit (a long folder name or large text stacks them).
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 8) {
+                Spacer(minLength: 0)
+                buttons(picked)
+            }
+            VStack(alignment: .trailing, spacing: 6) { buttons(picked) }
+                .frame(maxWidth: .infinity, alignment: .trailing)
+        }
+        .font(.subheadline)
+        .disabled(picked)
+        .opacity(picked ? 0.55 : 1)
+    }
+
+    @ViewBuilder private func buttons(_ picked: Bool) -> some View {
+        if let to = offer.continueIn, let label = offer.continueLabel {
+            Button {
+                Haptics.confirm()
+                pick(to)
+            } label: {
+                // A long folder name is cut short, as on the Mac.
+                let shape = RoundedRectangle(cornerRadius: HalRadii.control, style: .continuous)
+                Text(label)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.center)
+                    .foregroundStyle(HalColors.text)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .frame(minHeight: 44)
+                    .background(HalColors.menuBg, in: shape)
+                    .overlay(shape.strokeBorder(HalColors.borderStrong, lineWidth: 1))
+                    .contentShape(shape)
+            }
+            .buttonStyle(.plain)
+            .accessibilityHint(to)
+            .accessibilityIdentifier("folderGone.continue")
+        }
+        if offer.recreate != nil {
+            Button {
+                Haptics.confirm()
+                pick(nil)
+            } label: {
+                let shape = RoundedRectangle(cornerRadius: HalRadii.control, style: .continuous)
+                Text(Strings.folderGoneRecreate)
+                    .fontWeight(.semibold)
+                    .multilineTextAlignment(.center)
+                    .foregroundStyle(picked ? HalColors.textFaint : HalColors.onAccent)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 8)
+                    .frame(minHeight: 44)
+                    .background(picked ? .clear : HalColors.accent, in: shape)
+                    .overlay(shape.strokeBorder(picked ? HalColors.border : .clear, lineWidth: 1))
+                    .contentShape(shape)
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("folderGone.recreate")
+        }
+    }
+
+    private func pick(_ folder: String?) {
+        pickedAt = failures
+        onPick(folder)
+    }
+}
+
 /// The agent's questions: a sand card, an option card per choice, and
 /// "Something else" to write one's own.
 private struct QuestionCard: View {
@@ -856,22 +943,46 @@ private struct DividerRow: View {
 }
 
 private struct NoticeRow: View {
+    let id: Int64
     let text: String
     let error: Bool
+    /// The folder-gone choices under it, if it offers any: then it's a
+    /// card, like a permission prompt's.
+    let offer: FolderGoneView?
+    let actions: TranscriptActions
 
     var body: some View {
-        HStack(spacing: 8) {
-            Image(systemName: error ? "exclamationmark.circle" : "info.circle")
-                .font(.system(size: 14))
-                .foregroundStyle(error ? HalColors.danger : HalColors.textMuted)
-            Text(text).font(.callout).foregroundStyle(HalColors.text)
-            Spacer(minLength: 0)
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Image(systemName: error ? "exclamationmark.circle" : "info.circle")
+                    .font(.system(size: 14))
+                    .foregroundStyle(error ? HalColors.danger : HalColors.textMuted)
+                    .accessibilityHidden(true)
+                Text(text).font(.callout).foregroundStyle(HalColors.text)
+                Spacer(minLength: 0)
+            }
+            if let offer {
+                FolderGoneButtons(offer: offer, failures: actions.failures) { folder in
+                    actions.moveToFolder(item: id, folder: folder)
+                }
+                if let reason = actions.folderError(item: id) {
+                    Text(Strings.folderGoneRefused(reason))
+                        .font(.footnote)
+                        .foregroundStyle(HalColors.danger)
+                        .accessibilityIdentifier("folderGone.error")
+                }
+            }
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(error ? HalColors.dangerCardBg : HalColors.surface, in: RoundedRectangle(cornerRadius: HalRadii.card))
+        .padding(.vertical, offer == nil ? 8 : 12)
+        .background(error ? HalColors.dangerCardBg : HalColors.surface, in: RoundedRectangle(cornerRadius: radius))
         .overlay(
-            RoundedRectangle(cornerRadius: HalRadii.card)
+            RoundedRectangle(cornerRadius: radius)
                 .stroke(error ? HalColors.danger.opacity(0.3) : HalColors.border))
+    }
+
+    /// A card with buttons has a prompt's corners.
+    private var radius: CGFloat {
+        offer == nil ? HalRadii.card : HalRadii.menu
     }
 }

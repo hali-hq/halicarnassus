@@ -345,6 +345,25 @@ fn pairs_then_answers_requests() {
     mac.reply(&client, request.id, Response::Done);
     futures_executor::block_on(unqueue).unwrap();
 
+    // A folder-gone notice's buttons: a move the Mac does, or says why not.
+    let carry_on = start(client.move_thread_to_folder("t".into(), "/Users/me/app".into()));
+    let request = mac.last(&fake.take());
+    assert_eq!(
+        request.request,
+        Request::MoveThreadToFolder { thread: "t".into(), folder: "/Users/me/app".into() }
+    );
+    mac.reply(&client, request.id, Response::Done);
+    futures_executor::block_on(carry_on).unwrap();
+    let refused_move = start(client.move_thread_to_folder("t".into(), "/Users/me".into()));
+    let request = mac.last(&fake.take());
+    let why = "It's in /Users/me already.";
+    let refused = ServerMessage::Reply { id: request.id, result: ReplyResult::Error(why.into()) };
+    for frame in mac.1.seal_json(&refused).unwrap() {
+        client.on_data(1, mac.0.say(Message::binary(frame)));
+    }
+    let error = futures_executor::block_on(refused_move).unwrap_err();
+    assert_eq!(error, ClientError::Host { reason: why.into() });
+
     // Lost mid-request: the caller hears so instead of waiting forever.
     let stop = start(client.stop("t".into()));
     client.on_closed(1, None);

@@ -584,6 +584,7 @@ impl World {
                 text: "Moved to Claude Code · Personal".into(),
                 error: false,
                 divider: true,
+                folder_gone: None,
             },
         );
         self.add_thread("t-auth", hal, "Pick an auth method", Some("auth-method"), None);
@@ -662,6 +663,7 @@ impl World {
                 outbox: Vec::new(),
                 archived_at: None,
                 archive_gen: None,
+                secret_requests: Vec::new(),
             },
         );
         set_model(self.thread_mut(id), &models()[0], Some("medium"));
@@ -728,7 +730,12 @@ impl World {
         self.push(thread, ItemKind::Tool(shot));
         self.push(
             thread,
-            ItemKind::Notice { text: "Switched to Opus".into(), error: false, divider: false },
+            ItemKind::Notice {
+                text: "Switched to Opus".into(),
+                error: false,
+                divider: false,
+                folder_gone: None,
+            },
         );
     }
 
@@ -1744,7 +1751,12 @@ fn request_ready(world: &Shared, conn: u64, request: Request) -> (ReplyResult, b
                 w.tell_thread(&thread);
                 w.push_and_tell(
                     &thread,
-                    ItemKind::Notice { text: "Stopped".into(), error: false, divider: false },
+                    ItemKind::Notice {
+                        text: "Stopped".into(),
+                        error: false,
+                        divider: false,
+                        folder_gone: None,
+                    },
                 );
                 ok(Response::Done)
             }
@@ -1879,7 +1891,10 @@ fn request_ready(world: &Shared, conn: u64, request: Request) -> (ReplyResult, b
                 t.started = false;
                 t.context = None;
                 let text = format!("Handed over to {}", m.provider);
-                w.push_and_tell(&thread, ItemKind::Notice { text, error: false, divider: true });
+                w.push_and_tell(
+                    &thread,
+                    ItemKind::Notice { text, error: false, divider: true, folder_gone: None },
+                );
             }
             w.tell_thread(&thread);
             ok(Response::Done)
@@ -2083,6 +2098,10 @@ fn request_ready(world: &Shared, conn: u64, request: Request) -> (ReplyResult, b
         | Request::ViewSplit { .. }
         | Request::ViewDrop { .. }
         | Request::ViewInputKey { .. }
+        | Request::MoveThreadToFolder { .. }
+        | Request::AnswerSecret { .. }
+        | Request::Hal { .. }
+        | Request::ThreadMessageResult { .. }
         | Request::Unknown => err("This Mac doesn't know that request"),
     }
 }

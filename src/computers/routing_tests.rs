@@ -733,6 +733,7 @@ fn a_remote_divider_notice_is_marked_as_one() {
             text: "Moved to Claude Code · Work".into(),
             error: false,
             divider: true,
+            folder_gone: None,
         };
         let remotes = cx.global_mut::<Remotes>();
         let changes = vec![patch(SHARED_ID, false, vec![moved], 2)];

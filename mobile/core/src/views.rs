@@ -727,9 +727,45 @@ pub enum ItemBody {
         /// A line across the transcript (a move to another account or
         /// provider), not a box.
         divider: bool,
+        /// The thread's folder is gone and its messages wait: the buttons
+        /// under the notice. None from an older Mac, and once one is picked.
+        folder_gone: Option<FolderGoneView>,
     },
     /// A kind this app doesn't know: draw nothing.
     Unknown,
+}
+
+/// What a notice saying a thread's folder is gone offers, as buttons with
+/// the Mac's labels. Each is a [`crate::HalClient::move_thread_to_folder`]:
+/// to the thread's own folder ([`ThreadInfo::cwd`]) for "Recreate worktree",
+/// to `continue_in` for the other.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct FolderGoneView {
+    /// The worktree's name, when "Recreate worktree" is on offer.
+    pub recreate: Option<String>,
+    /// The folder to carry on in, when "Continue in …" is on offer.
+    pub continue_in: Option<String>,
+    /// That button's label: "Continue in main checkout" beside "Recreate
+    /// worktree", else "Continue in <folder's name>".
+    pub continue_label: Option<String>,
+}
+
+impl From<&proto::FolderGone> for FolderGoneView {
+    fn from(offer: &proto::FolderGone) -> Self {
+        let continue_label = offer.continue_in.as_deref().map(|to| {
+            if offer.recreate.is_some() {
+                "Continue in main checkout".to_owned()
+            } else {
+                let name = to.rsplit(['/', '\\']).find(|s| !s.is_empty()).unwrap_or(to);
+                format!("Continue in {name}")
+            }
+        });
+        FolderGoneView {
+            recreate: offer.recreate.clone(),
+            continue_in: offer.continue_in.clone(),
+            continue_label,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]
@@ -867,9 +903,12 @@ pub(crate) fn item_view(
             duration_ms: duration_ms.map(to_i64),
             cost_usd: *cost_usd,
         },
-        proto::ItemKind::Notice { text, error, divider } => {
-            ItemBody::Notice { text: text.clone(), error: *error, divider: *divider }
-        }
+        proto::ItemKind::Notice { text, error, divider, folder_gone } => ItemBody::Notice {
+            text: text.clone(),
+            error: *error,
+            divider: *divider,
+            folder_gone: folder_gone.as_ref().map(FolderGoneView::from),
+        },
         proto::ItemKind::Unknown => ItemBody::Unknown,
     };
     ItemView { id: to_i64(item.id), ix: to_i64(ix), at: item.at.map(to_i64), body }

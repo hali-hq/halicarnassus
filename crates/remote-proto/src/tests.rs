@@ -2075,8 +2075,10 @@ fn terminal_close_round_trips() {
         (term::CloseOutcome::Kept, json!({"response": "terminal_closed", "outcome": "kept"})),
     ];
     for (outcome, ok) in cases {
-        let reply =
-            ServerMessage::Reply { id: 4, result: ReplyResult::Ok(Response::TerminalClosed { outcome }) };
+        let reply = ServerMessage::Reply {
+            id: 4,
+            result: ReplyResult::Ok(Response::TerminalClosed { outcome }),
+        };
         assert_eq!(round_trip(&reply), json!({"message": "reply", "id": 4, "ok": ok}));
     }
 }
@@ -2543,8 +2545,8 @@ fn a_chat_with_no_project_is_a_flag_older_peers_never_see() {
 
 #[test]
 fn an_account_without_its_models_reads_as_offering_all() {
-    let old: Account = serde_json::from_value(json!({"id": "w", "name": "Work", "initials": "W"}))
-        .unwrap();
+    let old: Account =
+        serde_json::from_value(json!({"id": "w", "name": "Work", "initials": "W"})).unwrap();
     assert!(old.models.is_empty());
     let local = Account { models: vec!["hal.claude:qwen3:8b".into()], ..old };
     assert_eq!(round_trip(&local)["models"], json!(["hal.claude:qwen3:8b"]));
@@ -2603,7 +2605,9 @@ fn hal_commands_and_replies_round_trip() {
 #[test]
 fn hal_commands_need_desktop_views_and_older_peers_ignore_them() {
     // Only with desktop views: a phone never gets it.
-    assert!(!Feature::granted(&[Feature::HalCommands], &Feature::ALL).contains(&Feature::HalCommands));
+    assert!(
+        !Feature::granted(&[Feature::HalCommands], &Feature::ALL).contains(&Feature::HalCommands)
+    );
     let computer = Feature::granted(&[Feature::DesktopViews, Feature::HalCommands], &Feature::ALL);
     assert!(computer.contains(&Feature::HalCommands));
     // An older host doesn't know it: never granted, and the request reads
@@ -2619,4 +2623,80 @@ fn hal_commands_need_desktop_views_and_older_peers_ignore_them() {
     )
     .unwrap();
     assert_eq!(event, Event::Unknown);
+}
+
+// ---------------------------------------------------------------------------
+// A thread whose folder is gone
+
+#[test]
+fn folder_gone_notices_round_trip() {
+    let notice = |folder_gone| Item {
+        id: 7,
+        ix: 3,
+        at: None,
+        kind: ItemKind::Notice {
+            text: "The worktree fix is gone.".into(),
+            error: true,
+            divider: false,
+            folder_gone,
+        },
+        meta: None,
+    };
+    let offered = notice(Some(FolderGone {
+        recreate: Some("fix".into()),
+        continue_in: Some("/Users/me/app".into()),
+    }));
+    assert_eq!(
+        round_trip(&offered),
+        json!({"id": 7, "ix": 3, "kind": "notice", "text": "The worktree fix is gone.", "error": true,
+               "folder_gone": {"recreate": "fix", "continue_in": "/Users/me/app"}})
+    );
+    // Without an offer (and from an older Mac) the field isn't there.
+    let plain = round_trip(&notice(None));
+    assert_eq!(
+        plain,
+        json!({"id": 7, "ix": 3, "kind": "notice", "text": "The worktree fix is gone.",
+               "error": true})
+    );
+    let old: Item = serde_json::from_value(plain).unwrap();
+    assert!(matches!(old.kind, ItemKind::Notice { folder_gone: None, .. }));
+    // An older app reads the notice and ignores the offer.
+    #[derive(Deserialize)]
+    #[serde(tag = "kind", rename_all = "snake_case")]
+    enum OldKind {
+        Notice {
+            text: String,
+            error: bool,
+        },
+        #[serde(other)]
+        Unknown,
+    }
+    let old: OldKind = serde_json::from_value(serde_json::to_value(&offered).unwrap()).unwrap();
+    assert!(matches!(old, OldKind::Notice { ref text, error: true } if text.ends_with("gone.")));
+}
+
+#[test]
+fn move_thread_to_folder_round_trips() {
+    let request = ClientMessage {
+        id: 5,
+        request: Request::MoveThreadToFolder { thread: "t".into(), folder: "/Users/me/app".into() },
+    };
+    assert_eq!(
+        round_trip(&request),
+        json!({"id": 5, "request": "move_thread_to_folder", "thread": "t",
+               "folder": "/Users/me/app"})
+    );
+    // An older Mac doesn't know it, and answers with an error.
+    #[derive(Deserialize)]
+    #[serde(tag = "request", rename_all = "snake_case")]
+    enum OldRequest {
+        Stop {
+            #[expect(dead_code, reason = "only its tag is read")]
+            thread: String,
+        },
+        #[serde(other)]
+        Unknown,
+    }
+    let old: OldRequest = serde_json::from_value(serde_json::to_value(&request).unwrap()).unwrap();
+    assert!(matches!(old, OldRequest::Unknown));
 }

@@ -50,6 +50,8 @@ pub fn terminal_counters(cx: &App) -> Vec<serde_json::Value> {
         .collect()
 }
 #[cfg(test)]
+mod folder_gone_tests;
+#[cfg(test)]
 mod projectless_tests;
 #[cfg(test)]
 mod secret_tests;
@@ -2619,12 +2621,14 @@ fn item_changes(
             .filter_map(|(ix, rev)| {
                 let stored = items.get(ix)?;
                 let cwd = &thread.cwd;
-                Some(if rich {
+                let mut changed = if rich {
                     let (item, meta) = convert::item_with_meta(stored, ix, *rev, cwd, images);
                     rich::Changed { item, meta: Some(meta) }
                 } else {
                     rich::Changed { item: convert::item(stored, ix, cwd, images), meta: None }
-                })
+                };
+                convert::folder_gone_of(&mut changed.item, thread);
+                Some(changed)
             })
             .collect();
         out.push((id.clone(), revs, changed));
@@ -3358,6 +3362,21 @@ async fn answer(
             find(conn, &thread, cx)?.update(cx, |t, cx| t.set_mode(mode, cx))?;
             Ok(Response::Done)
         }),
+        Request::MoveThreadToFolder { thread, folder } => {
+            // Tidying may resolve the path on disk: off the main thread.
+            let tidy = cx
+                .background_executor()
+                .spawn(async move { app_state::move_folder(Path::new(&folder)) })
+                .await;
+            cx.update(|cx| {
+                allowed(conn, &device, cx)?;
+                find(conn, &thread, cx)?;
+                let folder = tidy?;
+                app_state::get(cx)
+                    .update(cx, |s, cx| s.move_thread_to_folder(&thread, &folder, cx))?;
+                Ok(Response::Done)
+            })
+        }
         Request::AnswerPermission { thread, item, allow, remember } => {
             let entity = loaded(conn, &thread, cx).await?;
             cx.update(|cx| {
@@ -3478,7 +3497,8 @@ fn open_thread(
     let t = entity.read(cx);
     let history = t.history()?;
     let start = history.len().saturating_sub(last.min(MAX_ITEMS) as usize);
-    let items = rich::items(history, &revs, start..history.len(), &t.cwd, &mut images, granted);
+    let mut items = rich::items(history, &revs, start..history.len(), &t.cwd, &mut images, granted);
+    convert::folder_gone(&mut items, t);
     let remote = cx.global_mut::<Remote>();
     remote.images = images;
     if let Some(conn) = remote.conns.get_mut(&conn) {
@@ -3508,7 +3528,8 @@ fn earlier_items(
     let found = history.iter().position(|item| item.id == before);
     let result = found.ok_or_else(|| "That item isn't in the thread.".to_owned()).map(|end| {
         let start = end.saturating_sub(count.min(MAX_ITEMS) as usize);
-        let items = rich::items(history, &revs, start..end, &t.cwd, &mut images, granted);
+        let mut items = rich::items(history, &revs, start..end, &t.cwd, &mut images, granted);
+        convert::folder_gone(&mut items, t);
         Response::Transcript(proto::Transcript { thread, items, earlier: start as u64 })
     });
     cx.global_mut::<Remote>().images = images;

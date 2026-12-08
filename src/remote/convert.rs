@@ -687,11 +687,35 @@ fn converted(item: &Item, ix: usize, cwd: &Path, images: &mut Images) -> (proto:
                 cost_usd: *turn_cost,
             }
         }
-        ItemKind::Notice { text, error, divider } => {
-            proto::ItemKind::Notice { text: text.clone(), error: *error, divider: *divider }
-        }
+        // What a folder-gone notice offers is the thread's: [`folder_gone`].
+        ItemKind::Notice { text, error, divider } => proto::ItemKind::Notice {
+            text: text.clone(),
+            error: *error,
+            divider: *divider,
+            folder_gone: None,
+        },
     };
     (proto::Item { id: item.id, ix: ix as u64, at: item.at, kind, meta: None }, input_bytes)
+}
+
+/// Fill in what `thread`'s notice among `items` saying its folder is gone
+/// offers, while it waits for a choice ([`Thread::folder_gone_offer`]).
+pub fn folder_gone(items: &mut [proto::Item], thread: &Thread) {
+    for item in items {
+        folder_gone_of(item, thread);
+    }
+}
+
+/// [`folder_gone`] for one item.
+pub fn folder_gone_of(item: &mut proto::Item, thread: &Thread) {
+    if let proto::ItemKind::Notice { folder_gone, .. } = &mut item.kind
+        && let Some(options) = thread.folder_gone_offer(item.id)
+    {
+        *folder_gone = Some(proto::FolderGone {
+            recreate: options.recreate.as_ref().map(|(_, name)| name.clone()),
+            continue_in: options.elsewhere.as_ref().map(|to| to.display().to_string()),
+        });
+    }
 }
 
 /// A tool call's input. While it streams in, it's still partial JSON.

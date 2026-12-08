@@ -7,7 +7,7 @@ import org.junit.Test
 
 class TranscriptRowsTest {
     private fun notice(divider: Boolean) =
-        ItemView(id = 1, ix = 0, at = null, body = ItemBody.Notice("Moved to Claude Code · Work", false, divider))
+        ItemView(id = 1, ix = 0, at = null, body = ItemBody.Notice("Moved to Claude Code · Work", false, divider, null))
 
     /** A move's divider is drawn as a line, not a notice box, so it doesn't reuse one's layout. */
     @Test

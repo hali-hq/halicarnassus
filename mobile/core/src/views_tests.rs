@@ -757,3 +757,46 @@ fn a_divider_notice_reaches_the_app_as_one() {
     let old = item(r#""text":"Stopped","error":false"#);
     assert!(matches!(item_view(&old, 0, &[], &[]).body, ItemBody::Notice { divider: false, .. }));
 }
+
+/// A folder-gone notice carries the Mac's buttons, labelled as the Mac
+/// labels them; a notice from an older Mac, or once a choice is made, has
+/// none.
+#[test]
+fn a_folder_gone_notice_offers_the_macs_buttons() {
+    let item = |json: &str| -> proto::Item {
+        serde_json::from_str(&format!(
+            r#"{{"id":1,"ix":0,"kind":"notice","text":"The worktree fix is gone.","error":true{json}}}"#
+        ))
+        .unwrap()
+    };
+    let offer = |item: &proto::Item| match item_view(item, 0, &[], &[]).body {
+        ItemBody::Notice { folder_gone, .. } => folder_gone,
+        other => panic!("{other:?}"),
+    };
+    let both = item(r#","folder_gone":{"recreate":"fix","continue_in":"/Users/me/app"}"#);
+    assert_eq!(
+        offer(&both),
+        Some(FolderGoneView {
+            recreate: Some("fix".into()),
+            continue_in: Some("/Users/me/app".into()),
+            continue_label: Some("Continue in main checkout".into()),
+        })
+    );
+    // No worktree to make: the folder it would carry on in, by name.
+    let long = "/Users/me/a-very-long-folder-name-that-will-not-fit-on-one-phone-line/";
+    let elsewhere = item(&format!(r#","folder_gone":{{"continue_in":"{long}"}}"#));
+    assert_eq!(
+        offer(&elsewhere),
+        Some(FolderGoneView {
+            recreate: None,
+            continue_in: Some(long.into()),
+            continue_label: Some(
+                "Continue in a-very-long-folder-name-that-will-not-fit-on-one-phone-line".into()
+            ),
+        })
+    );
+    let recreate_only = item(r#","folder_gone":{"recreate":"fix"}"#);
+    assert_eq!(offer(&recreate_only).unwrap().continue_label, None);
+    // An older Mac, or a choice already made.
+    assert_eq!(offer(&item("")), None);
+}

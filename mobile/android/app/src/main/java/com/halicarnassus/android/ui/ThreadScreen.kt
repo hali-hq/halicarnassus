@@ -356,6 +356,31 @@ class ThreadViewModel(
     override fun answerQuestion(item: Long, answers: List<AnswerInfo>) =
         call { machine.answerQuestion(thread, item, answers) }
 
+    /** Why a folder-gone notice's choice didn't go through, by notice. */
+    private val folderErrors = mutableStateMapOf<Long, FolderError>()
+
+    override fun folderError(item: Long): FolderError? = folderErrors[item]
+
+    override fun moveToFolder(item: Long, folder: String?) {
+        // No folder: its own, which makes the worktree again.
+        val to = folder ?: machine.threads.value[thread]?.cwd
+        if (to == null) {
+            // Not listed (any more): say so, and the buttons come back.
+            failures++
+            folderErrors[item] = FolderError.Unlisted
+            return
+        }
+        folderErrors.remove(item)
+        viewModelScope.launch {
+            try {
+                machine.moveThreadToFolder(thread, to)
+            } catch (e: ClientException) {
+                failures++
+                folderErrors[item] = FolderError.Refused(e.message.orEmpty())
+            }
+        }
+    }
+
     /** Answer secret request `id` (`value` null: decline); `done` gets the error, if any. */
     fun answerSecret(id: String, value: String?, done: (String?) -> Unit) {
         viewModelScope.launch {

@@ -569,6 +569,18 @@ impl HalClient {
         self.done(Request::SetMode { thread, mode: mode.into() }).await
     }
 
+    /// Move a thread to work in `folder`, as a folder-gone notice's buttons
+    /// do ([`FolderGoneView`]): its own folder makes the worktree again.
+    /// What waited is sent there. The Mac's refusal is a
+    /// [`ClientError::Host`] saying why.
+    pub async fn move_thread_to_folder(
+        &self,
+        thread: String,
+        folder: String,
+    ) -> Result<(), ClientError> {
+        self.done(Request::MoveThreadToFolder { thread, folder }).await
+    }
+
     pub async fn answer_permission(
         &self,
         thread: String,

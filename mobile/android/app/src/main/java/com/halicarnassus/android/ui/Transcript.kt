@@ -79,12 +79,14 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.halicarnassus.android.R
 import com.halicarnassus.core.AnswerInfo
+import com.halicarnassus.core.FolderGoneView
 import com.halicarnassus.core.ItemBody
 import com.halicarnassus.core.ItemView
 import com.halicarnassus.core.PermissionState
@@ -104,10 +106,28 @@ interface TranscriptActions {
     fun answerQuestion(item: Long, answers: List<AnswerInfo>)
 
     /**
+     * A folder-gone notice's choice: move the thread to [folder], or to its own folder
+     * (null), which makes the worktree again.
+     */
+    fun moveToFolder(item: Long, folder: String?) = Unit
+
+    /** Why notice [item]'s choice didn't go through, if it didn't. */
+    fun folderError(item: Long): FolderError? = null
+
+    /**
      * Nothing here can be answered (an archived thread's preview): prompts show
      * as they were left, without their buttons.
      */
     val readOnly: Boolean get() = false
+}
+
+/** Why a folder-gone notice's choice didn't go through. */
+sealed interface FolderError {
+    /** The Mac refused it, saying why. */
+    data class Refused(val reason: String) : FolderError
+
+    /** The thread isn't listed any more, so its own folder isn't known. */
+    data object Unlisted : FolderError
 }
 
 const val CONTENT_TYPE_GROUP_HEADER = 7
@@ -297,7 +317,7 @@ fun TranscriptItem(
         is ItemBody.Notice -> if (body.divider) {
             MoveDivider(body.text, padded.padding(vertical = 4.dp))
         } else {
-            Notice(body, padded)
+            Notice(item.id, body, actions, padded)
         }
         ItemBody.Unknown -> Unit
     }
@@ -1150,35 +1170,122 @@ private fun MoveDivider(text: String, modifier: Modifier) {
 }
 
 @Composable
-private fun Notice(body: ItemBody.Notice, modifier: Modifier) {
+private fun Notice(id: Long, body: ItemBody.Notice, actions: TranscriptActions, modifier: Modifier) {
     val colors = HalTheme.colors
     val iconTint = if (body.error) colors.danger else colors.textMuted
+    // With buttons it's a card, like a permission prompt's.
+    val offer = body.folderGone?.takeUnless { actions.readOnly }
     Surface(
         color = if (body.error) colors.dangerCardBg else colors.surface,
-        shape = HalTheme.shapes.card,
+        shape = if (offer != null) HalTheme.shapes.menu else HalTheme.shapes.card,
         border = BorderStroke(
             1.dp,
             if (body.error) colors.danger.copy(alpha = 0.30f) else colors.border,
         ),
         modifier = modifier,
     ) {
-        Row(
-            Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        Column(
+            Modifier.padding(horizontal = 12.dp, vertical = if (offer != null) 12.dp else 8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Icon(
-                if (body.error) Icons.Outlined.ErrorOutline else Icons.Outlined.Info,
-                contentDescription = null,
-                modifier = Modifier.size(16.dp),
-                tint = iconTint,
-            )
-            Text(
-                body.text,
-                style = MaterialTheme.typography.bodyMedium,
-                color = colors.text,
-                modifier = Modifier.weight(1f),
-            )
+            Row(
+                verticalAlignment = Alignment.Top,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Icon(
+                    if (body.error) Icons.Outlined.ErrorOutline else Icons.Outlined.Info,
+                    contentDescription = null,
+                    modifier = Modifier.padding(top = 3.dp).size(16.dp),
+                    tint = iconTint,
+                )
+                Text(
+                    body.text,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = colors.text,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+            if (offer != null) {
+                FolderGoneButtons(offer, actions.failures) { folder -> actions.moveToFolder(id, folder) }
+                actions.folderError(id)?.let { err ->
+                    Text(
+                        when (err) {
+                            is FolderError.Refused -> stringResource(R.string.folder_gone_refused, err.reason)
+                            FolderError.Unlisted -> stringResource(R.string.folder_gone_unlisted)
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.danger,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            }
+        }
+    }
+}
+
+/**
+ * A folder-gone notice's choices, labelled as on the Mac: "Continue in …" secondary,
+ * "Recreate worktree" primary. [onPick] gets the folder to move to, or null for the
+ * thread's own (making the worktree again).
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun FolderGoneButtons(offer: FolderGoneView, failures: Int, onPick: (String?) -> Unit) {
+    val colors = HalTheme.colors
+    val view = LocalView.current
+    // Disabled once picked, until the Mac's update replaces this row or says no.
+    var picked by remember(offer, failures) { mutableStateOf(false) }
+    val shape = HalTheme.shapes.control
+    FlowRow(
+        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        val to = offer.continueIn
+        val label = offer.continueLabel
+        if (to != null && label != null) {
+            // A folder's name may be cut short: TalkBack reads the whole path.
+            val spoken = stringResource(R.string.folder_gone_continue_in, to)
+            OutlinedButton(
+                enabled = !picked,
+                shape = shape,
+                border = BorderStroke(1.dp, colors.borderStrong),
+                colors = ButtonDefaults.outlinedButtonColors(
+                    containerColor = colors.menuBg,
+                    contentColor = colors.text,
+                ),
+                modifier = Modifier.heightIn(min = 44.dp).then(
+                    if (offer.recreate == null) Modifier.semantics { contentDescription = spoken } else Modifier,
+                ),
+                onClick = {
+                    HalHaptics.confirm(view)
+                    picked = true
+                    onPick(to)
+                },
+            ) {
+                // A long folder name is cut short.
+                Text(label, maxLines = 2, overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Center)
+            }
+        }
+        if (offer.recreate != null) {
+            Button(
+                enabled = !picked,
+                shape = shape,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = colors.accent,
+                    contentColor = colors.appBg,
+                    disabledContainerColor = colors.surfaceHover,
+                    disabledContentColor = colors.textFaint,
+                ),
+                modifier = Modifier.heightIn(min = 44.dp),
+                onClick = {
+                    HalHaptics.confirm(view)
+                    picked = true
+                    onPick(null)
+                },
+            ) {
+                Text(stringResource(R.string.folder_gone_recreate), textAlign = TextAlign.Center)
+            }
         }
     }
 }

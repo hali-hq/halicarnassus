@@ -241,6 +241,10 @@
     <string name="permission_always">Always allow</string>
     <string name="permission_deny">Deny</string>
     <string name="permission_denied">Denied</string>
+    <string name="folder_gone_recreate">Recreate worktree</string>
+    <string name="folder_gone_continue_in">Continue in %1$s</string>
+    <string name="folder_gone_unlisted">The computer no longer lists this thread.</string>
+    <string name="folder_gone_refused">Couldn\'t move it: %1$s</string>
     <string name="question_title_one">The agent has a question</string>
     <string name="question_title_many">The agent has some questions</string>
     <string name="question_choose_any">choose any</string>

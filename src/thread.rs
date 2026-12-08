@@ -3748,6 +3748,13 @@ impl Thread {
         self.folder_gone.as_ref().filter(|g| g.notice == item).map(|g| &g.options)
     }
 
+    /// Check its folder before a session starts, as outside tests, for
+    /// tests elsewhere.
+    #[cfg(test)]
+    pub fn check_folder_for_test(&mut self) {
+        self.check_folder = true;
+    }
+
     /// [`Thread::offer_folder_choices`], for tests elsewhere.
     #[cfg(test)]
     pub fn offer_folder_choices_for_test(

@@ -513,6 +513,12 @@ pub enum Request {
     /// [`OutgoingState::Queued`]). Steered messages are already with the agent
     /// and can't be cancelled. Answered with [`Response::Done`].
     Unqueue { thread: String, message: u64 },
+    /// Move a thread to work in `folder` (an absolute path), as the Mac's
+    /// "Move to project…" does: what waited is sent there. Moving a thread
+    /// whose worktree is gone to that same folder makes it again
+    /// ([`FolderGone`]). Answered with [`Response::Done`], or an error
+    /// saying why it can't move. An older Mac answers it with an error.
+    MoveThreadToFolder { thread: String, folder: String },
     /// Answer the permission prompt on a tool item ([`Tool::permission`]).
     /// `remember`: allow it from now on (the agent's suggested rule).
     AnswerPermission { thread: String, item: u64, allow: bool, remember: bool },
@@ -1053,10 +1059,15 @@ pub enum Response {
         handle: u64,
     },
     /// What became of [`Request::TerminalClose`]'s shell.
-    TerminalClosed { outcome: term::CloseOutcome },
+    TerminalClosed {
+        outcome: term::CloseOutcome,
+    },
     /// [`Request::Hal`]'s output, as `hal` would print it; `ok`: whether it
     /// succeeded.
-    HalOutput { ok: bool, output: String },
+    HalOutput {
+        ok: bool,
+        output: String,
+    },
     /// Done, nothing to say.
     Done,
     /// One this app doesn't know yet (from a newer host): the request it
@@ -1766,10 +1777,30 @@ pub enum ItemKind {
         /// account or provider. Older apps ignore it.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         divider: bool,
+        /// The thread's folder is gone and its messages wait: what the
+        /// notice offers ([`FolderGone`]). Only on the notice that still
+        /// waits; it's sent again without once a choice is made. Absent
+        /// from an older Mac; an older app ignores it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        folder_gone: Option<FolderGone>,
     },
     /// A kind this app doesn't know yet (from a newer host): skip it.
     #[serde(other)]
     Unknown,
+}
+
+/// What a notice saying a thread's folder is gone offers. Each choice is a
+/// [`Request::MoveThreadToFolder`]: to the thread's own folder
+/// ([`ThreadSummary::cwd`]) to make the worktree again, or to
+/// `continue_in`. At least one is there.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FolderGone {
+    /// The worktree's name, when it can be made again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recreate: Option<String>,
+    /// A folder that's there to carry on in (the main checkout, usually).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continue_in: Option<String>,
 }
 
 /// A link in a reply to a picture on the Mac, or a web picture a view's web

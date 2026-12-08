@@ -905,6 +905,10 @@ class Machine internal constructor(
 
     suspend fun setEffort(thread: String, effort: String) = live { client.setEffort(thread, effort) }
 
+    /** A folder-gone notice's choice: its own folder makes the worktree again. */
+    suspend fun moveThreadToFolder(thread: String, folder: String) =
+        live { client.moveThreadToFolder(thread, folder) }
+
     suspend fun answerPermission(thread: String, item: Long, allow: Boolean, remember: Boolean) =
         live { client.answerPermission(thread, item, allow, remember) }
 
