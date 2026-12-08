@@ -325,7 +325,8 @@ pub(crate) fn build_layout(
     let ctx_max = peak_context(usage);
     let cost_max: f64 = usage.turns.iter().filter_map(model::Turn::cost).sum();
     let has_trends = ctx_max > 0 || cost_max > 0.;
-    let cols = Columns::compute(inner_w, usage.has_cache, has_trends);
+    let has_cache_rail = usage.has_cache && !usage.spells.is_empty();
+    let cols = Columns::compute(inner_w, has_cache_rail, has_trends);
 
     let effective_tokens = show_tokens && !usage.none_recorded();
     let mut raw_max = 0.0_f64;
@@ -630,7 +631,13 @@ fn order_entries(usage: &Usage) -> Vec<Entry> {
         items.push((turn.start_ms, 2, ti, Entry::Turn(ti)));
     }
     for (gi, gap) in usage.gaps.iter().enumerate() {
-        items.push((gap.from_ms, 3, gi, Entry::Gap(gi)));
+        // Only show idle dividers that sit strictly between two turns, so a mid-turn
+        // pause or trailing span never dangles below the final turn.
+        let between_turns = usage.turns.iter().any(|t| t.end_ms <= gap.from_ms)
+            && usage.turns.iter().any(|t| t.start_ms >= gap.to_ms);
+        if between_turns {
+            items.push((gap.from_ms, 3, gi, Entry::Gap(gi)));
+        }
     }
     for (mi, marker) in usage.markers.iter().enumerate() {
         if matches!(marker.kind, MarkerKind::User(_)) {
@@ -872,7 +879,7 @@ pub(crate) fn render_card(params: &CardParams<'_>) -> El {
     }
 
     let card_header = render_card_header(usage, &layout, has_sub, est);
-    let col_header = render_column_header(&layout, usage, effective_tokens, est);
+    let col_header = render_column_header(&layout, effective_tokens, est);
 
     let ctx = RenderCtx {
         usage,
@@ -1010,12 +1017,7 @@ fn legend_line(color: &str, label: String) -> El {
         .child(text(label).text_size(11.))
 }
 
-fn render_column_header(
-    layout: &TimelineLayout,
-    usage: &Usage,
-    show_tokens: bool,
-    est: bool,
-) -> El {
+fn render_column_header(layout: &TimelineLayout, show_tokens: bool, est: bool) -> El {
     let cols = layout.cols;
     let decimals = dollar_axis_decimals(&layout.ticks);
 
@@ -1097,7 +1099,7 @@ fn render_column_header(
         )
         .child(div().w(GAP_1).flex_none());
 
-    if usage.has_cache {
+    if cols.cache_cx.is_some() {
         header = header
             .child(
                 div()
@@ -1295,6 +1297,20 @@ fn render_turn_row(
                 .mono()
                 .text_color("text-faint"),
         );
+    } else if req_count == 0 {
+        let dur_ms = turn.end_ms.saturating_sub(turn.start_ms);
+        if dur_ms >= 60_000 {
+            let dur = model::duration(dur_ms);
+            meta = meta.child(
+                div()
+                    .flex_none()
+                    .text_size(10.)
+                    .mono()
+                    .text_color("text-faint")
+                    .tooltip(format!("Turn duration: {dur}"))
+                    .child(dur),
+            );
+        }
     }
 
     let bar_w_px = if total_val > 0. && ctx.layout.axis_max > 0. {
@@ -1356,7 +1372,7 @@ fn render_turn_row(
         )
         .child(div().w(GAP_1).flex_none());
 
-    if ctx.usage.has_cache {
+    if cols.cache_cx.is_some() {
         el = el.child(div().w(CACHE_W + GAP_2).flex_none());
     }
 
@@ -1463,7 +1479,7 @@ fn render_req_row(
         )
         .child(div().w(GAP_1).flex_none());
 
-    if ctx.usage.has_cache {
+    if cols.cache_cx.is_some() {
         el = el.child(div().w(CACHE_W + GAP_2).flex_none());
     }
 
@@ -1539,7 +1555,7 @@ fn render_gap_row(ctx: &RenderCtx<'_>, row: &TimelineRow, gap_ix: usize, expired
         )
         .child(div().w(GAP_1).flex_none());
 
-    if ctx.usage.has_cache {
+    if cols.cache_cx.is_some() {
         el = el.child(div().w(CACHE_W + GAP_2).flex_none());
     }
 
@@ -1645,7 +1661,7 @@ fn render_marker_row(
         )
         .child(div().w(GAP_1).flex_none());
 
-    if ctx.usage.has_cache {
+    if cols.cache_cx.is_some() {
         el = el.child(div().w(CACHE_W + GAP_2).flex_none());
     }
 
@@ -1846,14 +1862,30 @@ mod tests {
 
     #[test]
     fn many_idle_gaps_each_get_their_own_row_without_overlap() {
-        let mut usage = fixture_usage();
-        usage.gaps = (0..25)
-            .map(|i| model::Gap {
-                from_ms: 1_700_000_000_000 + i * 600_000,
-                to_ms: 1_700_000_000_000 + i * 600_000 + 360_000,
-                expired: i % 5 == 0,
-            })
-            .collect();
+        let t0 = 1_700_000_000_000u64;
+        let mut usage = Usage::default();
+        for i in 0..26u64 {
+            let start = t0 + i * 10 * 60_000;
+            usage.turns.push(model::Turn {
+                item: Some(i + 1),
+                start_ms: start,
+                end_ms: start + 60_000,
+                main: model::Split {
+                    tokens: model::Tokens { input: 100, output: 50, read: 0, w5m: 0, w1h: 0 },
+                    cost: Some(0.05),
+                    saved: None,
+                },
+                recorded: true,
+                ..model::Turn::default()
+            });
+            if i < 25 {
+                usage.gaps.push(model::Gap {
+                    from_ms: start + 60_000,
+                    to_ms: start + 10 * 60_000,
+                    expired: i % 5 == 0,
+                });
+            }
+        }
         let layout = build_layout(&usage, &HashSet::new(), false, None, 720.);
         let gap_rows = layout.rows.iter().filter(|r| matches!(r.kind, RowKind::Gap { .. })).count();
         assert_eq!(gap_rows, 25);
@@ -1922,5 +1954,38 @@ mod tests {
         let cols = Columns::compute(260., true, false);
         let total = PAD_L + TIME_W + GAP_1 + CACHE_W + GAP_2 + cols.bar_w + GAP_3 + VAL_W + PAD_R;
         assert!(total <= cols.inner_w + 1e-3, "total {total} exceeded inner_w {}", cols.inner_w);
+    }
+
+    #[test]
+    fn turn_summary_only_provider_omits_cache_rail_and_trailing_gaps() {
+        let mut usage = Usage { has_cache: true, ..Usage::default() };
+        usage.turns.push(model::Turn {
+            item: Some(1),
+            user: Some(1),
+            start_ms: 1_000_000,
+            end_ms: 1_000_000 + 39 * 60_000,
+            main: model::Split {
+                tokens: model::Tokens {
+                    input: 50_000,
+                    output: 10_000,
+                    read: 1_000_000,
+                    w5m: 0,
+                    w1h: 0,
+                },
+                cost: Some(9.63),
+                saved: Some(4.0),
+            },
+            recorded: true,
+            ..model::Turn::default()
+        });
+        // Even if a stray gap inside the turn existed, timeline must not emit it below the last turn.
+        usage.gaps.push(model::Gap {
+            from_ms: 1_000_000,
+            to_ms: 1_000_000 + 39 * 60_000,
+            expired: false,
+        });
+        let layout = build_layout(&usage, &HashSet::new(), false, None, 800.);
+        assert!(layout.cols.cache_cx.is_none(), "no cache rail without cache spell data");
+        assert_eq!(layout.rows.len(), 1, "no dangling gap row after the final turn");
     }
 }

@@ -470,7 +470,15 @@ fn gaps(usage: &Usage, users: &[&UserIn]) -> Vec<Gap> {
     times.dedup();
     times
         .windows(2)
-        .filter(|w| w[1] - w[0] > SQUEEZE_MS)
+        .filter(|w| {
+            w[1] - w[0] > SQUEEZE_MS
+                // A turn with no per-request logs (e.g. Antigravity turn-summary usage)
+                // is actively running across `start_ms..=end_ms`, not idle.
+                && !usage
+                    .turns
+                    .iter()
+                    .any(|t| t.requests.is_empty() && t.start_ms <= w[0] && w[1] <= t.end_ms)
+        })
         .map(|w| Gap {
             from_ms: w[0],
             to_ms: w[1],
@@ -1089,6 +1097,38 @@ mod tests {
         assert_eq!(usage.gaps.len(), 1);
         assert!(!usage.gaps[0].expired);
         assert_eq!(usage.gaps[0].label(), "idle 30m");
+    }
+
+    #[test]
+    fn requestless_long_turn_does_not_create_idle_gap() {
+        let t = tokens(50_000, 1_000_000, 0, 0, 10_000);
+        // Antigravity emits TurnUsage summaries with no per-request logs.
+        // Turn 1 runs for 39 minutes (0..39m), then 20m idle, then Turn 2 runs for 10m (59m..69m).
+        let input = Input {
+            default_provider: "hal.antigravity".into(),
+            requests: vec![],
+            turns: vec![
+                turn(39 * MIN, Some(9.63), vec![model("gemini-4-neon", t, Some(9.63))]),
+                turn(69 * MIN, Some(1.20), vec![model("gemini-4-neon", t, Some(1.20))]),
+            ],
+            users: vec![
+                UserIn { item: 1, at_ms: 0, text: "first".into(), compact: None },
+                UserIn {
+                    item: end_item(39 * MIN) + 1,
+                    at_ms: 59 * MIN,
+                    text: "second".into(),
+                    compact: None,
+                },
+            ],
+            ..Input::default()
+        };
+        let usage = build(&input);
+        assert_eq!(usage.turns.len(), 2);
+        // Only the real 20-minute break between Turn 1 and Turn 2 is an idle gap.
+        assert_eq!(usage.gaps.len(), 1);
+        assert_eq!(usage.gaps[0].from_ms, 39 * MIN);
+        assert_eq!(usage.gaps[0].to_ms, 59 * MIN);
+        assert_eq!(usage.gaps[0].label(), "idle 20m");
     }
 
     #[test]
