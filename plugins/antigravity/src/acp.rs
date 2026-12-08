@@ -825,11 +825,17 @@ pub fn permission_request(
     let call = params.get("toolCall")?;
     let (tool_name, input) = tool(call, servers);
     let always = option_of(params, &["allow_always"]);
+    // File actions' titles are `File <path relative to the thread's folder>`,
+    // full of `..` for a file outside it: show the absolute path instead.
+    let description = match (str_field(call, "title"), str_field(&input, "file_path")) {
+        (Some(title), Some(path)) if title.starts_with("File ") && !path.is_empty() => Some(path),
+        (title, _) => title,
+    };
     Some(PermissionRequest {
         request_id: id.to_owned(),
         tool_name,
         input,
-        description: str_field(call, "title"),
+        description,
         tool_use_id: str_field(call, "toolCallId"),
         suggestions: always.map(|a| string(&a)).into_iter().collect(),
     })
@@ -1307,6 +1313,22 @@ mod tests {
             parse(r#"{"outcome":{"outcome":"selected","optionId":"deny"}}"#)
         );
         assert_eq!(permission_answer(None), parse(r#"{"outcome":{"outcome":"cancelled"}}"#));
+
+        // A file action shows its absolute path, not agy's relative title.
+        let write = parse(
+            r#"{"toolCall":{"toolCallId":"c2","name":"write_file","kind":"edit","title":"File ../../../private/tmp/x/Cargo.toml","locations":[{"path":"/private/tmp/x/Cargo.toml"}],"rawInput":{"Path":"/tmp/x/Cargo.toml","CodeContent":"a"}},"options":[]}"#,
+        );
+        let request = permission_request("a2", &write, &hal()).unwrap();
+        assert_eq!(request.tool_name, "Write");
+        assert_eq!(request.description.as_deref(), Some("/private/tmp/x/Cargo.toml"));
+        // Without a path, the title stays.
+        let bare = parse(
+            r#"{"toolCall":{"toolCallId":"c3","name":"edit_file","kind":"edit","title":"File x"},"options":[]}"#,
+        );
+        assert_eq!(
+            permission_request("a3", &bare, &hal()).unwrap().description.as_deref(),
+            Some("File x")
+        );
     }
 
     #[test]

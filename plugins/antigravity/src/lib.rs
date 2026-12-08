@@ -897,6 +897,9 @@ fn emit(session: &str, events: &[Event]) {
 /// aren't absolute), it adds nothing. Paths are physical, as git and the
 /// sandbox see them (`/private/tmp`). With [`PACKAGE_ENV`] set, it first
 /// makes that package of skills passed on (`skills`) and adds it too.
+/// It also adds the temporary folder (`/tmp`, and `/private/tmp` where that
+/// is its real path), so scratch work there never asks: Auto mode asks before
+/// replacing a file outside the workspace, and a scratch copy needs that.
 /// It runs in the checkout, so it finds `agy`, `git` and `mkdir` only in
 /// `PATH`'s absolute folders (a `.` or relative entry can't put the
 /// checkout's own in their place); `agy` itself gets `PATH` as it was.
@@ -936,6 +939,7 @@ case $top in /*)
   case "$HOME/" in "${top%/}"/*) ;; *) [ "$top" = "$(pwd -P)" ] || set -- "$@" --add-dir "$top" ;; esac
   case "$common/" in "$top"/*) ;; *) set -- "$@" --add-dir "$common" ;; esac
 esac
+for d in /tmp /private/tmp; do [ -d "$d" ] && set -- "$@" --add-dir "$d"; done
 PATH=$orig
 exec "$agy" acp "$@"
 "#;
@@ -3919,7 +3923,14 @@ mod tests {
             .output()
             .unwrap();
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-        String::from_utf8(out.stdout).unwrap().trim_end().to_owned()
+        let flags = String::from_utf8(out.stdout).unwrap().trim_end().to_owned();
+        // The temporary folders come last, every time.
+        let tmp = ["/tmp", "/private/tmp"]
+            .into_iter()
+            .filter(|d| std::path::Path::new(d).is_dir())
+            .fold(String::new(), |all, d| all + " --add-dir " + d);
+        assert!(!tmp.is_empty());
+        flags.strip_suffix(&tmp).unwrap_or_else(|| panic!("no {tmp:?} in {flags:?}")).to_owned()
     }
 
     #[test]
