@@ -54,6 +54,9 @@ mod tokens;
 #[path = "../plugins/sdk/src/usage.rs"]
 mod turn_usage;
 mod ui;
+// Putting an update in place once the app has quit, where it can't itself.
+#[cfg(windows)]
+mod update_swap;
 mod updater;
 mod usage;
 mod watcher;
@@ -105,6 +108,12 @@ fn main() {
         log!("[restart] {err}");
         show_alert("Could not restart the app", &err);
         std::process::exit(1);
+    }
+    // The updater's swap helper, now the app it replaces has exited: it
+    // swaps the install, starts it and exits, touching nothing else.
+    #[cfg(windows)]
+    if let Some(code) = update_swap::run_if_helper() {
+        std::process::exit(code);
     }
     // Latched now: what was handed over goes once the app has started.
     let _boot = handoff::boot_id();
@@ -425,7 +434,7 @@ fn show_alert(title: &str, text: &str) {
 /// A Windows message box in front, without an owner window (there may be
 /// none yet). Headless, there's nobody to read it: nothing.
 #[cfg(windows)]
-fn show_alert(title: &str, text: &str) {
+pub(crate) fn show_alert(title: &str, text: &str) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MB_TOPMOST, MessageBoxW,
     };

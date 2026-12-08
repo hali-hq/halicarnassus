@@ -110,6 +110,8 @@ mdns-sd = { version = "0.22", default-features = false }
 # but `std` doesn't expose there.
 [target.'cfg(windows)'.dependencies]
 uds_windows = "1"
+# Unpacking an update's zip (`src/updater.rs`).
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 # Local time (`log::local_time`), which `libc` has no `localtime_r` for there;
 # already in the tree through GPUI.
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
@@ -128,6 +130,8 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [dev-dependencies]
+# The updater's unzip, tested everywhere.
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 # A test advertises with it on the Mac and browses with Bonjour.
 mdns-sd = { version = "0.22", default-features = false }
 

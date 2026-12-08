@@ -10,6 +10,7 @@
 //! a profile.
 
 use std::{
+    ffi::OsString,
     os::windows::{io::FromRawHandle as _, process::CommandExt as _},
     path::Path,
     process::{Child, Command, Stdio},
@@ -73,20 +74,29 @@ fn bullets(lines: &[String]) -> String {
 /// means nothing happened; a new process that dies at once is reported in a
 /// dialog, and this app keeps running.
 pub fn restart(force: bool, cx: &mut App) -> Result<(), String> {
+    restart_into(&crate::handoff::launched_from()?, &[], force, cx)
+}
+
+/// Like [`restart`], but start `exe` with `args` (the updater's swap helper).
+pub fn restart_into(
+    exe: &Path,
+    args: &[OsString],
+    force: bool,
+    cx: &mut App,
+) -> Result<(), String> {
     if !force {
         let busy = busy(cx);
         if !busy.is_empty() {
             return Err(refusal(&busy));
         }
     }
-    let exe = crate::handoff::launched_from()?;
     if !exe.is_file() {
         return Err(format!("There's no binary at {} (is a build still running?).", exe.display()));
     }
     if RESTARTING.swap(true, Ordering::AcqRel) {
         return Err("A restart is already in progress.".to_owned());
     }
-    let mut child = match spawn(&exe) {
+    let mut child = match spawn(exe, args) {
         Ok(child) => child,
         Err(err) => {
             RESTARTING.store(false, Ordering::Release);
@@ -179,18 +189,37 @@ fn ask(
     answer.ok()
 }
 
-/// Start `exe` with what this run was started with that a fresh start keeps
-/// (headless), telling it to wait for us. Outside any job this process is
-/// in, where that's allowed: it must outlive us.
-fn spawn(exe: &Path) -> std::io::Result<Child> {
+/// Start `exe` with `args` and wait [`START_CHECK`]: `Err` if it couldn't
+/// start or has exited already. For the updater's swap helper, which has no
+/// app around it.
+pub fn start(exe: &Path, args: &[OsString]) -> Result<(), String> {
+    let mut child =
+        spawn(exe, args).map_err(|err| format!("couldn't start {}: {err}", exe.display()))?;
+    std::thread::sleep(START_CHECK);
+    match child.try_wait() {
+        Ok(None) => Ok(()),
+        Ok(Some(status)) => Err(format!("{} exited at once ({status})", exe.display())),
+        Err(err) => Err(format!("couldn't check on {}: {err}", exe.display())),
+    }
+}
+
+/// Start `exe` with `args`, and what this run was started with that a fresh
+/// start keeps (headless), telling it to wait for us. In the folder it's in
+/// (not ours, which an update may need to move). Outside any job this
+/// process is in, where that's allowed: it must outlive us.
+fn spawn(exe: &Path, args: &[OsString]) -> std::io::Result<Child> {
     use windows_sys::Win32::{
         Foundation::ERROR_ACCESS_DENIED,
         System::Threading::{CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP},
     };
     let mut command = Command::new(exe);
+    if let Some(dir) = exe.parent() {
+        command.current_dir(dir);
+    }
     // Not an explicit project folder: that would open a new thread again.
     command
         .args(std::env::args_os().skip(1).filter(|arg| arg == crate::HEADLESS_ARG))
+        .args(args)
         .env(ENV, std::process::id().to_string())
         .stdin(Stdio::null());
     for hook in crate::handoff::ONE_SHOT_HOOKS {

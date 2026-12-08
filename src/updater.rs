@@ -35,9 +35,16 @@
 //! running build, is replaced ([`verify_install`]); any other copy says why in
 //! `hal update` and is left alone.
 //!
-//! Requests go through `curl` (always on macOS) without authentication, since
-//! the releases repository is public. A download through our own client isn't
-//! quarantined, so the ad-hoc signed build runs without Gatekeeper asking.
+//! On Windows the release's zip unpacks the same way (`ureq` downloads it,
+//! the `zip` crate unpacks it), but the app can't move the folder it runs
+//! from: a helper started as it quits does the swap (`update_swap`), and so
+//! does a rollback. A restart there ends turns and terminals, so an update
+//! goes in by itself only when there are none.
+//!
+//! Requests go through `curl` (always on macOS; `ureq` on Windows) without
+//! authentication, since the releases repository is public. On macOS, a
+//! download through our own client isn't quarantined, so the ad-hoc signed
+//! build runs without Gatekeeper asking.
 //!
 //! Testing hook: `HAL_UPDATE_FEED=http://127.0.0.1:<port>` turns updates on in
 //! any build and asks `<feed>/releases/latest` (GitHub's JSON) instead, a few
@@ -84,11 +91,23 @@ const CONFIRM_AFTER: Duration = Duration::from_secs(15);
 const ONBOARDING: &str = "hal.onboarding/";
 /// The ledger, in the data folder.
 const LEDGER: &str = "update.json";
+/// The app's binary in what an update replaces (`app`), with this system's
+/// separators.
+#[cfg(windows)]
+pub(crate) fn binary(app: &Path) -> PathBuf {
+    BINARY.split('/').fold(app.to_path_buf(), |path, part| path.join(part))
+}
+
 /// The folder a Linux release unpacks to, which an update replaces.
 const INSTALL_DIR: &str = "halicarnassus";
 /// The app's binary, inside what an update replaces.
-const BINARY: &str =
-    if cfg!(target_os = "macos") { "Contents/MacOS/halicarnassus" } else { "bin/halicarnassus" };
+const BINARY: &str = if cfg!(target_os = "macos") {
+    "Contents/MacOS/halicarnassus"
+} else if cfg!(windows) {
+    "bin/halicarnassus.exe"
+} else {
+    "bin/halicarnassus"
+};
 /// macOS always has curl here; elsewhere it's wherever `PATH` has it.
 const CURL: &str = if cfg!(target_os = "macos") { "/usr/bin/curl" } else { "curl" };
 
@@ -157,12 +176,12 @@ struct Updates {
 
 impl Global for Updates {}
 
-/// Whether this copy updates itself: a macOS or Linux release build, not
+/// Whether this copy updates itself: a macOS, Linux or Windows release build, not
 /// running from a source tree (or any copy, with the testing hook). Whether
 /// its files can be replaced is [`install_root`]'s to say.
 pub fn supported() -> bool {
     test_feed().is_some()
-        || (cfg!(any(target_os = "macos", target_os = "linux"))
+        || (cfg!(any(target_os = "macos", target_os = "linux", windows))
             && !RELEASE_VERSION.is_empty()
             && !manager::running_from_source())
 }
@@ -327,12 +346,7 @@ fn install_inner(
     }
     let state = cx.default_global::<Updates>();
     match state.phase {
-        Phase::Installed => {
-            return match reply_flushed {
-                Some(ready) => crate::handoff::restart_after(ready, false, cx),
-                None => crate::handoff::restart(cx),
-            };
-        }
+        Phase::Installed => return restart_into_update(reply_flushed, cx),
         Phase::Ready => {
             apply(cx);
             return Ok(());
@@ -464,13 +478,22 @@ fn apply(cx: &mut App) {
     };
     let Ok(app) = install_path() else { return };
     state.restart_now = false;
+    // Putting it in place quits the app there: not while that ends anything.
+    #[cfg(windows)]
+    if let Some(why) = busy_refusal(cx) {
+        failed(&why, cx);
+        return;
+    }
     change(cx, |u| u.phase = Phase::Applying);
     // Its "ready" toast: what it offered is happening.
     notifications::withdraw(notifications::HAL, KEY, cx);
     let version = release.version.clone();
+    #[cfg(windows)]
+    let app_for_restart = app.clone();
     cx.spawn(async move |cx| {
         let done = cx.background_spawn(async move { swap(&version, &app) }).await;
         cx.update(|cx| match done {
+            #[cfg(not(windows))]
             Ok(()) => {
                 log!("[updater] installed {}; restarting in place", release.version);
                 change(cx, |u| u.phase = Phase::Installed);
@@ -478,6 +501,21 @@ fn apply(cx: &mut App) {
                     failed(&format!("{} is installed, but {err}", release.version), cx);
                 }
             }
+            // The helper puts it in place once the app has quit; if the app
+            // can't quit now, it's as it was: staged, waiting.
+            #[cfg(windows)]
+            Ok(()) => match crate::update_swap::restart(&app_for_restart, cx) {
+                Ok(()) => {
+                    log!("[updater] {} goes in as the app quits", release.version);
+                    change(cx, |u| u.phase = Phase::Installed);
+                }
+                // The pending note stays: the next launch of this version
+                // sees it's for another one and clears it.
+                Err(err) => {
+                    change(cx, |u| u.phase = Phase::Ready);
+                    failed(&err, cx);
+                }
+            },
             Err(err) => {
                 change(cx, |u| u.phase = Phase::Idle);
                 failed(&err, cx);
@@ -485,6 +523,38 @@ fn apply(cx: &mut App) {
         })
     })
     .detach();
+}
+
+/// Windows: why installing now would refuse (a turn running, a terminal
+/// open), as the update says it.
+#[cfg(windows)]
+fn busy_refusal(cx: &App) -> Option<String> {
+    let busy = crate::relaunch::busy(cx);
+    (!busy.is_empty()).then(|| {
+        format!(
+            "Installing the update quits the app, which would end {}. Nothing was ended: \
+             install it once they're done.",
+            busy.join(", ")
+        )
+    })
+}
+
+/// The update is in place (Windows: staged, its helper ready): restart into
+/// it. On Windows that's the swap helper, not a plain restart.
+fn restart_into_update(
+    reply_flushed: Option<futures::channel::oneshot::Receiver<()>>,
+    cx: &mut App,
+) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        drop(reply_flushed);
+        crate::update_swap::restart(&install_path()?, cx)
+    }
+    #[cfg(not(windows))]
+    match reply_flushed {
+        Some(ready) => crate::handoff::restart_after(ready, false, cx),
+        None => crate::handoff::restart(cx),
+    }
 }
 
 /// With a release staged (or in place, when restarting didn't happen), apply
@@ -533,7 +603,7 @@ fn wait_step(cx: &mut App) -> bool {
     }
     if phase == Phase::Ready {
         apply(cx);
-    } else if let Err(err) = crate::handoff::restart(cx) {
+    } else if let Err(err) = restart_into_update(None, cx) {
         log!("[updater] couldn't restart into the update: {err}");
     }
     true
@@ -557,6 +627,11 @@ fn idle(cx: &App) -> bool {
         || cx.try_global::<PendingApprovals>().is_some_and(|p| !p.0.is_empty())
         || quit::notice(cx).is_some();
     if asking {
+        return false;
+    }
+    // Restarting there ends turns and terminals: only once there are none.
+    #[cfg(windows)]
+    if !crate::relaunch::busy(cx).is_empty() {
         return false;
     }
     let started = cx.try_global::<Updates>().and_then(|u| u.started);
@@ -869,6 +944,9 @@ struct Pending {
     /// The "Updated" toast went up.
     #[serde(default)]
     announced: bool,
+    /// Why it couldn't go in, when it didn't get as far as starting (Windows).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    why: Option<String>,
 }
 
 impl Ledger {
@@ -965,6 +1043,7 @@ pub fn guard_boot() {
 
 /// Put `pending.previous` back in place of the app and `exec` it. Returns
 /// only on failure.
+#[cfg(unix)]
 fn roll_back(mut ledger: Ledger, pending: Pending) -> Result<(), String> {
     log!("[updater] {} didn't start last time: going back to {}", pending.to, pending.from);
     let exe = Path::new(BINARY);
@@ -987,29 +1066,59 @@ fn roll_back(mut ledger: Ledger, pending: Pending) -> Result<(), String> {
     ledger.skip = Some(pending.to.clone());
     ledger.rolled_back = Some(pending);
     ledger.write()?;
-    #[cfg(unix)]
     let err = std::os::unix::process::CommandExt::exec(
         Command::new(app.join(exe)).args(std::env::args_os().skip(1)),
     );
-    #[cfg(windows)]
-    let err = crate::processes::sys::unsupported();
     Err(format!("couldn't run {}: {err}", app.display()))
+}
+
+/// Windows: have the swap helper put `pending.previous` back once this has
+/// exited, as an update goes in (`update_swap`), and exit. Returns only on
+/// failure.
+#[cfg(windows)]
+fn roll_back(mut ledger: Ledger, pending: Pending) -> Result<(), String> {
+    log!("[updater] {} didn't start last time: going back to {}", pending.to, pending.from);
+    if !binary(&pending.previous).is_file() {
+        // Nothing to go back to: stop trying, and stay.
+        ledger.write()?;
+        return Err(format!("{} isn't there", pending.previous.display()));
+    }
+    let (app, previous) = (pending.app.clone(), pending.previous.clone());
+    // Noted first: once the helper runs, the next launch must know.
+    let skip = ledger.skip.replace(pending.to.clone());
+    ledger.rolled_back = Some(pending);
+    ledger.write()?;
+    let bad = sibling(&app, "bad");
+    clear(&bad);
+    if let Err(err) = crate::update_swap::start_helper(&app, &previous, &bad) {
+        // As it was: still pending, so `tidy` keeps the previous build.
+        ledger.pending = ledger.rolled_back.take();
+        ledger.skip = skip;
+        if let Err(write) = ledger.write() {
+            log!("[updater] {write}");
+        }
+        return Err(err);
+    }
+    std::process::exit(0);
 }
 
 /// At startup, once the window is up: tidy what the last update left, and
 /// say what it did.
 fn after_boot(ledger: &Ledger, cx: &mut App) {
     if let Some(back) = &ledger.rolled_back {
-        announce(
-            t::NotificationLevel::Error,
-            format!("Halicarnassus {} didn't start", back.to),
-            format!(
-                "The app went back to {}. {} won't install by itself; Settings → About can \
-                 still install it.",
-                back.from, back.to
-            ),
-            cx,
+        let title = match &back.why {
+            Some(_) => format!("Halicarnassus {} couldn't go in", back.to),
+            None => format!("Halicarnassus {} didn't start", back.to),
+        };
+        let mut body = format!(
+            "The app went back to {}. {} won't install by itself; Settings → About can still \
+             install it.",
+            back.from, back.to
         );
+        if let Some(why) = &back.why {
+            body = format!("{why}. {body}");
+        }
+        announce(t::NotificationLevel::Error, title, body, cx);
         cx.background_spawn(async move {
             let mut ledger = Ledger::read();
             ledger.rolled_back = None;
@@ -1069,11 +1178,20 @@ fn tidy() {
     for leftover in [sibling(&app, "old"), sibling(&app, "bad"), sibling(&app, "unpacking")] {
         clear(&leftover);
     }
+    // Windows: the swap helper (`update_swap`), long gone by now.
+    if cfg!(windows) {
+        let helper = sibling(&app, "swap.exe");
+        if let Err(err) = std::fs::remove_file(&helper)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            log!("[updater] couldn't remove {}: {err}", helper.display());
+        }
+    }
 }
 
 /// `.<name>.<what>` next to `app` (`.Halicarnassus.app.new`,
 /// `.halicarnassus.new`).
-fn sibling(app: &Path, what: &str) -> PathBuf {
+pub(crate) fn sibling(app: &Path, what: &str) -> PathBuf {
     let name = app.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     app.with_file_name(format!(".{name}.{what}"))
 }
@@ -1088,6 +1206,8 @@ fn asset_name() -> String {
     };
     if cfg!(target_os = "macos") {
         format!("Halicarnassus-macos-{arch}.zip")
+    } else if cfg!(windows) {
+        format!("Halicarnassus-windows-{arch}.zip")
     } else {
         format!("Halicarnassus-linux-{arch}.tar.gz")
     }
@@ -1167,7 +1287,7 @@ impl FetchError {
 /// The latest published release (not drafts or pre-releases); none when the
 /// repo has none yet. On a background thread.
 fn latest() -> Result<Option<Release>, String> {
-    latest_from(&feed(), |url| curl(url, "application/vnd.github+json", None))
+    latest_from(&feed(), |url| get(url, "application/vnd.github+json", None))
 }
 
 fn latest_from(
@@ -1188,6 +1308,63 @@ fn latest_from(
         },
         Err(err) => Err(err.into_message()),
     }
+}
+
+/// GET `url`: its body, or written to `output`. Through curl, except on
+/// Windows.
+fn get(url: &str, accept: &str, output: Option<&Path>) -> Result<Vec<u8>, FetchError> {
+    #[cfg(windows)]
+    return ureq_get(url, accept, output);
+    #[cfg(not(windows))]
+    curl(url, accept, output)
+}
+
+/// GET `url` with `ureq`, as [`curl`] does: following redirects, with
+/// GitHub's API headers and no authentication.
+#[cfg(any(windows, test))]
+fn ureq_get(url: &str, accept: &str, output: Option<&Path>) -> Result<Vec<u8>, FetchError> {
+    use std::io::Read as _;
+    use ureq::{
+        Agent,
+        config::Config,
+        tls::{RootCerts, TlsConfig},
+    };
+    let agent = Agent::new_with_config(
+        Config::builder()
+            .timeout_connect(Some(Duration::from_secs(30)))
+            .timeout_global(Some(Duration::from_secs(if output.is_some() { 900 } else { 30 })))
+            .http_status_as_error(false)
+            .tls_config(TlsConfig::builder().root_certs(RootCerts::PlatformVerifier).build())
+            .build(),
+    );
+    let failed = |why: String| FetchError::Other(format!("couldn't download {url}: {why}"));
+    let mut resp = agent
+        .get(url)
+        .header("Accept", accept)
+        .header("X-GitHub-Api-Version", "2022-11-28")
+        .header("User-Agent", format!("Halicarnassus/{VERSION}"))
+        .call()
+        .map_err(|err| failed(err.to_string()))?;
+    let status = resp.status().as_u16();
+    if status == 404 {
+        return Err(FetchError::NotFound(format!("couldn't download {url}: HTTP 404")));
+    }
+    if !(200..300).contains(&status) {
+        return Err(failed(format!("HTTP {status}")));
+    }
+    let mut body = resp.body_mut().as_reader();
+    let Some(path) = output else {
+        let mut bytes = Vec::new();
+        body.take(16 << 20).read_to_end(&mut bytes).map_err(|err| failed(err.to_string()))?;
+        return Ok(bytes);
+    };
+    // A body cut off before its length is an error here, not a short file.
+    let mut file = std::fs::File::create(path)
+        .map_err(|err| failed(format!("couldn't write {}: {err}", path.display())))?;
+    std::io::copy(&mut body, &mut file)
+        .and_then(|_| file.sync_all())
+        .map_err(|err| failed(err.to_string()))?;
+    Ok(Vec::new())
 }
 
 /// GET `url` with curl: its body, or written to `output`.
@@ -1280,7 +1457,7 @@ fn stage(asset: &str, version: &str, app: &Path) -> Result<(), String> {
 }
 
 /// Remove `path` if it's there. Tidying: a failure only goes to the log.
-fn clear(path: &Path) {
+pub(crate) fn clear(path: &Path) {
     match std::fs::remove_dir_all(path) {
         Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
             log!("[updater] couldn't remove {}: {err}", path.display());
@@ -1336,6 +1513,7 @@ fn swap(version: &str, app: &Path) -> Result<(), String> {
         previous: outgoing.clone(),
         starts: 0,
         announced: false,
+        why: None,
     });
     ledger.write()?;
     let undo_note = |ledger: &mut Ledger| {
@@ -1344,17 +1522,15 @@ fn swap(version: &str, app: &Path) -> Result<(), String> {
             log!("[updater] {err}");
         }
     };
-    if let Err(err) = std::fs::rename(app, &outgoing) {
+    // Windows won't move a folder the app runs from: the swap helper does
+    // it once the app has quit (`update_swap`).
+    #[cfg(windows)]
+    let swapped = crate::update_swap::helper(app).map(drop);
+    #[cfg(not(windows))]
+    let swapped = put_in_place(app, &incoming, &outgoing);
+    if let Err(err) = swapped {
         undo_note(&mut ledger);
-        return Err(format!("couldn't replace {}: {err}", app.display()));
-    }
-    if let Err(err) = std::fs::rename(&incoming, app) {
-        // Put the old one back: a missing app is worse than an old one.
-        if let Err(back) = std::fs::rename(&outgoing, app) {
-            log!("[updater] couldn't put the old app back at {}: {back}", app.display());
-        }
-        undo_note(&mut ledger);
-        return Err(format!("couldn't put the new app at {}: {err}", app.display()));
+        return Err(err);
     }
     // Tell Launch Services (and so Spotlight) about the new build.
     if cfg!(target_os = "macos")
@@ -1363,6 +1539,91 @@ fn swap(version: &str, app: &Path) -> Result<(), String> {
         log!("[updater] {err}");
     }
     Ok(())
+}
+
+/// Move `app` to `outgoing` and `incoming` to `app`; on failure, as it was.
+/// The caller clears `outgoing` first: this never removes anything.
+#[cfg(any(not(windows), test))]
+fn put_in_place(app: &Path, incoming: &Path, outgoing: &Path) -> Result<(), String> {
+    put_in_place_with(app, incoming, outgoing, &|from, to| std::fs::rename(from, to))
+}
+
+/// A rename, or a stand-in for one in tests.
+type Rename<'a> = dyn Fn(&Path, &Path) -> std::io::Result<()> + 'a;
+
+fn put_in_place_with(
+    app: &Path,
+    incoming: &Path,
+    outgoing: &Path,
+    rename: &Rename<'_>,
+) -> Result<(), String> {
+    rename(app, outgoing).map_err(|err| format!("couldn't replace {}: {err}", app.display()))?;
+    if let Err(err) = rename(incoming, app) {
+        // Put the old one back: a missing app is worse than an old one.
+        if let Err(back) = rename(outgoing, app) {
+            log!("[updater] couldn't put the old app back at {}: {back}", app.display());
+        }
+        return Err(format!("couldn't put the new app at {}: {err}", app.display()));
+    }
+    Ok(())
+}
+
+/// Windows: [`put_in_place`], tried again for up to `retry_for` while the
+/// app is still at `app` (a `hal` run from the install, or a virus scan of
+/// the new files, holds a folder for a moment). If a failed try left `app`
+/// missing, one more try puts `outgoing` back, and it stops: `outgoing` is
+/// then the only copy of the old build. The caller clears `outgoing` once,
+/// before.
+#[cfg(windows)]
+pub(crate) fn put_in_place_retrying(
+    app: &Path,
+    incoming: &Path,
+    outgoing: &Path,
+    retry_for: Duration,
+) -> Result<(), String> {
+    retrying_with(app, incoming, outgoing, retry_for, &|from, to| std::fs::rename(from, to))
+}
+
+#[cfg(any(windows, test))]
+fn retrying_with(
+    app: &Path,
+    incoming: &Path,
+    outgoing: &Path,
+    retry_for: Duration,
+    rename: &Rename<'_>,
+) -> Result<(), String> {
+    let deadline = Instant::now() + retry_for;
+    loop {
+        let Err(why) = put_in_place_with(app, incoming, outgoing, rename) else { return Ok(()) };
+        if !app.exists() {
+            return match rename(outgoing, app) {
+                Ok(()) => Err(why),
+                Err(err) => {
+                    Err(format!("{why}; the old app is still at {} ({err})", outgoing.display()))
+                }
+            };
+        }
+        if Instant::now() >= deadline {
+            return Err(why);
+        }
+        log!("[updater] {why}; trying again");
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+/// An update didn't start, or couldn't go in (`why`): don't install it by
+/// itself again, and say so at the next launch ([`after_boot`]). Nothing
+/// pending, nothing to note.
+#[cfg(windows)]
+pub(crate) fn note_went_back(why: Option<String>) {
+    let mut ledger = Ledger::read();
+    let Some(mut pending) = ledger.pending.take() else { return };
+    ledger.skip = Some(pending.to.clone());
+    pending.why = why;
+    ledger.rolled_back = Some(pending);
+    if let Err(err) = ledger.write() {
+        log!("[updater] {err}");
+    }
 }
 
 /// The one `.app` in `dir`.
@@ -1379,32 +1640,85 @@ fn find_app(dir: &Path) -> Result<PathBuf, String> {
     }
 }
 
-/// Linux: download the tarball at `asset` into `dir` and unpack it beside
-/// the install at `root` (so its modes and modification times stay, and the
-/// swap is renames on one volume), then stage its `halicarnassus/` as
-/// `.halicarnassus.new` once it checks out.
+/// Linux and Windows: download the tarball (zip) at `asset` into `dir` and
+/// unpack it beside the install at `root` (so its modes and modification
+/// times stay, and the swap is renames on one volume), then stage its
+/// `halicarnassus/` as `.halicarnassus.new` once it checks out.
 fn download_and_unpack(asset: &str, version: &str, root: &Path, dir: &Path) -> Result<(), String> {
-    let tarball = dir.join("update.tar.gz");
-    curl(asset, "application/octet-stream", Some(&tarball)).map_err(FetchError::into_message)?;
+    let archive = dir.join(if cfg!(windows) { "update.zip" } else { "update.tar.gz" });
+    get(asset, "application/octet-stream", Some(&archive)).map_err(FetchError::into_message)?;
     let unpacking = sibling(root, "unpacking");
     clear(&unpacking);
     std::fs::create_dir(&unpacking).map_err(|err| {
         let parent = root.parent().unwrap_or(root);
         format!("can't write next to the install in {}: {err}", parent.display())
     })?;
-    let result =
-        run("tar", &["-xzf".as_ref(), tarball.as_os_str(), "-C".as_ref(), unpacking.as_os_str()])
-            .and_then(|()| {
-                let new = unpacking.join(INSTALL_DIR);
-                check_layout(&new, version)
-                    .map_err(|why| format!("the download isn't whole: {why}"))?;
-                let incoming = sibling(root, "new");
-                clear(&incoming);
-                std::fs::rename(&new, &incoming)
-                    .map_err(|err| format!("couldn't stage it at {}: {err}", incoming.display()))
-            });
+    #[cfg(windows)]
+    let unpacked =
+        unzip(&archive, &unpacking).map_err(|why| format!("the download isn't whole: {why}"));
+    #[cfg(not(windows))]
+    let unpacked =
+        run("tar", &["-xzf".as_ref(), archive.as_os_str(), "-C".as_ref(), unpacking.as_os_str()]);
+    let result = unpacked.and_then(|()| {
+        let new = unpacking.join(INSTALL_DIR);
+        check_layout(&new, version).map_err(|why| format!("the download isn't whole: {why}"))?;
+        let incoming = sibling(root, "new");
+        clear(&incoming);
+        std::fs::rename(&new, &incoming)
+            .map_err(|err| format!("couldn't stage it at {}: {err}", incoming.display()))
+    });
     clear(&unpacking);
     result
+}
+
+/// Unpack the zip at `archive` into `into`, keeping each file's modification
+/// time (the prebuilt plugins must stay newer than their sources). Refuses
+/// a path that would land outside `into`.
+#[cfg(any(windows, test))]
+fn unzip(archive: &Path, into: &Path) -> Result<(), String> {
+    let file = std::fs::File::open(archive).map_err(|err| format!("it doesn't open: {err}"))?;
+    let mut zip = zip::ZipArchive::new(file).map_err(|err| format!("it isn't a zip: {err}"))?;
+    for i in 0..zip.len() {
+        let mut entry = zip.by_index(i).map_err(|err| format!("entry {i} doesn't read: {err}"))?;
+        let Some(name) = entry.enclosed_name() else {
+            return Err(format!("{:?} would land outside the folder", entry.name()));
+        };
+        let path = into.join(name);
+        let failed = |err: std::io::Error| format!("couldn't write {}: {err}", path.display());
+        if entry.is_dir() {
+            std::fs::create_dir_all(&path).map_err(failed)?;
+            continue;
+        }
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(failed)?;
+        }
+        let mut out = std::fs::File::create(&path).map_err(failed)?;
+        std::io::copy(&mut entry, &mut out).map_err(failed)?;
+        if let Some(time) = entry.last_modified().and_then(dos_time) {
+            out.set_modified(time).map_err(failed)?;
+        }
+    }
+    Ok(())
+}
+
+/// A zip entry's time, read as UTC: off by the zone it was made in, but the
+/// same for every file, so which is newer stays right.
+#[cfg(any(windows, test))]
+fn dos_time(time: zip::DateTime) -> Option<std::time::SystemTime> {
+    // Days since 1970-01-01 of a proleptic Gregorian date (Howard Hinnant's).
+    let (y, m, d) = (i64::from(time.year()), i64::from(time.month()), i64::from(time.day()));
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let secs = days * 86_400
+        + i64::from(time.hour()) * 3600
+        + i64::from(time.minute()) * 60
+        + i64::from(time.second());
+    let secs = u64::try_from(secs).ok()?;
+    Some(std::time::UNIX_EPOCH + Duration::from_secs(secs))
 }
 
 /// That `dir` holds a whole build of `version`: the bundle on macOS, the
@@ -1417,7 +1731,8 @@ fn check_build(dir: &Path, version: &str) -> Result<(), String> {
 /// (`scripts/package-linux.sh`) of `version`.
 fn check_layout(root: &Path, version: &str) -> Result<(), String> {
     for file in ["bin/halicarnassus", "bin/hal"] {
-        if !root.join(file).is_file() {
+        let file = format!("{file}{}", std::env::consts::EXE_SUFFIX);
+        if !root.join(&file).is_file() {
             return Err(format!("{file} is missing"));
         }
     }
@@ -1477,6 +1792,7 @@ mod tests {
             previous: "/Applications/.Halicarnassus.app.old".into(),
             starts,
             announced: false,
+            why: None,
         }
     }
 
@@ -1533,6 +1849,8 @@ mod tests {
         let name = asset_name();
         if cfg!(target_os = "macos") {
             assert!(name.starts_with("Halicarnassus-macos-") && name.ends_with(".zip"), "{name}");
+        } else if cfg!(windows) {
+            assert_eq!(name, "Halicarnassus-windows-x86_64.zip", "release.yml's name");
         } else {
             assert!(
                 name.starts_with("Halicarnassus-linux-") && name.ends_with(".tar.gz"),
@@ -1552,9 +1870,11 @@ mod tests {
         }
         std::fs::create_dir_all(dir.join("bin")).unwrap();
         std::fs::create_dir_all(dir.join("share/halicarnassus/plugins")).unwrap();
-        std::fs::write(dir.join("bin/halicarnassus"), "").unwrap();
-        assert!(check_layout(&dir, "0.2.0").unwrap_err().contains("bin/hal "), "hal missing");
-        std::fs::write(dir.join("bin/hal"), "").unwrap();
+        let exe = std::env::consts::EXE_SUFFIX;
+        std::fs::write(dir.join(format!("bin/halicarnassus{exe}")), "").unwrap();
+        let err = check_layout(&dir, "0.2.0").unwrap_err();
+        assert!(err.contains(&format!("bin/hal{exe} ")), "hal missing: {err}");
+        std::fs::write(dir.join(format!("bin/hal{exe}")), "").unwrap();
         assert!(check_layout(&dir, "0.2.0").unwrap_err().contains("VERSION"), "no VERSION");
         std::fs::write(dir.join("VERSION"), "0.1.0\n").unwrap();
         assert!(check_layout(&dir, "0.2.0").unwrap_err().contains("0.1.0"), "another version");
@@ -1714,5 +2034,187 @@ mod tests {
             headers.iter().all(|h| !h.starts_with("authorization:")),
             "unexpected Authorization header: {headers:?}"
         );
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("hal-updater-{name}-{}", std::process::id()));
+        clear(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A zip of `files` (name, text, seconds past 10:00 on 2026-12-08), as
+    /// `scripts/package-windows.sh` makes one.
+    fn zip_of(path: &Path, files: &[(&str, &str, u8)]) {
+        use zip::{DateTime, write::SimpleFileOptions};
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
+        for (name, text, second) in files {
+            let time = DateTime::from_date_and_time(2026, 12, 8, 10, 0, *second).unwrap();
+            zip.start_file(*name, SimpleFileOptions::default().last_modified_time(time)).unwrap();
+            zip.write_all(text.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap();
+    }
+
+    #[test]
+    fn a_zip_unpacks_with_its_files_times() {
+        let dir = scratch("unzip");
+        let archive = dir.join("update.zip");
+        zip_of(
+            &archive,
+            &[
+                ("halicarnassus/share/plugin/src/lib.rs", "source", 0),
+                ("halicarnassus/share/plugin/plugin.wasm", "built", 2),
+            ],
+        );
+        let into = dir.join("out");
+        assert_eq!(unzip(&archive, &into), Ok(()));
+        let root = into.join("halicarnassus/share/plugin");
+        assert_eq!(std::fs::read_to_string(root.join("src/lib.rs")).unwrap(), "source");
+        let modified = |p: &str| std::fs::metadata(root.join(p)).unwrap().modified().unwrap();
+        // The prebuilt plugin stays newer than its source.
+        assert!(modified("plugin.wasm") > modified("src/lib.rs"));
+        clear(&dir);
+    }
+
+    #[test]
+    fn a_broken_or_escaping_zip_is_refused() {
+        let dir = scratch("badzip");
+        let archive = dir.join("update.zip");
+        std::fs::write(&archive, b"PK\x03\x04 not really a zip").unwrap();
+        assert!(unzip(&archive, &dir.join("out")).unwrap_err().contains("isn't a zip"));
+        zip_of(&archive, &[("../escaped", "x", 0)]);
+        let err = unzip(&archive, &dir.join("out")).unwrap_err();
+        assert!(err.contains("outside"), "{err}");
+        assert!(!dir.join("escaped").exists());
+        // Cut off halfway: not a whole zip any more.
+        zip_of(&archive, &[("halicarnassus/VERSION", "0.2.0", 0)]);
+        let bytes = std::fs::read(&archive).unwrap();
+        std::fs::write(&archive, &bytes[..bytes.len() / 2]).unwrap();
+        assert!(unzip(&archive, &dir.join("cut")).is_err());
+        clear(&dir);
+    }
+
+    #[test]
+    fn a_zip_time_reads_as_utc() {
+        let time = zip::DateTime::from_date_and_time(2026, 12, 8, 12, 34, 56).unwrap();
+        let secs = dos_time(time).unwrap().duration_since(std::time::UNIX_EPOCH).unwrap();
+        assert_eq!(secs.as_secs(), 1_796_733_296);
+        let leap = zip::DateTime::from_date_and_time(2024, 2, 29, 0, 0, 0).unwrap();
+        let secs = dos_time(leap).unwrap().duration_since(std::time::UNIX_EPOCH).unwrap();
+        assert_eq!(secs.as_secs(), 1_709_164_800);
+    }
+
+    #[test]
+    fn a_swap_that_fails_halfway_leaves_the_app_as_it_was() {
+        let dir = scratch("swap");
+        let (app, new, old) = (dir.join("halicarnassus"), dir.join(".new"), dir.join(".old"));
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::write(app.join("VERSION"), "0.1.0").unwrap();
+        // Nothing staged: the app stays where it is.
+        assert!(put_in_place(&app, &new, &old).unwrap_err().contains("new app"));
+        assert_eq!(std::fs::read_to_string(app.join("VERSION")).unwrap(), "0.1.0");
+        std::fs::create_dir_all(&new).unwrap();
+        std::fs::write(new.join("VERSION"), "0.2.0").unwrap();
+        assert_eq!(put_in_place(&app, &new, &old), Ok(()));
+        assert_eq!(std::fs::read_to_string(app.join("VERSION")).unwrap(), "0.2.0");
+        // And back, as the helper does when the new build doesn't start.
+        assert_eq!(put_in_place(&app, &old, &new), Ok(()));
+        assert_eq!(std::fs::read_to_string(app.join("VERSION")).unwrap(), "0.1.0");
+        assert_eq!(std::fs::read_to_string(new.join("VERSION")).unwrap(), "0.2.0");
+        clear(&dir);
+    }
+
+    #[test]
+    fn ureq_downloads_whole_bodies_and_classifies_404() {
+        use std::{
+            io::{BufRead as _, BufReader, Write as _},
+            net::TcpListener,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(&stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let path = line.split_whitespace().nth(1).unwrap_or("/").to_owned();
+                loop {
+                    let mut header = String::new();
+                    reader.read_line(&mut header).unwrap();
+                    if header.trim().is_empty() {
+                        break;
+                    }
+                }
+                let reply = match path.as_str() {
+                    "/whole" => "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello".to_owned(),
+                    // Says 100 bytes, sends 5, hangs up.
+                    "/cut" => "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nhello".to_owned(),
+                    _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_owned(),
+                };
+                stream.write_all(reply.as_bytes()).unwrap();
+            }
+        });
+        let dir = scratch("ureq");
+        let file = dir.join("download");
+        let get = |path: &str| ureq_get(&format!("http://{addr}{path}"), "*/*", Some(&file));
+        assert!(get("/whole").is_ok());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "hello");
+        assert!(matches!(get("/cut"), Err(FetchError::Other(_))), "a cut-off body fails");
+        assert!(matches!(get("/gone"), Err(FetchError::NotFound(_))));
+        server.join().unwrap();
+        clear(&dir);
+    }
+
+    #[test]
+    fn a_swap_that_cant_put_the_old_app_back_keeps_it_aside() {
+        use std::cell::Cell;
+        let dir = scratch("keep");
+        let (app, new, old) = (dir.join("halicarnassus"), dir.join(".new"), dir.join(".old"));
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::write(app.join("VERSION"), "0.1.0").unwrap();
+        std::fs::create_dir_all(&new).unwrap();
+        // The first rename (app aside) works, every later one fails: the new
+        // app can't go in, and the old one can't come back.
+        let calls = Cell::new(0);
+        let rename = |from: &Path, to: &Path| {
+            calls.set(calls.get() + 1);
+            if calls.get() == 1 {
+                std::fs::rename(from, to)
+            } else {
+                Err(std::io::Error::other("held"))
+            }
+        };
+        let err = retrying_with(&app, &new, &old, Duration::from_secs(5), &rename).unwrap_err();
+        assert!(err.contains("still at"), "{err}");
+        // Kept, and not tried again: aside, then in, back, back once more.
+        assert_eq!(std::fs::read_to_string(old.join("VERSION")).unwrap(), "0.1.0");
+        assert_eq!(calls.get(), 4);
+        clear(&dir);
+    }
+
+    #[test]
+    fn a_held_install_is_tried_again_and_swaps() {
+        use std::cell::Cell;
+        let dir = scratch("held");
+        let (app, new, old) = (dir.join("halicarnassus"), dir.join(".new"), dir.join(".old"));
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::create_dir_all(&new).unwrap();
+        std::fs::write(new.join("VERSION"), "0.2.0").unwrap();
+        // Held for the first two tries.
+        let calls = Cell::new(0);
+        let rename = |from: &Path, to: &Path| {
+            calls.set(calls.get() + 1);
+            if calls.get() <= 2 {
+                Err(std::io::Error::other("held"))
+            } else {
+                std::fs::rename(from, to)
+            }
+        };
+        assert_eq!(retrying_with(&app, &new, &old, Duration::from_secs(5), &rename), Ok(()));
+        assert_eq!(std::fs::read_to_string(app.join("VERSION")).unwrap(), "0.2.0");
+        assert!(old.is_dir());
+        clear(&dir);
     }
 }
