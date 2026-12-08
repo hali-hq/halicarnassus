@@ -1540,7 +1540,7 @@ fn code(view: &ViewInfo, pane_key: &str, key: &Key, pr: &Pr, st: &PrState, ui: &
     let rows: Vec<String> = (0..files.len())
         .map(|ix| format!("{ix}:{}{}", st.files_rev, if ix == ui.file { "*" } else { "" }))
         .collect();
-    let more = (pr.changed_files as usize > files.len()).then(|| {
+    let more = (pr.changed_files > files.len() as u64).then(|| {
         text(format!("GitHub lists {} of the {} files.", files.len(), pr.changed_files))
             .text_xs()
             .text_color("text-faint")

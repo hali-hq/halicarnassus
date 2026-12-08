@@ -400,6 +400,13 @@ macro_rules! persist_number {
             fn to_json(&self) -> Value {
                 Value::Number(*self as f64)
             }
+            // `allow`, not `expect`: the `f64` instance has no cast to lint.
+            #[allow(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "saturating on purpose, as the trait docs say: an out-of-range number \
+                          keeps a value instead of resetting its field or dropping out of a list"
+            )]
             fn from_json(value: &Value) -> Option<Self> {
                 value.as_f64().map(|n| n as $t)
             }
@@ -548,6 +555,18 @@ mod tests {
             State { name: "x".into(), tags: vec!["a".into()], count: 3, pinned: None, skipped: 9 };
         let back = State::from_json(&Value::parse(&state.to_json().to_string()).unwrap()).unwrap();
         assert_eq!(back, State { skipped: 0, ..state });
+    }
+
+    #[test]
+    fn out_of_range_numbers_saturate() {
+        let read = |text: &str| u8::from_json(&Value::parse(text).unwrap());
+        assert_eq!(read("-1"), Some(0));
+        assert_eq!(read("300"), Some(u8::MAX));
+        assert_eq!(read("2.9"), Some(2));
+        assert_eq!(read("\"7\""), None, "not a number");
+        // The field saturates too, rather than falling back to its default.
+        let state = State::from_json(&Value::parse(r#"{"name":"x","count":1e12}"#).unwrap());
+        assert_eq!(state, Some(State { name: "x".into(), count: u32::MAX, ..State::default() }));
     }
 
     #[test]
