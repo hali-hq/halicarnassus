@@ -3808,9 +3808,8 @@ impl Thread {
         options: crate::folder_gone::Options,
         cx: &mut Context<Self>,
     ) {
-        let err = match made {
-            Ok(_) => return self.worktree_made(made, cx),
-            Err(err) => err,
+        let Err(err) = made else {
+            return self.worktree_made(made, cx);
         };
         if self.worktree_pending.take().is_none() {
             return;

@@ -6,6 +6,7 @@ use crate::{
     store::{self, Schedule},
 };
 use hal_sdk::*;
+use std::fmt::Write as _;
 
 pub const SKILL_DESCRIPTION: &str = "Use when the user wants a prompt run on a schedule or on \
      a recurring basis (every morning, every 30 minutes, weekdays at 9, a cron expression), or asks \
@@ -200,10 +201,12 @@ fn list(p: &Schedules) -> String {
             |r| format!("{} {}", r.status.name(), cron::label(r.at, now, offset)),
         );
         let account = s.account.as_deref().map(|a| format!("  account: {a}")).unwrap_or_default();
-        out.push_str(&format!(
-            "{}  “{}”  {}  [{state}]  next: {next}  last: {last}{account}\n",
+        writeln!(
+            out,
+            "{}  “{}”  {}  [{state}]  next: {next}  last: {last}{account}",
             s.id, s.name, s.when
-        ));
+        )
+        .ok();
     }
     out
 }
@@ -212,7 +215,7 @@ fn show(p: &Schedules, ix: usize) -> String {
     let s = &p.list[ix];
     let (now, offset) = (host::now(), host::utc_offset());
     let mut out = format!("{} “{}”\n", s.id, s.name);
-    let line = |out: &mut String, k: &str, v: &str| out.push_str(&format!("  {k}: {v}\n"));
+    let line = |out: &mut String, k: &str, v: &str| writeln!(out, "  {k}: {v}").ok();
     line(&mut out, "when", &s.when);
     line(&mut out, "folder", s.folder());
     line(
@@ -249,21 +252,23 @@ fn show(p: &Schedules, ix: usize) -> String {
     if let Some(h) = &s.header {
         line(&mut out, "sidebar thread", h);
     }
-    out.push_str(&format!("  prompt:\n{}\n", indent(&s.prompt)));
+    write!(out, "  prompt:\n{}\n", indent(&s.prompt)).ok();
     let runs: Vec<_> = p.runs.iter().rev().filter(|r| r.schedule == s.id).take(10).collect();
     if runs.is_empty() {
         out.push_str("  No runs yet.\n");
     } else {
         out.push_str("  Recent runs:\n");
         for r in runs {
-            out.push_str(&format!(
-                "    {}  {}{}  {}{}\n",
+            writeln!(
+                out,
+                "    {}  {}{}  {}{}",
                 cron::label(r.at, now, offset),
                 r.status.name(),
                 if r.by_hand { " (by hand)" } else { "" },
                 r.thread.as_deref().map(|t| format!("thread {t}  ")).unwrap_or_default(),
                 r.note
-            ));
+            )
+            .ok();
         }
     }
     out

@@ -3,6 +3,7 @@
 //! [`super`] checks the target, terms and claims and starts the runs.
 
 use hal_sdk::json::Value;
+use std::fmt::Write as _;
 
 use super::claims::{Claim, Claims};
 use super::model::{self, Issue, Repo};
@@ -711,11 +712,7 @@ pub(crate) fn put(run: &Run, shape: &Shape, claims: &Claims) -> String {
             };
             let mut out = format!("{repo}: {} {what}", issues.len());
             if let Some(more) = more.filter(|m| *m > 0) {
-                out.push_str(&format!(
-                    " (read {} of {}; {more} not read)",
-                    run.issues.len(),
-                    run.total
-                ));
+                write!(out, " (read {} of {}; {more} not read)", run.issues.len(), run.total).ok();
             }
             out.push('\n');
             for i in issues {
@@ -734,27 +731,31 @@ fn show(issue: &Issue, repo: &Repo, claims: &Claims) -> String {
         (false, "NOT_PLANNED") => "Closed (not planned)".to_owned(),
         (false, _) => "Closed".to_owned(),
     };
-    out.push_str(&format!(
+    write!(
+        out,
         "{state} · by {} · created {} · updated {}\n{}\n",
         issue.author,
         when(issue.created),
         when(issue.updated),
         issue.url
-    ));
-    out.push_str(&format!("Priority: {}", model::priority_name(issue.priority())));
+    )
+    .ok();
+    write!(out, "Priority: {}", model::priority_name(issue.priority())).ok();
     if let Some(s) = issue.size() {
-        out.push_str(&format!(" · Size: {s}"));
+        write!(out, " · Size: {s}").ok();
     }
     if issue.backlog() {
         out.push_str(" · Backlog");
     }
     let plain: Vec<&str> = issue.plain_labels().collect();
     if !plain.is_empty() {
-        out.push_str(&format!(" · Labels: {}", plain.join(", ")));
+        write!(out, " · Labels: {}", plain.join(", ")).ok();
     }
     out.push('\n');
     match claims.get(&repo.issue_key(issue.number)) {
-        Some(c) => out.push_str(&format!("Claim: {}\n", claim_words(c))),
+        Some(c) => {
+            writeln!(out, "Claim: {}", claim_words(c)).ok();
+        }
         None if issue.has_label(model::IN_PROGRESS) => {
             out.push_str("Claim: in progress, but not by a thread on this device\n");
         }
@@ -778,10 +779,12 @@ fn show(issue: &Issue, repo: &Repo, claims: &Claims) -> String {
             out.push('\n');
         }
         if issue.unread_blockers > 0 {
-            out.push_str(&format!(
-                "- {} more that can't be read (they count as open)\n",
+            writeln!(
+                out,
+                "- {} more that can't be read (they count as open)",
                 issue.unread_blockers
-            ));
+            )
+            .ok();
         }
     }
     if !issue.blocking.is_empty() {
@@ -793,20 +796,20 @@ fn show(issue: &Issue, repo: &Repo, claims: &Claims) -> String {
     }
     let body = model::strip_markers(issue.body.as_deref().unwrap_or_default());
     let body = body.trim();
-    out.push_str(&format!("\n{}\n", if body.is_empty() { "(No description.)" } else { body }));
+    write!(out, "\n{}\n", if body.is_empty() { "(No description.)" } else { body }).ok();
     if issue.earlier_comments > 0 {
-        out.push_str(&format!(
-            "\n({} earlier comments not shown: see the URL.)\n",
-            issue.earlier_comments
-        ));
+        write!(out, "\n({} earlier comments not shown: see the URL.)\n", issue.earlier_comments)
+            .ok();
     }
     for c in &issue.comments {
-        out.push_str(&format!(
+        write!(
+            out,
             "\n## {} on {}\n\n{}\n",
             c.author,
             when(c.at),
             model::strip_markers(&c.body).trim()
-        ));
+        )
+        .ok();
     }
     out
 }

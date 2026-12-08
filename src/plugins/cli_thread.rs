@@ -843,13 +843,19 @@ pub(super) async fn models(cwd: &Path, caller: Caller<'_>, cx: &mut AsyncApp) ->
             (t.effective_model(cx).map(crate::agent::plugins::qualify_model), t.provider.clone())
         });
         match inherited {
-            Some((Some(model), _)) => out.push_str(&format!(
+            Some((Some(model), _)) => {
+                write!(out,
                 "\n`hal thread new` from this thread without --model takes its model: `{model}`."
-            )),
-            Some((None, Some(provider))) => out.push_str(&format!(
-                "\n`hal thread new` from this thread without --model takes its provider, \
+            ).ok();
+            }
+            Some((None, Some(provider))) => {
+                write!(
+                    out,
+                    "\n`hal thread new` from this thread without --model takes its provider, \
                  `{provider}` (that provider's default model)."
-            )),
+                )
+                .ok();
+            }
             _ => {}
         }
         ok(out)
@@ -1435,7 +1441,7 @@ fn finished(thread: &Entity<Thread>, caller: Caller<'_>, cx: &App) -> String {
                 out.push_str(text.trim());
             }
             ItemKind::TurnEnd { result, .. } if result.is_error => {
-                out.push_str(&format!("\n\nThe turn ended with an error ({}).", result.subtype));
+                write!(out, "\n\nThe turn ended with an error ({}).", result.subtype).ok();
             }
             ItemKind::Notice { text, error: true, .. } => {
                 out.push_str("\n\n");
@@ -1481,9 +1487,9 @@ fn show(thread: &Entity<Thread>, last: usize, caller: Caller<'_>, cx: &App) -> S
     if let Some(checkout) = &t.checkout {
         let head = checkout.branch.as_deref().or(checkout.commit.as_deref()).unwrap_or("?");
         let kind = if checkout.is_linked() { "worktree, " } else { "" };
-        out.push_str(&format!("\nworking in {} ({kind}branch {head})", t.work_dir().display()));
+        write!(out, "\nworking in {} ({kind}branch {head})", t.work_dir().display()).ok();
     } else if t.work_dir.is_some() {
-        out.push_str(&format!("\nworking in {}", t.work_dir().display()));
+        write!(out, "\nworking in {}", t.work_dir().display()).ok();
     }
     if let Some(line) = context_line(t.context.as_ref(), t.compactions) {
         out.push('\n');
@@ -1491,9 +1497,11 @@ fn show(thread: &Entity<Thread>, last: usize, caller: Caller<'_>, cx: &App) -> S
     }
     match &t.parent {
         Some(ThreadParent::Thread(id)) => {
-            out.push_str(&format!("\nstarted by thread {}", caller.q(id)))
+            write!(out, "\nstarted by thread {}", caller.q(id)).ok();
         }
-        Some(ThreadParent::Plugin(id)) => out.push_str(&format!("\nstarted by plugin {id}")),
+        Some(ThreadParent::Plugin(id)) => {
+            write!(out, "\nstarted by plugin {id}").ok();
+        }
         None => {}
     }
     if t.background() {
@@ -1501,13 +1509,13 @@ fn show(thread: &Entity<Thread>, last: usize, caller: Caller<'_>, cx: &App) -> S
         if let Some(id) = &t.reports_to {
             // A reply address stays as it is: it's what `send` takes.
             let id = if id.starts_with(REPLY_PREFIX) { id.clone() } else { caller.q(id) };
-            out.push_str(&format!(", works for thread {id}"));
+            write!(out, ", works for thread {id}").ok();
         }
     }
     for (kind, rules) in [("allow", &t.rules.allow), ("deny", &t.rules.deny), ("ask", &t.rules.ask)]
     {
         if !rules.is_empty() {
-            out.push_str(&format!("\n{kind}: {}", rules.join(", ")));
+            write!(out, "\n{kind}: {}", rules.join(", ")).ok();
         }
     }
     if !t.env.is_empty() {
@@ -1516,18 +1524,20 @@ fn show(thread: &Entity<Thread>, last: usize, caller: Caller<'_>, cx: &App) -> S
     let running: Vec<_> =
         t.tasks.all().iter().filter(|task| task.background && task.is_running()).collect();
     if !running.is_empty() {
-        out.push_str(&format!("\nrunning in the background ({}):", running.len()));
+        write!(out, "\nrunning in the background ({}):", running.len()).ok();
         let now = crate::store::now_unix();
         for task in running {
             let secs = now.saturating_sub(task.started_at);
-            out.push_str(&format!(
+            write!(
+                out,
                 "\n  {}  {}  ({}, {}m {:02}s)",
                 task.id,
                 task.description,
                 task.kind,
                 secs / 60,
                 secs % 60
-            ));
+            )
+            .ok();
         }
     }
     let items = match t.history() {
@@ -1537,7 +1547,7 @@ fn show(thread: &Entity<Thread>, last: usize, caller: Caller<'_>, cx: &App) -> S
     let entries: Vec<String> = items.iter().filter_map(entry).collect();
     let skip = entries.len().saturating_sub(last);
     if skip > 0 {
-        out.push_str(&format!("\n\n… {skip} earlier entries"));
+        write!(out, "\n\n… {skip} earlier entries").ok();
     }
     for entry in &entries[skip..] {
         out.push_str("\n\n");
@@ -1563,13 +1573,13 @@ fn context_line(context: Option<&ContextUsage>, compactions: u32) -> Option<Stri
     let used = context.map(|c| {
         let mut used = format!("context: {} tokens", short_tokens(c.total_tokens));
         if c.max_tokens > 0 {
-            used.push_str(&format!(" of {}", short_tokens(c.max_tokens)));
+            write!(used, " of {}", short_tokens(c.max_tokens)).ok();
         }
         if let Some(percent) = context_percent(c) {
-            used.push_str(&format!(" ({percent}%)"));
+            write!(used, " ({percent}%)").ok();
         }
         if let Some(at) = c.auto_compact_at {
-            used.push_str(&format!(", compacts at {}", short_tokens(at)));
+            write!(used, ", compacts at {}", short_tokens(at)).ok();
         }
         used
     });
@@ -1604,7 +1614,7 @@ fn entry(item: &Item) -> Option<String> {
             let from = sender.as_ref().map(|s| format!("from {}: ", s.name())).unwrap_or_default();
             let mut s = format!("› {from}{}", truncate(text.trim(), 2000));
             if !attachments.is_empty() {
-                s.push_str(&format!(" (+{} attachment(s))", attachments.len()));
+                write!(s, " (+{} attachment(s))", attachments.len()).ok();
             }
             s
         }
@@ -1625,12 +1635,14 @@ fn entry(item: &Item) -> Option<String> {
             if let Some(output) = &tool.output {
                 let first = output.content.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
                 let lines = output.content.lines().count();
-                s.push_str(&format!(
+                write!(
+                    s,
                     "\n  {}{}{}",
                     if output.is_error { "error: " } else { "→ " },
                     truncate(first.trim(), 160),
                     if lines > 1 { format!(" (+{} lines)", lines - 1) } else { String::new() }
-                ));
+                )
+                .ok();
             }
             s
         }

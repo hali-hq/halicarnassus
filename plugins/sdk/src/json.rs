@@ -488,7 +488,7 @@ macro_rules! persist {
             }
             fn from_json(value: &$crate::json::Value) -> Option<Self> {
                 let _map = value.as_object()?;
-                #[allow(unused_mut)]
+                #[allow(unused_mut, reason = "a struct with no fields never assigns to `out`")]
                 let mut out = <$ty as ::core::default::Default>::default();
                 $(if let Some(v) = _map.get(stringify!($field)).and_then($crate::json::Persist::from_json) {
                     out.$field = v;

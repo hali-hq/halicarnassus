@@ -145,23 +145,24 @@ tier's lints.
 
 What clippy has no rule for, written as compiler lints (`lints/README.md` says how to run,
 test and change them, and credits the ported ones). `lint.py` runs them in the review and
-pedantic tiers and reports them on changed lines, like the review lints. Existing hits were
-calibrated on 2026-11-30: the worthwhile ones were fixed, the rest (cold paths, deliberate
-cases) left.
+pedantic tiers and reports them on changed lines, like the review lints. They were first
+calibrated on 2026-11-30. Since 2026-12-08 (commit 020a031c6) every one has 0 hits on `main`:
+the worthwhile hits were fixed, and the deliberate ones (cold paths, one-shot startup I/O,
+errors ignored on purpose) are kept with a narrow `expect` and a reason. Keep it at 0.
 
 | Lint | Hits left on `main` | Real in new code when… |
 | --- | --- | --- |
-| `hash_twice` | ~38 | the path is warm (per item, per frame, per event) and `entry`, or what `insert`/`remove` return, reads as clearly. Several existing sites look up first on purpose: the `insert` clones the value or key, and a hit skips that. |
+| `hash_twice` | 0 | the path is warm (per item, per frame, per event) and `entry`, or what `insert`/`remove` return, reads as clearly. The kept sites look up first on purpose: the `insert` clones the value or key, and a hit skips that. |
 | `push_without_reserve` | 0 | almost always: `with_capacity`, or `collect` instead of the loop. |
 | `vec_front_ops` | 0 | always: a `VecDeque`, or one `drain(..n)` after the loop. |
 | `stdout_lock_in_loop` | 0 | the loop prints many lines (the `hal` CLI listing things). |
-| `dyn_fn_in_loop` | ~9 | the loop is long and the function isn't `dyn` on purpose (recursion, one copy instead of one per closure). Callbacks into layout and filter code are fine as they are. |
-| `blocking_io_on_foreground` (Zed) | 16, cold or deliberate | always on a path that repeats (every event, plugin change or host call): move the I/O to `cx.background_spawn`, as `plugins::skill::write` does. Startup, one-off user actions and the restart path (`handoff.rs`) were left. Brief locks aren't flagged. |
+| `dyn_fn_in_loop` | 0 | the loop is long and the function isn't `dyn` on purpose (recursion, one copy instead of one per closure). Callbacks into layout and filter code are fine as they are. |
+| `blocking_io_on_foreground` (Zed) | 0 | always on a path that repeats (every event, plugin change or host call): move the I/O to `cx.background_spawn`, as `plugins::skill::write` does. Startup, one-off user actions and the restart path (`handoff.rs`) were left. Brief locks aren't flagged. |
 | `notify_in_render`, `entity_update_in_render` (Zed) | 0 | always: render reads state, it doesn't change it. |
 | `shared_string_from_str_literal`, `owned_string_into_shared` (Zed) | 0 | always: `SharedString::new_static("..")` doesn't allocate. |
-| `try_io_result` (Trail of Bits) | ~46 | the error reaches the user or the log without its path. Many existing sites are cold, or their caller adds the context. |
-| `non_local_effect_before_unhandled_error` (Trail of Bits) | ~16, deliberate | a dropped `Result` (`let _ =`, `Err(_) => {}`, `if let Ok` with no `else`) leaves state half-changed. Existing sites are fallbacks, or `let _ = registry::call(..)`, which reports failures elsewhere. |
-| `nonexistent_path_in_comment` (Trail of Bits) | ~4, false | a comment names a file that moved: fix the comment. Remaining hits point into other repos or build output. |
+| `try_io_result` (Trail of Bits) | 0 | the error reaches the user or the log without its path. Kept sites are cold, or their caller adds the context. |
+| `non_local_effect_before_unhandled_error` (Trail of Bits) | 0 | a dropped `Result` (`let _ =`, `Err(_) => {}`, `if let Ok` with no `else`) leaves state half-changed. Kept sites are fallbacks, or `let _ = registry::call(..)`, which reports failures elsewhere. |
+| `nonexistent_path_in_comment` (Trail of Bits) | 0 | a comment names a file that moved: fix the comment. Hits that point into other repos or build output are kept with an `expect`. |
 
 The lints already leave out the shapes where one lookup can't do the job: the key made owned
 for the change, the map or its owner used in between (an `entry` held across it wouldn't

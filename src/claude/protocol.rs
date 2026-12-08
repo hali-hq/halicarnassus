@@ -679,17 +679,23 @@ fn str_field(value: &Value, key: &str) -> Option<String> {
 
 // ---- Outbound messages -------------------------------------------------------
 
+/// `json!` copies what it's given, so `content` (images included) is moved in
+/// after.
 pub fn user_message(content: Vec<Value>) -> Value {
-    json!({
+    let mut message = json!({
         "type": "user",
-        "message": { "role": "user", "content": content },
+        "message": { "role": "user" },
         "parent_tool_use_id": null,
         "session_id": "",
-    })
+    });
+    message["message"]["content"] = Value::Array(content);
+    message
 }
 
 pub fn control_request(request_id: &str, request: Value) -> Value {
-    json!({ "type": "control_request", "request_id": request_id, "request": request })
+    let mut message = json!({ "type": "control_request", "request_id": request_id });
+    message["request"] = request;
+    message
 }
 
 pub fn permission_allow(
@@ -712,10 +718,12 @@ pub fn permission_deny(request_id: &str, message: &str) -> Value {
 }
 
 fn control_success(request_id: &str, response: Value) -> Value {
-    json!({
+    let mut message = json!({
         "type": "control_response",
-        "response": { "subtype": "success", "request_id": request_id, "response": response },
-    })
+        "response": { "subtype": "success", "request_id": request_id },
+    });
+    message["response"]["response"] = response;
+    message
 }
 
 #[cfg(test)]
@@ -1079,5 +1087,35 @@ mod tests {
             })
         );
         assert_eq!(task(r#"{"type":"system","subtype":"status","status":"requesting"}"#), None);
+    }
+
+    /// The values moved in after `json!` land where `json!` would have put them.
+    #[test]
+    fn outbound_messages_keep_their_shape() {
+        let image = json!({ "type": "image", "source": { "data": "AAAA" } });
+        assert_eq!(
+            user_message(vec![image.clone()]),
+            json!({
+                "type": "user",
+                "message": { "role": "user", "content": [image] },
+                "parent_tool_use_id": null,
+                "session_id": "",
+            })
+        );
+        assert_eq!(
+            control_request("r1", json!({ "subtype": "interrupt" })),
+            json!({ "type": "control_request", "request_id": "r1", "request": { "subtype": "interrupt" } })
+        );
+        assert_eq!(
+            permission_deny("r2", "no"),
+            json!({
+                "type": "control_response",
+                "response": {
+                    "subtype": "success",
+                    "request_id": "r2",
+                    "response": { "behavior": "deny", "message": "no", "interrupt": false },
+                },
+            })
+        );
     }
 }

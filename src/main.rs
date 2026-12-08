@@ -474,6 +474,8 @@ pub(crate) fn set_dock_icon() {
     let data = NSData::with_bytes(ui::icons::AppIcon::current().png());
     if let Some(image) = NSImage::initWithData(NSImage::alloc(), &data) {
         let app = NSApplication::sharedApplication(mtm);
+        // SAFETY: on the main thread (`mtm`), with an image that stays alive
+        // for the call; AppKit retains it.
         unsafe { app.setApplicationIconImage(Some(&image)) };
     }
 }

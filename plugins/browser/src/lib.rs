@@ -29,6 +29,7 @@ mod history;
 mod permissions;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 
 use hal_sdk::{
     host::{WebviewDialogInfo, WebviewDownload, WebviewInfo},
@@ -2250,7 +2251,9 @@ fn encode(s: &str) -> String {
                 out.push(b as char)
             }
             b' ' => out.push('+'),
-            _ => out.push_str(&format!("%{b:02X}")),
+            _ => {
+                write!(out, "%{b:02X}").ok();
+            }
         }
     }
     out

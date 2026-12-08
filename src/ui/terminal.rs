@@ -153,9 +153,8 @@ fn sweep(cx: &mut App) {
 }
 
 fn attach(plugin: &str, id: &str, cx: &mut App) -> Option<Entity<TerminalView>> {
-    let pty = match processes::is_pty(plugin, id, cx) {
-        Some(pty) => pty,
-        None => return demo(plugin, id, cx),
+    let Some(pty) = processes::is_pty(plugin, id, cx) else {
+        return demo(plugin, id, cx);
     };
     let view = cx.new(|cx| TerminalView::new(plugin, id, pty, false, cx));
     // Replay what's buffered. Answers to old queries in it are stale, so
@@ -488,7 +487,7 @@ impl TerminalView {
                 MouseButton::Left => 0,
                 MouseButton::Middle => 1,
                 MouseButton::Right => 2,
-                _ => return,
+                MouseButton::Navigate(_) => return,
             };
             // Only a press the program got waits for its release: one
             // refused (`hal` input) leaves the user's own drags selecting.

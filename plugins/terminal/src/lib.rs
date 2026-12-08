@@ -1031,7 +1031,10 @@ impl Terminal {
 
     /// Core of [`Self::launch`], parameterized on host queries for unit tests.
     /// Returns `(terminal_id_or_empty, should_save_session)`.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "host queries passed in, so tests can stand them in"
+    )]
     fn launch_with(
         &mut self,
         view: u64,

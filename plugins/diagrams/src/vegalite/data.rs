@@ -1246,7 +1246,6 @@ impl ExprParser<'_> {
                 self.peek_op(")").then(|| self.i += 1)?;
                 Some(e)
             }
-            Tok::Op("-") => None,
             Tok::Ident(id) => match id.as_str() {
                 "true" => Some(Expr::Lit(Datum::Bool(true))),
                 "false" => Some(Expr::Lit(Datum::Bool(false))),
@@ -1273,7 +1272,8 @@ impl ExprParser<'_> {
                 }
                 _ => None,
             },
-            _ => None,
+            // Unary minus isn't supported, nor any other operator here.
+            Tok::Op(_) => None,
         }
     }
 }

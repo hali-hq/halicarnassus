@@ -2,6 +2,7 @@
 //! Vega-Lite specs use (`format`), and the defaults for ticks and tooltips.
 
 use super::data::civil;
+use std::fmt::Write as _;
 
 /// Digits grouped by thousands: `1234567.5` is `1,234,567.5`.
 fn group(int: &str) -> String {
@@ -277,14 +278,20 @@ pub fn time(spec: &str, ms: f64) -> String {
             Some('I') => out.push_str(&two((c.hour + 11) % 12 + 1)),
             Some('M') => out.push_str(&two(c.minute)),
             Some('S') => out.push_str(&two(c.second)),
-            Some('L') => out.push_str(&format!("{:03}", c.ms.floor() as i64)),
+            Some('L') => {
+                write!(out, "{:03.0}", c.ms.floor()).ok();
+            }
             Some('p') => out.push_str(if c.hour < 12 { "AM" } else { "PM" }),
             Some('q') => out.push_str(&((c.month - 1) / 3 + 1).to_string()),
             Some('j') => {
                 let doy = super::data::days_from_civil(c.year, c.month, c.day)
                     - super::data::days_from_civil(c.year, 1, 1)
                     + 1;
-                out.push_str(&if pad { format!("{doy:03}") } else { doy.to_string() });
+                if pad {
+                    write!(out, "{doy:03}").ok();
+                } else {
+                    write!(out, "{doy}").ok();
+                }
             }
             Some('%') => out.push('%'),
             Some(other) => {
@@ -365,6 +372,8 @@ mod tests {
         assert_eq!(time("%Y-%m-%d %H:%M:%S", t), "2024-03-05 14:07:09");
         assert_eq!(time("%B %e %a %I%p Q%q", t), "March 5 Tue 02PM Q1");
         assert_eq!(time("100%% %", t), "100% %");
+        assert_eq!(time("%S.%L", civil_ms(2024, 3, 5, 14, 7, 9, 5.7)), "09.005");
+        assert_eq!(time("%L", civil_ms(2024, 3, 5, 14, 7, 9, 999.)), "999");
         assert_eq!(plain_time(civil_ms(2024, 3, 1, 0, 0, 0, 0.)), "Mar 2024");
         assert_eq!(plain_time(t), "Mar 5, 2024 14:07");
     }

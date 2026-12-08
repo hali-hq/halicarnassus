@@ -13,6 +13,7 @@
 //! not just a clean hot reload.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fmt::Write as _;
 
 use hal_sdk::interests::{self, Interest, Topic};
 use hal_sdk::{
@@ -2242,7 +2243,7 @@ fn thread_context(id: &str) -> Option<String> {
                 // grows with every hop, and Claude can open those threads.
                 let mut line = format!("User: {}", without_thread_context(&text));
                 if !attachments.is_empty() {
-                    line.push_str(&format!(" [{} image(s)]", attachments.len()));
+                    write!(line, " [{} image(s)]", attachments.len()).ok();
                 }
                 Some(line)
             }

@@ -2341,7 +2341,7 @@ impl PluginView {
         self.base(tree, ix, Part::IconBox, pos, &mut inherited, cx).child(icon).into_any_element()
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments, reason = "the layout pass threads its state through")]
     fn build_overlay(
         &mut self,
         tree: &Rc<Tree>,
@@ -2970,7 +2970,7 @@ impl PluginView {
     /// Children along an axis with draggable dividers. Dividers take no space:
     /// each child after the first draws a 1px edge, and the grab handles float
     /// above the children at the boundaries, so shares map exactly to pixels.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments, reason = "the layout pass threads its state through")]
     fn build_split(
         &mut self,
         el: Stateful<Div>,
@@ -3493,8 +3493,9 @@ impl PluginView {
         let selection = match event.click_count {
             2 => state.word_at(at),
             n if n >= 3 => state.block_at(at),
-            _ if event.modifiers.shift && state.selection.is_some() => {
-                let mut s = state.selection.unwrap();
+            _ if event.modifiers.shift
+                && let Some(mut s) = state.selection =>
+            {
                 s.head = at;
                 s
             }

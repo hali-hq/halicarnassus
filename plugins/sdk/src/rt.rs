@@ -59,10 +59,7 @@ impl Cleanup {
         // SAFETY: `layout` has a non-zero size (checked above), as `alloc`
         // requires; a null result is handled below.
         let ptr = unsafe { alloc::alloc::alloc(layout) };
-        let ptr = match NonNull::new(ptr) {
-            Some(ptr) => ptr,
-            None => alloc::alloc::handle_alloc_error(layout),
-        };
+        let Some(ptr) = NonNull::new(ptr) else { alloc::alloc::handle_alloc_error(layout) };
         (ptr.as_ptr(), Some(Cleanup { ptr, layout }))
     }
 

@@ -2,6 +2,7 @@
 //! each is also written there as an SVG (in Dark's colors) to look at.
 
 use hal_sdk::{Color, VectorAlign, VectorScene, VectorSegment, VectorShape, Weight};
+use std::fmt::Write as _;
 
 use super::{draw, draw_in};
 use crate::diagram::Estimate;
@@ -852,7 +853,8 @@ fn svg(scene: &VectorScene) -> String {
     for s in &scene.shapes {
         match s {
             VectorShape::Rect(r) => {
-                out += &format!(
+                write!(
+                    out,
                     r##"<rect x="{}" y="{}" width="{}" height="{}" rx="{}" {}/>"##,
                     r.x,
                     r.y,
@@ -861,33 +863,40 @@ fn svg(scene: &VectorScene) -> String {
                     r.radius,
                     paint(&r.paint)
                 )
+                .ok();
             }
             VectorShape::Circle(c) => {
-                out += &format!(
+                write!(
+                    out,
                     r##"<circle cx="{}" cy="{}" r="{}" {}/>"##,
                     c.x,
                     c.y,
                     c.radius,
                     paint(&c.paint)
                 )
+                .ok();
             }
             VectorShape::Path(p) => {
                 let mut d = format!("M{} {}", p.start.0, p.start.1);
                 for seg in &p.segments {
                     match seg {
-                        VectorSegment::LineTo((x, y)) => d += &format!(" L{x} {y}"),
+                        VectorSegment::LineTo((x, y)) => {
+                            write!(d, " L{x} {y}").ok();
+                        }
                         VectorSegment::CubicTo(((a, b), (c, e), (x, y))) => {
-                            d += &format!(" C{a} {b} {c} {e} {x} {y}")
+                            write!(d, " C{a} {b} {c} {e} {x} {y}").ok();
                         }
                     }
                 }
                 if p.closed {
                     d += " Z";
                 }
-                out += &format!(
+                write!(
+                    out,
                     r##"<path d="{d}" {} stroke-linejoin="round" stroke-linecap="round"/>"##,
                     paint(&p.paint)
-                );
+                )
+                .ok();
             }
             VectorShape::Text(t) => {
                 let anchor = match t.align {
@@ -906,24 +915,24 @@ fn svg(scene: &VectorScene) -> String {
                 let top = t.y - (lines.len() as f32 - 1.) * t.size * 1.25 / 2.;
                 for (i, line) in lines.iter().enumerate() {
                     let esc = line.replace('&', "&amp;").replace('<', "&lt;");
-                    out += &format!(
+                    write!(out,
                         r##"<text x="{}" y="{}" font-size="{}" fill="{}" text-anchor="{anchor}" dominant-baseline="central" font-weight="{weight}">{esc}</text>"##,
                         t.x,
                         top + i as f32 * t.size * 1.25,
                         t.size,
                         css(&Some(t.color.clone()))
-                    );
+                    ).ok();
                 }
             }
             VectorShape::Hotspot(h) => {
-                hot += &format!(
+                write!(hot,
                     r##"<rect x="{}" y="{}" width="{}" height="{}" fill="none" stroke="#ff00ff22" stroke-width="0.5"><title>{}</title></rect>"##,
                     h.x,
                     h.y,
                     h.w,
                     h.h,
                     h.tooltip.replace('&', "&amp;").replace('<', "&lt;")
-                );
+                ).ok();
             }
         }
     }

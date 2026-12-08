@@ -405,7 +405,7 @@ fn summarize_finished_turn(
                 }
             }
             Item::Tool(_) | Item::Thinking(_) => saw_body = true,
-            _ => {}
+            Item::Notice(_) => {}
         }
     }
     if (saw_user && !any_human_user) || (!saw_user && has_parent) {

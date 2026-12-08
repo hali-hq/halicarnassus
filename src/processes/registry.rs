@@ -880,20 +880,23 @@ fn spawn(
             cmd.stdin(Stdio::from(slave.try_clone()?))
                 .stdout(Stdio::from(slave.try_clone()?))
                 .stderr(Stdio::from(slave));
-            // SAFETY: only async-signal-safe calls between fork and exec.
-            unsafe {
-                cmd.pre_exec(|| {
-                    // A session of its own, with the PTY (now stdin) as
-                    // its controlling terminal; its pgid is its pid.
-                    if libc::setsid() == -1 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    if libc::ioctl(0, TIOCSCTTY as _, 0) == -1 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    Ok(())
-                });
-            }
+            // A session of its own, with the PTY (now stdin) as its
+            // controlling terminal; its pgid is its pid.
+            let take_terminal = || {
+                // SAFETY: `setsid` takes no pointers and is async-signal-safe.
+                if unsafe { libc::setsid() } == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                // SAFETY: `TIOCSCTTY` takes an integer argument, not a pointer;
+                // `ioctl` is async-signal-safe.
+                if unsafe { libc::ioctl(0, TIOCSCTTY as _, 0) } == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            };
+            // SAFETY: the closure makes only async-signal-safe calls between
+            // fork and exec, and doesn't allocate.
+            unsafe { cmd.pre_exec(take_terminal) };
             let child = cmd.spawn()?;
             // Drop our copies of the slave so reads see EOF at the end.
             drop(cmd);
@@ -1481,8 +1484,13 @@ fn open_pty(rows: u16, cols: u16) -> std::io::Result<(OwnedFd, OwnedFd)> {
     if rc != 0 {
         return Err(std::io::Error::last_os_error());
     }
-    let (master, slave) = unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
+    // SAFETY: `openpty` succeeded, so `master` is an open descriptor that
+    // nothing else owns.
+    let master = unsafe { OwnedFd::from_raw_fd(master) };
+    // SAFETY: as for `master`.
+    let slave = unsafe { OwnedFd::from_raw_fd(slave) };
     for fd in [&master, &slave] {
+        // SAFETY: `F_SETFD` on a descriptor we own; it takes an integer flag.
         unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
     }
     Ok((master, slave))
@@ -2053,6 +2061,7 @@ mod tests {
         assert_eq!(info.exit_code, None, "killed by a signal");
         // The background sleep went with it.
         let deadline = Instant::now() + Duration::from_secs(3);
+        // SAFETY: signal 0 sends nothing; it only checks that the pid exists.
         while unsafe { libc::kill(child_pid, 0) } == 0 {
             assert!(Instant::now() < deadline, "orphan {child_pid} survived");
             std::thread::sleep(Duration::from_millis(20));

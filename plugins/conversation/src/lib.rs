@@ -9,6 +9,7 @@
 //! a folded group is one row in the list, keyed by its first item and last call.
 
 use std::collections::{BTreeSet, HashMap, HashSet, hash_map::Entry};
+use std::fmt::Write as _;
 
 use groups::{Call, Kind, Row};
 use hal_sdk::interests::{self, Interest, Topic};
@@ -1184,7 +1185,6 @@ impl Conversation {
         first_row: usize,
         numbered: bool,
     ) {
-        use std::fmt::Write as _;
         let found = &self.landmarks;
         // One key for every row's lookup: "<thread>|<item>".
         let mut slot = format!("{thread}|");
@@ -1279,26 +1279,30 @@ impl Conversation {
         let mut out = format!("{slot}@{}", key.rev);
         match follows {
             Follows::Nothing => {}
-            Follows::Mentions => out.push_str(&format!("~m{}", self.mentions_rev)),
+            Follows::Mentions => {
+                write!(out, "~m{}", self.mentions_rev).ok();
+            }
             Follows::Keyboard => {
                 let lit = if self.keyboard.as_deref() == Some(thread) { "*" } else { "" };
-                out.push_str(&format!("~k{}{lit}", self.keys_rev));
+                write!(out, "~k{}{lit}", self.keys_rev).ok();
             }
             Follows::Running => out.push_str(if running { "~r" } else { "~i" }),
             // "Compacting…" until its turn ends, then how it went.
             Follows::Next => match next {
-                Some(next) => out.push_str(&format!("~n{}.{}", next.id, next.rev)),
+                Some(next) => {
+                    write!(out, "~n{}.{}", next.id, next.rev).ok();
+                }
                 None => out.push_str(if running { "~r" } else { "~i" }),
             },
         }
         if let Some(draft) = self.drafts.get(&slot) {
-            out.push_str(&format!("#q{}", draft.rev));
+            write!(out, "#q{}", draft.rev).ok();
         }
         if self.unfolded.contains(&slot) {
             out.push_str("#u");
         }
         if let Some(err) = self.folder_errors.get(&slot) {
-            out.push_str(&format!("#f{}", err.len()));
+            write!(out, "#f{}", err.len()).ok();
         }
         out
     }
@@ -2580,7 +2584,7 @@ fn mentions_markdown(
         if let Some(icon) =
             icon.filter(|i| i.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
         {
-            out.push_str(&format!("![](icon:{icon}) "));
+            write!(out, "![](icon:{icon}) ").ok();
         }
         // Newlines in a label would end the link.
         let label = label.map(|l| l.replace(['\n', '\r'], " "));
@@ -2592,7 +2596,7 @@ fn mentions_markdown(
         if let Some(tooltip) = tooltip {
             let tooltip =
                 tooltip.replace(['\n', '\r'], " ").replace('\\', "\\\\").replace('"', "\\\"");
-            out.push_str(&format!(" \"{tooltip}\""));
+            write!(out, " \"{tooltip}\"").ok();
         }
         out.push(')');
         at = m.range.end;
@@ -4042,10 +4046,10 @@ fn place_line(thread: &str, width: f32) -> El {
             tip.push_str(mark.tooltip);
         }
         if let (None, Some(commit)) = (&loc.branch, &loc.commit) {
-            tip.push_str(&format!("\nDetached HEAD at {commit}"));
+            write!(tip, "\nDetached HEAD at {commit}").ok();
         }
         if loc.dir != info.cwd {
-            tip.push_str(&format!("\nMoved there from {}", info.cwd));
+            write!(tip, "\nMoved there from {}", info.cwd).ok();
         }
     }
     // Laid out like the composer above it (a centered column with its side
@@ -4381,7 +4385,7 @@ mod tests {
                     let (kind, token) = mention::tagged(path)?;
                     resolve_plugin_mention(kind, token, &sent, live)
                 }
-                _ => None,
+                MentionKind::Thread(_) => None,
             })
         };
         // Offered now: the plugin's label, icon, title and detail.

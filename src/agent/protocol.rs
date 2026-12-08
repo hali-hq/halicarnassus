@@ -638,11 +638,15 @@ pub fn text_block(text: &str) -> Value {
 }
 
 /// An image block of a user message ([`AgentCommand::Send`]).
+///
+/// `json!` copies what it's given, so the (often large) data is moved in after.
 pub fn image_block(media_type: &str, base64_data: String) -> Value {
-    serde_json::json!({
+    let mut block = serde_json::json!({
         "type": "image",
-        "source": { "type": "base64", "media_type": media_type, "data": base64_data },
-    })
+        "source": { "type": "base64", "media_type": media_type },
+    });
+    block["source"]["data"] = Value::String(base64_data);
+    block
 }
 
 #[cfg(test)]
@@ -1161,5 +1165,16 @@ mod tests {
         assert_eq!(newer.skills[0].name, "a");
         assert_eq!(newer.skills[0].description, "");
         assert!(!newer.skills[0].manual_only && newer.trust_paths.is_empty());
+    }
+
+    #[test]
+    fn image_block_shape() {
+        assert_eq!(
+            image_block("image/png", "AAAA".to_owned()),
+            json!({
+                "type": "image",
+                "source": { "type": "base64", "media_type": "image/png", "data": "AAAA" },
+            })
+        );
     }
 }

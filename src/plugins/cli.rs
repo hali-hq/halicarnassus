@@ -1358,16 +1358,16 @@ fn status(id: Option<&str>, cx: &mut App) -> Reply {
         for p in &statuses {
             let mut line = format!("{}  {}  [{}]  {}", p.id, p.name, kind(p), state_name(p));
             if let Some(dir) = &p.source_dir {
-                line.push_str(&format!("\n    source: {dir}"));
+                write!(line, "\n    source: {dir}").ok();
                 if live(p) {
                     line.push_str(" (live reload: saving loads it)");
                 }
             }
             if let Some(note) = unpublished(p) {
-                line.push_str(&format!("\n    {note}"));
+                write!(line, "\n    {note}").ok();
             }
             if let Some(build) = &p.build {
-                line.push_str(&format!("\n    build: {}", build_line(build, now)));
+                write!(line, "\n    build: {}", build_line(build, now)).ok();
                 // Built-ins share a source tree: say it once, up top.
                 if let Some(warning) = off_main_warning(build)
                     && !warnings.contains(&warning)
@@ -1376,7 +1376,7 @@ fn status(id: Option<&str>, cx: &mut App) -> Reply {
                 }
             }
             if let Some(err) = &p.error {
-                line.push_str(&format!("\n    error: {}", err.lines().next().unwrap_or_default()));
+                write!(line, "\n    error: {}", err.lines().next().unwrap_or_default()).ok();
             }
             if p.update.is_some() {
                 line.push_str("\n    update pending: a newer built-in needs merging (Plugins panel → Merge with agent)");
@@ -1412,25 +1412,25 @@ fn status(id: Option<&str>, cx: &mut App) -> Reply {
         out.push('\n');
     }
     if !p.description.is_empty() {
-        out.push_str(&format!("  description: {}\n", p.description));
+        writeln!(out, "  description: {}", p.description).ok();
     }
     if !p.version.is_empty() {
-        out.push_str(&format!("  version: {}\n", p.version));
+        writeln!(out, "  version: {}", p.version).ok();
     }
     if let Some(dir) = &p.source_dir {
-        out.push_str(&format!("  source: {dir}\n"));
+        writeln!(out, "  source: {dir}").ok();
         if live(p) {
             out.push_str("  live reload: on (saving its source rebuilds and loads it)\n");
         }
     }
     if let Some(note) = unpublished(p) {
-        out.push_str(&format!("  {note}\n"));
+        writeln!(out, "  {note}").ok();
     }
     if let Some(build) = &p.build {
         out.push_str(&build_details(build, now));
     }
     if !surfaces.is_empty() {
-        out.push_str(&format!("  provides: {}\n", surfaces.join(", ")));
+        writeln!(out, "  provides: {}", surfaces.join(", ")).ok();
     }
     let asks: Vec<String> = registry
         .named(id)
@@ -1456,22 +1456,22 @@ fn status(id: Option<&str>, cx: &mut App) -> Reply {
                 None => format!("{c} (not asked yet)"),
             })
             .collect();
-        out.push_str(&format!("  capabilities: {}\n", described.join(", ")));
+        writeln!(out, "  capabilities: {}", described.join(", ")).ok();
     }
     if let Some(update) = &p.update {
         out.push_str("  update pending: a newer built-in couldn't be merged automatically\n");
         if !update.conflicts.is_empty() {
-            out.push_str(&format!("    conflicts in: {}\n", update.conflicts.join(", ")));
+            writeln!(out, "    conflicts in: {}", update.conflicts.join(", ")).ok();
         }
         if let Some(err) = &update.build_error {
-            out.push_str(&format!("    the clean merge doesn't build:\n{err}\n"));
+            write!(out, "    the clean merge doesn't build:\n{err}\n").ok();
         }
     }
     if let Some(err) = &p.error {
-        out.push_str(&format!("  error:\n{err}\n"));
+        write!(out, "  error:\n{err}\n").ok();
     }
     if let Some(tail) = super::cli_log::tail(&p.id, 8) {
-        out.push_str(&format!("  log (the last lines; `hal log {}` for more):\n{tail}\n", p.id));
+        write!(out, "  log (the last lines; `hal log {}` for more):\n{tail}\n", p.id).ok();
     }
     ok(out)
 }
@@ -1594,15 +1594,15 @@ fn panels(cx: &mut App) -> Reply {
     let mut out = String::from("Layouts:\n");
     for s in surfaces.iter().filter(|s| s.is_layout) {
         let mark = if s.id == current { "*" } else { " " };
-        out.push_str(&format!(" {mark} {}  {}\n", s.id, s.title));
+        writeln!(out, " {mark} {}  {}", s.id, s.title).ok();
     }
     out.push_str("\nPanels:\n");
     for s in surfaces.iter().filter(|s| !s.is_layout) {
-        out.push_str(&format!("   {}  {}\n", s.id, s.title));
+        writeln!(out, "   {}  {}", s.id, s.title).ok();
     }
     out.push_str("\nSettings sections:\n");
     for s in registry.settings_sections_with(config) {
-        out.push_str(&format!("   {}  {}\n", s.panel, s.title));
+        writeln!(out, "   {}  {}", s.panel, s.title).ok();
     }
     out.push_str(
         "\nReferences (`hal open <kind>:<id>`):\n   panel:<plugin-id>/<panel>  any panel above\n",
@@ -1620,7 +1620,7 @@ fn panels(cx: &mut App) -> Reply {
         .collect();
     viewers.sort();
     for (kind, panel) in viewers {
-        out.push_str(&format!("   {kind}:…  shown by {panel}\n"));
+        writeln!(out, "   {kind}:…  shown by {panel}").ok();
     }
     ok(out)
 }

@@ -272,8 +272,9 @@ impl Container {
             | Container::Item(b) => b,
             // Stray blocks directly in a list become their own item.
             Container::List { items, .. } => {
+                let last = items.len();
                 items.push(Vec::new());
-                items.last_mut().unwrap()
+                &mut items[last]
             }
         }
     }
@@ -322,8 +323,17 @@ fn parse_document(text: &str, routed_links: bool, base: Option<&url::Url>, web: 
     let mut picture_alt = false;
     let chip = |url: &str| app_reference(url).is_some() || (routed_links && routed(url));
 
+    // Add a block to the innermost open container (a new root if every
+    // container was closed, which balanced events never do).
+    fn push_block(stack: &mut Vec<Container>, block: Block) {
+        match stack.last_mut() {
+            Some(top) => top.blocks().push(block),
+            None => stack.push(Container::Root(vec![block])),
+        }
+    }
+
     // Flush pending inline text as a paragraph (or heading).
-    fn flush(stack: &mut [Container], inline: &mut Option<Inline>, heading: &mut Option<u8>) {
+    fn flush(stack: &mut Vec<Container>, inline: &mut Option<Inline>, heading: &mut Option<u8>) {
         if let Some(mut text) = inline.take()
             && !text.is_blank()
         {
@@ -332,7 +342,7 @@ fn parse_document(text: &str, routed_links: bool, base: Option<&url::Url>, web: 
                 Some(level) => Block::Heading(level, text),
                 None => Block::Paragraph(text),
             };
-            stack.last_mut().unwrap().blocks().push(block);
+            push_block(stack, block);
         }
     }
 
@@ -568,11 +578,7 @@ fn parse_document(text: &str, routed_links: bool, base: Option<&url::Url>, web: 
                         if text.ends_with('\n') {
                             text.pop();
                         }
-                        stack.last_mut().unwrap().blocks().push(Block::Code {
-                            lang,
-                            text: text.into(),
-                            closed,
-                        });
+                        push_block(&mut stack, Block::Code { lang, text: text.into(), closed });
                     }
                 }
                 TagEnd::Item => {
@@ -586,13 +592,13 @@ fn parse_document(text: &str, routed_links: bool, base: Option<&url::Url>, web: 
                 TagEnd::List(_) => {
                     flush(&mut stack, &mut inline, &mut heading);
                     if let Some(Container::List { start, items }) = stack.pop() {
-                        stack.last_mut().unwrap().blocks().push(Block::List { start, items });
+                        push_block(&mut stack, Block::List { start, items });
                     }
                 }
                 TagEnd::BlockQuote(_) => {
                     flush(&mut stack, &mut inline, &mut heading);
                     if let Some(Container::Quote(blocks)) = stack.pop() {
-                        stack.last_mut().unwrap().blocks().push(Block::Quote(blocks));
+                        push_block(&mut stack, Block::Quote(blocks));
                     }
                 }
                 TagEnd::TableCell => {
@@ -613,7 +619,7 @@ fn parse_document(text: &str, routed_links: bool, base: Option<&url::Url>, web: 
                 TagEnd::Table => {
                     if let Some(t) = table.take() {
                         let t = Table::new(t.header, t.rows, t.written, t.source);
-                        stack.last_mut().unwrap().blocks().push(Block::Table(Rc::new(t)));
+                        push_block(&mut stack, Block::Table(Rc::new(t)));
                     }
                 }
                 TagEnd::Image if std::mem::take(&mut picture_alt) => {
@@ -661,7 +667,7 @@ fn parse_document(text: &str, routed_links: bool, base: Option<&url::Url>, web: 
             Event::HardBreak => inline.get_or_insert_default().push("\n", style),
             Event::Rule => {
                 flush(&mut stack, &mut inline, &mut heading);
-                stack.last_mut().unwrap().blocks().push(Block::Rule);
+                push_block(&mut stack, Block::Rule);
             }
             Event::TaskListMarker(checked) => {
                 inline.get_or_insert_default().push(if checked { "☑ " } else { "☐ " }, style)
@@ -674,19 +680,21 @@ fn parse_document(text: &str, routed_links: bool, base: Option<&url::Url>, web: 
     }
     flush(&mut stack, &mut inline, &mut heading);
     // Unclosed containers (mid-stream) collapse into their parents.
-    while stack.len() > 1 {
-        let block = match stack.pop().unwrap() {
+    while stack.len() > 1
+        && let Some(top) = stack.pop()
+    {
+        let block = match top {
             Container::Html(group, blocks) => Block::Html(group, blocks),
             Container::Quote(b) => Block::Quote(b),
             Container::List { start, items } => Block::List { start, items },
             Container::Item(b) => Block::List { start: None, items: vec![b] },
             Container::Root(b) => Block::Quote(b),
         };
-        stack.last_mut().unwrap().blocks().push(block);
+        push_block(&mut stack, block);
     }
     if let Some((lang, text, _)) = code {
         let block = Block::Code { lang, text: text.into(), closed: false };
-        stack.last_mut().unwrap().blocks().push(block);
+        push_block(&mut stack, block);
     }
     let mut blocks = match stack.pop() {
         Some(Container::Root(blocks)) => blocks,

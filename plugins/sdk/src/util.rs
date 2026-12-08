@@ -1,5 +1,7 @@
 //! Formatting and state helpers shared by plugins.
 
+use std::fmt::Write as _;
+
 use crate::json::{Persist, Value};
 
 /// Serialize state for [`crate::Plugin::save_state`] (see [`crate::persist!`]).
@@ -229,7 +231,7 @@ pub fn truncate_lines(text: &str, max: usize) -> String {
         return text.to_owned();
     }
     let mut out = text.lines().take(max).collect::<Vec<_>>().join("\n");
-    out.push_str(&format!("\n… {} more lines", total - max));
+    write!(out, "\n… {} more lines", total - max).ok();
     out
 }
 

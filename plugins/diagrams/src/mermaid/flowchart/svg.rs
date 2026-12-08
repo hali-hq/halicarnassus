@@ -3,6 +3,7 @@
 //! the files it names).
 
 use hal_sdk::{Color, VectorAlign, VectorScene, VectorSegment, VectorShape, Weight};
+use std::fmt::Write as _;
 
 fn color(c: &Color) -> String {
     let token = |t: &str| match t {
@@ -51,7 +52,8 @@ pub fn svg(scene: &VectorScene) -> String {
     for shape in &scene.shapes {
         match shape {
             VectorShape::Rect(r) => {
-                out += &format!(
+                write!(
+                    out,
                     "<rect x='{}' y='{}' width='{}' height='{}' rx='{}' {}/>",
                     r.x,
                     r.y,
@@ -60,23 +62,28 @@ pub fn svg(scene: &VectorScene) -> String {
                     r.radius,
                     paint(&r.paint.fill, &r.paint.stroke, r.paint.stroke_width, r.paint.dash)
                 )
+                .ok();
             }
             VectorShape::Circle(c) => {
-                out += &format!(
+                write!(
+                    out,
                     "<circle cx='{}' cy='{}' r='{}' {}/>",
                     c.x,
                     c.y,
                     c.radius,
                     paint(&c.paint.fill, &c.paint.stroke, c.paint.stroke_width, c.paint.dash)
                 )
+                .ok();
             }
             VectorShape::Path(p) => {
                 let mut d = format!("M{} {}", p.start.0, p.start.1);
                 for s in &p.segments {
                     match s {
-                        VectorSegment::LineTo((x, y)) => d += &format!(" L{x} {y}"),
+                        VectorSegment::LineTo((x, y)) => {
+                            write!(d, " L{x} {y}").ok();
+                        }
                         VectorSegment::CubicTo(((a, b), (c, e), (x, y))) => {
-                            d += &format!(" C{a} {b} {c} {e} {x} {y}")
+                            write!(d, " C{a} {b} {c} {e} {x} {y}").ok();
                         }
                     }
                 }
@@ -84,10 +91,12 @@ pub fn svg(scene: &VectorScene) -> String {
                     d += " Z";
                 }
                 let marker = if p.arrow { " marker-end='url(#a)'" } else { "" };
-                out += &format!(
+                write!(
+                    out,
                     "<path d='{d}' {}{marker}/>",
                     paint(&p.paint.fill, &p.paint.stroke, p.paint.stroke_width, p.paint.dash)
-                );
+                )
+                .ok();
             }
             VectorShape::Text(t) => {
                 let anchor = match t.align {
@@ -101,21 +110,21 @@ pub fn svg(scene: &VectorScene) -> String {
                 let weight =
                     if matches!(t.weight, Weight::Semibold | Weight::Bold) { 600 } else { 400 };
                 for (k, line) in lines.iter().enumerate() {
-                    texts += &format!(
+                    write!(texts,
                         "<text x='{}' y='{}' font-size='{}' font-weight='{weight}' fill='{}' text-anchor='{anchor}'>{}</text>",
                         t.x,
                         top + k as f32 * line_h,
                         t.size,
                         color(&t.color),
                         esc(line)
-                    );
+                    ).ok();
                 }
             }
             VectorShape::Hotspot(h) => {
-                out += &format!(
+                write!(out,
                     "<rect x='{}' y='{}' width='{}' height='{}' fill='none' stroke='#6ea8fe' stroke-dasharray='1 3'/>",
                     h.x, h.y, h.w, h.h
-                )
+                ).ok();
             }
         }
     }

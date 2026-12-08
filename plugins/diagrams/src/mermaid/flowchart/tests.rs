@@ -2,6 +2,7 @@
 //! model-written source.
 
 use hal_sdk::{VectorRect, VectorShape};
+use std::fmt::Write as _;
 
 use super::layout::{Placed, Rect, Seg};
 use super::*;
@@ -282,10 +283,10 @@ fn random_clusters_stay_boxes() {
                 src += "end\n";
                 open -= 1;
             }
-            src += &format!("subgraph G{gi}\n");
+            writeln!(src, "subgraph G{gi}").ok();
             open += 1;
             for k in 0..1 + next(3) {
-                src += &format!("n{gi}_{k}\n");
+                writeln!(src, "n{gi}_{k}").ok();
                 nodes.push(format!("n{gi}_{k}"));
             }
         }
@@ -297,12 +298,12 @@ fn random_clusters_stay_boxes() {
             }
         }
         for k in 0..next(4) {
-            src += &format!("free{k}\n");
+            writeln!(src, "free{k}").ok();
             nodes.push(format!("free{k}"));
         }
         for _ in 0..next(10) {
             let (a, b) = (next(nodes.len()), next(nodes.len()));
-            src += &format!("{} --> {}\n", nodes[a], nodes[b]);
+            writeln!(src, "{} --> {}", nodes[a], nodes[b]).ok();
         }
         check_boxes(&format!("round {round}"), &src);
     }
@@ -483,16 +484,16 @@ fn biggest_allowed_stays_quick() {
     // 100 nested groups, 400 nodes, 1000 edges: laid out (or refused), not hung.
     let mut src = String::from("graph LR\n");
     for i in 0..100 {
-        src += &format!("subgraph g{i}\n");
+        writeln!(src, "subgraph g{i}").ok();
     }
     for i in 0..400 {
-        src += &format!("n{i}\n");
+        writeln!(src, "n{i}").ok();
     }
     for _ in 0..100 {
         src += "end\n";
     }
     for i in 0..1000 {
-        src += &format!("n{} --> n{}\n", (i * 7) % 400, (i * 13 + 1) % 400);
+        writeln!(src, "n{} --> n{}", (i * 7) % 400, (i * 13 + 1) % 400).ok();
     }
     // And without groups: random links, a ladder of long edges, a wide fan.
     let random = (0..1000)

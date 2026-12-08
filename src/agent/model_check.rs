@@ -23,6 +23,7 @@
 //! unchecked, and a bare model it alone might offer is refused at once.
 
 use super::protocol::ModelInfo;
+use std::fmt::Write as _;
 
 /// How far a provider is in saying what it offers.
 #[derive(Clone, Debug, PartialEq)]
@@ -218,22 +219,22 @@ pub fn list(providers: &[Provider], default: Option<&str>) -> String {
         match &provider.state {
             State::Ready | State::Stale => {}
             State::Unknown => {
-                out.push_str(&format!(
+                write!(out,
                     "{head}: still finding out what it offers. `{}:<model>` is taken unchecked.\n\n",
                     provider.id
-                ));
+                ).ok();
                 continue;
             }
             State::Off => {
-                out.push_str(&format!("{head}: off (turn it on in Settings › Providers).\n\n"));
+                write!(out, "{head}: off (turn it on in Settings › Providers).\n\n").ok();
                 continue;
             }
             State::Unavailable(why) if why.is_empty() => {
-                out.push_str(&format!("{head}: not available.\n\n"));
+                write!(out, "{head}: not available.\n\n").ok();
                 continue;
             }
             State::Unavailable(why) => {
-                out.push_str(&format!("{head}: not available: {}\n\n", why.trim()));
+                write!(out, "{head}: not available: {}\n\n", why.trim()).ok();
                 continue;
             }
         }
@@ -280,11 +281,13 @@ pub fn list(providers: &[Provider], default: Option<&str>) -> String {
             out.push_str("  (it lists no models)\n");
         }
         if !provider.prefixes.is_empty() {
-            out.push_str(&format!(
-                "  Also takes `{}:<id>` for unlisted ids starting with {}.\n",
+            writeln!(
+                out,
+                "  Also takes `{}:<id>` for unlisted ids starting with {}.",
                 provider.id,
                 provider.prefixes.join(", ")
-            ));
+            )
+            .ok();
         }
         out.push('\n');
     }
@@ -296,10 +299,14 @@ pub fn list(providers: &[Provider], default: Option<&str>) -> String {
             "[default]: the model a new thread here gets when none is given and it has no \
              parent (`--parent none`, or started outside a thread).",
         ),
-        Some(model) => out.push_str(&format!(
-            "A new thread here with no model given and no parent (`--parent none`, or started \
+        Some(model) => {
+            write!(
+                out,
+                "A new thread here with no model given and no parent (`--parent none`, or started \
              outside a thread) gets `{model}`, which isn't in its provider's list above."
-        )),
+            )
+            .ok();
+        }
         None => out.push_str(
             "No provider is ready, so a new thread here with no model given has none yet.",
         ),

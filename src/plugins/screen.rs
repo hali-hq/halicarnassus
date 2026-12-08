@@ -576,7 +576,7 @@ fn on_screen(views: &[ViewRecord], id: u64) -> bool {
 
 /// What `focus_view` focuses: `None` if `view` isn't on screen, else the
 /// widget (and the view that drew it), or `Some(None)` if there's none.
-#[allow(clippy::option_option)]
+#[expect(clippy::option_option, reason = "the doc comment says what each level means")]
 fn pick_focus(
     views: &[ViewRecord],
     focusables: &HashMap<u64, Vec<FocusHandle>>,

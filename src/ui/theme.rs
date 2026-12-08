@@ -46,7 +46,7 @@ macro_rules! colors {
         // Native widgets use some directly; plugins reach all of them by name.
         // Each keeps what it resolved to until the overrides change: these
         // are called per terminal cell and per highlight span, every frame.
-        $(#[allow(dead_code)]
+        $(#[allow(dead_code, reason = "some are only reached by name, from plugins")]
         pub fn $name() -> Hsla {
             thread_local! {
                 static RESOLVED: Cell<Option<(u64, Hsla)>> = const { Cell::new(None) };

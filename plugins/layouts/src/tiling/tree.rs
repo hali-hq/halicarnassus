@@ -190,8 +190,10 @@ impl Tile {
         }
         *sizes = normalized(&flat_sizes);
         *children = flat;
-        if children.len() == 1 {
-            *self = children.pop().unwrap();
+        if children.len() == 1
+            && let Some(only) = children.pop()
+        {
+            *self = only;
         }
     }
 

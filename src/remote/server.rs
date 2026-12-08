@@ -2048,5 +2048,8 @@ pub(super) fn host_name() -> String {
 }
 
 // Serving remote access from Windows isn't supported.
-#[cfg(all(test, unix))]
+// Two attributes, not `all(test, unix)`: clippy only exempts a plain
+// `cfg(test)` module from its unwrap and panic lints.
+#[cfg(test)]
+#[cfg(unix)]
 mod tests;
