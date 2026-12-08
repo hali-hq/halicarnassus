@@ -177,7 +177,20 @@ fn main() {
     handoff::mark("main");
     let headless = headless();
     log::forward_gpui();
-    let app = if headless { gpui_platform::headless() } else { gpui_platform::application() };
+    // After a restart in place: where it was, on the same display, and only
+    // in front if it was before.
+    let restored = handoff::window();
+    // macOS: AppKit would activate the restarted process (#536); an accessory
+    // app it leaves alone, so start as one and turn regular once the window is open.
+    let launch_inactive =
+        cfg!(target_os = "macos") && !headless && restored.is_some_and(|w| !w.active);
+    let app = if headless {
+        gpui_platform::headless()
+    } else if launch_inactive {
+        gpui_platform::application().with_windowing(gpui::WindowingRequest::Headless)
+    } else {
+        gpui_platform::application()
+    };
     app.with_assets(Assets).run(move |cx: &mut App| {
         handoff::mark("app running");
         stall::start(cx);
@@ -219,9 +232,6 @@ fn main() {
         })
         .detach();
 
-        // After a restart in place: where it was, on the same display, and only
-        // in front if it was before.
-        let restored = handoff::window();
         let (bounds, display_id, focus) = match restored {
             Some(w) => (w.bounds, w.display, w.active),
             // A test window out of the way, that leaves the keyboard alone.
@@ -265,6 +275,11 @@ fn main() {
             )
             .expect("failed to open window");
         handoff::mark("window open");
+        if launch_inactive {
+            cx.set_activation_policy(gpui::ActivationPolicy::Regular);
+            // AppKit can make the Dock tile again with the bundle's icon.
+            set_dock_icon();
+        }
         if defer_reveal && let Some(restored) = restored {
             handoff::arm_reveal(window.into(), restored, cx);
         } else if focus {
