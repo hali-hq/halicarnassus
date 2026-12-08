@@ -1,10 +1,11 @@
 name: Windows
 
-# The host must keep building for Windows x64 (#502): it compiles there, but
-# processes, restart in place, remote serving and skill staging are stubs
-# that say so. This builds both binaries with warnings as errors on every
-# push to main and pull request touching the host. Host tests come once
-# processes run there. On a Mac, scripts/check-windows.sh does the same.
+# The host must keep building and passing its tests on Windows x64: code
+# that only macOS or Linux compiles slips in unnoticed otherwise. This builds
+# both binaries with warnings as errors and runs the host's tests on every
+# push to main and pull request touching the host. On a Mac,
+# scripts/check-windows.sh checks that it compiles. The release
+# (release.yml) builds the real zip.
 
 on:
   push:
@@ -58,5 +59,9 @@ jobs:
         with:
           cache-on-failure: true
 
+      # A build, not a check: the tests reuse its compiled dependencies.
       - name: Build
         run: cargo build --bins
+
+      - name: Test
+        run: cargo test --bin halicarnassus --bin hal

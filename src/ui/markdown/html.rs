@@ -418,6 +418,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "markdown resolves paths only in POSIX form on Windows yet (#529)"
+    )]
     fn image_table_preserves_cells_captions_and_gallery_order() {
         let doc = file(
             r#"<TABLE><tr><td width='50%' align=center><img
@@ -443,6 +447,10 @@ src="../a%20b.png" width=128 alt="a > b"><br><sub><strong>One &amp; two</strong>
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "markdown resolves paths only in POSIX form on Windows yet (#529)"
+    )]
     fn disclosure_wraps_markdown_and_leaves_code_examples_literal() {
         let doc = file(
             "<details open>\n<summary>Build</summary>\n\n```html\n<img src=example.png>\n```\n\n[guide](../guide.md)\n\n</details>\n\nOutside",
@@ -463,6 +471,10 @@ src="../a%20b.png" width=128 alt="a > b"><br><sub><strong>One &amp; two</strong>
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "markdown resolves paths only in POSIX form on Windows yet (#529)"
+    )]
     fn html_and_markdown_share_section_names_and_relative_links() {
         let doc = file(
             "<p align=center><a href='#install-1'>Next</a> · <a href='a.md'>Page</a></p>\n\n<h1>Install</h1>\n\n## Install",

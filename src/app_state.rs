@@ -3815,6 +3815,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(windows, ignore = "std canonicalize gives verbatim paths on Windows (#533)")]
     fn worktree_belongs_to_its_main_checkout() {
         let tmp = std::env::temp_dir().join(format!("hal-wt-{}", uuid::Uuid::new_v4()));
         let main = tmp.join("repo");
@@ -3836,7 +3837,7 @@ mod tests {
         );
         let wt = main.join(".hal/worktrees/w");
         git(&main, &["worktree", "add", "-q", "-b", "w", wt.to_str().unwrap()]);
-        let main_c = main.canonicalize().unwrap();
+        let main_c = dunce::canonicalize(&main).unwrap();
 
         assert_eq!(worktree_project_candidates(&wt), vec![main_c.clone()]);
         assert_eq!(
@@ -3903,6 +3904,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(windows, ignore = "assumes POSIX paths, symlinks or the Mac's modifiers (#531)")]
     fn a_move_folder_is_tidied() {
         assert_eq!(
             move_folder(Path::new("rel/dir")),
@@ -3910,7 +3912,7 @@ mod tests {
         );
         assert_eq!(move_folder(Path::new("/a/./b/")), Ok(PathBuf::from("/a/b")));
         // `..` is resolved on the disk, so the folder before it must be there.
-        let tmp = std::env::temp_dir().canonicalize().unwrap();
+        let tmp = dunce::canonicalize(std::env::temp_dir()).unwrap();
         let dir = tmp.join(format!("hal-move-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(dir.join("sub")).unwrap();
         assert_eq!(move_folder(&dir.join("sub/..")), Ok(dir.clone()));
@@ -4873,6 +4875,7 @@ mod scratch_tests {
     }
 
     #[test]
+    #[cfg_attr(windows, ignore = "assumes POSIX paths, symlinks or the Mac's modifiers (#531)")]
     fn the_root_is_never_a_project_however_its_spelled() {
         let app = gpui::TestAppContext::single();
         let state = fresh(&app);
@@ -4935,6 +4938,7 @@ mod scratch_tests {
     }
 
     #[test]
+    #[cfg_attr(windows, ignore = "std canonicalize gives verbatim paths on Windows (#533)")]
     fn nothing_moves_to_a_worktree_of_a_repository_in_a_chats_folder() {
         let git = crate::git::tests::git;
         let app = gpui::TestAppContext::single();
@@ -5062,7 +5066,7 @@ mod scratch_tests {
         let app = gpui::TestAppContext::single();
         let state = fresh(&app);
         app.run_until_parked();
-        let project = std::env::temp_dir().canonicalize().unwrap();
+        let project = dunce::canonicalize(std::env::temp_dir()).unwrap();
         app.update(|cx| state.update(cx, |s, cx| s.add_project(project.clone(), cx)));
         let chat = app.update(|cx| state.read(cx).projectless.threads[0].clone());
         app.update(|cx| {

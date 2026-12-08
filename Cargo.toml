@@ -124,6 +124,9 @@ windows-sys = { version = "0.61", features = [
 [dev-dependencies]
 # A test advertises with it on the Mac and browses with Bonjour.
 mdns-sd = { version = "0.22", default-features = false }
+# Tests' temp folders made canonical without Windows' `\\?\` prefix, which
+# git can't use (already in the tree).
+dunce = "1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # The Dock icon when running as a bare binary (e.g. `cargo run`), and frosted

@@ -1000,7 +1000,8 @@ mod tests {
         let server = super::hal_mcp_server("t-1");
         assert_eq!(server.args, ["mcp"]);
         assert_eq!(server.env["HAL_THREAD"], "t-1");
-        assert!(server.command.ends_with("/hal"));
+        // `hal`, or `hal.exe` on Windows.
+        assert_eq!(std::path::Path::new(&server.command).file_stem(), Some("hal".as_ref()));
     }
 
     #[test]

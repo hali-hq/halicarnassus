@@ -50,7 +50,7 @@ fn commit(dir: &Path, file: &str, text: &str, message: &str) {
 fn repo_on(branch: &str) -> (Tmp, PathBuf) {
     let dir = std::env::temp_dir().join(format!("hal-wts-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
-    let tmp = Tmp(dir.canonicalize().unwrap());
+    let tmp = Tmp(dunce::canonicalize(&dir).unwrap());
     let main = tmp.0.join("repo");
     std::fs::create_dir_all(&main).unwrap();
     git(&main, &["init", "-q", "-b", branch]);

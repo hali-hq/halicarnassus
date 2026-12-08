@@ -7,7 +7,8 @@ name: Release
 # notarizes/staples it (falling back to ad-hoc signing when signing secrets are
 # unset, e.g. in forks), zips it as Halicarnassus-macos-arm64.zip, and builds
 # Linux tarballs for running it headless on a server (scripts/package-linux.sh,
-# docs/linux-server.md), then tags the commit vX.Y.Z and publishes the "Next
+# docs/linux-server.md) and a Windows x64 zip (scripts/package-windows.sh),
+# then tags the commit vX.Y.Z and publishes the "Next
 # release" draft (release-notes.yml) as that tag's release, with all of them
 # attached. Installed macOS release builds offer it as an update.
 #
@@ -294,10 +295,49 @@ jobs:
           name: Halicarnassus-linux-${{ matrix.arch }}-${{ env.HAL_RELEASE_VERSION || github.sha }}
           path: build/Halicarnassus-linux-${{ matrix.arch }}.tar.gz
 
+  windows:
+    name: Windows x86_64
+    runs-on: windows-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Version
+        if: env.VERSION != ''
+        run: echo "HAL_RELEASE_VERSION=$VERSION" >> "$GITHUB_ENV"
+
+      - uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100
+        with:
+          targets: wasm32-wasip2
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            . -> target
+            plugins -> plugins/target
+
+      # A release build: GPUI's build script compiles its shaders with the
+      # Windows SDK's fxc.exe, and .cargo/config.toml links the C runtime
+      # statically.
+      - name: Build the zip
+        run: scripts/package-windows.sh
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Halicarnassus-windows-x86_64-${{ env.HAL_RELEASE_VERSION || github.sha }}
+          path: build/Halicarnassus-windows-x86_64.zip
+
+  # Only once every build succeeded (`needs`): a failed one leaves no
+  # release and no tag.
   publish:
     name: Publish
     if: inputs.version != ''
-    needs: [sign, linux]
+    needs: [sign, linux, windows]
     permissions:
       contents: write
     runs-on: ubuntu-24.04
@@ -336,6 +376,7 @@ jobs:
             gh release create "$tag" --target "$GITHUB_SHA" --title "Halicarnassus $tag" \
               --notes-file /tmp/body.md --draft
           fi
-          gh release upload "$tag" "build/$ZIP" build/Halicarnassus-linux-*.tar.gz --clobber
+          gh release upload "$tag" "build/$ZIP" build/Halicarnassus-linux-*.tar.gz \
+            build/Halicarnassus-windows-x86_64.zip --clobber
           gh release edit "$tag" --draft=false --latest
           echo "Release: https://github.com/$GITHUB_REPOSITORY/releases/tag/$tag" >> "$GITHUB_STEP_SUMMARY"

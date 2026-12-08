@@ -1826,6 +1826,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(windows, ignore = "assumes POSIX paths, symlinks or the Mac's modifiers (#531)")]
     fn relative_paths_need_a_folder() {
         assert_eq!(resolve(Path::new(""), "/srv/a"), Ok("/srv/a".into()));
         assert!(resolve(Path::new(""), "a").is_err());

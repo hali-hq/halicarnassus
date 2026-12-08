@@ -6312,12 +6312,15 @@ mod tests {
         std::fs::write(main.join("projects/-repo/s1.jsonl"), "{}\n").unwrap();
         let app = gpui::TestAppContext::single();
         let thread = app.update(|cx| {
-            let list = format!(
-                r#"{{"default":"main","list":[{{"id":"main","name":"Main","dir":"{}"}},
-                    {{"id":"work","name":"Work","dir":"{}"}}]}}"#,
-                main.display(),
-                work.display()
-            );
+            // Built as JSON, so a Windows path's backslashes are escaped.
+            let list = serde_json::json!({
+                "default": "main",
+                "list": [
+                    { "id": "main", "name": "Main", "dir": main },
+                    { "id": "work", "name": "Work", "dir": work },
+                ],
+            })
+            .to_string();
             crate::plugins::channels::publish_for_test(
                 agent::CLAUDE,
                 "hal.claude.accounts/v1",

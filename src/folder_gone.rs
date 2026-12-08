@@ -121,7 +121,7 @@ pub(crate) mod testing {
     pub(crate) fn repo() -> (Temp, PathBuf) {
         let tmp = std::env::temp_dir().join(format!("hal-folder-gone-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&tmp).unwrap();
-        let dir = Temp(tmp.canonicalize().unwrap());
+        let dir = Temp(dunce::canonicalize(&tmp).unwrap());
         let main = dir.0.join("repo");
         std::fs::create_dir(&main).unwrap();
         git(&main, &["init", "-q", "-b", "main"]);

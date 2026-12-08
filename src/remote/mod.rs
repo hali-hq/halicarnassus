@@ -4597,6 +4597,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(windows, ignore = "remote serving and POSIX picture paths on Windows (#530)")]
     fn a_connection_from_a_stopped_or_restarted_listener_is_hung_up_on_at_once() {
         let app = gpui::TestAppContext::single();
         let (tx, _rx) = mpsc::unbounded();

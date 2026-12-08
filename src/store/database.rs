@@ -222,7 +222,10 @@ async fn open(dir: &Path) -> Result<(Database, Index, bool)> {
         let backup = dir.join("conversations.imported.sqlite");
         let temporary = dir.join("conversations.imported.sqlite.tmp");
         fs::copy(&path, &temporary).context("backing up the imported conversations")?;
-        fs::File::open(&temporary)
+        // Writable: Windows flushes only a file open for writing.
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&temporary)
             .and_then(|file| file.sync_all())
             .with_context(|| format!("syncing {}", temporary.display()))?;
         fs::rename(&temporary, &backup)

@@ -486,7 +486,7 @@ pub(crate) mod tests {
     pub(crate) fn tmp() -> Tmp {
         let dir = std::env::temp_dir().join(format!("hal-git-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
-        Tmp(dir.canonicalize().unwrap())
+        Tmp(dunce::canonicalize(&dir).unwrap())
     }
 
     fn repo() -> (Tmp, PathBuf) {
@@ -531,6 +531,7 @@ pub(crate) mod tests {
     }
 
     #[test]
+    #[cfg_attr(windows, ignore = "std canonicalize gives verbatim paths on Windows (#533)")]
     fn reads_branch_and_worktree() {
         let (_tmp, main) = repo();
         std::fs::create_dir_all(main.join("sub")).unwrap();
@@ -568,6 +569,7 @@ pub(crate) mod tests {
     }
 
     #[test]
+    #[cfg_attr(windows, ignore = "std canonicalize gives verbatim paths on Windows (#533)")]
     fn a_new_worktree_is_checked_before_it_is_made() {
         let (tmp, main) = repo();
         std::fs::create_dir_all(main.join("sub")).unwrap();

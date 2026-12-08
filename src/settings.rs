@@ -533,6 +533,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(windows, ignore = "assumes POSIX paths, symlinks or the Mac's modifiers (#531)")]
     fn project_settings_match_canonical_and_symlink_paths() {
         let tmp = std::env::temp_dir().join(format!("hal-ps-{}", uuid::Uuid::new_v4()));
         let real = tmp.join("real");

@@ -756,6 +756,10 @@ pub fn write_durable(path: &Path, bytes: &[u8]) -> Result<()> {
         std::fs::remove_file(&tmp).ok();
     }
     written.with_context(|| format!("couldn't write {}", path.display()))?;
+    // Windows can't open a folder to sync it, and NTFS journals the rename.
+    if cfg!(windows) {
+        return Ok(());
+    }
     let folder =
         path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
     std::fs::File::open(folder)

@@ -1415,6 +1415,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "markdown resolves paths only in POSIX form on Windows yet (#529)"
+    )]
     fn file_document_resolves_images_and_links_relative_to_its_folder() {
         let text = "![one][img]\n\n`![code](ignored.png)` [notes](../notes.md#L3)\n\n![](../b.png) ![remote](https://example.org/img.png)\n\n[img]: img/a%20b.png";
         let doc = Document::for_file(text, false, Some("/tmp/report/README.md"));
@@ -1454,6 +1458,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "markdown resolves paths only in POSIX form on Windows yet (#529)"
+    )]
     fn local_file_urls_resolve_before_routing() {
         for (url, path) in [
             ("file:///tmp/compare-dark.png", "/tmp/compare-dark.png"),
@@ -1640,6 +1648,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "markdown resolves paths only in POSIX form on Windows yet (#529)"
+    )]
     fn opens_itself_knows_references_and_web_pages() {
         assert!(opens_itself("thread:abc"));
         assert!(opens_itself("file:/etc/hosts"));

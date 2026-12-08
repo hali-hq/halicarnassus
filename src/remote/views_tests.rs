@@ -2147,6 +2147,7 @@ fn hovers_and_stops_coalesce_per_view_and_go_only_to_views_still_there() {
 }
 
 #[test]
+#[cfg_attr(windows, ignore = "remote serving and POSIX picture paths on Windows (#530)")]
 fn a_row_too_big_to_send_goes_empty() {
     use t::EventKind as E;
     let mut images = Images::default();
@@ -2271,6 +2272,7 @@ fn an_intercepted_keys_text_is_bounded() {
 }
 
 #[test]
+#[cfg_attr(windows, ignore = "remote serving and POSIX picture paths on Windows (#530)")]
 fn a_views_pictures_are_only_its_connections_and_only_once_sent() {
     let (app, _rx) = app();
     app.update(|cx| {

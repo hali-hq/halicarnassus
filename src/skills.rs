@@ -662,7 +662,7 @@ mod tests {
         fn new() -> Self {
             let dir = std::env::temp_dir().join(format!("hal-skills-{}", uuid::Uuid::new_v4()));
             std::fs::create_dir_all(&dir).unwrap();
-            Self(dir.canonicalize().unwrap())
+            Self(dunce::canonicalize(&dir).unwrap())
         }
 
         fn skill(&self, at: &str, body: &str) -> PathBuf {
@@ -698,6 +698,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(windows, ignore = "assumes POSIX paths, symlinks or the Mac's modifiers (#531)")]
     fn nearest_folder_first_then_home_and_first_name_wins() {
         let t = Dir::new();
         t.mkdir("repo/.git");
@@ -875,6 +876,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(windows, ignore = "std canonicalize gives verbatim paths on Windows (#533)")]
     fn a_worktree_main_checkout_counts_only_when_git_agrees() {
         let t = Dir::new();
         t.mkdir("main/.git/worktrees/wt");
