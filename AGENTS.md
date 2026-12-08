@@ -292,22 +292,34 @@ current model of the same family if one here is gone.
   one before (`--blocked-by <n>`), and file them first. Give each builder a brief in `/tmp` that stands on its own: what's merged, what
   to read, the scope, the files it must not touch, how to test and how to report.
 - **Parallel stages** own separate files. Where they meet, one leaves a single hook (a view or
-  function in its own file) for the other to fill. Each builder and reviewer gets its own test
-  resources: data dir, simulator or emulator device, ports.
-- **Reviews.** When a builder reports, start the code reviewer and, for anything visible, the
-  visual reviewer, in parallel, on the builder's worktree (with `--background`, as every
-  subthread). Reviewers don't edit the branch.
-  Findings are ranked must fix, should fix and nit, each with a concrete failure. Visual
-  findings name the screen and element, include a screenshot and say what it should be (a
-  value, a theme token, the Mac or Android screen to match), so the builder can act on them
-  without seeing the screen.
+  function in its own file) for the other to fill. Each builder gets its own test resources:
+  data dir, simulator or emulator device, and ports.
+- **Reviews.** Every change gets a code reviewer (started by the coordinator on the builder's
+  worktree with `--background`), and anything visible gets a visual reviewer (a separate
+  `--background` thread; reviewers never edit the branch).
+  - For visible changes, the **builder** starts its assigned test instance, emulator or
+    simulator and any demo/fake host once, installs its build, and spawns its own visual
+    reviewer subthread pointed at that live device and port. It keeps the device and host
+    running across fix rounds so incremental reinstalls and re-checks take seconds instead of
+    rebooting, and tears them down once the visual reviewer signs off (with a timeout backstop
+    such as `HAL_EXIT_AFTER=1800` so nothing leaks).
+  - When the builder makes its first clean commit, it sends the commit id to the coordinator so
+    code review starts in parallel while visual review runs on the live device.
+  - Findings are ranked must fix, should fix and nit, each with a concrete failure. Visual
+    findings name the screen and element, include a screenshot and say what it should be (a
+    value, a theme token, the Mac or Android screen to match), so the builder can act on them
+    without seeing the screen.
 - **The visual reviewer checks** light and dark, the smallest screen and the largest text size,
   overflow and empty states, the platform's idioms, accessibility (labels, 44 pt touch
   targets), and parity with the Mac app and the other phone app.
-- **Fix loop.** Send the findings back to the builder, nits included while the code is fresh.
-  Re-reviews go to the same reviewer and cover only the new commits. Merge only once each
-  reviewer has signed off on the exact commit you merge.
-- **Show the user the screenshots while the reviews run,** so seeing them doesn't hold up the
+- **Fix loop.** The builder fixes visual findings on the live device and sends each fix commit
+  back to the same visual reviewer (re-reviews cover only the new commits). Once visual review
+  signs off, the builder shuts down its test device and reports the commit id, visual sign-off
+  and screenshot paths to the coordinator. The coordinator routes code-review findings the same
+  way (and re-runs visual review if a code fix changes anything visible). Cap at two fix rounds
+  before escalating to the user. Merge only once each reviewer has signed off on the exact
+  commit you merge.
+- **Show the user the screenshots as soon as they arrive,** so seeing them doesn't hold up the
   merge.
 - **New screens** (not ports of an existing one) can start with a short design note from the
   visual reviewer, so its review checks the build against something agreed. A design pass
