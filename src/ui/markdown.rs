@@ -1218,8 +1218,9 @@ fn text_runs(inline: &Inline, color: Hsla, adjust: &dyn Fn(&mut Font)) -> Vec<Te
             } else {
                 color
             },
-            // Chips get a rounded pill instead (`Selectable::with_chips`).
-            background_color: (style.code && !style.reference).then(theme::surface_raised),
+            // Code's box and chips' pills are painted under the selection
+            // (`Selectable::with_code`, `with_chips`).
+            background_color: None,
             underline: (style.link && !style.reference).then(|| UnderlineStyle {
                 color: Some(theme::info().opacity(0.4)),
                 thickness: px(1.),
@@ -1252,10 +1253,11 @@ fn render_runs(inline: &Inline, ctx: &mut Ctx<'_>, color: Hsla, runs: Vec<TextRu
             InlineIcon { range: at..at + ICON_SPACE.len(), path: icon.path(), color }
         })
         .collect();
+    let code = code_ranges(inline);
     let source = inline.source();
     let text = StyledText::new(source.clone()).with_runs(runs);
     if inline.links.is_empty() {
-        return ctx.sel.styled(source, text).with_icons(icons).into_any_element();
+        return ctx.sel.styled(source, text).with_icons(icons).with_code(code).into_any_element();
     }
     let layout = text.layout().clone();
     let ranges: Vec<_> = inline.links.iter().map(|l| l.range.clone()).collect();
@@ -1299,7 +1301,26 @@ fn render_runs(inline: &Inline, ctx: &mut Ctx<'_>, color: Hsla, runs: Vec<TextRu
         .wrap(source, layout, interactive.into_any_element())
         .with_icons(icons)
         .with_chips(chips)
+        .with_code(code)
         .into_any_element()
+}
+
+/// The byte ranges of `inline`'s code spans (not chips), merged where they
+/// touch.
+fn code_ranges(inline: &Inline) -> Vec<std::ops::Range<usize>> {
+    let mut ranges: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut start = 0;
+    for &(len, style) in &inline.spans {
+        let end = start + len;
+        if style.code && !style.reference {
+            match ranges.last_mut() {
+                Some(last) if last.end == start => last.end = end,
+                _ => ranges.push(start..end),
+            }
+        }
+        start = end;
+    }
+    ranges
 }
 
 fn render_code(lang: Option<&str>, text: &SharedString, ctx: &mut Ctx<'_>) -> AnyElement {
@@ -1400,6 +1421,17 @@ mod tests {
             at += len;
         }
         out
+    }
+
+    #[test]
+    fn code_spans_get_one_box_each_and_no_run_background() {
+        let blocks = parse_plain("All 10 `blocking_io` sites, **`bold_code`** and `a`.");
+        let Block::Paragraph(p) = &blocks[0] else { panic!() };
+        let boxed: Vec<_> = code_ranges(p).into_iter().filter_map(|r| p.text.get(r)).collect();
+        assert_eq!(boxed, ["blocking_io", "bold_code", "a"]);
+        // A run background would paint over the selection highlight.
+        let runs = text_runs(p, theme::text(), &|_| {});
+        assert!(runs.iter().all(|run| run.background_color.is_none()));
     }
 
     #[test]

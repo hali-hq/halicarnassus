@@ -291,6 +291,7 @@ impl SelCtx {
             state: self.state.clone(),
             icons: Vec::new(),
             chips: Vec::new(),
+            code: Vec::new(),
             pad: None,
         }
     }
@@ -314,6 +315,8 @@ pub struct Selectable {
     state: SharedSelection,
     icons: Vec<InlineIcon>,
     chips: Vec<Range<usize>>,
+    /// Inline code: a box behind each of these byte ranges.
+    code: Vec<Range<usize>>,
     /// Room around the text that's part of it: a press there selects from
     /// the nearest character (`padded`).
     pad: Option<Edges<DefiniteLength>>,
@@ -338,6 +341,14 @@ impl Selectable {
     /// composer's chips.
     pub fn with_chips(mut self, chips: Vec<Range<usize>>) -> Self {
         self.chips = chips;
+        self
+    }
+
+    /// Draw inline code's box behind each of these byte ranges. It's
+    /// painted here, under the selection, rather than as a text run's
+    /// background, which would cover the selection.
+    pub fn with_code(mut self, code: Vec<Range<usize>>) -> Self {
+        self.code = code;
         self
     }
 }
@@ -398,8 +409,21 @@ impl Element for Selectable {
     ) {
         // The text's own box, inside any padding.
         let bounds = self.layout.bounds();
+        let line_height = self.layout.line_height();
+        for code in &self.code {
+            for (top, left, right) in rows(&self.layout, &self.text, bounds, code) {
+                let rect = Bounds::from_corners(point(left, top), point(right, top + line_height));
+                window.paint_quad(fill(rect, theme::surface_raised()));
+            }
+        }
         for chip in &self.chips {
-            paint_chip(&self.layout, &self.text, bounds, chip, window);
+            for (top, left, right) in rows(&self.layout, &self.text, bounds, chip) {
+                let pill = Bounds::from_corners(
+                    point(left - CHIP_PAD_X, top + px(1.)),
+                    point(right + CHIP_PAD_X, top + line_height - px(1.)),
+                );
+                window.paint_quad(fill(pill, theme::accent_soft()).corner_radii(CHIP_RADIUS));
+            }
         }
         let range = self.state.borrow().range_in(self.key, self.layout.len());
         if let Some(range) = range {
@@ -410,22 +434,29 @@ impl Element for Selectable {
     }
 }
 
-/// A rounded pill behind `range`, one per line it wraps onto, as the
-/// composer's input draws its chips.
-fn paint_chip(
+/// `(top, left, right)` of each line `range` covers, from where each
+/// character starts and where the last one ends. A wrapped line starts at
+/// the text's left edge, as the selection highlight does.
+fn rows(
     layout: &TextLayout,
     text: &str,
     bounds: Bounds<Pixels>,
     range: &Range<usize>,
-    window: &mut Window,
-) {
-    let Some(chip_text) = text.get(range.clone()) else { return };
-    let line_height = layout.line_height();
-    // (top, left, right) per line, from where each character starts and
-    // where the last one ends.
+) -> Vec<(Pixels, Pixels, Pixels)> {
+    let Some(slice) = text.get(range.clone()) else { return Vec::new() };
+    let (Some(start), Some(end)) =
+        (layout.position_for_index(range.start), layout.position_for_index(range.end))
+    else {
+        return Vec::new();
+    };
+    // On one line (the usual case), its ends are enough; walking every
+    // character costs a pass over the line's glyphs each.
+    if start.y == end.y {
+        return if end.x > start.x { vec![(start.y, start.x, end.x)] } else { Vec::new() };
+    }
     let mut rows: Vec<(Pixels, Pixels, Pixels)> = Vec::new();
     let offsets =
-        chip_text.char_indices().map(|(i, _)| range.start + i).chain(std::iter::once(range.end));
+        slice.char_indices().map(|(i, _)| range.start + i).chain(std::iter::once(range.end));
     for offset in offsets {
         let Some(p) = layout.position_for_index(offset) else { continue };
         match rows.last_mut() {
@@ -438,13 +469,8 @@ fn paint_chip(
             None => rows.push((p.y, p.x, p.x)),
         }
     }
-    for (top, left, right) in rows.into_iter().filter(|(_, left, right)| right > left) {
-        let pill = Bounds::from_corners(
-            point(left - CHIP_PAD_X, top + px(1.)),
-            point(right + CHIP_PAD_X, top + line_height - px(1.)),
-        );
-        window.paint_quad(fill(pill, theme::accent_soft()).corner_radii(CHIP_RADIUS));
-    }
+    rows.retain(|(_, left, right)| right > left);
+    rows
 }
 
 /// Each icon centered on the text it covers, at most 70% of a line tall.
