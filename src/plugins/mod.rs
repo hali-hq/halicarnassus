@@ -49,6 +49,7 @@ pub mod interests;
 pub mod keys;
 pub mod kv_writer;
 pub mod layout_close;
+pub mod list_marks;
 pub mod manager;
 pub mod menus;
 pub mod notifications;

@@ -1321,9 +1321,13 @@ fn render(view: &mut RemoteView, key: (u64, u64), cx: &mut App) -> Result<Vec<St
     } else {
         view.sliders = sliders;
         match rendered {
-            Rendered::Nodes { nodes, .. } => Rendered::Nodes { nodes, rebuilt: true },
+            Rendered::Nodes { nodes, .. } => {
+                Rendered::Nodes { nodes, rebuilt: true, marks: Vec::new() }
+            }
             Rendered::Skipped => match view.nodes.clone() {
-                Some(nodes) => Rendered::Nodes { nodes: Ok(nodes), rebuilt: true },
+                Some(nodes) => {
+                    Rendered::Nodes { nodes: Ok(nodes), rebuilt: true, marks: Vec::new() }
+                }
                 None => Rendered::Skipped,
             },
         }
@@ -1774,7 +1778,7 @@ fn apply(
     images: &mut super::convert::Images,
 ) -> Result<Vec<String>, String> {
     let mut restamp = std::mem::take(&mut view.inputs_changed);
-    if let Rendered::Nodes { nodes, rebuilt } = rendered {
+    if let Rendered::Nodes { nodes, rebuilt, .. } = rendered {
         let nodes = nodes.map_err(|err| format!("The plugin failed: {err}"))?;
         if rebuilt || view.nodes.as_ref() != Some(&nodes) {
             if !nodes.is_empty() {

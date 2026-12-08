@@ -23,7 +23,8 @@ use gpui::{
     point, px, size,
 };
 
-use crate::ui::theme;
+use crate::plugins::list_marks::{self, Bin, Marks};
+use crate::ui::{fonts, theme};
 
 /// How long the thumb stays after the box last scrolled (or the pointer left).
 const LINGER: Duration = Duration::from_millis(1000);
@@ -46,6 +47,15 @@ const MIN_THUMB: f32 = 24.;
 /// No bar across a box thinner than this (a tab strip that scrolls
 /// sideways): it would cover what's in it. The wheel still scrolls it.
 const MIN_CROSS: f32 = 48.;
+/// Marks: one per this many px of track, how near the pointer must come
+/// to point at one, and how far a press on one may move and still be a
+/// click (past it, a press on the thumb drags).
+const MARK_BIN: f32 = 8.;
+const MARK_REACH: f32 = 8.;
+const MARK_SLOP: f32 = 4.;
+/// The hover card's widest, and its gap from the track.
+const CARD_W: f32 = 262.;
+const CARD_GAP: f32 = 10.;
 
 /// What scrolls: a box (`track_scroll`), measured in pixels, or a list,
 /// measured in rows. A list counts a row it hasn't drawn as no height, so
@@ -160,6 +170,8 @@ pub struct Scrollbar {
     key: ElementId,
     vertical: bool,
     horizontal: bool,
+    /// Landmarks on a list's track (`set-list-marks`).
+    marks: Option<Marks>,
 }
 
 enum Child {
@@ -180,7 +192,7 @@ pub fn scroll_box(
         Some(handle) => (Child::Ready(el.into_any_element()), Some(Source::Box(handle))),
         None => (Child::Untracked(el), None),
     };
-    Scrollbar { child: Some(child), source, key, vertical, horizontal }
+    Scrollbar { child: Some(child), source, key, vertical, horizontal, marks: None }
 }
 
 /// A list, scrolling down.
@@ -191,7 +203,14 @@ pub fn list(el: impl IntoElement, state: ListState) -> Scrollbar {
         key: "list-scrollbar".into(),
         vertical: true,
         horizontal: false,
+        marks: None,
     }
+}
+
+/// A list with landmarks on its track: drawn faintly while the bar is
+/// hidden, pointed at for a card, clicked to go to their row.
+pub fn marked_list(el: impl IntoElement, state: ListState, marks: Marks) -> Scrollbar {
+    Scrollbar { marks: Some(marks), ..list(el, state) }
 }
 
 /// What a bar remembers between frames.
@@ -214,6 +233,16 @@ struct State {
     drag: Option<(Axis, f32)>,
     /// A timer is on its way to hide the thumb.
     timer: bool,
+    /// The marks binned for the track as last laid out: (marks, rows,
+    /// track length, bins).
+    bins: Option<(Marks, usize, f32, Rc<[Bin]>)>,
+    /// The bin under the pointer, and where the pointer is along the
+    /// vertical track, to find its bin again when the marks change under it.
+    mark: Option<usize>,
+    pointer: Option<f32>,
+    /// A press on a mark, not yet a click or a drag: where along the
+    /// track, the mark's row, and where in the thumb it was taken if on it.
+    press: Option<(f32, usize, Option<f32>)>,
 }
 
 impl State {
@@ -277,6 +306,10 @@ pub struct Laid {
 
 pub struct Prepainted {
     tracks: Vec<Track>,
+    /// The vertical track's marks: their bins, and the card for the one
+    /// under the pointer.
+    marks: Option<(Marks, Rc<[Bin]>)>,
+    card: Option<AnyElement>,
     hitbox: Option<Hitbox>,
     visible: bool,
     /// What scrolls, as this frame lays it out.
@@ -332,6 +365,8 @@ impl Element for Scrollbar {
     ) -> Prepainted {
         let none = Prepainted {
             tracks: Vec::new(),
+            marks: None,
+            card: None,
             hitbox: None,
             visible: false,
             bounds: Bounds::default(),
@@ -398,7 +433,26 @@ impl Element for Scrollbar {
             let area = tracks.iter().map(|t| t.strip).reduce(|a, b| a.union(&b));
             window.insert_hitbox(area.unwrap_or_default(), behavior)
         });
-        Prepainted { tracks, hitbox, visible, bounds }
+        let marks =
+            self.marks.as_ref().zip(tracks.first()).filter(|(_, t)| t.axis == Axis::Vertical);
+        let marks = marks.map(|(marks, t)| (marks.clone(), bin_marks(state, marks, source, t)));
+        let card = marks.as_ref().filter(|_| visible).and_then(|(marks, bins)| {
+            let s = state.borrow();
+            let bin = bins.get(s.mark?).filter(|_| s.press.is_none() && s.drag.is_none())?;
+            let strip = tracks.first()?.strip;
+            // As wide as the text size makes it, within the list.
+            let scale = f32::from(fonts::scaled(1.));
+            let max_w = (CARD_W * scale).min(f32::from(bounds.size.width) - 48.).max(80.);
+            let mut card = list_marks::card(bin, marks, max_w);
+            let available = size(px(max_w).into(), gpui::AvailableSpace::MinContent);
+            let card_size = card.layout_as_root(available, window, cx);
+            let y = (strip.top() + px(bin.y) - card_size.height / 2.)
+                .clamp(bounds.top(), (bounds.bottom() - card_size.height).max(bounds.top()));
+            let x = strip.right() - px(EDGE + TRACK + CARD_GAP) - card_size.width;
+            card.prepaint_at(point(x, y), window, cx);
+            Some(card)
+        });
+        Prepainted { tracks, marks, card, hitbox, visible, bounds }
     }
 
     fn paint(
@@ -419,19 +473,46 @@ impl Element for Scrollbar {
         if pre.visible {
             let s = state.borrow();
             for track in &pre.tracks {
-                let wide =
-                    s.hovered == Some(track.axis) || s.drag.is_some_and(|d| d.0 == track.axis);
-                paint_track(track, wide, window);
+                let dragged = s.drag.is_some_and(|d| d.0 == track.axis);
+                let wide = s.hovered == Some(track.axis) || dragged;
+                // With no marks, the plain bar.
+                let marked = pre.marks.as_ref().is_some_and(|(_, bins)| !bins.is_empty())
+                    && track.axis == Axis::Vertical;
+                paint_track(track, wide, dragged, marked, window);
             }
+        }
+        // Marks show at rest too, faintly; over the thumb, so it doesn't
+        // hide the ones in view.
+        if let (Some((marks, bins)), Some(track)) = (&pre.marks, pre.tracks.first()) {
+            let hovered = state.borrow().mark;
+            list_marks::paint(bins, marks, track.strip, EDGE, TRACK, pre.visible, hovered, window);
+        }
+        if let Some(card) = &mut pre.card {
+            card.paint(window, cx);
         }
         let tracks = pre.tracks.clone();
         let (state, source) = (state.clone(), source.clone());
         let hit = hitbox.clone();
+        let marks = pre.marks.clone();
+        let marks_down = marks.clone();
         window.on_mouse_event(move |e: &MouseMoveEvent, phase, window, cx| {
             if phase != DispatchPhase::Bubble {
                 return;
             }
             let mut s = state.borrow_mut();
+            // A press on a mark that moves: a drag if it took the thumb,
+            // else nothing; no click either way.
+            if let Some((at, _, grab)) = s.press
+                && let Some(t) = tracks.iter().find(|t| t.axis == Axis::Vertical)
+            {
+                if (t.along(e.position) - at).abs() < MARK_SLOP {
+                    return;
+                }
+                s.press = None;
+                s.mark = None;
+                s.drag = grab.map(|grab| (Axis::Vertical, grab));
+                cx.notify(view);
+            }
             if let Some((axis, grab)) = s.drag {
                 if let Some(t) = tracks.iter().find(|t| t.axis == axis) {
                     let (_, len) = t.thumb();
@@ -447,11 +528,19 @@ impl Element for Scrollbar {
                 .is_hovered(window)
                 .then(|| tracks.iter().find(|t| t.strip.contains(&e.position)).map(|t| t.axis))
                 .flatten();
-            if over != s.hovered {
+            let mark = over
+                .filter(|a| *a == Axis::Vertical)
+                .and_then(|_| mark_at(&marks, &tracks, e.position));
+            s.pointer = over
+                .filter(|a| *a == Axis::Vertical)
+                .and_then(|_| tracks.iter().find(|t| t.axis == Axis::Vertical))
+                .map(|t| t.along(e.position));
+            if over != s.hovered || mark != s.mark {
                 if over.is_none() {
                     s.shown_at = Some(Instant::now());
                 }
                 s.hovered = over;
+                s.mark = mark;
                 cx.notify(view);
             }
         });
@@ -464,13 +553,18 @@ impl Element for Scrollbar {
         let state = laid_state.clone();
         window.on_mouse_event(move |_: &MouseExitEvent, _, _, cx| {
             let mut s = state.borrow_mut();
-            if s.hovered.take().is_some() {
+            // Off the window: no mark under the pointer, nor a place to find
+            // one again from.
+            s.pointer = None;
+            let had_mark = s.mark.take().is_some();
+            if s.hovered.take().is_some() || had_mark {
                 s.shown_at = Some(Instant::now());
                 cx.notify(view);
             }
         });
         let tracks = pre.tracks.clone();
         let (state, source, visible) = (laid_state.clone(), laid_source, pre.visible);
+        let up_source = source.clone();
         window.on_mouse_event(move |e: &MouseDownEvent, phase, window, cx| {
             if phase != DispatchPhase::Bubble || e.button != MouseButton::Left || !visible {
                 return;
@@ -481,7 +575,14 @@ impl Element for Scrollbar {
             let Some(t) = tracks.iter().find(|t| t.strip.contains(&e.position)) else { return };
             let (start, len) = t.thumb();
             let pos = t.along(e.position);
-            if (start..=start + len).contains(&pos) {
+            let on_thumb = (start..=start + len).contains(&pos);
+            // On a mark: a click or a drag, once it's let go or moves.
+            if let Some((list, bins)) = &marks_down
+                && let Some(bin) = mark_at(&marks_down, &tracks, e.position)
+            {
+                let row = list[bins[bin].mark].row;
+                state.borrow_mut().press = Some((pos, row, on_thumb.then_some(pos - start)));
+            } else if on_thumb {
                 state.borrow_mut().drag = Some((t.axis, pos - start));
             } else {
                 state.borrow_mut().pending = source.scroll_to(
@@ -497,6 +598,18 @@ impl Element for Scrollbar {
                 return;
             }
             let mut s = laid_state.borrow_mut();
+            if let Some((_, row, _)) = s.press.take() {
+                // A click on a mark: go to its row, and stop following
+                // the tail there.
+                if let Source::List(list) = &up_source {
+                    list.pause_following_tail();
+                }
+                #[expect(clippy::cast_precision_loss, reason = "a row number")]
+                let at = row as f32;
+                s.pending = up_source.scroll_to(Axis::Vertical, at);
+                s.shown_at = Some(Instant::now());
+                cx.notify(view);
+            }
             if s.drag.take().is_some() {
                 s.shown_at = Some(Instant::now());
                 cx.notify(view);
@@ -505,8 +618,49 @@ impl Element for Scrollbar {
     }
 }
 
+/// The vertical track's marks binned for `track`, again only when the
+/// marks, the rows or the track's length changed.
+fn bin_marks(
+    state: &Rc<RefCell<State>>,
+    marks: &Marks,
+    source: &Source,
+    track: &Track,
+) -> Rc<[Bin]> {
+    let rows = match source {
+        Source::List(s) => s.item_count(),
+        Source::Box(_) => 0,
+    };
+    let len = track.len();
+    let mut s = state.borrow_mut();
+    if let Some((m, r, l, bins)) = &s.bins
+        && Rc::ptr_eq(m, marks)
+        && *r == rows
+        && *l == len
+    {
+        return bins.clone();
+    }
+    let bins: Rc<[Bin]> = list_marks::bins(marks, rows, len, MARK_BIN).into();
+    s.bins = Some((marks.clone(), rows, len, bins.clone()));
+    // The pointer stays on the mark it was on as replies arrive under it.
+    s.mark = s.pointer.and_then(|y| list_marks::hit(&bins, marks, y, MARK_REACH, |_| true));
+    bins
+}
+
+/// The bin of the vertical track's marks the pointer at `p` points at.
+fn mark_at(
+    marks: &Option<(Marks, Rc<[Bin]>)>,
+    tracks: &[Track],
+    p: Point<Pixels>,
+) -> Option<usize> {
+    let (marks, bins) = marks.as_ref()?;
+    let t = tracks.iter().find(|t| t.axis == Axis::Vertical)?;
+    list_marks::hit(bins, marks, t.along(p), MARK_REACH, |_| true)
+}
+
 /// The thumb (and, under the pointer, a faint pill of a track) of `track`.
-fn paint_track(track: &Track, wide: bool, window: &mut Window) {
+/// On a list with marks (`marked`) the thumb is lighter, so the marks under
+/// it show; darker while `dragged`.
+fn paint_track(track: &Track, wide: bool, dragged: bool, marked: bool, window: &mut Window) {
     let thick = if wide { WIDE } else { THIN };
     let (start, len) = track.thumb();
     let strip = track.strip;
@@ -531,8 +685,12 @@ fn paint_track(track: &Track, wide: bool, window: &mut Window) {
         window
             .paint_quad(fill(lane, theme::text_faint().opacity(0.08)).corner_radii(px(TRACK / 2.)));
     }
-    let color =
-        if wide { theme::text_muted().opacity(0.65) } else { theme::text_faint().opacity(0.6) };
+    let color = match (marked, dragged, wide) {
+        (true, true, _) => theme::text_muted().opacity(0.5),
+        (true, false, _) => theme::text_faint().opacity(0.35),
+        (false, _, true) => theme::text_muted().opacity(0.65),
+        (false, _, false) => theme::text_faint().opacity(0.6),
+    };
     window.paint_quad(fill(thumb, color).corner_radii(px(thick / 2.)));
 }
 
@@ -600,7 +758,7 @@ mod tests {
 
     /// 100 rows 20 px tall in a list 100 px tall and 200 wide, with its bar,
     /// noting the last row it drew.
-    struct Rows(ListState, Rc<Cell<usize>>);
+    struct Rows(ListState, Rc<Cell<usize>>, Option<Marks>);
 
     impl gpui::Render for Rows {
         fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
@@ -610,7 +768,11 @@ mod tests {
                 last.set(ix);
                 gpui::div().h(px(20.)).into_any_element()
             });
-            gpui::div().h(px(100.)).w(px(200.)).child(list(rows.size_full(), self.0.clone()))
+            let bar = match &self.2 {
+                Some(marks) => marked_list(rows.size_full(), self.0.clone(), marks.clone()),
+                None => list(rows.size_full(), self.0.clone()),
+            };
+            gpui::div().h(px(100.)).w(px(200.)).child(bar)
         }
     }
 
@@ -618,7 +780,7 @@ mod tests {
     fn a_list_is_measured_in_rows_and_scrolls_into_them(cx: &mut gpui::TestAppContext) {
         let state = ListState::new(100, gpui::ListAlignment::Top, px(0.));
         let last = Rc::new(Cell::new(0));
-        let (_, cx) = cx.add_window_view(|_, _| Rows(state.clone(), last.clone()));
+        let (_, cx) = cx.add_window_view(|_, _| Rows(state.clone(), last.clone(), None));
         let draw =
             |cx: &mut gpui::VisualTestContext| cx.update(|window, cx| window.draw(cx).clear(cx));
         let at = |state: &ListState| list_extent(state).map(|e| e.at);
@@ -651,5 +813,54 @@ mod tests {
         assert_eq!(at(&state), Some(47.5), "into the row, not at its top");
         assert_eq!(last.get(), 52, "and drawn there");
         cx.simulate_mouse_up(point(px(194.), px(50.)), MouseButton::Left, none);
+    }
+
+    /// Marks at rows 10 (under the thumb at the top) and 50 of 100: a still
+    /// click on one goes to its row; a press on one under the thumb that
+    /// moves drags the thumb instead.
+    #[gpui::test]
+    fn a_click_on_a_mark_goes_there_and_a_drag_from_one_drags(cx: &mut gpui::TestAppContext) {
+        use crate::plugins::list_marks::Mark;
+        let state = ListState::new(100, gpui::ListAlignment::Top, px(0.));
+        let mark = |row| Mark {
+            row,
+            emphasis: crate::plugins::runtime::t::ListMarkEmphasis::Accent,
+            title: "You".into(),
+            detail: "".into(),
+            at: None,
+        };
+        let marks: Marks = vec![mark(10), mark(50)].into();
+        let (_, cx) = cx.add_window_view(|_, _| {
+            Rows(state.clone(), Rc::new(Cell::new(0)), Some(marks.clone()))
+        });
+        let draw =
+            |cx: &mut gpui::VisualTestContext| cx.update(|window, cx| window.draw(cx).clear(cx));
+        let at = |state: &ListState| list_extent(state).map(|e| e.at);
+        let none = gpui::Modifiers::default();
+        draw(cx);
+        // The track runs from y 6 for 88 px: row 50's mark is at 6 + 44.4.
+        let on_50 = point(px(194.), px(50.4));
+        cx.simulate_mouse_move(on_50, None, none);
+        draw(cx);
+        cx.simulate_mouse_down(on_50, MouseButton::Left, none);
+        cx.simulate_mouse_up(on_50, MouseButton::Left, none);
+        cx.run_until_parked();
+        draw(cx);
+        assert_eq!(at(&state), Some(50.), "went to the mark's row");
+
+        Source::List(state.clone()).scroll_to(Axis::Vertical, 0.);
+        draw(cx);
+        // Row 10's mark (y 18.4) is under the thumb (y 6 to 30).
+        let on_10 = point(px(194.), px(18.4));
+        cx.simulate_mouse_move(on_10, None, none);
+        draw(cx);
+        cx.simulate_mouse_down(on_10, MouseButton::Left, none);
+        cx.simulate_mouse_move(point(px(194.), px(50.4)), MouseButton::Left, none);
+        cx.simulate_mouse_move(point(px(194.), px(48.)), MouseButton::Left, none);
+        cx.simulate_mouse_up(point(px(194.), px(48.)), MouseButton::Left, none);
+        cx.run_until_parked();
+        draw(cx);
+        let top = at(&state).unwrap_or_default();
+        assert!(top > 30., "dragged, not jumped to row 10: {top}");
     }
 }

@@ -345,6 +345,35 @@ interface types {
         follow-tail: bool,
     }
 
+    /// How a list's scrollbar draws a mark (`host.set-list-marks`), from
+    /// least to most urgent. Where marks crowd, the most urgent one shows.
+    enum list-mark-emphasis {
+        /// A hairline in a faint color, only while the scrollbar shows.
+        muted,
+        /// A short bar in the accent color, faint while the scrollbar is hidden.
+        accent,
+        /// A notch in the danger color, faint while the scrollbar is hidden.
+        danger,
+        /// A dot in the warning color, shown even while the scrollbar is hidden.
+        attention,
+    }
+
+    /// A landmark on a list's scrollbar: pointing at it shows its title and
+    /// detail, clicking it scrolls to its row.
+    record list-mark {
+        /// Its row: an index into `list-spec.items`.
+        row: u32,
+        emphasis: list-mark-emphasis,
+        /// One line, e.g. "You · Turn 3". Up to 80 characters are kept.
+        title: string,
+        /// What's there, shown as two lines at most. Up to 240 characters
+        /// are kept.
+        detail: string,
+        /// When it happened (unix seconds, as `item-time`), shown as an age.
+        /// None: no time is shown.
+        at: option<u64>,
+    }
+
     record slot-spec {
         /// What to show. `panel:<plugin-id>/<panel>` mounts that panel; any
         /// other kind mounts the panel that declared it shows that kind,
@@ -2449,6 +2478,7 @@ interface host {
         background-task, extension, extension-ref, axis, drag-state, drag-card, reference-hover,
         notification-spec, notification,
         thread-token-usage, thread-turn-log, thread-model-price, usage-query, usage-overview-state, color, vector-scene, text-measure, vector-zoom-op,
+        list-mark,
     };
 
     /// A line in your log, as if printed (see `log-lines`).
@@ -3605,6 +3635,13 @@ interface host {
     /// it's taller than the box). For a highlight moving inside one tall row
     /// of a list, which `scroll-to-child` can only show as a whole.
     scroll-to-node: func(id: string);
+    /// Put `marks` on the scrollbar of your `list` `id` in the view being
+    /// rendered, sorted by row; an empty list clears them. Only from
+    /// `render`, so they match the rows it returns; ignored otherwise. They
+    /// stay until the next call for that list, until the view stops drawing
+    /// the list or closes, or the plugin reloads, so call it only when they
+    /// change. A phone's or another computer's copy of the view shows none.
+    set-list-marks: func(id: string, marks: list<list-mark>);
     /// Blur what the window shows behind your node `id` (a box with that id),
     /// like frosted glass, whenever it's on screen; `none` stops. Anything
     /// drawn inside the node is blurred too, except the `cutout`. The glass

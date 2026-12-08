@@ -136,7 +136,7 @@ fn stored(version: u64, hotspot: &str) -> Arc<vector::Stored> {
 }
 
 fn nodes(nodes: Vec<t::Node>) -> Rendered {
-    Rendered::Nodes { nodes: Ok(nodes), rebuilt: false }
+    Rendered::Nodes { nodes: Ok(nodes), rebuilt: false, marks: Vec::new() }
 }
 
 /// The JSON `apply` hands the outbox, read back.
@@ -176,7 +176,7 @@ fn trees_go_whole_when_they_change_with_their_scenes_first() {
     assert!(apply(&mut v, 7, Rendered::Skipped, &scene, &mut images).unwrap().is_empty());
     assert!(apply(&mut v, 7, nodes(tree("copy")), &scene, &mut images).unwrap().is_empty());
     // A new build drawing the same: nothing for the phone either.
-    let rebuilt = Rendered::Nodes { nodes: Ok(tree("copy")), rebuilt: true };
+    let rebuilt = Rendered::Nodes { nodes: Ok(tree("copy")), rebuilt: true, marks: Vec::new() };
     assert!(apply(&mut v, 7, rebuilt, &scene, &mut images).unwrap().is_empty());
 
     // A new tree: rev 2.
@@ -195,7 +195,7 @@ fn a_failing_broken_or_huge_view_is_gone() {
     let mut images = Images::default();
     let none = |_: &str| None;
     let mut v = view("p");
-    let failed = Rendered::Nodes { nodes: Err("trap".into()), rebuilt: false };
+    let failed = Rendered::Nodes { nodes: Err("trap".into()), rebuilt: false, marks: Vec::new() };
     assert!(apply(&mut v, 1, failed, &none, &mut images).unwrap_err().contains("trap"));
     let cycle = vec![node(t::NodeKind::Container, vec![0], vec![])];
     assert!(apply(&mut v, 1, nodes(cycle), &none, &mut images).unwrap_err().contains("broken"));

@@ -23,7 +23,7 @@ use gpui::{
 
 use super::{
     by_node::ByNode,
-    dividers, glide, halo, inputs, interests,
+    dividers, glide, halo, inputs, interests, list_marks,
     registry::{self, RenderEpoch},
     runtime::{HostState, t},
     screen::{self, ViewRecord},
@@ -502,6 +502,8 @@ pub struct PluginView {
     size: (f32, f32),
     error: Option<String>,
     lists: HashMap<String, ListEntry>,
+    /// The marks on its lists' scrollbars, by list id (`set-list-marks`).
+    list_marks: HashMap<String, list_marks::Marks>,
     /// The next list's selection-key base, in `LIST_KEY_STRIDE`s: counted,
     /// so a list made after one was dropped never shares another's.
     next_list_base: usize,
@@ -805,6 +807,7 @@ impl PluginView {
             size: (0., 0.),
             error: None,
             lists: HashMap::new(),
+            list_marks: HashMap::new(),
             next_list_base: 1,
             list_generation: 0,
             slots: HashMap::new(),
@@ -965,10 +968,10 @@ impl PluginView {
         let (view, size) = (self.view_id, self.size);
         let record = &self.record;
         let info = || screen::DrawnView { record: record.clone(), size }.info();
-        let (nodes, rebuilt) =
+        let (nodes, rebuilt, marks) =
             match render_view(&self.plugin, view, size, info, &mut self.rendered, cx) {
                 Rendered::Skipped => return false,
-                Rendered::Nodes { nodes, rebuilt } => (nodes, rebuilt),
+                Rendered::Nodes { nodes, rebuilt, marks } => (nodes, rebuilt, marks),
             };
         if rebuilt {
             // A new build of the plugin: rows may render differently now.
@@ -978,20 +981,23 @@ impl PluginView {
                 // Not a splice: that would throw away the scroll position.
                 entry.state.remeasure();
             }
+            // Its marks went with the build it came from.
+            self.list_marks.clear();
         }
+        let marked = self.set_list_marks(marks);
         let nodes = match nodes {
             Ok(nodes) => nodes,
             Err(err) => {
                 let same = self.error.as_ref() == Some(&err);
                 self.error = Some(err);
-                return rebuilt || !same;
+                return rebuilt || marked || !same;
             }
         };
         // The same nodes draw the same: keep the tree (and what it parsed).
         let same = self.error.is_none()
             && self.tree.as_ref().map_or(nodes.is_empty(), |tree| tree.nodes == nodes);
         if same {
-            return rebuilt;
+            return rebuilt || marked;
         }
         match Tree::for_reference(nodes, &self.reference) {
             Ok(Some(tree)) => {
@@ -1007,6 +1013,19 @@ impl PluginView {
             }
         }
         true
+    }
+
+    /// Put the marks a render gave on its lists (`set-list-marks`; empty:
+    /// none, but the list still gets the bar that shows them). Whether any
+    /// changed.
+    fn set_list_marks(&mut self, marks: Vec<(String, Vec<t::ListMark>)>) -> bool {
+        let mut changed = false;
+        for (id, marks) in marks {
+            let marks = list_marks::from_wit(marks);
+            // Kept when empty too: the list keeps its bar, with a plain thumb.
+            changed |= self.list_marks.insert(id, marks.clone()).as_ref() != Some(&marks);
+        }
+        changed
     }
 
     /// A remote view's latest tree from its computer, if it's new: checked
@@ -1453,12 +1472,13 @@ impl PluginView {
                     }),
                 )
                 .size_full();
-                // Lists that follow their tail go without: the transcript,
-                // which gets its own (#496), and logs (the plugin manager's).
-                el = if spec.follow_tail {
-                    el.child(rows)
-                } else {
-                    el.child(scrollbar::list(rows, state))
+                // A list whose plugin marks it (the transcript) gets them on
+                // its bar, which it keeps with no marks at all.
+                // Others that follow their tail (logs) go without.
+                el = match self.list_marks.get(&spec.id) {
+                    Some(marks) => el.child(scrollbar::marked_list(rows, state, marks.clone())),
+                    None if spec.follow_tail => el.child(rows),
+                    None => el.child(scrollbar::list(rows, state)),
                 };
             }
             t::NodeKind::Slot(spec) => {
@@ -3682,6 +3702,7 @@ impl Render for PluginView {
         self.sweep_backdrops(backdrops_before);
         // Forget lists no longer drawn, rows and scroll position with them.
         self.lists.retain(|_, list| list.drawn);
+        self.list_marks.retain(|id, _| self.lists.contains_key(id));
         // Forget splits no longer drawn (pane ids only grow).
         self.split_bounds
             .borrow_mut()
@@ -3804,9 +3825,14 @@ fn sized_in(around: Around, styles: &[t::Style]) -> bool {
 pub(crate) enum Rendered {
     /// Nothing the view cares about changed since its last render.
     Skipped,
-    /// It rendered: its nodes (or why it failed), and whether this is a new
-    /// build of the plugin since the last render.
-    Nodes { nodes: Result<Vec<t::Node>, String>, rebuilt: bool },
+    /// It rendered: its nodes (or why it failed), whether this is a new
+    /// build of the plugin since the last render, and the marks it put on
+    /// its lists' scrollbars (`set-list-marks`: list id, marks).
+    Nodes {
+        nodes: Result<Vec<t::Node>, String>,
+        rebuilt: bool,
+        marks: Vec<(String, Vec<t::ListMark>)>,
+    },
 }
 
 /// Call view `view`'s `render` (`info` makes its `view-info`), unless
@@ -3842,10 +3868,18 @@ pub(crate) fn render_view(
     let rebuilt = rendered.is_some_and(|(_, g, _)| g != generation);
     *rendered = Some((epoch, generation, size));
     let check = interests::render_check(plugin, info.id, cx);
-    let nodes = registry::call(plugin, cx, |p, s| {
-        with_read_check(s, check, info.id, |s| p.call_render(s, &info))
+    let rendered = registry::call(plugin, cx, |p, s| {
+        // Only this render's: a row's render may have called it too.
+        s.data_mut().list_marks.clear();
+        let nodes = with_read_check(s, check, info.id, |s| p.call_render(s, &info));
+        let marks = std::mem::take(&mut s.data_mut().list_marks);
+        nodes.map(|nodes| (nodes, marks))
     });
-    Rendered::Nodes { nodes, rebuilt }
+    let (nodes, marks) = match rendered {
+        Ok((nodes, marks)) => (Ok(nodes), marks),
+        Err(err) => (Err(err), Vec::new()),
+    };
+    Rendered::Nodes { nodes, rebuilt, marks }
 }
 
 /// View `info`'s row `key` of its list `list` (`render-item`), as the

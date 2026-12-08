@@ -2449,6 +2449,14 @@ impl Host for HostState {
     fn scroll_to_node(&mut self, id: String) {
         self.effects.push(Effect::ScrollToNode(id));
     }
+    // Kept with the render rather than applied as an effect: the view puts
+    // them on its list with the rows they were made for, and asks for no
+    // render of its own.
+    fn set_list_marks(&mut self, id: String, marks: Vec<t::ListMark>) {
+        if self.render_view.is_some() {
+            self.list_marks.push((id, marks));
+        }
+    }
     fn file_close(&mut self, handle: u32) {
         crate::textfiles::close(self, handle)
     }
@@ -3356,6 +3364,28 @@ mod tests {
             host.render_view = None;
             assert!(Host::publish(&mut host, "a/v1".into(), "k".into(), "1".into()).is_ok());
             assert!(matches!(host.effects.as_slice(), [Effect::Publish { round: 1, .. }]));
+        });
+    }
+
+    #[test]
+    fn list_marks_are_kept_only_from_render() {
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            let mut host = HostState::new(Default::default(), cx as *mut App, None);
+            let mark = || t::ListMark {
+                row: 3,
+                emphasis: t::ListMarkEmphasis::Accent,
+                title: "You".into(),
+                detail: String::new(),
+                at: None,
+            };
+            // Outside a render there are no rows to match: ignored.
+            Host::set_list_marks(&mut host, "rows".into(), vec![mark()]);
+            assert!(host.list_marks.is_empty());
+            host.render_view = Some(1);
+            Host::set_list_marks(&mut host, "rows".into(), vec![mark()]);
+            assert_eq!(host.list_marks.len(), 1);
+            assert!(host.effects.is_empty(), "no render of its own");
         });
     }
 

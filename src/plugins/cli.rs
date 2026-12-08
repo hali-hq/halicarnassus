@@ -1432,7 +1432,7 @@ fn unix_now() -> u64 {
 }
 
 /// "just now", "40 s ago", "3 min ago", "2 h ago", "5 days ago".
-fn ago(then: u64, now: u64) -> String {
+pub(crate) fn ago(then: u64, now: u64) -> String {
     match now.saturating_sub(then) {
         0..5 => "just now".into(),
         s @ 5..60 => format!("{s} s ago"),

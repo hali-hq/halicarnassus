@@ -22,6 +22,7 @@ mod drawer;
 mod groups;
 mod hal_call;
 mod images;
+mod landmarks;
 mod preview_card;
 mod remote;
 mod subthreads;
@@ -54,6 +55,11 @@ struct Conversation {
     /// Per "<thread>|<item>": (rev, what else the row depends on, what it
     /// is to `groups`). Saves refetching unchanged items on every render.
     live: HashMap<String, (u64, Follows, Kind)>,
+    /// Per "<thread>|<item>": its landmark on the scrollbar, if it is one;
+    /// kept with `live`.
+    landmarks: HashMap<String, landmarks::Landmark>,
+    /// The marks each view's transcript put on its scrollbar.
+    list_marks: hal_sdk::list_marks::ListMarks,
     images: images::Gallery,
     /// What agents showed with `hal call preview show`, drawn as cards.
     cards: preview_card::Cards,
@@ -149,8 +155,13 @@ const AUTO_COMPACT: &str = "auto-compact";
 /// A plugin sent this `/compact` on its own, to compact the thread before
 /// its prompt cache expired: drawn as a divider, not a message.
 fn is_auto_compact(thread: &str, item: u64) -> bool {
-    host::item_meta(thread, item).iter().any(|(key, _)| key == AUTO_COMPACT)
-        && host::item_sender(thread, item).is_some_and(|s| s.reference.starts_with("plugin:"))
+    compacts_on_its_own(thread, item, host::item_sender(thread, item).as_ref())
+}
+
+/// [`is_auto_compact`], for a message whose sender is known.
+fn compacts_on_its_own(thread: &str, item: u64, sender: Option<&MessageSender>) -> bool {
+    sender.is_some_and(|s| s.reference.starts_with("plugin:"))
+        && host::item_meta(thread, item).iter().any(|(key, _)| key == AUTO_COMPACT)
 }
 
 /// Answers being put together for one AskUserQuestion card.
@@ -226,6 +237,7 @@ impl Plugin for Conversation {
     }
 
     fn render(&mut self, view: &ViewInfo) -> El {
+        self.list_marks.start(view.id);
         // A phone's Subthreads tab: its own thread (never the Mac's active
         // one) and its own touch layout, and no keyboard to claim.
         if view.surface == subthreads::SECTION && subthreads::is_touch(view.form_factor) {
@@ -367,7 +379,7 @@ impl Plugin for Conversation {
                         );
                 }
                 let body = match &thread {
-                    Some(thread) => self.transcript(thread),
+                    Some(thread) => self.transcript(view.id, thread),
                     None => empty_state(None, self.worktree_new()),
                 };
                 let conversation = div()
@@ -404,7 +416,7 @@ impl Plugin for Conversation {
                 self.subscribe(thread.as_deref());
                 subscribe_view(view, thread.as_deref());
                 match thread {
-                    Some(thread) => self.transcript(&thread),
+                    Some(thread) => self.transcript(view.id, &thread),
                     None => empty_state(None, self.worktree_new()),
                 }
             }
@@ -603,6 +615,7 @@ impl Plugin for Conversation {
                 let views = host::views();
                 let on_screen: BTreeSet<u64> = views.iter().map(|v| v.id).collect();
                 self.views.retain(|id, _| on_screen.contains(id));
+                self.list_marks.retain(&on_screen);
                 self.subthreads.on_views_changed(&on_screen);
                 self.note_views(&views);
                 self.sync_keyboard();
@@ -876,6 +889,64 @@ fn item_kind(item: &Item) -> Kind {
     }
 }
 
+/// What `item` (`id` in `thread`) is as a landmark on the transcript's
+/// scrollbar, if anything: your prompts, failures, what waits on you and
+/// dividers. Another thread's or a plugin's message is none. A message's
+/// `sender` and whether it's an `auto_compact` come from the caller, which
+/// read them already.
+fn landmark_of(
+    thread: &str,
+    id: u64,
+    item: &Item,
+    sender: Option<&MessageSender>,
+    auto_compact: bool,
+) -> Option<landmarks::Landmark> {
+    use landmarks::{Landmark, What, snippet};
+    let mark = |what, title: &str, detail: &str, at| Landmark {
+        what,
+        title: title.to_owned(),
+        detail: snippet(detail),
+        at,
+    };
+    Some(match item {
+        Item::User(_) if auto_compact => mark(What::Divider, "Compacted", "", None),
+        Item::User((text, _)) => {
+            if sender.is_some_and(|s| !s.is_user()) {
+                return None;
+            }
+            mark(What::Prompt, "You", text, host::item_time(thread, id))
+        }
+        Item::Tool(t) if t.permission == PermissionState::Pending => {
+            let title = if t.name == "AskUserQuestion" {
+                "Question for you".to_owned()
+            } else {
+                format!("Waiting on you · {}", t.name)
+            };
+            mark(What::Waiting, &title, &t.summary, None)
+        }
+        Item::Tool(t) if t.permission == PermissionState::Denied => {
+            mark(What::Failed, &format!("Denied · {}", t.name), &t.summary, None)
+        }
+        Item::Tool(t) if t.output.as_ref().is_some_and(|o| o.is_error) => {
+            mark(What::Failed, &format!("Failed · {}", t.name), &t.summary, None)
+        }
+        // An automatic compact's turn shows as its divider.
+        Item::TurnEnd(end)
+            if end.is_error
+                && end.subtype != "error_during_execution"
+                && !previous_item(thread, id).is_some_and(|prev| is_auto_compact(thread, prev)) =>
+        {
+            let detail = end.message.as_deref().unwrap_or(&end.subtype);
+            mark(What::Failed, "Turn failed", detail, host::item_time(thread, id))
+        }
+        Item::Notice((text, true)) => mark(What::Failed, "Error", text, None),
+        Item::Notice((text, false)) if is_divider(thread, id) => {
+            mark(What::Divider, &snippet(text), "", None)
+        }
+        _ => return None,
+    })
+}
+
 /// The visible summary travels in the row key. Drawing a live group needs
 /// only the last call's label, even when earlier calls had large outputs.
 #[derive(Clone, Copy)]
@@ -996,7 +1067,7 @@ impl Conversation {
         }
     }
 
-    fn transcript(&mut self, thread: &str) -> El {
+    fn transcript(&mut self, view: u64, thread: &str) -> El {
         let is_remote = hal_sdk::is_remote(thread);
         let items = host::thread_items(thread);
         if is_remote {
@@ -1018,12 +1089,15 @@ impl Conversation {
             let running = host::thread(thread).is_some_and(|t| t.status == ThreadStatus::Running);
             let rows = self.rows(thread, &items);
             let mut keys: Vec<String> = Vec::with_capacity(rows.len() + 2);
-            if remote::has_earlier_row(thread, ts.as_ref())
+            let has_earlier = remote::has_earlier_row(thread, ts.as_ref());
+            if has_earlier
                 && let Some(ts) = ts.as_ref()
                 && let Some(earlier_key) = remote::earlier_row_key(thread, ts, presence)
             {
                 keys.push(earlier_key);
             }
+            // Turns count from the thread's start, which isn't here yet.
+            self.set_marks(view, thread, &items, &rows, keys.len(), !has_earlier);
             keys.extend(rows.iter().map(|row| match row {
                 &Row::Item(ix) => self.row_key(thread, &items[ix], items.get(ix + 1), running),
                 Row::Header { group, folded } => group_key(thread, &items, group, *folded, running),
@@ -1081,9 +1155,34 @@ impl Conversation {
                 Row::Header { group, folded } => group_key(thread, &items, group, *folded, running),
             })
             .collect();
+        self.set_marks(view, thread, &items, &rows, 0, true);
         // Breathing room under the last row.
         keys.push(format!("{thread}|end"));
         div().size_full().child(list(transcript_list(thread), keys, true))
+    }
+
+    /// Put the landmarks of `rows` (`first_row` rows down the list) on the
+    /// transcript's scrollbar in `view` (sent only when they change).
+    fn set_marks(
+        &mut self,
+        view: u64,
+        thread: &str,
+        items: &[ItemKey],
+        rows: &[Row],
+        first_row: usize,
+        numbered: bool,
+    ) {
+        use std::fmt::Write as _;
+        let found = &self.landmarks;
+        // One key for every row's lookup: "<thread>|<item>".
+        let mut slot = format!("{thread}|");
+        let prefix = slot.len();
+        let marks = landmarks::marks(rows, first_row, numbered, |ix| {
+            slot.truncate(prefix);
+            write!(slot, "{}", items[ix].id).ok()?;
+            found.get(&slot)
+        });
+        self.list_marks.set(view, &transcript_list(thread), marks);
     }
 
     /// The transcript's rows: its items, with groups of tool calls folded.
@@ -1107,6 +1206,16 @@ impl Conversation {
             return (follows, kind);
         }
         let item = host::thread_item(thread, key.id);
+        // A message's sender, and whether it's an automatic compact: read
+        // once, for its row and its landmark.
+        let (sender, auto_compact) = match &item {
+            Some(Item::User(_)) => {
+                let sender = host::item_sender(thread, key.id);
+                let auto = compacts_on_its_own(thread, key.id, sender.as_ref());
+                (sender, auto)
+            }
+            _ => (None, false),
+        };
         let follows = match &item {
             Some(Item::Tool(t))
                 if t.name == "AskUserQuestion" && t.permission == PermissionState::Pending =>
@@ -1120,7 +1229,7 @@ impl Conversation {
             {
                 Follows::Running
             }
-            Some(Item::User(_)) if is_auto_compact(thread, key.id) => Follows::Next,
+            Some(Item::User(_)) if auto_compact => Follows::Next,
             Some(Item::User((text, _))) if mentions_plugins(text) => Follows::Mentions,
             _ => Follows::Nothing,
         };
@@ -1131,6 +1240,13 @@ impl Conversation {
             item.as_ref().map_or(Kind::Other, item_kind)
         };
         self.images.note(&slot, item.as_ref());
+        let landmark = item
+            .as_ref()
+            .and_then(|item| landmark_of(thread, key.id, item, sender.as_ref(), auto_compact));
+        match landmark {
+            Some(landmark) => self.landmarks.insert(slot.clone(), landmark),
+            None => self.landmarks.remove(&slot),
+        };
         self.live.insert(slot, (key.rev, follows, kind));
         (follows, kind)
     }
