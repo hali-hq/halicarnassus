@@ -286,7 +286,8 @@ impl Claude {
         env: &[(String, String)],
     ) {
         let expect = self.prep_mut(owner).map(|p| p.expect.clone()).unwrap_or_default();
-        let mut spawn = Spawn::new(provider::trust_command(prefs, &expect)).cwd("/tmp");
+        let mut spawn =
+            Spawn::new(provider::trust_command(prefs, &expect)).cwd(&hal_sdk::process::temp_dir());
         for (k, v) in env {
             spawn = spawn.env(k, v);
         }
@@ -308,7 +309,7 @@ impl Claude {
         let mut cmd =
             vec!["/bin/sh".to_owned(), "-c".to_owned(), script.to_owned(), "sh".to_owned()];
         cmd.extend(args);
-        Spawn::new(cmd).cwd("/tmp")
+        Spawn::new(cmd).cwd(&hal_sdk::process::temp_dir())
     }
 
     fn prep_mut(&mut self, owner: &Owner) -> Option<&mut Prep> {

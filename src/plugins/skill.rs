@@ -16,10 +16,13 @@ pub fn plugin_dir() -> PathBuf {
     store::data_dir().join("agent-skills")
 }
 
-/// The `hal` CLI next to the app's binary.
+/// The `hal` CLI next to the app's binary. On Windows it's written with
+/// forward slashes (`C:/…/hal.exe`): agents' launchers pass it through Git's
+/// `sh`, which turns a JSON argument's `\\` into `\`.
 pub fn cli_path() -> PathBuf {
     std::env::current_exe()
-        .map(|exe| exe.with_file_name("hal"))
+        .map(|exe| exe.with_file_name(if cfg!(windows) { "hal.exe" } else { "hal" }))
+        .map(|cli| PathBuf::from(super::paths::PluginPath::plugin_path(cli.as_path())))
         .unwrap_or_else(|_| PathBuf::from("hal"))
 }
 
@@ -216,7 +219,10 @@ pub fn hal_mcp_server(thread: &str) -> crate::agent::protocol::McpServer {
         command: cli_path().display().to_string(),
         args: vec!["mcp".into()],
         env: [
-            ("HAL_SOCKET".to_owned(), cli::socket_path().display().to_string()),
+            (
+                "HAL_SOCKET".to_owned(),
+                super::paths::PluginPath::plugin_path(cli::socket_path().as_path()),
+            ),
             ("HAL_THREAD".to_owned(), thread.to_owned()),
         ]
         .into(),

@@ -607,7 +607,7 @@ impl Claude {
             None,
         );
         let usage = self.usage.entry(account.to_owned()).or_default();
-        if let Err(err) = Spawn::new(cmd).cwd("/tmp").start(&id) {
+        if let Err(err) = Spawn::new(cmd).cwd(&hal_sdk::process::temp_dir()).start(&id) {
             usage.error = Some(format!("Couldn't run Claude Code: {err}"));
             return;
         }
@@ -642,7 +642,7 @@ impl Claude {
             None,
         );
         let usage = self.usage.entry(account.to_owned()).or_default();
-        if let Err(err) = Spawn::new(cmd).cwd("/tmp").start(&id) {
+        if let Err(err) = Spawn::new(cmd).cwd(&hal_sdk::process::temp_dir()).start(&id) {
             usage.error = Some(format!("Couldn't run Claude Code: {err}"));
             return;
         }
@@ -804,15 +804,17 @@ impl Claude {
     }
 }
 
-/// `/usr/bin/env` and its arguments to run `claude /limit-reset` in the
-/// config folder `chosen`, as `provider::claude_command` reads it: empty is
-/// the app's own environment, `~/` the home folder `home`.
+/// The command that runs `claude /limit-reset` in the config folder
+/// `chosen`, as `provider::claude_command` reads it: empty is the app's own
+/// environment, `~/` the home folder `home`. Only another folder goes through
+/// `/usr/bin/env`, to set it; the default runs `claude` by name (Windows has
+/// no `env`).
 fn limit_reset_args(chosen: &str, home: &str) -> Vec<String> {
-    let mut args = vec!["/usr/bin/env".to_owned()];
+    let mut args = Vec::new();
     if !chosen.is_empty() {
         let dir =
             chosen.strip_prefix("~/").map_or_else(|| chosen.to_owned(), |r| format!("{home}/{r}"));
-        args.push(format!("CLAUDE_CONFIG_DIR={dir}"));
+        args.extend(["/usr/bin/env".to_owned(), format!("CLAUDE_CONFIG_DIR={dir}")]);
     }
     args.extend(["claude".to_owned(), "/limit-reset".to_owned()]);
     args
@@ -1101,7 +1103,7 @@ mod tests {
     #[test]
     fn limit_reset_runs_in_the_chosen_config_folder() {
         let args = |chosen: &str| limit_reset_args(chosen, "/Users/me").join(" ");
-        assert_eq!(args(""), "/usr/bin/env claude /limit-reset");
+        assert_eq!(args(""), "claude /limit-reset");
         assert_eq!(
             args("~/.claude"),
             "/usr/bin/env CLAUDE_CONFIG_DIR=/Users/me/.claude claude /limit-reset"

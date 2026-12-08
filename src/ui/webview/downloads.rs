@@ -301,7 +301,7 @@ fn folder() -> PathBuf {
     if let Some(dir) = std::env::var_os("HAL_DOWNLOADS_DIR") {
         return PathBuf::from(dir);
     }
-    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join("Downloads")
+    crate::locations::home().unwrap_or_default().join("Downloads")
 }
 
 /// Where download `id` goes, named after `suggested`: a path nothing is at,

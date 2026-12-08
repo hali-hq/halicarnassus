@@ -301,18 +301,39 @@ mod windows {
         Some(true)
     }
 
+    /// Whether `name` means Git for Windows' `sh.exe` ([`program`]).
+    fn is_git_sh(name: &str) -> bool {
+        matches!(name, "sh" | "/bin/sh" | "/bin/zsh")
+    }
+
     /// The program `name` names, as Windows runs it: Git for Windows' `sh.exe`
     /// for `sh`, `/bin/sh` and `/bin/zsh`, a bare name looked up on `PATH`
     /// with `PATHEXT` (so `codex` finds `codex.cmd`), any other path as it is.
     pub fn program(name: &str) -> PathBuf {
         // Found once: every `sh` spawn asks, on the main thread.
         static GIT_SH: OnceLock<Option<PathBuf>> = OnceLock::new();
-        if matches!(name, "sh" | "/bin/sh" | "/bin/zsh") {
+        if is_git_sh(name) {
             return GIT_SH.get_or_init(git_sh).clone().unwrap_or_else(|| name.into());
         }
         std::env::var_os("PATH")
             .and_then(|path| find_on_path(name, &path))
             .unwrap_or_else(|| name.into())
+    }
+
+    /// Add `args` to `cmd`, which runs `name` ([`program`]). Git's `sh` reads
+    /// its command line by MSYS's rules, not Windows': it globs and
+    /// brace-expands an argument outside quotes (`--mcp-config={…}` came
+    /// through empty) and takes `\\` inside quotes as `\`. So each argument
+    /// goes to it in double quotes, with `\` and `"` escaped.
+    pub fn add_args(cmd: &mut std::process::Command, name: &str, args: &[String]) {
+        use std::os::windows::process::CommandExt;
+        if !is_git_sh(name) {
+            cmd.args(args);
+            return;
+        }
+        for arg in args {
+            cmd.raw_arg(format!(r#""{}""#, arg.replace('\\', r"\\").replace('"', r#"\""#)));
+        }
     }
 
     /// A terminal's shell: PowerShell 7 (`pwsh`) if it's installed, else
@@ -405,6 +426,26 @@ mod tests {
         assert_eq!(find_on_path("other", path), None);
         assert_eq!(find_on_path("sub/tool", path), None);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn arguments_reach_gits_sh_unchanged() {
+        let arg = r#"--x={"a":["b c","*"],"p":"C:\\hal\\x"} 'q' \ end\"#;
+        let mut cmd = std::process::Command::new(program("sh"));
+        add_args(
+            &mut cmd,
+            "sh",
+            &[
+                "-c".into(),
+                r#"printf '%s|%s|%s' "$#" "$1" "$2""#.into(),
+                "sh".into(),
+                arg.into(),
+                String::new(),
+            ],
+        );
+        let out = cmd.output().unwrap();
+        // The empty argument comes through too, as an argument of its own.
+        assert_eq!(String::from_utf8_lossy(&out.stdout), format!("2|{arg}|"));
     }
 
     #[test]

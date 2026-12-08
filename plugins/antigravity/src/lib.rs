@@ -943,17 +943,16 @@ exec "$agy" acp "$@"
 /// `agy acp`, with the thread's environment, Halicarnassus's skills dir,
 /// the package of skills passed on (`package`, made first) and the
 /// repository's git directories ([`ACP_IN_REPO`]).
-fn command(config: &StartRequest, package: Option<&str>) -> Vec<String> {
-    let mut cmd = vec!["/usr/bin/env".to_owned()];
-    cmd.extend(config.env.iter().map(|(k, v)| format!("{k}={v}")));
-    if let Some(package) = package {
-        cmd.push(format!("{PACKAGE_ENV}={package}"));
-    }
-    cmd.extend(["/bin/sh", "-c", ACP_IN_REPO, "agy"].map(str::to_owned));
+fn command(config: &StartRequest, package: Option<&str>) -> Spawn {
+    let mut cmd: Vec<String> = ["/bin/sh", "-c", ACP_IN_REPO, "agy"].map(str::to_owned).into();
     if let Some(dir) = config.hal.skills_dir.as_deref().filter(|d| !d.is_empty()) {
         cmd.extend(["--add-dir".to_owned(), dir.to_owned()]);
     }
-    cmd
+    let spawn = config.env.iter().fold(Spawn::new(cmd).cwd(&config.cwd), |s, (k, v)| s.env(k, v));
+    match package {
+        Some(package) => spawn.env(PACKAGE_ENV, package),
+        None => spawn,
+    }
 }
 
 /// The app's `hal` CLI, beside its binary: what copies skills passed on
@@ -968,9 +967,10 @@ fn cli_beside(app: &str) -> String {
     if app.ends_with(".app") {
         return format!("{app}/Contents/MacOS/hal");
     }
+    let exe = if app.ends_with(".exe") { ".exe" } else { "" };
     match app.rsplit_once('/') {
-        Some((dir, _)) => format!("{dir}/hal"),
-        None => "hal".to_owned(),
+        Some((dir, _)) => format!("{dir}/hal{exe}"),
+        None => format!("hal{exe}"),
     }
 }
 
@@ -1031,7 +1031,7 @@ impl Antigravity {
             skills::Prep::new(package, staging, Some(imports))
         });
         let package = prep.as_ref().map(|p| p.package.as_str());
-        Spawn::new(command(config, package)).cwd(&config.cwd).start(id)?;
+        command(config, package).start(id)?;
         self.lines.remove(id);
         self.sessions.insert(
             id.to_owned(),
@@ -2188,7 +2188,7 @@ impl Antigravity {
         }
         process::kill(DETECT);
         process::forget(DETECT);
-        if let Err(err) = Spawn::new(["/usr/bin/env", "agy", "--version"]).start(DETECT) {
+        if let Err(err) = Spawn::new(["agy", "--version"]).start(DETECT) {
             host::log(&format!("[antigravity] detect: {err}"));
             self.detected(None);
         }
@@ -2231,7 +2231,7 @@ impl Antigravity {
     /// Open a session in a short-lived `agy acp`: its answer lists the models.
     /// Steps are serialized because `agy acp` handles requests concurrently.
     fn probe(&mut self) {
-        let start = Spawn::new(["/usr/bin/env", "agy", "acp"]).cwd("/tmp").start(PROBE);
+        let start = Spawn::new(["agy", "acp"]).cwd(&hal_sdk::process::temp_dir()).start(PROBE);
         if let Err(err) = start {
             self.report(
                 Status::Unavailable(format!("Couldn't run Antigravity: {err}")),
@@ -2280,8 +2280,10 @@ impl Antigravity {
                     ));
                 }
                 Some(2.) => {
-                    let session =
-                        object([("cwd", string("/tmp")), ("mcpServers", Value::Array(Vec::new()))]);
+                    let session = object([
+                        ("cwd", string(&hal_sdk::process::temp_dir())),
+                        ("mcpServers", Value::Array(Vec::new())),
+                    ]);
                     next_writes.push(acp::request(PROBE_SESSION, "session/new", session));
                 }
                 Some(id) if id == PROBE_SESSION as f64 => {
@@ -2591,7 +2593,7 @@ impl Antigravity {
         self.import_list = None;
         process::kill(IMPORT_LIST);
         process::forget(IMPORT_LIST);
-        Spawn::new(["/usr/bin/env", "agy", "acp"]).cwd("/tmp").start(IMPORT_LIST)?;
+        Spawn::new(["agy", "acp"]).cwd(&hal_sdk::process::temp_dir()).start(IMPORT_LIST)?;
         let timer = timer_token(IMPORT_LIST);
         self.import_list = Some(ImportList {
             lines: Lines::from_offset(IMPORT_LIST, 0),
@@ -2738,10 +2740,10 @@ impl Antigravity {
             };
             process::kill(IMPORT_LOAD);
             process::forget(IMPORT_LOAD);
-            // Always spawn in `/tmp` so sessions from deleted worktrees can still
+            // Always spawn in the temp folder so sessions from deleted worktrees can still
             // replay via `session/load`; `app_state::import_thread` falls back cleanly.
             if let Err(err) =
-                Spawn::new(["/usr/bin/env", "agy", "acp"]).cwd("/tmp").start(IMPORT_LOAD)
+                Spawn::new(["agy", "acp"]).cwd(&hal_sdk::process::temp_dir()).start(IMPORT_LOAD)
             {
                 Self::deliver_import(&id, Err(format!("Couldn't start Antigravity: {err}")));
                 continue;
@@ -2906,12 +2908,7 @@ impl Antigravity {
         let Some(login_args) = self.terminal_login_args() else {
             return;
         };
-        let mut args = vec![
-            "Antigravity login".to_owned(),
-            "/usr/bin/env".to_owned(),
-            "agy".to_owned(),
-            "acp".to_owned(),
-        ];
+        let mut args: Vec<String> = ["Antigravity login", "agy", "acp"].map(str::to_owned).into();
         args.extend(login_args);
         host::close_modal();
         host::call_plugin(TERMINAL, "run", &args);
@@ -2947,8 +2944,8 @@ impl Antigravity {
     fn fetch_quota(&mut self) {
         self.stop_quota();
         self.quota_error = None;
-        let start = Spawn::new(["/usr/bin/env", "agy", "--output-format", "json", "-p", "/usage"])
-            .cwd("/tmp")
+        let start = Spawn::new(["agy", "--output-format", "json", "-p", "/usage"])
+            .cwd(&hal_sdk::process::temp_dir())
             .start(QUOTA);
         match start {
             Ok(()) => {
@@ -3808,16 +3805,21 @@ mod tests {
     fn command_passes_skills_dir_as_add_dir() {
         let mut config = StartRequest::default();
         config.env.insert("TERM".into(), "dumb".into());
-        let start = ["/usr/bin/env", "TERM=dumb", "/bin/sh", "-c", ACP_IN_REPO, "agy"];
-        assert_eq!(command(&config, None), start);
+        let start = ["/bin/sh", "-c", ACP_IN_REPO, "agy"];
+        let spawn = command(&config, None);
+        assert_eq!(spawn.options().command, start);
+        assert_eq!(spawn.options().env, [("TERM".to_owned(), "dumb".to_owned())]);
         config.hal.skills_dir = Some("/data/agent-skills".into());
         let mut with_skills = start.to_vec();
         with_skills.extend(["--add-dir", "/data/agent-skills"]);
-        assert_eq!(command(&config, None), with_skills);
+        assert_eq!(command(&config, None).options().command, with_skills);
         // The package goes to the launcher, which makes it first.
         let with_package = command(&config, Some("/data/imported-skills/antigravity/p-1"));
-        assert_eq!(with_package[2], "HAL_SKILL_PACKAGE=/data/imported-skills/antigravity/p-1");
-        assert_eq!(with_package[3..], with_skills[2..]);
+        assert_eq!(with_package.options().command, with_skills);
+        assert_eq!(
+            with_package.options().env[1],
+            (PACKAGE_ENV.to_owned(), "/data/imported-skills/antigravity/p-1".to_owned())
+        );
     }
 
     #[test]
@@ -3827,6 +3829,7 @@ mod tests {
             "/Applications/Example.app/Contents/MacOS/hal"
         );
         assert_eq!(cli_beside("/src/target/debug/halicarnassus"), "/src/target/debug/hal");
+        assert_eq!(cli_beside("C:/hal/bin/halicarnassus.exe"), "C:/hal/bin/hal.exe");
     }
 
     #[cfg(unix)]

@@ -163,7 +163,7 @@ fn check(cargo: &Path, env: &[(String, OsString)]) -> Result<String, String> {
 }
 
 fn find_on_path(name: &str) -> Option<PathBuf> {
-    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    let home = crate::locations::home().unwrap_or_default();
     std::env::var_os("PATH")
         .map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
         .unwrap_or_default()

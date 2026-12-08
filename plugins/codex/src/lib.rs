@@ -632,18 +632,25 @@ fn hal_mcp_config(hal: &agent::HalTools, cwd: &str) -> Value {
     let mcp = &hal.mcp;
     // An inherited or configured HAL_DATA_DIR would take precedence over
     // HAL_SOCKET in the Hal CLI. Use only the socket chosen by the host.
-    let args = [string("-u"), string("HAL_DATA_DIR"), string("--")]
-        .into_iter()
-        .chain(std::iter::once(string(&mcp.command)))
-        .chain(mcp.args.iter().map(|arg| string(arg)))
-        .collect();
+    // Windows has no `env`: there the CLI runs directly, without the
+    // `env -u HAL_DATA_DIR` guard, so a HAL_DATA_DIR Codex's config sets wins there.
+    let (command, args) = if hal_sdk::path::is_windows(&mcp.command) {
+        (mcp.command.as_str(), mcp.args.iter().map(|arg| string(arg)).collect())
+    } else {
+        let args = [string("-u"), string("HAL_DATA_DIR"), string("--")]
+            .into_iter()
+            .chain(std::iter::once(string(&mcp.command)))
+            .chain(mcp.args.iter().map(|arg| string(arg)))
+            .collect();
+        ("/usr/bin/env", args)
+    };
     let server = object([
         ("enabled", Value::Bool(true)),
         // The socket is on this host. Don't send the process or its env to a
         // configured executor, or let config choose the server's directory.
         ("environment_id", string("local")),
         ("cwd", string(cwd)),
-        ("command", string("/usr/bin/env")),
+        ("command", string(command)),
         ("args", Value::Array(args)),
         (
             "env",
@@ -1602,7 +1609,7 @@ impl Codex {
         }
         process::kill(DETECT);
         process::forget(DETECT);
-        if let Err(err) = Spawn::new(["/usr/bin/env", "codex", "--version"]).start(DETECT) {
+        if let Err(err) = Spawn::new(["codex", "--version"]).start(DETECT) {
             host::log(&format!("[codex] detect: {err}"));
             self.detected(None);
         }
@@ -1645,7 +1652,7 @@ impl Codex {
     }
 
     fn probe(&mut self) {
-        let start = Spawn::new(["/usr/bin/env", "codex", "app-server"]).start(PROBE);
+        let start = Spawn::new(["codex", "app-server"]).start(PROBE);
         if let Err(err) = start {
             self.report(Status::Unavailable(format!("Couldn't run Codex: {err}")), Vec::new());
             return;
@@ -1750,7 +1757,7 @@ impl Codex {
         self.stop_quota();
         self.quota_error = None;
         self.quota_started = host::now();
-        let start = Spawn::new(["/usr/bin/env", "codex", "app-server"]).start(QUOTA);
+        let start = Spawn::new(["codex", "app-server"]).start(QUOTA);
         if let Err(err) = start {
             self.quota_error = Some(format!("Couldn't run Codex: {err}"));
             self.publish_allowance();
@@ -1967,7 +1974,7 @@ impl Codex {
         let process = format!("{RESET}{}", record.id);
         process::kill(&process);
         process::forget(&process);
-        if let Err(err) = Spawn::new(["/usr/bin/env", "codex", "app-server"]).start(&process) {
+        if let Err(err) = Spawn::new(["codex", "app-server"]).start(&process) {
             return not_sent(self, format!("Couldn't run Codex: {err}"));
         }
         let client = object([
@@ -2244,12 +2251,8 @@ impl Plugin for Codex {
                         && self.queries.login
                         && !host::refuse_hal_input("open a Codex login terminal") =>
                 {
-                    let mut args = vec![
-                        "Codex login".into(),
-                        "/usr/bin/env".into(),
-                        "codex".into(),
-                        "login".into(),
-                    ];
+                    let mut args: Vec<String> =
+                        vec!["Codex login".into(), "codex".into(), "login".into()];
                     if a == "device-login" {
                         args.push("--device-auth".into());
                     }
@@ -2576,6 +2579,24 @@ mod tests {
         for value in request.env.values().chain(request.hal.mcp.env.values()) {
             assert!(opts.command.iter().all(|arg| !arg.contains(value)));
         }
+    }
+
+    #[test]
+    fn mcp_runs_the_cli_directly_on_windows() {
+        let hal = agent::HalTools {
+            mcp: agent::McpServer {
+                name: "hal".into(),
+                command: r"C:\hal\bin\hal.exe".into(),
+                args: vec!["mcp".into()],
+                env: BTreeMap::new(),
+            },
+            ..Default::default()
+        };
+        let config = hal_mcp_config(&hal, "C:/example/thread");
+        let server = config.get("mcp_servers").unwrap().get("hal").unwrap();
+        assert_eq!(server.get("command").and_then(Value::as_str), Some(r"C:\hal\bin\hal.exe"));
+        let args = server.get("args").and_then(Value::as_array).unwrap();
+        assert_eq!(args.iter().filter_map(Value::as_str).collect::<Vec<_>>(), ["mcp"]);
     }
 
     #[cfg(unix)]

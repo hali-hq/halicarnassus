@@ -32,6 +32,19 @@
 
 use crate::{ProcessInfo, SpawnOptions, host};
 
+/// A folder to run a process in when it needs none of its own: `/tmp`, or
+/// the user's temp folder on Windows (which has no `/tmp`): its default
+/// `%TEMP%`, `<home>/AppData/Local/Temp`. A `%TEMP%` moved elsewhere isn't
+/// followed; any folder that exists does here.
+pub fn temp_dir() -> String {
+    let home = host::home_dir();
+    if crate::path::is_windows(&home) {
+        format!("{}/AppData/Local/Temp", home.trim_end_matches('/'))
+    } else {
+        "/tmp".to_owned()
+    }
+}
+
 /// Options for a new process. Start it with [`Spawn::start`].
 #[derive(Clone, Debug)]
 pub struct Spawn(SpawnOptions);

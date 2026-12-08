@@ -104,7 +104,7 @@ impl Queries {
             return Ok(());
         }
         let id = timer_token("catalog");
-        let mut proc = Spawn::new(["/usr/bin/env", "codex", "app-server"]);
+        let mut proc = Spawn::new(["codex", "app-server"]);
         if let Query::Skills(cwd, _) = &query {
             proc = proc.cwd(cwd);
         }

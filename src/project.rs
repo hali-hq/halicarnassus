@@ -510,7 +510,8 @@ fn indexed(root: &Path, outcome: Outcome, cx: &mut App) {
         pending = info.pending.take();
     });
     if announce {
-        let root = root.to_string_lossy().into_owned();
+        // As plugins have folders: forward slashes on Windows.
+        let root = crate::plugins::paths::PluginPath::plugin_path(root);
         registry::broadcast(t::HostEvent::FilesChanged(root.clone()), cx);
         if outcome.git {
             registry::broadcast(t::HostEvent::GitChanged(root), cx);

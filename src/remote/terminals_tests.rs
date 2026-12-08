@@ -589,7 +589,8 @@ fn creating_needs_the_grant_and_a_project_this_connection_was_sent() {
         assert!(wrong.is_err());
         // No project: home.
         let home = plan_create_now(2, "c5".into(), None, None, cx).unwrap();
-        assert_eq!(home.folder(), Ok(std::env::var("HOME").unwrap()));
+        let expected = crate::locations::home().unwrap().display().to_string();
+        assert_eq!(home.folder(), Ok(expected));
         plan_create_now(2, "c4".into(), gone.0.to_str(), None, cx).unwrap()
     });
     // A project whose folder is gone: refused, never home instead.

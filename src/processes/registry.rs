@@ -770,9 +770,18 @@ fn start(
     // `inherit_login_shell_path`, run at startup).
     #[cfg(unix)]
     let mut cmd = Command::new(&command[0]);
+    #[cfg(unix)]
+    cmd.args(&command[1..]);
     #[cfg(windows)]
     let mut cmd = Command::new(sys::program(&command[0]));
-    cmd.args(&command[1..]).current_dir(&cwd);
+    // ConPTY quotes a terminal's arguments itself, from `cmd`'s.
+    #[cfg(windows)]
+    if opts.pty.is_some() {
+        cmd.args(&command[1..]);
+    } else {
+        sys::add_args(&mut cmd, &command[0], &command[1..]);
+    }
+    cmd.current_dir(&cwd);
     if opts.pty.is_some() {
         cmd.env("TERM", "xterm-256color").env("COLORTERM", "truecolor");
         if std::env::var_os("LANG").is_none() && std::env::var_os("LC_ALL").is_none() {

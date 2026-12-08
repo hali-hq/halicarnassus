@@ -161,9 +161,8 @@ impl CreatePlan {
         match &self.project {
             Some(path) if std::fs::metadata(path).is_ok_and(|m| m.is_dir()) => Ok(path.clone()),
             Some(_) => Err(errors::NO_SUCH_PROJECT.into()),
-            None => std::env::var("HOME")
-                .ok()
-                .filter(|h| !h.is_empty())
+            None => crate::locations::home()
+                .map(|h| h.display().to_string())
                 .ok_or_else(|| "The remote computer has no home folder.".into()),
         }
     }

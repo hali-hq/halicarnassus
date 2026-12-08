@@ -296,23 +296,30 @@ persist!(Terminal {
     pending_opening
 });
 
+/// `command` without a leading `/usr/bin/env`: the providers start their
+/// CLIs by name (Windows has no `env`), and older builds went through it.
+fn without_env(command: &[String]) -> &[String] {
+    match command.split_first() {
+        Some((env, rest)) if env == "/usr/bin/env" => rest,
+        _ => command,
+    }
+}
+
 fn codex_login_args(args: &[String]) -> bool {
     let Some((title, command)) = args.split_first() else { return false };
     title == "Codex login"
-        && match command {
-            [env, codex, login] => env == "/usr/bin/env" && codex == "codex" && login == "login",
-            [env, codex, login, device] => {
-                env == "/usr/bin/env"
-                    && codex == "codex"
-                    && login == "login"
-                    && device == "--device-auth"
+        && match without_env(command) {
+            [codex, login] => codex == "codex" && login == "login",
+            [codex, login, device] => {
+                codex == "codex" && login == "login" && device == "--device-auth"
             }
             _ => false,
         }
 }
 
 /// `hal.claude`'s Reset: Claude Code's own `/limit-reset` screen, which asks
-/// before it spends a grant, in the default config folder or an absolute one.
+/// before it spends a grant, in the default config folder or an absolute one
+/// (set through `/usr/bin/env`).
 fn claude_limit_reset_args(args: &[String]) -> bool {
     let Some((title, command)) = args.split_first() else { return false };
     let folder = |assign: &str| {
@@ -320,19 +327,16 @@ fn claude_limit_reset_args(args: &[String]) -> bool {
             .strip_prefix("CLAUDE_CONFIG_DIR=")
             .is_some_and(|dir| dir.starts_with('/') && !dir.chars().any(char::is_control))
     };
+    let reset = |claude: &str, reset: &str| claude == "claude" && reset == "/limit-reset";
     title == "Claude limit reset"
         && match command {
+            [claude, r] => reset(claude, r),
             [env, rest @ ..] if env == "/usr/bin/env" => match rest {
-                [claude, reset] => claude == "claude" && reset == "/limit-reset",
-                [unset, var, claude, reset] => {
-                    unset == "-u"
-                        && var == "CLAUDE_CONFIG_DIR"
-                        && claude == "claude"
-                        && reset == "/limit-reset"
+                [claude, r] => reset(claude, r),
+                [unset, var, claude, r] => {
+                    unset == "-u" && var == "CLAUDE_CONFIG_DIR" && reset(claude, r)
                 }
-                [assign, claude, reset] => {
-                    folder(assign) && claude == "claude" && reset == "/limit-reset"
-                }
+                [assign, claude, r] => folder(assign) && reset(claude, r),
                 _ => false,
             },
             _ => false,
@@ -2339,10 +2343,11 @@ mod login_tests {
     use super::{claude_limit_reset_args, codex_login_args};
     #[test]
     fn codex_may_launch_only_the_login_commands() {
-        let mut args =
-            ["Codex login", "/usr/bin/env", "codex", "login"].map(str::to_string).to_vec();
+        let mut args = ["Codex login", "codex", "login"].map(str::to_string).to_vec();
         assert!(codex_login_args(&args));
         args.push("--device-auth".into());
+        assert!(codex_login_args(&args));
+        args.insert(1, "/usr/bin/env".into());
         assert!(codex_login_args(&args));
         args[2] = "sh".into();
         assert!(!codex_login_args(&args));
@@ -2355,7 +2360,9 @@ mod login_tests {
             args.extend(cmd.iter().map(|a| (*a).to_owned()));
             claude_limit_reset_args(&args)
         };
+        assert!(ok(&["claude", "/limit-reset"]));
         assert!(ok(&["/usr/bin/env", "claude", "/limit-reset"]));
+        assert!(!ok(&["claude", "/limit-reset", "--dangerously-skip-permissions"]));
         assert!(ok(&["/usr/bin/env", "-u", "CLAUDE_CONFIG_DIR", "claude", "/limit-reset"]));
         assert!(ok(&[
             "/usr/bin/env",

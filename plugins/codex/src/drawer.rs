@@ -330,7 +330,7 @@ impl Read {
     }
 
     fn start(&self, proc: &str) -> Result<(), String> {
-        Spawn::new(["/usr/bin/env", "codex", "app-server"]).start(proc)?;
+        Spawn::new(["codex", "app-server"]).start(proc)?;
         let client = object([
             ("name", string("halicarnassus")),
             ("version", string(env!("CARGO_PKG_VERSION"))),

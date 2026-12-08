@@ -327,7 +327,7 @@ impl Claude {
             return;
         }
         process::forget(DETECT);
-        if let Err(err) = Spawn::sh(LOCATE).cwd("/tmp").start(DETECT) {
+        if let Err(err) = Spawn::sh(LOCATE).cwd(&hal_sdk::process::temp_dir()).start(DETECT) {
             host::log(&format!("[claude] discovery: {err}"));
         }
     }
@@ -376,7 +376,7 @@ impl Claude {
         let prefs = Prefs::for_account(Some(&account));
         let spawn =
             Spawn::new(claude_command_with(&prefs, args, prep.as_ref().map(|(prep, _)| prep)))
-                .cwd(cwd.as_deref().unwrap_or("/tmp"));
+                .cwd(&cwd.clone().unwrap_or_else(hal_sdk::process::temp_dir));
         if let Err(err) = spawn.start(&id) {
             if cwd.is_none() {
                 self.probe_ended();
