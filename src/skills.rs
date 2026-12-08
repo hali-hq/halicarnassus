@@ -299,7 +299,7 @@ fn trust_chain(cwd: &Path, resolved: Option<&Path>) -> Vec<String> {
     };
     push(cwd, resolved.map(Path::to_path_buf));
     if let Some(root) = trust_root(cwd) {
-        push(&root, root.canonicalize().ok());
+        push(&root, dunce::canonicalize(&root).ok());
     }
     keys
 }
@@ -347,7 +347,7 @@ fn main_checkout(root: &Path) -> Option<PathBuf> {
     if !std::fs::symlink_metadata(&given).ok()?.is_dir() {
         return None;
     }
-    let gitdir = given.canonicalize().ok()?;
+    let gitdir = dunce::canonicalize(&given).ok()?;
     let worktrees = gitdir.parent()?;
     if worktrees.file_name()? != "worktrees" {
         return None;
@@ -356,28 +356,28 @@ fn main_checkout(root: &Path) -> Option<PathBuf> {
     let back = read_small(&gitdir.join("gitdir")).ok()?;
     let back = gitdir.join(back.trim());
     if back.file_name()? != ".git"
-        || back.parent()?.canonicalize().ok()? != root.canonicalize().ok()?
+        || dunce::canonicalize(back.parent()?).ok()? != dunce::canonicalize(root).ok()?
     {
         return None;
     }
     let commondir = read_small(&gitdir.join("commondir")).ok()?;
-    if gitdir.join(commondir.trim()).canonicalize().ok()? != common {
+    if dunce::canonicalize(gitdir.join(commondir.trim())).ok()? != common {
         return None;
     }
     let main = given.parent()?.parent()?.parent()?.to_path_buf();
     let main_git = main.join(".git");
     let main_git =
         if std::fs::metadata(&main_git).ok()?.is_dir() { main_git } else { gitdir_of(&main_git)? };
-    (main_git.canonicalize().ok()? == common).then_some(main)
+    (dunce::canonicalize(main_git).ok()? == common).then_some(main)
 }
 
 /// Every skill package for `cwd`, repository ones then home ones (see the
 /// module docs).
 fn collect(cwd: &Path, home: Option<&Path>) -> Found {
-    let home = home.and_then(|h| h.canonicalize().ok());
+    let home = home.and_then(|h| dunce::canonicalize(h).ok());
     // Resolved once: the packages and the trust keys are for the same
     // folder, even if a link on the way changes meanwhile.
-    let resolved = cwd.canonicalize().ok();
+    let resolved = dunce::canonicalize(cwd).ok();
     let levels = resolved.as_deref().map(|r| repo_levels(r, home.as_deref())).unwrap_or_default();
     let trust_paths = trust_chain(cwd, resolved.as_deref());
     let mut found = Found { trust_paths, ..Found::default() };
@@ -451,7 +451,7 @@ impl List {
         if self.full {
             return;
         }
-        let Ok(root) = level.join(folder).canonicalize() else { return };
+        let Ok(root) = dunce::canonicalize(level.join(folder)) else { return };
         // The skills folder itself must be where it was found: a
         // repository's inside it, the home folder's anywhere (it's the
         // user's own), its packages inside it then.
@@ -543,7 +543,7 @@ fn package(
     effort: &mut usize,
 ) -> Result<Option<Package>, String> {
     // Follows links; a loop fails here.
-    let dir = root.join(name).canonicalize().map_err(|e| e.to_string())?;
+    let dir = dunce::canonicalize(root.join(name)).map_err(|e| e.to_string())?;
     if !dir.is_dir() {
         return Ok(None);
     }
@@ -555,7 +555,7 @@ fn package(
         return Err("it links out of where it was found".into());
     }
     let file = dir.join("SKILL.md");
-    let Ok(canonical_file) = file.canonicalize() else { return Ok(None) };
+    let Ok(canonical_file) = dunce::canonicalize(file) else { return Ok(None) };
     if canonical_file.parent() != Some(dir.as_path()) {
         return Err("its SKILL.md links out of the package".into());
     }
@@ -616,8 +616,8 @@ fn contained(dir: &Path, effort: &mut usize) -> Result<(), String> {
             let path = entry.path();
             let kind = entry.file_type().map_err(|e| e.to_string())?;
             if kind.is_symlink() {
-                let target =
-                    path.canonicalize().map_err(|e| format!("it has a broken link ({e})"))?;
+                let target = dunce::canonicalize(&path)
+                    .map_err(|e| format!("it has a broken link ({e})"))?;
                 if !target.starts_with(dir) {
                     return Err("it has a link leading out of it".into());
                 }
@@ -641,7 +641,7 @@ fn codex_manual_only(dir: &Path) -> bool {
     if std::fs::symlink_metadata(&file).is_err() {
         return false;
     }
-    let Ok(canonical) = file.canonicalize() else { return true };
+    let Ok(canonical) = dunce::canonicalize(file) else { return true };
     if !canonical.starts_with(dir) {
         return true;
     }
@@ -876,7 +876,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(windows, ignore = "std canonicalize gives verbatim paths on Windows (#533)")]
     fn a_worktree_main_checkout_counts_only_when_git_agrees() {
         let t = Dir::new();
         t.mkdir("main/.git/worktrees/wt");
@@ -1035,7 +1034,7 @@ mod tests {
         std::os::unix::fs::symlink(t.0.join("repo"), t.0.join("alias")).unwrap();
         let alias = t.0.join("alias/pkg/app");
         assert_eq!(
-            trust_chain(&alias, alias.canonicalize().ok().as_deref()),
+            trust_chain(&alias, dunce::canonicalize(&alias).ok().as_deref()),
             [at("repo/pkg/app"), at("alias/pkg/app"), at("repo"), at("alias")]
         );
         // The first key is the folder the skills were found in, as resolved

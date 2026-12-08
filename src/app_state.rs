@@ -3170,7 +3170,7 @@ pub fn move_folder(folder: &Path) -> Result<PathBuf, String> {
         return Err(format!("Use a full path ({} isn't one).", folder.display()));
     }
     let tidied = if folder.components().any(|c| c == std::path::Component::ParentDir) {
-        folder.canonicalize().map_err(|err| format!("{}: {err}", folder.display()))?
+        dunce::canonicalize(folder).map_err(|err| format!("{}: {err}", folder.display()))?
     } else {
         folder.components().collect()
     };
@@ -3400,7 +3400,7 @@ fn recreates(thread: &Thread, folder: &Path) -> bool {
 /// `/private/tmp`) when they exist.
 fn same_path(a: &Path, b: &Path) -> bool {
     a == b
-        || match (a.canonicalize(), b.canonicalize()) {
+        || match (dunce::canonicalize(a), dunce::canonicalize(b)) {
             (Ok(a), Ok(b)) => a == b,
             _ => false,
         }
@@ -3815,7 +3815,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(windows, ignore = "std canonicalize gives verbatim paths on Windows (#533)")]
     fn worktree_belongs_to_its_main_checkout() {
         let tmp = std::env::temp_dir().join(format!("hal-wt-{}", uuid::Uuid::new_v4()));
         let main = tmp.join("repo");
@@ -4938,7 +4937,6 @@ mod scratch_tests {
     }
 
     #[test]
-    #[cfg_attr(windows, ignore = "std canonicalize gives verbatim paths on Windows (#533)")]
     fn nothing_moves_to_a_worktree_of_a_repository_in_a_chats_folder() {
         let git = crate::git::tests::git;
         let app = gpui::TestAppContext::single();
@@ -4948,8 +4946,7 @@ mod scratch_tests {
         std::fs::create_dir(&repo).unwrap();
         git(&repo, &["init", "-q", "-b", "main"]);
         git(&repo, &["commit", "-q", "--allow-empty", "-m", "first"]);
-        let elsewhere = std::env::temp_dir()
-            .canonicalize()
+        let elsewhere = dunce::canonicalize(std::env::temp_dir())
             .unwrap()
             .join(format!("hal-wt-{}", scratch::new_id()));
         git(&repo, &["worktree", "add", "-q", elsewhere.to_str().unwrap()]);

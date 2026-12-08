@@ -311,7 +311,7 @@ pub(crate) fn canonical_project_path(path: &Path) -> PathBuf {
     if let Some(cached) = cache.get(path) {
         return cached.clone();
     }
-    let resolved = path.canonicalize().unwrap_or_else(|_| path.components().collect());
+    let resolved = dunce::canonicalize(path).unwrap_or_else(|_| path.components().collect());
     cache.insert(path.to_path_buf(), resolved.clone());
     if resolved != path {
         cache.insert(resolved.clone(), resolved.clone());
@@ -320,7 +320,7 @@ pub(crate) fn canonical_project_path(path: &Path) -> PathBuf {
 }
 
 fn refresh_project_key(path: &Path) -> PathBuf {
-    let resolved = path.canonicalize().unwrap_or_else(|_| path.components().collect());
+    let resolved = dunce::canonicalize(path).unwrap_or_else(|_| path.components().collect());
     let mut cache = match canonical_cache().lock() {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),

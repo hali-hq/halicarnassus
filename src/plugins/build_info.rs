@@ -361,7 +361,7 @@ mod tests {
     }
 
     fn same(a: &Path, b: &Path) -> bool {
-        a.canonicalize().ok() == b.canonicalize().ok()
+        dunce::canonicalize(a).ok() == dunce::canonicalize(b).ok()
     }
 
     /// Count uncommitted paths under `rel` using real `git status --porcelain=v1 -z --untracked-files=all`.

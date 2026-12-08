@@ -65,7 +65,7 @@ pub fn open(root: &Path, branch: &str) -> Option<gix::Repository> {
     }
     let repo = crate::git::open_repo(root)?.with_object_memory();
     let workdir = repo.workdir()?;
-    let same = |a: &Path, b: &Path| match (a.canonicalize(), b.canonicalize()) {
+    let same = |a: &Path, b: &Path| match (dunce::canonicalize(a), dunce::canonicalize(b)) {
         (Ok(a), Ok(b)) => a == b,
         _ => false,
     };

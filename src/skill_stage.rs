@@ -197,7 +197,7 @@ pub fn stage(
     }
     // The real path of the app's folder, so opening below it can check
     // nothing was swapped for a link.
-    let Ok(imported) = data_dir.join("imported-skills").canonicalize() else {
+    let Ok(imported) = dunce::canonicalize(data_dir.join("imported-skills")) else {
         return refuse_all("staging-failed");
     };
     let package = imported.join(provider).join(package);
@@ -644,7 +644,7 @@ mod tests {
         fn new() -> Self {
             let dir = std::env::temp_dir().join(format!("hal-stage-{}", uuid::Uuid::new_v4()));
             std::fs::create_dir_all(&dir).unwrap();
-            Self(dir.canonicalize().unwrap())
+            Self(dunce::canonicalize(dir).unwrap())
         }
 
         fn skill(&self, root: &str, folder: &str, front: &str) -> Candidate {

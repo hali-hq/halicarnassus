@@ -811,7 +811,7 @@ pub(super) async fn models(cwd: &Path, caller: Caller<'_>, cx: &mut AsyncApp) ->
     let project = cx
         .background_executor()
         .spawn(async move {
-            let dir = dir.canonicalize().unwrap_or(dir);
+            let dir = dunce::canonicalize(&dir).unwrap_or(dir);
             let project = app_state::project_folder_for(dir, &projects);
             // Fills the settings' path cache, so reading them again on the
             // main thread stays in memory.
@@ -978,7 +978,7 @@ async fn new(
     // thread.
     let base = cwd.to_path_buf();
     let read = cx.background_executor().spawn(async move {
-        let dir = match dir.canonicalize() {
+        let dir = match dunce::canonicalize(&dir) {
             Ok(dir) if dir.is_dir() => dir,
             _ => return Err(format!("{} isn't a folder.", dir.display())),
         };

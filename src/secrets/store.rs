@@ -222,7 +222,6 @@ mod tests {
 
     #[test]
     fn the_file_keeps_each_projects_secrets_for_the_user_alone() {
-        use std::os::unix::fs::PermissionsExt as _;
         let dir = std::env::temp_dir().join(format!("hal-secrets-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let store = File::new(dir.join("secrets.json"));
@@ -232,8 +231,12 @@ mod tests {
         assert!(!store.add("/a", "TOKEN", "other").unwrap());
         assert_eq!(store.get("/a", "TOKEN").unwrap().as_deref(), Some("one\n two "));
         assert_eq!(store.get("/b", "TOKEN").unwrap(), None, "per project");
-        let mode = std::fs::metadata(dir.join("secrets.json")).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o600);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(dir.join("secrets.json")).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
         store.delete("/a", "TOKEN").unwrap();
         store.delete("/a", "TOKEN").unwrap();
         assert_eq!(store.get("/a", "TOKEN").unwrap(), None);

@@ -376,7 +376,7 @@ fn collect_secret_dirs(dirs: &[Option<PathBuf>]) -> Vec<PathBuf> {
             log!("[remote] {err}");
         }
         out.push(folded(dir));
-        if let Ok(real) = dir.canonicalize() {
+        if let Ok(real) = dunce::canonicalize(dir) {
             out.push(folded(&real));
         }
     }
@@ -457,7 +457,7 @@ fn folded(path: &std::path::Path) -> PathBuf {
 fn resolve(path: &std::path::Path) -> Option<PathBuf> {
     let mut path = path.to_path_buf();
     for _ in 0..16 {
-        if let Ok(real) = path.canonicalize() {
+        if let Ok(real) = dunce::canonicalize(&path) {
             return Some(real);
         }
         if let Ok(target) = std::fs::read_link(&path) {
@@ -467,7 +467,7 @@ fn resolve(path: &std::path::Path) -> Option<PathBuf> {
         let mut rest = Vec::new();
         let mut base = path.as_path();
         loop {
-            if let Ok(real) = base.canonicalize() {
+            if let Ok(real) = dunce::canonicalize(base) {
                 let mut out = real;
                 for part in rest.iter().rev() {
                     out.push(part);
@@ -3865,7 +3865,7 @@ fn thread_folder(
     // group's key, which isn't a folder.
     let dir = Some(PathBuf::from(cwd))
         .filter(|dir| dir.is_absolute())
-        .and_then(|dir| dir.canonicalize().ok())
+        .and_then(|dir| dunce::canonicalize(&dir).ok())
         .filter(|dir| dir.is_dir())
         .ok_or_else(|| format!("{cwd} isn't a folder on the remote computer."))?;
     // Reported once the device is known to be allowed.
@@ -3966,7 +3966,7 @@ fn project_folder(cwd: &str, projects: &[PathBuf]) -> Result<PathBuf, String> {
     if !Path::new(cwd).is_absolute() {
         return Err(format!("{cwd} isn't a folder on the remote computer."));
     }
-    let dir = match PathBuf::from(cwd).canonicalize() {
+    let dir = match dunce::canonicalize(cwd) {
         Ok(dir) if dir.is_dir() => dir,
         _ => return Err(format!("{cwd} isn't a folder on the remote computer.")),
     };
@@ -3975,10 +3975,12 @@ fn project_folder(cwd: &str, projects: &[PathBuf]) -> Result<PathBuf, String> {
     if crate::scratch::resolve_place(&dir).1 != crate::scratch::Place::Outside {
         return Err(format!("{cwd} isn't in one of the remote computer's projects."));
     }
-    let roots: Vec<PathBuf> = projects.iter().filter_map(|p| p.canonicalize().ok()).collect();
+    let roots: Vec<PathBuf> = projects.iter().filter_map(|p| dunce::canonicalize(p).ok()).collect();
     let inside = |dir: &Path| roots.iter().any(|root| dir.starts_with(root));
     let main = || {
-        crate::git::checkout(&dir).and_then(|c| c.main).and_then(|main| main.canonicalize().ok())
+        crate::git::checkout(&dir)
+            .and_then(|c| c.main)
+            .and_then(|main| dunce::canonicalize(main).ok())
     };
     if inside(&dir) || main().is_some_and(|main| inside(&main)) {
         Ok(dir)
@@ -4100,8 +4102,7 @@ mod test_resources {
 
     impl TempProject {
         pub(super) fn new() -> Self {
-            let dir = std::env::temp_dir()
-                .canonicalize()
+            let dir = dunce::canonicalize(std::env::temp_dir())
                 .unwrap()
                 .join(format!("hal-remote-project-{}", devices::random_hex(8)));
             std::fs::create_dir(&dir).unwrap();

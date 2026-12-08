@@ -109,7 +109,7 @@ pub fn ensure(path: &Path, cx: &mut App) {
     let root = path.to_owned();
     let task = cx.background_spawn(async move {
         let files = index_files(&root);
-        let canonical = root.canonicalize().unwrap_or_else(|_| root.clone());
+        let canonical = dunce::canonicalize(&root).unwrap_or_else(|_| root.clone());
         (
             root,
             Outcome {

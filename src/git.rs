@@ -199,7 +199,7 @@ pub fn checkout(dir: &Path) -> Option<Checkout> {
         let main = match std::fs::read_to_string(gitdir.join("commondir")) {
             Ok(rel) => {
                 let common = gitdir.join(rel.trim());
-                let common = common.canonicalize().unwrap_or(common);
+                let common = dunce::canonicalize(&common).unwrap_or(common);
                 // A bare repository has no main checkout.
                 common
                     .file_name()
@@ -531,7 +531,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[cfg_attr(windows, ignore = "std canonicalize gives verbatim paths on Windows (#533)")]
     fn reads_branch_and_worktree() {
         let (_tmp, main) = repo();
         std::fs::create_dir_all(main.join("sub")).unwrap();
@@ -569,7 +568,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[cfg_attr(windows, ignore = "std canonicalize gives verbatim paths on Windows (#533)")]
     fn a_new_worktree_is_checked_before_it_is_made() {
         let (tmp, main) = repo();
         std::fs::create_dir_all(main.join("sub")).unwrap();

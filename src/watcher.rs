@@ -415,8 +415,8 @@ impl Sub {
                 Ok(Sub { path, roots: vec![root], project: None })
             }
             Scope::Project => {
-                let root =
-                    path.canonicalize().map_err(|err| format!("{}: {err}", path.display()))?;
+                let root = dunce::canonicalize(path)
+                    .map_err(|err| format!("{}: {err}", path.display()))?;
                 if !root.is_dir() {
                     return Err(format!("{}: not a folder", root.display()));
                 }
@@ -476,7 +476,7 @@ fn canonical_scope(path: &Path) -> (PathBuf, PathBuf) {
     let mut missing = Vec::new();
     let mut existing = path;
     loop {
-        if let Ok(canonical) = existing.canonicalize() {
+        if let Ok(canonical) = dunce::canonicalize(existing) {
             let mut full = canonical.clone();
             full.extend(missing.iter().rev());
             return (full, canonical);
@@ -524,11 +524,11 @@ impl Project {
                 // A worktree: `.git` is a file saying `gitdir: <path>`.
                 let text = std::fs::read_to_string(&dot_git).ok()?;
                 let target = text.trim().strip_prefix("gitdir:")?.trim();
-                dir.join(target).canonicalize().ok()?
+                dunce::canonicalize(dir.join(target)).ok()?
             };
             let common = std::fs::read_to_string(git_dir.join("commondir"))
                 .ok()
-                .and_then(|rel| git_dir.join(rel.trim()).canonicalize().ok())
+                .and_then(|rel| dunce::canonicalize(git_dir.join(rel.trim())).ok())
                 .unwrap_or_else(|| git_dir.clone());
             Some((dir.to_owned(), git_dir, common))
         });
@@ -727,7 +727,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("hal-watch-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        dir.canonicalize().unwrap()
+        dunce::canonicalize(&dir).unwrap()
     }
 
     fn pending(paths: &[(&Path, bool)]) -> HashMap<PathBuf, bool> {
@@ -934,6 +934,8 @@ mod tests {
             }
             until = Instant::now() + QUIET * 3;
         }
+        // Under the root as a project has it (`dunce`'s form): on Windows,
+        // no `\\?\` prefix its index would fail to strip (#534).
         assert_eq!(paths, [root.join("a.rs"), root.join("b.rs")]);
         assert_eq!(batches, 1, "one burst, one change");
         let _ = std::fs::remove_dir_all(&root);

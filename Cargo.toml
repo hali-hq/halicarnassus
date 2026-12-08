@@ -27,6 +27,9 @@ gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "da3a2740
 
 anyhow = "1"
 base64 = "0.23"
+# Canonical paths without Windows' `\\?\` prefix, which git refuses and
+# plain paths don't compare equal to (std's own elsewhere).
+dunce = "1"
 # Only with `hot-reload`, so GPUI's "hot reload applied/failed" logs are visible.
 env_logger = { version = "0.11", optional = true }
 # Only with `hot-reload`: listen to the dx devserver for build status (same
@@ -124,9 +127,6 @@ windows-sys = { version = "0.61", features = [
 [dev-dependencies]
 # A test advertises with it on the Mac and browses with Bonjour.
 mdns-sd = { version = "0.22", default-features = false }
-# Tests' temp folders made canonical without Windows' `\\?\` prefix, which
-# git can't use (already in the tree).
-dunce = "1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # The Dock icon when running as a bare binary (e.g. `cargo run`), and frosted

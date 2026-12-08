@@ -355,7 +355,7 @@ fn explicit_project() -> Option<PathBuf> {
     let arg = std::env::args_os().skip(1).find(|arg| arg != HEADLESS_ARG)?;
     // Resolved as the scratch root is too, so the scratch root (or a
     // chat's folder) under any spelling is seen as one: never a project.
-    let path = scratch::resolve(&PathBuf::from(arg).canonicalize().ok()?);
+    let path = scratch::resolve(&dunce::canonicalize(arg).ok()?);
     path.is_dir().then_some(path)
 }
 

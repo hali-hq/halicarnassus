@@ -95,7 +95,7 @@ static CANONICAL_ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new()
 /// made or a path resolved.
 pub fn learn_root() {
     if CANONICAL_ROOT.get().is_none()
-        && let Ok(real) = std::fs::canonicalize(root())
+        && let Ok(real) = dunce::canonicalize(root())
     {
         let _ = CANONICAL_ROOT.set(real);
     }
@@ -110,7 +110,7 @@ pub fn resolve(path: &Path) -> PathBuf {
     let mut base = path.to_path_buf();
     let mut rest = Vec::new();
     loop {
-        if let Ok(real) = std::fs::canonicalize(&base) {
+        if let Ok(real) = dunce::canonicalize(&base) {
             let mut out = real;
             for name in rest.iter().rev() {
                 out.push(name);
@@ -263,7 +263,7 @@ pub fn ensure_cwd(id: &str, cwd: &Path) -> io::Result<PathBuf> {
     if cwd == dir {
         return Ok(dir);
     }
-    match std::fs::canonicalize(cwd) {
+    match dunce::canonicalize(cwd) {
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(dir),
         Err(err) => Err(err),
         Ok(real) => match resolve_place(&real).1 {
@@ -337,7 +337,7 @@ fn remove_in(root: &Path, id: &str, how: Removal) -> io::Result<bool> {
         Ok(_) => real_dir(&dir)?,
     }
     // Directly in the root, wherever the root really is.
-    let (real, real_root) = (std::fs::canonicalize(&dir)?, std::fs::canonicalize(root)?);
+    let (real, real_root) = (dunce::canonicalize(&dir)?, dunce::canonicalize(root)?);
     if real.parent() != Some(real_root.as_path()) {
         return Err(io::Error::other(format!("{} isn't in {}", dir.display(), root.display())));
     }

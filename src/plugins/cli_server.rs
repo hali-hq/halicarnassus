@@ -348,8 +348,8 @@ pub async fn project(args: &[String], cwd: &Path, cx: &mut AsyncApp) -> Reply {
             // looks for a worktree's main checkout, as opening a folder does.
             let resolved = cx
                 .background_spawn(async move {
-                    let path =
-                        path.canonicalize().map_err(|err| format!("{}: {err}", path.display()))?;
+                    let path = dunce::canonicalize(&path)
+                        .map_err(|err| format!("{}: {err}", path.display()))?;
                     if path.is_dir() {
                         Ok(path)
                     } else {
