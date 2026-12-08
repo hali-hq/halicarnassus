@@ -108,6 +108,7 @@ impl ProjectsUi {
         let defaults_section =
             render_defaults(&saved, &providers_list, &providers, &all_models, hl);
         let auto_archive_section = render_auto_archive(&saved, hl);
+        let secrets_section = render_secrets(project, hl);
         let archive_section = render_archive(project, self.confirm_archive);
 
         div()
@@ -123,11 +124,14 @@ impl ProjectsUi {
             })
             .child(name_section)
             .child(icon_section)
-            .child(div().h(1.).bg("border"))
+            .child(div().h(1.).flex_none().bg("border"))
             .child(defaults_section)
-            .child(div().h(1.).bg("border"))
+            .child(div().h(1.).flex_none().bg("border"))
             .child(auto_archive_section)
-            .child(div().h(1.).bg("border"))
+            .child(div().h(1.).flex_none().bg("border"))
+            .when_some(secrets_section, |d, s| {
+                d.child(s).child(div().h(1.).flex_none().bg("border"))
+            })
             .child(archive_section)
     }
 
@@ -676,6 +680,28 @@ fn render_auto_archive(saved: &ProjectSettings, hl: Option<&str>) -> El {
                 chip(&label, None, value == own, false, act)
             },
         )))
+}
+
+/// The project's secret names, each with Delete: the Secrets panel's list,
+/// mounted for this project. None while that plugin isn't loaded.
+fn render_secrets(project: &Project, hl: Option<&str>) -> Option<El> {
+    const SECRETS: &str = "hal.secrets";
+    plugin_loaded(SECRETS).then(|| {
+        let panel = Ref::panel(format!("{SECRETS}/main")).as_string();
+        div()
+            .flex_col()
+            .gap(12.)
+            .child(settings_heading("Secrets", hl == Some("project-secrets")))
+            .child(note(
+                "Tokens and passwords agents asked for in this project's threads. Delete one \
+                 and agents ask again.",
+            ))
+            .child(
+                mount(panel, "project-secrets", props(&[("scope", &project.path)]))
+                    .h_auto()
+                    .flex_none(),
+            )
+    })
 }
 
 fn render_archive(project: &Project, confirm_archive: bool) -> El {

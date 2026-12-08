@@ -7,6 +7,10 @@
 //! and reads the answer on [`NAMES`]. In a workspace tagged with a paired
 //! computer's project, the pane hands over to that computer's Secrets panel,
 //! which lists and deletes there.
+//!
+//! Settings → Projects mounts the same panel with a `scope` prop (the
+//! project's folder): then it shows that project's names alone, without its
+//! header and scrolling, as a part of the page.
 
 use std::collections::{HashMap, HashSet};
 
@@ -26,6 +30,8 @@ const NAMES: &str = "hal.secrets.names/v1";
 const HOST: &str = "hal.host";
 /// Below this pane width, a row's Delete is its icon alone.
 const NARROW: f32 = 280.;
+/// The prop Settings → Projects mounts the panel with: the project's folder.
+const SCOPE: &str = "scope";
 
 #[derive(Default)]
 struct Secrets {
@@ -63,6 +69,9 @@ fn place_of(here: &Here, project_of: impl Fn(&str) -> Option<String>) -> Place {
 /// What `view` shows: its workspace's project here, or the hand-over to
 /// a paired computer's panel (with why it's waiting, offline say).
 fn place(view: &ViewInfo) -> Place {
+    if let Some(scope) = prop(view, SCOPE) {
+        return Place::Scope(scope);
+    }
     let here = workspace::here().or_active_thread();
     if here.remote() {
         let why = hal_sdk::remote::hand_over(view, &view.reference).unwrap_or_else(|| {
@@ -443,7 +452,12 @@ impl Plugin for Secrets {
                     .into_el();
             }
         };
+        // Embedded in Settings → Projects: the list alone, as part of its page.
+        let embedded = prop(view, SCOPE).is_some();
         let Some(listed) = listed(&scope) else {
+            if embedded {
+                return text("Loading secrets…").text_xs().text_color("text-faint");
+            }
             return div()
                 .size_full()
                 .flex_col()
@@ -451,6 +465,7 @@ impl Plugin for Secrets {
                 .child(ui::empty_state("Loading secrets…").icon("key").into_el());
         };
         let narrow = view.width > 0. && view.width < NARROW;
+        let count = listed.names.len();
         let body = div()
             .w_full()
             .max_w(680.)
@@ -460,7 +475,10 @@ impl Plugin for Secrets {
             .when(listed.names.is_empty(), |d| d.child(empty_card()))
             .children(listed.names.iter().map(|name| self.row(&scope, name, narrow)))
             .when(!listed.names.is_empty(), |d| d.child(footer()));
-        div().size_full().flex_col().child(header(&scope, Some(listed.names.len()))).child(
+        if embedded {
+            return body;
+        }
+        div().size_full().flex_col().child(header(&scope, Some(count))).child(
             div().id("secrets-list").flex_1().min_h_0().scroll_y().p(12.).flex_col().child(body),
         )
     }
@@ -514,6 +532,22 @@ mod tests {
         // A thread with no project: the host's scope for those.
         assert_eq!(place_of(&Here::Thread("t2".into()), project_of), Place::Scope(String::new()));
         assert_eq!(place_of(&Here::Nothing, project_of), Place::Nothing);
+    }
+
+    #[test]
+    fn settings_shows_the_project_its_scope_prop_names() {
+        let view = ViewInfo {
+            id: 1,
+            surface: String::new(),
+            props: props(&[(SCOPE, "/repo")]),
+            reference: String::new(),
+            width: 600.,
+            height: 400.,
+            form_factor: FormFactor::Desktop,
+            project: None,
+            thread: None,
+        };
+        assert_eq!(place(&view), Place::Scope("/repo".into()));
     }
 
     #[test]
