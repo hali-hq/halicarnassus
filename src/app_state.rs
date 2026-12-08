@@ -3311,8 +3311,10 @@ fn as_fork(snapshot: &mut store::ThreadSnapshot, title: &str, now: u64) {
     snapshot.imported = None;
     snapshot.finished_unseen = false;
     snapshot.background = false;
-    // A fork is the user's own, not delegated work.
+    // A fork is the user's own, not delegated work, and wrote to no other
+    // computer.
     snapshot.reports_to = None;
+    snapshot.reply_from.clear();
     // Shown under the thread it came from.
     snapshot.parent = Some(ThreadParent::Thread(std::mem::take(&mut snapshot.id)));
     snapshot.id = uuid::Uuid::new_v4().to_string();
@@ -4336,11 +4338,18 @@ mod tests {
             assert_eq!(parent.read(cx).worker_prompt(), None);
             // Saved and loaded, it still works for its parent.
             let bytes = store::encode_thread(&child.read(cx).snapshot().unwrap()).unwrap();
-            let mut child_fork: store::ThreadSnapshot = serde_json::from_slice(&bytes).unwrap();
+            let child_fork: store::ThreadSnapshot = serde_json::from_slice(&bytes).unwrap();
             assert_eq!(child_fork.reports_to.as_deref(), Some(parent_id.as_str()));
+            // It may hear back from the computers it wrote to, after a
+            // restart too; its fork wrote to none.
+            child.update(cx, |t, cx| t.allow_replies_from("0123456789abcdef", cx));
+            let bytes = store::encode_thread(&child.read(cx).snapshot().unwrap()).unwrap();
+            let mut child_fork: store::ThreadSnapshot = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(child_fork.reply_from, ["0123456789abcdef"]);
             // Its fork is the user's own thread.
             as_fork(&mut child_fork, "Child", 123);
             assert_eq!(child_fork.reports_to, None);
+            assert!(child_fork.reply_from.is_empty());
 
             // `mark_unseen` skips background threads and marks foreground ones.
             let child_id = child.read(cx).id.clone();

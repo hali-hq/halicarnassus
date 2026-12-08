@@ -32,6 +32,7 @@
 pub mod actions;
 mod alerts;
 mod driver;
+pub mod forward;
 pub mod ids;
 pub mod images;
 mod mirror;
@@ -102,6 +103,12 @@ enum Msg {
     Lan {
         server: String,
         addr: Option<String>,
+    },
+    /// A `hal` command from local thread `thread` was taken to send to
+    /// `server`: it may message that thread back ([`forward::allow_replies`]).
+    AllowReplies {
+        server: String,
+        thread: String,
     },
 }
 
@@ -175,6 +182,9 @@ pub fn init(cx: &mut App) {
 }
 
 fn handle(msg: Msg, cx: &mut App) {
+    if let Msg::AllowReplies { server, thread } = &msg {
+        return forward::allow_replies(server, thread, cx);
+    }
     let mut new_link = link_maker(cx);
     let model = &mut cx.global_mut::<Global_>().model;
     let mut shared = None;
@@ -183,6 +193,7 @@ fn handle(msg: Msg, cx: &mut App) {
         Msg::Done(done) => model.done(done, &mut new_link),
         Msg::Network { lan, tailnet } => model.network_changed(lan, tailnet),
         Msg::Lan { server, addr } => model.lan(&server, addr.as_deref()),
+        Msg::AllowReplies { .. } => {}
     }
     settle(cx);
     if let Some((server, mut changes, mut panels)) = shared {

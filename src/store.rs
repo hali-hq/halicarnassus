@@ -166,6 +166,9 @@ pub struct ThreadSnapshot {
     /// The thread it works for (`Thread::reports_to`).
     #[serde(default)]
     pub reports_to: Option<String>,
+    /// The computers that may message it back (`Thread::reply_from`).
+    #[serde(default)]
+    pub reply_from: Vec<String>,
     /// Appended to every session's system prompt.
     #[serde(default)]
     pub instructions: Option<String>,
@@ -300,6 +303,8 @@ pub struct ThreadSnapshotRef<'a> {
     pub parent: Option<&'a ThreadParent>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reports_to: Option<&'a str>,
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    pub reply_from: &'a [String],
     #[serde(skip_serializing_if = "Option::is_none")]
     pub instructions: Option<&'a str>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]

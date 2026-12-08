@@ -198,6 +198,11 @@
 //!   [`NewThread::projectless`] starts one. Without it the host sends none
 //!   of them (live, archived or as alerts) and refuses their ids, as an
 //!   older host does.
+//! - [`Feature::HalCommands`]: the client's agents run `hal` commands here
+//!   ([`Request::Hal`]: `thread`, `models` and the project list), and a
+//!   thread here replies to the client's thread that wrote to it
+//!   ([`Event::ThreadMessage`], answered with
+//!   [`Request::ThreadMessageResult`]). Only with [`Feature::DesktopViews`].
 //!
 //! # Archived threads
 //!
@@ -805,10 +810,42 @@ pub enum Request {
         #[serde(default)]
         modifiers: term::Modifiers,
     },
+    /// Run a `hal` command here for the client's thread `from` (only with
+    /// [`Feature::HalCommands`]): `thread …`, `models`, or `project` with no
+    /// arguments. Thread ids in what it prints are qualified with this
+    /// host's id (`remote:<mac id>:<id>`). `cwd`: where relative paths in it
+    /// resolve; without one, a command that needs a folder fails. Answered
+    /// with [`Response::HalOutput`] once it's done, which for a wait may
+    /// take as long as the wait; it ends with the connection. Never resent.
+    Hal {
+        args: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<FromThread>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+    },
+    /// What became of [`Event::ThreadMessage`] `op`: delivered (`error`
+    /// none), or why not. Answered with [`Response::Done`].
+    ThreadMessageResult {
+        op: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
     /// One this host doesn't know yet (from a newer app): answer it with an
     /// error reply, keeping the connection.
     #[serde(other)]
     Unknown,
+}
+
+/// A thread of the client's that runs `hal` ([`Request::Hal`]) or of the
+/// host's that replies ([`Event::ThreadMessage`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FromThread {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub background: bool,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -1002,6 +1039,9 @@ pub enum Response {
     },
     /// What became of [`Request::TerminalClose`]'s shell.
     TerminalClosed { outcome: term::CloseOutcome },
+    /// [`Request::Hal`]'s output, as `hal` would print it; `ok`: whether it
+    /// succeeded.
+    HalOutput { ok: bool, output: String },
     /// Done, nothing to say.
     Done,
     /// One this app doesn't know yet (from a newer host): the request it
@@ -1323,6 +1363,18 @@ pub enum Event {
     /// host's run, random, the same across its restarts in place and new
     /// when it starts cold. [`Request::TerminalCreate`] names it.
     TerminalBoot { boot: String },
+    /// Only with [`Feature::HalCommands`]: thread `from` here sends `text`
+    /// to the client's thread `thread`, which wrote to this host before.
+    /// `queue`: hold it until that thread's turn ends. The client answers
+    /// with [`Request::ThreadMessageResult`] for `op`.
+    ThreadMessage {
+        op: String,
+        thread: String,
+        text: String,
+        #[serde(default, skip_serializing_if = "is_false")]
+        queue: bool,
+        from: FromThread,
+    },
     /// One this app doesn't know yet (from a newer host): ignore it.
     #[serde(other)]
     Unknown,

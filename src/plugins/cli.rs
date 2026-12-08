@@ -270,9 +270,11 @@ hal: drive the running Halicarnassus app.
   hal update install-mode <automatic|ask>  install a newer release by itself (restarting in
                                     place when the app is idle), or offer it first
   hal thread …                      start threads, message them, read them (`hal thread`)
-  hal models                        the models `hal thread new --model` takes, by provider
+  hal models [--on <computer>]      the models `hal thread new --model` takes, by provider
                                     (`<provider>:<model>`), with each one's effort levels and the
-                                    default marked; providers that are off or logged out say so
+                                    default marked; providers that are off or logged out say so.
+                                    --on: a paired computer's (its name or id, as `hal
+                                    computers` lists them), with its Claude accounts
   hal quota [--json] [--cached]     how much of each provider's allowance is left, per account:
                                     each window's share used and left and when it resets, and
                                     whether the account can take requests now (cooling down,
@@ -286,7 +288,8 @@ hal: drive the running Halicarnassus app.
   hal remote forget <device>        unpair a device (its id or name, as `hal remote` lists them)
   hal computers                     computers this one is a client of (Settings → Remote):
                                     their state and how many projects and threads they share
-  hal project                       the projects: name, folder and how many threads
+  hal project [--on <computer>]     the projects: name, folder and how many threads (--on: a
+                                    paired computer's, for `hal thread new --cwd` there)
   hal project add <folder>          open a folder as a project, so clients can start threads in it
   hal project remove <folder|name>  close a project, archiving its threads
   hal call <plugin> <method> [args…]  run a plugin's own command (e.g. `hal call github-pr help`)
@@ -385,6 +388,48 @@ pub(super) fn usage(help: &str, command: &str) -> Option<String> {
     (!out.is_empty()).then(|| out.join("\n"))
 }
 
+/// A `hal` command a paired computer sent over its link for one of its
+/// threads (`Request::Hal`): `thread`, `models` and the project list only.
+/// Whether it succeeded, and its output.
+pub async fn run_forwarded(
+    args: &[String],
+    cwd: &Path,
+    caller: &super::cli_thread::RemoteCaller,
+    cx: &mut AsyncApp,
+) -> (bool, String) {
+    let reply = forwarded(args, cwd, caller, cx).await;
+    (reply.ok, reply.output)
+}
+
+async fn forwarded(
+    args: &[String],
+    cwd: &Path,
+    caller: &super::cli_thread::RemoteCaller,
+    cx: &mut AsyncApp,
+) -> Reply {
+    if let Some((command, rest)) = args.split_first()
+        && let Some(reply) = check_options(command, rest)
+    {
+        return reply;
+    }
+    let args = hal_rules::without_options_end(args);
+    let caller = super::cli_thread::Caller::Remote(caller);
+    let words: Vec<&str> = args.iter().map(String::as_str).collect();
+    match words.as_slice() {
+        ["thread", rest @ ..] => {
+            let rest: Vec<String> = rest.iter().map(|&a| a.to_owned()).collect();
+            super::cli_thread::run(&rest, cwd, caller, &Progress::default(), cx).await
+        }
+        ["models"] => super::cli_thread::models(cwd, caller, cx).await,
+        ["project"] | ["project", "list"] => ok(cx.update(super::cli_server::list_projects)),
+        ["project", ..] => fail("Only the list of projects is offered to another computer."),
+        ["models", ..] => fail("`hal models` takes no arguments."),
+        _ => {
+            fail("Another computer may run only `hal thread`, `hal models` and `hal project` here.")
+        }
+    }
+}
+
 /// The `--options` each command takes. Any other argument starting with `--`
 /// (before a `--`) is refused, rather than taken as a name or text.
 fn known_options(command: &str) -> &'static [&'static str] {
@@ -430,6 +475,15 @@ async fn run(
     progress: &Progress,
     cx: &mut AsyncApp,
 ) -> Reply {
+    // For a paired computer's threads: run there, over its link.
+    match crate::computers::forward::plan(args) {
+        Ok(None) => {}
+        Ok(Some(plan)) => {
+            let (ok, output) = crate::computers::forward::run(plan, thread.as_deref(), cx).await;
+            return Reply { ok, output, flushed: None };
+        }
+        Err(err) => return fail(err),
+    }
     if let Some((command, rest)) = args.split_first()
         && let Some(reply) = check_options(command, rest)
     {
@@ -454,13 +508,19 @@ async fn run(
         (Some("remote"), _) => super::cli_server::remote(&args[1..], thread.as_deref(), cx).await,
         (Some("computers"), _) => super::cli_server::computers(&args[1..], cx).await,
         (Some("project"), _) => super::cli_server::project(&args[1..], cwd, cx).await,
-        (Some("models"), None) => super::cli_thread::models(cwd, thread.as_deref(), cx).await,
+        (Some("models"), None) => {
+            super::cli_thread::models(cwd, super::cli_thread::Caller::of(thread.as_deref()), cx)
+                .await
+        }
         (Some("models"), Some(_)) => fail(format!(
             "`hal models` takes no arguments.\n\n{}",
             usage(HELP, "hal models").unwrap_or_default()
         )),
         (Some("quota"), _) => super::cli_quota::run(&args[1..], cx).await,
-        (Some("thread"), _) => super::cli_thread::run(&args[1..], cwd, thread.as_deref(), progress, cx).await,
+        (Some("thread"), _) => {
+            let caller = super::cli_thread::Caller::of(thread.as_deref());
+            super::cli_thread::run(&args[1..], cwd, caller, progress, cx).await
+        }
         (Some("call"), None | Some("-h" | "--help")) => {
             ok(usage(HELP, "hal call").unwrap_or_else(|| HELP.to_owned()))
         }
@@ -1703,6 +1763,43 @@ fn window_number() -> Option<isize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `hal <args>` as a paired computer sends it, in a bare app, to the end.
+    fn forwarded_in(app: &gpui::TestAppContext, args: &str) -> (bool, String) {
+        let out = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let words: Vec<String> = args.split_whitespace().map(str::to_owned).collect();
+        let o = out.clone();
+        app.to_async()
+            .spawn(async move |cx| {
+                let caller = super::super::cli_thread::RemoteCaller {
+                    device: "00112233445566778899aabbccddeeff".into(),
+                    device_name: "Ada's MacBook Pro".into(),
+                    from: None,
+                    server: "0123456789abcdef".into(),
+                };
+                *o.borrow_mut() = Some(run_forwarded(&words, Path::new(""), &caller, cx).await);
+            })
+            .detach();
+        app.run_until_parked();
+        out.borrow_mut().take().expect("it finished")
+    }
+
+    #[test]
+    fn a_paired_computer_runs_only_thread_models_and_the_project_list() {
+        let app = super::super::registry::tests::bare_app();
+        for allowed in ["thread list", "models", "project", "project list"] {
+            let (ok, out) = forwarded_in(&app, allowed);
+            assert!(ok, "{allowed}: {out}");
+        }
+        for refused in ["project add /tmp", "project remove x", "call hal.x y", "query x", ""] {
+            let (ok, out) = forwarded_in(&app, refused);
+            assert!(!ok, "{refused}: {out}");
+        }
+        let (_, out) = forwarded_in(&app, "project add /tmp");
+        assert!(out.contains("list of projects"), "{out}");
+        let (_, out) = forwarded_in(&app, "models foo");
+        assert!(out.contains("no arguments"), "{out}");
+    }
 
     #[gpui::test]
     fn a_thread_cant_open_a_terminal_on_another_computer(cx: &mut gpui::TestAppContext) {

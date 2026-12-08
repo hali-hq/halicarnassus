@@ -94,7 +94,12 @@ pub const HELP: &str = "\
   id (the `session` in a mention's <thread-context>).
   Text that starts with `--`, or is `-h`, goes after a `--` (`hal thread send <id> -- --x`);
   other words starting with `--` are refused as unknown options. `--help` (or `-h`) shows a
-  subcommand's usage.";
+  subcommand's usage.
+  A paired computer's threads: give one's `remote:<computer>:<id>`, or `--on <computer>` (its
+  name or id, as `hal computers` lists them) for `list` and `new`; the command runs there and
+  prints its ids as `remote:` ones. `new` there needs `--cwd <absolute folder there>` (`hal
+  project --on <computer>` lists its projects) and, without --model, takes that computer's
+  default (`hal models --on <computer>`). A worker started there reports back to this thread.";
 
 /// A `hal thread` subcommand by its full name: aliases (`ls`, `rm`, `mv`)
 /// spelled out. Permission rules match on these (`hal_rules::canonical`), so
@@ -128,13 +133,118 @@ fn usage(sub: Option<&str>) -> String {
 /// How long `--wait` and `wait` wait by default.
 const DEFAULT_WAIT: Duration = Duration::from_secs(600);
 
-/// `caller`: the app thread whose Claude ran `hal`, if any.
+/// What a thread on another computer is called here when it ran `hal`
+/// through its link: `reply:<device>:<thread id>`. A worker it starts
+/// reports there, and `hal thread send` to one goes back over that link.
+pub const REPLY_PREFIX: &str = "reply:";
+
+/// Who runs a `hal thread` command.
+#[derive(Clone, Copy)]
+pub enum Caller<'a> {
+    /// Nobody in particular: the user, in a terminal.
+    None,
+    /// This app's thread whose agent ran `hal` (`HAL_THREAD`).
+    Local(&'a str),
+    /// A paired computer, for a thread of its own (forwarded over its link).
+    Remote(&'a RemoteCaller),
+}
+
+/// A paired computer that sent a `hal` command over its link
+/// ([`hal_remote_proto::Request::Hal`]).
+#[derive(Clone)]
+pub struct RemoteCaller {
+    /// Its device id here (32 hex digits) and the name it paired with.
+    pub device: String,
+    pub device_name: String,
+    /// The thread there that ran `hal`, if one did.
+    pub from: Option<hal_remote_proto::FromThread>,
+    /// This app's own id there (`Welcome::mac_id`): the thread ids it
+    /// prints are qualified with it, so its agent can pass them back.
+    pub server: String,
+}
+
+impl RemoteCaller {
+    /// Where its thread's replies go ([`REPLY_PREFIX`]).
+    pub fn reply_to(&self) -> Option<String> {
+        self.from.as_ref().map(|f| format!("{REPLY_PREFIX}{}:{}", self.device, f.id))
+    }
+
+    /// Who its messages are from: its thread, or the user at that computer.
+    fn sender(&self) -> Sender {
+        match (&self.from, self.reply_to()) {
+            (Some(from), Some(id)) => Sender::Thread {
+                id,
+                title: Some(format!(
+                    "{} on {}",
+                    from.title.as_deref().unwrap_or("New thread"),
+                    self.device_name
+                )),
+            },
+            _ => Sender::Mobile {
+                device: self.device.clone(),
+                name: self.device_name.clone(),
+                computer: true,
+            },
+        }
+    }
+}
+
+impl<'a> Caller<'a> {
+    pub fn of(thread: Option<&'a str>) -> Self {
+        thread.map_or(Caller::None, Caller::Local)
+    }
+
+    /// The local thread running `hal`, if one is.
+    fn local(self) -> Option<&'a str> {
+        match self {
+            Caller::Local(id) => Some(id),
+            _ => None,
+        }
+    }
+
+    /// Thread `id` as this caller passes it back: qualified for another
+    /// computer, as given otherwise.
+    fn q(self, id: &str) -> String {
+        match self {
+            Caller::Remote(remote) => crate::computers::ids::qualify(&remote.server, id),
+            _ => id.to_owned(),
+        }
+    }
+
+    /// The `hal thread list<extra>` that lists the threads it can name.
+    fn list_hint(self, extra: &str) -> String {
+        match self {
+            Caller::Remote(remote) => format!("`hal thread list{extra} --on {}`", remote.server),
+            _ => format!("`hal thread list{extra}`"),
+        }
+    }
+
+    /// Who a message it sends is from ([`caller_sender`] for a local one).
+    fn sender(self, cx: &App) -> Option<Sender> {
+        match self {
+            Caller::Remote(remote) => Some(remote.sender()),
+            caller => caller_sender(caller.local(), cx),
+        }
+    }
+}
+
+/// `path` resolved against `cwd`. A remote caller that gave no folder has
+/// an empty `cwd`: then only an absolute path will do.
+fn resolve(cwd: &Path, path: &str) -> Result<std::path::PathBuf, String> {
+    let given = Path::new(path);
+    if given.is_absolute() || !cwd.as_os_str().is_empty() {
+        return Ok(cwd.join(given));
+    }
+    Err(format!("“{path}” is relative: give an absolute path on this computer, or --cwd."))
+}
+
+/// `caller`: who ran `hal` (see [`Caller`]).
 /// `progress`: told when a command starts waiting on a thread, so a client
 /// that loses the app mid-wait can pick it back up.
-pub async fn run(
+pub(super) async fn run(
     args: &[String],
     cwd: &Path,
-    caller: Option<&str>,
+    caller: Caller<'_>,
     progress: &Progress,
     cx: &mut AsyncApp,
 ) -> Reply {
@@ -151,19 +261,21 @@ pub async fn run(
         return ok(usage(sub));
     }
     match sub {
-        Some("list" | "ls") if opts.archived => cx.update(|cx| list_archived(&opts.text(), cx)),
-        Some("list" | "ls") => cx.update(list),
+        Some("list" | "ls") if opts.archived => {
+            cx.update(|cx| list_archived(&opts.text(), caller, cx))
+        }
+        Some("list" | "ls") => cx.update(|cx| list(caller, cx)),
         Some("archive") => {
             let Some(id) = opts.take_id() else {
                 return fail("Which thread? `hal thread archive <id>`");
             };
             cx.update(|cx| {
-                let id = match find(&id, cx) {
+                let id = match find_in(&id, caller, cx) {
                     Ok(thread) => thread.read(cx).id.clone(),
                     Err(err) => return fail(err),
                 };
                 match app_state::get(cx).update(cx, |state, cx| state.archive_thread(&id, cx)) {
-                    Ok(_) => ok(format!("Archived {id}.")),
+                    Ok(_) => ok(format!("Archived {}.", caller.q(&id))),
                     Err(err) => fail(err),
                 }
             })
@@ -173,12 +285,12 @@ pub async fn run(
                 return fail("Which thread? `hal thread unarchive <id>`");
             };
             cx.update(|cx| {
-                let id = match find_archived(&id, cx) {
+                let id = match find_archived_in(&id, caller, cx) {
                     Ok(id) => id,
                     Err(err) => return fail(err),
                 };
                 match app_state::get(cx).update(cx, |state, cx| state.unarchive_thread(&id, cx)) {
-                    Ok(_) => ok(format!("Unarchived {id}.")),
+                    Ok(_) => ok(format!("Unarchived {}.", caller.q(&id))),
                     Err(err) => fail(err),
                 }
             })
@@ -188,15 +300,15 @@ pub async fn run(
                 return fail("Which thread? `hal thread delete <id>`");
             };
             cx.update(|cx| {
-                let id = match find_archived(&id, cx) {
+                let id = match find_archived_in(&id, caller, cx) {
                     Ok(id) => id,
-                    Err(err) if find(&id, cx).is_ok() => {
+                    Err(err) if find_in(&id, caller, cx).is_ok() => {
                         return fail(format!("{err} Only archived threads can be deleted: `hal thread archive` it first."));
                     }
                     Err(err) => return fail(err),
                 };
                 app_state::get(cx).update(cx, |state, cx| state.delete_thread(&id, cx));
-                ok(format!("Deleted {id}."))
+                ok(format!("Deleted {}.", caller.q(&id)))
             })
         }
         Some("new") => new(&mut opts, cwd, caller, progress, cx).await,
@@ -206,23 +318,23 @@ pub async fn run(
                 return fail("Which thread? `hal thread interrupt <id>`");
             };
             cx.update(|cx| {
-                let thread = match find(&id, cx) {
+                let thread = match find_in(&id, caller, cx) {
                     Ok(thread) => thread,
                     Err(err) => return fail(err),
                 };
                 thread.update(cx, |t, cx| {
-                    if caller == Some(t.id.as_str()) {
+                    if caller.local() == Some(t.id.as_str()) {
                         return fail("That's this thread: it would stop the turn running `hal`.");
                     }
+                    let id = caller.q(&t.id);
                     if !t.is_running() {
-                        return ok(format!("{} isn't working: there's no turn to stop.", t.id));
+                        return ok(format!("{id} isn't working: there's no turn to stop."));
                     }
                     if let Err(err) = t.interrupt(cx) {
                         return fail(err);
                     }
                     ok(format!(
-                        "Stopping {}'s turn. `hal thread wait {}` returns once it has ended.",
-                        t.id, t.id
+                        "Stopping {id}'s turn. `hal thread wait {id}` returns once it has ended."
                     ))
                 })
             })
@@ -232,7 +344,7 @@ pub async fn run(
                 return fail("Which thread? `hal thread fork <id>`");
             };
             cx.update(|cx| {
-                let thread = match find(&id, cx) {
+                let thread = match find_in(&id, caller, cx) {
                     Ok(thread) => thread,
                     Err(err) => return fail(err),
                 };
@@ -240,7 +352,9 @@ pub async fn run(
                 match app_state::get(cx)
                     .update(cx, |state, cx| state.fork_thread(&id, opts.focus, cx))
                 {
-                    Ok(fork) => ok(format!("Forked {id} as {}.", fork.read(cx).id)),
+                    Ok(fork) => {
+                        ok(format!("Forked {} as {}.", caller.q(&id), caller.q(&fork.read(cx).id)))
+                    }
                     Err(err) => fail(err),
                 }
             })
@@ -253,14 +367,17 @@ pub async fn run(
             if folder.trim().is_empty() {
                 return fail("Which folder? `hal thread move <id> <folder>`");
             }
-            let folder = cwd.join(folder.trim());
+            let folder = match resolve(cwd, folder.trim()) {
+                Ok(folder) => folder,
+                Err(err) => return fail(err),
+            };
             let tidy = {
                 let folder = folder.clone();
                 cx.background_executor().spawn(async move { app_state::move_folder(&folder) })
             };
             let tidy = tidy.await;
             cx.update(|cx| {
-                let id = match find(&id, cx) {
+                let id = match find_in(&id, caller, cx) {
                     Ok(thread) => thread.read(cx).id.clone(),
                     Err(err) => return fail(err),
                 };
@@ -271,7 +388,7 @@ pub async fn run(
                 match app_state::get(cx)
                     .update(cx, |state, cx| state.move_thread_to_folder(&id, &tidy, cx))
                 {
-                    Ok(()) => ok(format!("Moved {id} to {}.", folder.display())),
+                    Ok(()) => ok(format!("Moved {} to {}.", caller.q(&id), folder.display())),
                     Err(err) => fail(err),
                 }
             })
@@ -284,10 +401,10 @@ pub async fn run(
             if title.trim().is_empty() {
                 return fail("What title? `hal thread rename <id> <title…>`");
             }
-            cx.update(|cx| match find(&id, cx) {
+            cx.update(|cx| match find_in(&id, caller, cx) {
                 Ok(thread) => thread.update(cx, |t, cx| {
                     t.rename(&title, cx);
-                    ok(format!("Renamed {} to \"{}\".", t.id, title.trim()))
+                    ok(format!("Renamed {} to \"{}\".", caller.q(&t.id), title.trim()))
                 }),
                 Err(err) => fail(err),
             })
@@ -305,13 +422,14 @@ pub async fn run(
                     ));
                 }
             };
-            cx.update(|cx| match find(&id, cx) {
+            cx.update(|cx| match find_in(&id, caller, cx) {
                 Ok(thread) => thread.update(cx, |t, cx| {
                     t.set_background(on, cx);
+                    let id = caller.q(&t.id);
                     ok(if on {
-                        format!("{} runs in the background now.", t.id)
+                        format!("{id} runs in the background now.")
                     } else {
-                        format!("{} is in the foreground now.", t.id)
+                        format!("{id} is in the foreground now.")
                     })
                 }),
                 Err(err) => fail(err),
@@ -323,7 +441,7 @@ pub async fn run(
             };
             let level = opts.text().trim().to_owned();
             cx.update(|cx| {
-                let thread = match find(&id, cx) {
+                let thread = match find_in(&id, caller, cx) {
                     Ok(thread) => thread,
                     Err(err) => return fail(err),
                 };
@@ -340,7 +458,7 @@ pub async fn run(
                     ));
                 }
                 thread.update(cx, |t, cx| match t.set_effort(Some(level.clone()), cx) {
-                    Ok(()) => ok(format!("{} works at {level} effort now.", t.id)),
+                    Ok(()) => ok(format!("{} works at {level} effort now.", caller.q(&t.id))),
                     Err(err) => fail(err),
                 })
             })
@@ -361,25 +479,25 @@ pub async fn run(
                 (false, true) => None,
             };
             cx.update(|cx| {
-                let thread = match find(&id, cx) {
+                let thread = match find_in(&id, caller, cx) {
                     Ok(thread) => thread,
                     Err(err) => return fail(err),
                 };
                 thread.update(cx, |t, cx| {
+                    let id = caller.q(&t.id);
                     let Some(env) = env else {
                         return ok(if t.env.is_empty() {
-                            format!("{} has no extra environment.", t.id)
+                            format!("{id} has no extra environment.")
                         } else {
                             env_list(&t.env, "\n")
                         });
                     };
                     match t.set_env(env, cx) {
                         Ok(()) if t.env.is_empty() => {
-                            ok(format!("{} has no extra environment now.", t.id))
+                            ok(format!("{id} has no extra environment now."))
                         }
                         Ok(()) => ok(format!(
-                            "{} runs with this from its next message:\n{}",
-                            t.id,
+                            "{id} runs with this from its next message:\n{}",
                             env_list(&t.env, "\n")
                         )),
                         Err(err) => fail(err),
@@ -391,24 +509,24 @@ pub async fn run(
             let Some(id) = opts.take_id() else {
                 return fail("Which thread? `hal thread show <id>`");
             };
-            let thread = match cx.update(|cx| find(&id, cx)) {
+            let thread = match cx.update(|cx| find_in(&id, caller, cx)) {
                 Ok(thread) => thread,
                 Err(err) => return fail(err),
             };
             if let Err(err) = load_history(&thread, cx).await {
                 return fail(err);
             }
-            cx.update(|cx| ok(show(&thread, opts.last.unwrap_or(10), cx)))
+            cx.update(|cx| ok(show(&thread, opts.last.unwrap_or(10), caller, cx)))
         }
         Some("wait") => {
             let Some(id) = opts.take_id() else {
                 return fail("Which thread? `hal thread wait <id>`");
             };
-            match cx.update(|cx| find(&id, cx)) {
+            match cx.update(|cx| find_in(&id, caller, cx)) {
                 Ok(thread) => {
                     let id = cx.update(|cx| thread.read(cx).id.clone());
                     progress.waiting(&id, "", opts.timeout());
-                    wait(&thread, opts.timeout(), cx).await
+                    wait(&thread, opts.timeout(), caller, cx).await
                 }
                 Err(err) => fail(err),
             }
@@ -553,6 +671,11 @@ fn threads(cx: &App) -> Vec<Entity<Thread>> {
 /// prefix (also as `thread:<id>`), an `@thread:<title-slug>` mention, or its
 /// Claude session id.
 fn find(given: &str, cx: &App) -> Result<Entity<Thread>, String> {
+    find_in(given, Caller::None, cx)
+}
+
+/// [`find`], its errors worded for `caller` (another computer's ids).
+fn find_in(given: &str, caller: Caller<'_>, cx: &App) -> Result<Entity<Thread>, String> {
     let key = given.trim().trim_start_matches('@');
     let key = key.strip_prefix("thread:").unwrap_or(key);
     // Before any prefix or title matching: never a local thread instead.
@@ -561,9 +684,11 @@ fn find(given: &str, cx: &App) -> Result<Entity<Thread>, String> {
     let pick = |matches: Vec<Entity<Thread>>, what: &str| match matches.as_slice() {
         [one] => Some(Ok(one.clone())),
         [] => None,
-        _ => {
-            Some(Err(format!("{} threads match {what} “{key}”; be more specific.", matches.len())))
-        }
+        _ => Some(Err(format!(
+            "{} threads match {what} “{}”; be more specific.",
+            matches.len(),
+            caller.q(key)
+        ))),
     };
     if key.len() >= 4 {
         let by_id = all.iter().filter(|t| t.read(cx).id.starts_with(key)).cloned().collect();
@@ -586,14 +711,24 @@ fn find(given: &str, cx: &App) -> Result<Entity<Thread>, String> {
         .collect();
     pick(by_title, "the title").unwrap_or_else(|| {
         Err(format!(
-            "No thread “{given}” (by id, session id or title). `hal thread list` shows them."
+            "No thread “{}” (by id, session id or title). {} shows them.",
+            caller.q(given.trim()),
+            caller.list_hint("")
         ))
     })
 }
 
-/// `hal thread` doesn't reach threads on other computers (T-gfek): one
-/// named by its qualified id is refused, not matched against local ones.
+/// A thread on another computer isn't one of this app's: one named by its
+/// qualified id (`remote:`, which `hal` sends over that computer's link
+/// before it gets here) or its reply address (`reply:`, which only `send`
+/// takes) is refused, not matched against local ones.
 fn refuse_remote(key: &str) -> Result<(), String> {
+    if key.starts_with(REPLY_PREFIX) {
+        return Err(format!(
+            "“{key}” is a thread on another computer that wrote to this one: only `hal thread \
+             send` reaches it."
+        ));
+    }
     if crate::computers::ids::is_remote(key) {
         return Err(format!(
             "“{key}” is a thread on another computer: `hal thread` works on this computer's \
@@ -622,12 +757,13 @@ fn title_slug(title: &str) -> String {
 }
 
 /// An archived thread's full id, by id or unique id prefix.
-fn find_archived(id: &str, cx: &App) -> Result<String, String> {
+fn find_archived_in(id: &str, caller: Caller<'_>, cx: &App) -> Result<String, String> {
     let id = id.trim();
     refuse_remote(id.strip_prefix("thread:").unwrap_or(id))?;
     if id.len() < 4 {
         return Err(format!(
-            "“{id}” is too short to identify a thread (use 4+ characters of its id)."
+            "“{}” is too short to identify a thread (use 4+ characters of its id).",
+            caller.q(id)
         ));
     }
     let state = app_state::get(cx);
@@ -641,11 +777,15 @@ fn find_archived(id: &str, cx: &App) -> Result<String, String> {
     match matches.as_slice() {
         [one] => Ok((*one).to_owned()),
         [] => Err(format!(
-            "No archived thread with id {id}. `hal thread list --archived` shows them."
+            "No archived thread with id {}. {} shows them.",
+            caller.q(id),
+            caller.list_hint(" --archived")
         )),
-        _ => {
-            Err(format!("{} archived threads start with {id}; give more of the id.", matches.len()))
-        }
+        _ => Err(format!(
+            "{} archived threads start with {}; give more of the id.",
+            matches.len(),
+            caller.q(id)
+        )),
     }
 }
 
@@ -662,7 +802,7 @@ fn status(thread: &Thread) -> &'static str {
 /// `hal models`: every provider's models as `hal thread new --model` takes
 /// them, with their effort levels, the default for a new thread in `cwd`
 /// marked. Run by a thread, it also names the model its subthreads inherit.
-pub async fn models(cwd: &Path, caller: Option<&str>, cx: &mut AsyncApp) -> Reply {
+pub(super) async fn models(cwd: &Path, caller: Caller<'_>, cx: &mut AsyncApp) -> Reply {
     // Which project a new thread here goes to, found as `new` finds it (it
     // reads the disk: not on the main thread).
     let projects = cx.update(|cx| app_state::get(cx).read(cx).project_paths());
@@ -697,7 +837,7 @@ pub async fn models(cwd: &Path, caller: Option<&str>, cx: &mut AsyncApp) -> Repl
                 let _ = write!(out, "\n  {}: {}", account.id, ids.join(", "));
             }
         }
-        let inherited = caller.and_then(|id| find(id, cx).ok()).map(|t| {
+        let inherited = caller.local().and_then(|id| find(id, cx).ok()).map(|t| {
             let t = t.read(cx);
             (t.effective_model(cx).map(crate::agent::plugins::qualify_model), t.provider.clone())
         });
@@ -739,7 +879,7 @@ fn title(thread: &Thread) -> String {
     thread.title.as_ref().map_or_else(|| "New thread".to_owned(), ToString::to_string)
 }
 
-fn list(cx: &mut App) -> Reply {
+fn list(caller: Caller<'_>, cx: &mut App) -> Reply {
     let now = store::now_unix();
     let rows: Vec<String> = threads(cx)
         .iter()
@@ -751,7 +891,7 @@ fn list(cx: &mut App) -> Reply {
                 .map_or_else(|| t.cwd.display().to_string(), |n| n.to_string_lossy().into_owned());
             format!(
                 "{}  {:<9}  {:>4}  {:>4}  {:<20}  {}",
-                short(&t.id),
+                caller.q(short(&t.id)),
                 status(t),
                 age(now.saturating_sub(t.updated_at)),
                 t.context
@@ -769,7 +909,7 @@ fn list(cx: &mut App) -> Reply {
     ok(rows.join("\n"))
 }
 
-fn list_archived(query: &str, cx: &mut App) -> Reply {
+fn list_archived(query: &str, caller: Caller<'_>, cx: &mut App) -> Reply {
     let now = store::now_unix();
     let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
     let state = app_state::get(cx);
@@ -791,7 +931,7 @@ fn list_archived(query: &str, cx: &mut App) -> Reply {
             let project = app_state::display_project_name(&a.project);
             format!(
                 "{}  archived  {:>4}  {:<20}  {}",
-                short(&a.id),
+                caller.q(short(&a.id)),
                 age(now.saturating_sub(a.archived_at)),
                 truncate(&project, 20),
                 a.title.as_deref().unwrap_or("New thread")
@@ -811,11 +951,26 @@ fn list_archived(query: &str, cx: &mut App) -> Reply {
 async fn new(
     opts: &mut Options,
     cwd: &Path,
-    caller: Option<&str>,
+    caller: Caller<'_>,
     progress: &Progress,
     cx: &mut AsyncApp,
 ) -> Reply {
-    let dir = opts.cwd.as_deref().map_or_else(|| cwd.to_path_buf(), |d| cwd.join(d));
+    // For another computer, where it works is said, never assumed.
+    let remote = match caller {
+        Caller::Remote(remote) => Some(remote),
+        _ => None,
+    };
+    if remote.is_some() && !opts.cwd.as_deref().is_some_and(|d| Path::new(d).is_absolute()) {
+        return fail(
+            "Give the folder it works in on this computer: --cwd <absolute path> \
+             (`hal project` lists the projects here).",
+        );
+    }
+    let dir = match opts.cwd.as_deref().map(|d| resolve(cwd, d)) {
+        Some(Ok(dir)) => dir,
+        Some(Err(err)) => return fail(err),
+        None => cwd.to_path_buf(),
+    };
     let worktree = opts.worktree.take();
     let given = (opts.instructions.take(), opts.instructions_file.take());
     // The folder and the instructions file are on the disk: not on the main
@@ -831,8 +986,9 @@ async fn new(
                 return Err("Give --instructions or --instructions-file, not both.".to_owned());
             }
             (Some(text), None) => Some(text),
-            (None, Some(path)) => match super::fs::open_regular_file(&base.join(&path))
-                .and_then(|(file, _)| std::io::read_to_string(file))
+            (None, Some(path)) => match resolve(&base, &path)
+                .and_then(|file| super::fs::open_regular_file(&file).map_err(|e| e.to_string()))
+                .and_then(|(file, _)| std::io::read_to_string(file).map_err(|e| e.to_string()))
             {
                 Ok(text) => Some(text),
                 Err(err) => return Err(format!("Couldn't read {path}: {err}")),
@@ -866,14 +1022,20 @@ async fn new(
         }
     }
     // What the prompt is from: the thread running `hal` (see `caller_sender`).
-    let sender = cx.update(|cx| caller_sender(caller, cx));
+    let sender = cx.update(|cx| caller.sender(cx));
     // The thread running `hal`, if it's still here (not archived mid-turn).
-    let caller = caller.and_then(|id| cx.update(|cx| find(id, cx).ok()));
-    let caller_id = caller.as_ref().map(|t| cx.update(|cx| t.read(cx).id.clone()));
+    // Only a local one: another computer's thread gives attribution and
+    // where reports go, not a parent, rules or a place for the tab.
+    let local = caller.local().and_then(|id| cx.update(|cx| find(id, cx).ok()));
+    let caller_id = local.as_ref().map(|t| cx.update(|cx| t.read(cx).id.clone()));
+    let reports_to = match remote {
+        Some(remote) => remote.reply_to(),
+        None => caller_id.clone(),
+    };
     // The parent is the caller unless told otherwise.
     let parent = match opts.parent.take() {
         Some(p) if p == "none" => None,
-        Some(p) => match cx.update(|cx| find(&p, cx)) {
+        Some(p) => match cx.update(|cx| find_in(&p, caller, cx)) {
             Ok(thread) => Some(cx.update(|cx| thread.read(cx).id.clone())),
             Err(err) => return fail(err),
         },
@@ -888,8 +1050,9 @@ async fn new(
     // parent's own are added by `start_thread_with`): `--parent none` or
     // naming another thread must not be a way around them. A background caller
     // or parent passes background mode down to subthreads it spawns.
-    let mut caller_background = false;
-    if let Some(caller) = &caller {
+    let mut caller_background =
+        remote.and_then(|r| r.from.as_ref()).is_some_and(|from| from.background);
+    if let Some(caller) = &local {
         cx.update(|cx| {
             let caller = caller.read(cx);
             let limits = &caller.rules;
@@ -916,7 +1079,7 @@ async fn new(
         rules,
         parent: parent.map(ThreadParent::Thread),
         // The thread running `hal` delegated it, whatever its sidebar parent.
-        reports_to: caller_id.clone(),
+        reports_to: reports_to.clone(),
         background,
     };
     let prompt = opts.text();
@@ -929,6 +1092,11 @@ async fn new(
         focus: opts.focus,
     };
     let targeted = show.targeted();
+    if crate::headless() && (opts.focus || targeted) {
+        return fail(
+            "This computer has no window: --focus, --workspace and --pane don't apply here.",
+        );
+    }
     if background && opts.focus {
         let msg = if opts.background {
             "Choose --background or --focus."
@@ -988,15 +1156,16 @@ async fn new(
             .map(|c| (c.root.clone(), c.branch.clone()));
         (t.id.clone(), last_notice_error(t), t.cwd.clone(), worktree)
     });
+    let shown_id = caller.q(&id);
     if let Some(err) = started {
-        return fail(format!("Created thread {id}, but its message didn't go out:\n{err}"));
+        return fail(format!("Created thread {shown_id}, but its message didn't go out:\n{err}"));
     }
-    let mut header = format!("Started thread {id} in {}.", folder.display());
+    let mut header = format!("Started thread {shown_id} in {}.", folder.display());
     if let Some((root, branch)) = worktree {
         let branch = branch.map(|b| format!(" on branch {b}")).unwrap_or_default();
         header = format!("{header} It works in the new worktree {}{branch}.", root.display());
     }
-    if background && caller_id.is_some() {
+    if background && reports_to.is_some() {
         header = format!(
             "{header}\nIt runs in the background and works for this thread: it sends its questions and results here rather than asking the user. Questions only the user can answer, and showing them its screenshots, are this thread's to do."
         );
@@ -1010,7 +1179,7 @@ async fn new(
     }
     if opts.wait && !prompt.trim().is_empty() {
         progress.waiting(&id, &header, opts.timeout());
-        let reply = wait(&thread, opts.timeout(), cx).await;
+        let reply = wait(&thread, opts.timeout(), caller, cx).await;
         return Reply { output: format!("{header}\n{}", reply.output), ..reply };
     }
     ok(header)
@@ -1018,7 +1187,7 @@ async fn new(
 
 async fn send(
     opts: &mut Options,
-    caller: Option<&str>,
+    caller: Caller<'_>,
     progress: &Progress,
     cx: &mut AsyncApp,
 ) -> Reply {
@@ -1029,52 +1198,124 @@ async fn send(
     if text.trim().is_empty() {
         return fail("Nothing to send.");
     }
-    let thread = match cx.update(|cx| find(&id, cx)) {
+    if id.trim().starts_with(REPLY_PREFIX) {
+        return send_reply(id.trim(), text, opts, caller, cx).await;
+    }
+    let thread = match cx.update(|cx| find_in(&id, caller, cx)) {
         Ok(thread) => thread,
         Err(err) => return fail(err),
     };
-    if let Err(err) = load_history(&thread, cx).await {
-        return fail(err);
-    }
-    let result = cx.update(|cx| {
-        let sender = caller_sender(caller, cx);
-        thread.update(cx, |t, cx| {
-            let behind_prompt =
-                behind_prompt(&t.id, t.has_pending_permission(), t.is_running(), opts.queue)?;
-            t.prepare_history()?;
-            let before = t.item_count();
-            if opts.queue {
-                t.queue_from(text.clone(), Vec::new(), sender, cx);
-            } else {
-                t.send_from(text.clone(), Vec::new(), sender, cx);
-            }
-            match last_notice_error(t) {
-                Some(err) if t.item_count() > before => Err(err),
-                _ if behind_prompt => Ok((
-                    t.id.clone(),
-                    format!(
-                        "Queued for {}: it's waiting for the user to answer a prompt, and reads the message once that turn ends.",
-                        t.id
-                    ),
-                    true,
-                )),
-                _ => Ok((t.id.clone(), format!("Sent to {}.", t.id), false)),
-            }
-        })
-    });
+    let (local_id, sender) = cx.update(|cx| (thread.read(cx).id.clone(), caller.sender(cx)));
+    let shown = caller.q(&local_id);
+    let result = deliver(&thread, &shown, text, opts.queue, sender, cx)
+        .await
+        .map(|(header, behind)| (local_id, header, behind));
     match result {
         // Waiting would only report that it needs the user, as a failure,
         // though the message is safely queued.
         Ok((id, header, true)) if opts.wait => ok(format!(
-            "{header}\nNot waiting: it needs the user to answer first. `hal thread wait {id}` once they have."
+            "{header}\nNot waiting: it needs the user to answer first. `hal thread wait {}` once they have.",
+            caller.q(&id)
         )),
         Ok((id, header, _)) if opts.wait => {
             progress.waiting(&id, &header, opts.timeout());
-            let reply = wait(&thread, opts.timeout(), cx).await;
+            let reply = wait(&thread, opts.timeout(), caller, cx).await;
             Reply { output: format!("{header}\n{}", reply.output), ..reply }
         }
         Ok((_, header, _)) => ok(header),
         Err(err) => fail(err),
+    }
+}
+
+/// Send `text` to `thread` from `sender`, as `hal thread send` does: its
+/// history read in first, steering a running turn unless `queue`. Its
+/// header (`shown`: the thread's id as the caller reads it), and whether it
+/// waits behind a prompt for the user.
+pub(crate) async fn deliver(
+    thread: &Entity<Thread>,
+    shown: &str,
+    text: String,
+    queue: bool,
+    sender: Option<Sender>,
+    cx: &mut AsyncApp,
+) -> Result<(String, bool), String> {
+    load_history(thread, cx).await?;
+    cx.update(|cx| {
+        thread.update(cx, |t, cx| {
+            let behind_prompt =
+                behind_prompt(shown, t.has_pending_permission(), t.is_running(), queue)?;
+            t.prepare_history()?;
+            let before = t.item_count();
+            if queue {
+                t.queue_from(text, Vec::new(), sender, cx);
+            } else {
+                t.send_from(text, Vec::new(), sender, cx);
+            }
+            match last_notice_error(t) {
+                Some(err) if t.item_count() > before => Err(err),
+                _ if behind_prompt => Ok((
+                    format!(
+                        "Queued for {shown}: it's waiting for the user to answer a prompt, and reads the message once that turn ends."
+                    ),
+                    true,
+                )),
+                _ => Ok((format!("Sent to {shown}."), false)),
+            }
+        })
+    })
+}
+
+/// `reply:<device>:<thread>`'s device id and thread id, if well formed: 32
+/// hex digits and a UUID.
+fn reply_address(address: &str) -> Option<(&str, &str)> {
+    let (device, thread) = address.strip_prefix(REPLY_PREFIX)?.split_once(':')?;
+    let hex = device.len() == 32 && device.bytes().all(|b| b.is_ascii_hexdigit());
+    (hex && uuid::Uuid::parse_str(thread).is_ok()).then_some((device, thread))
+}
+
+/// `hal thread send reply:<device>:<thread> …`: back over that computer's
+/// link to its thread that wrote here. Only from a thread here, and without
+/// `--wait`. Nothing is held: if that computer isn't connected, it fails.
+async fn send_reply(
+    address: &str,
+    text: String,
+    opts: &Options,
+    caller: Caller<'_>,
+    cx: &mut AsyncApp,
+) -> Reply {
+    let Some((device, thread)) = reply_address(address) else {
+        return fail(format!("“{address}” isn't a thread on another computer."));
+    };
+    if opts.wait {
+        return fail(
+            "`--wait` doesn't reach a thread on another computer: send the message, and it \
+             answers with `hal thread send` if it needs to.",
+        );
+    }
+    let Some(from) = caller.local() else {
+        return fail("Only a thread's agent replies to a thread on another computer.");
+    };
+    let from = cx.update(|cx| {
+        let found = find(from, cx).ok().map(|t| t.read(cx));
+        hal_remote_proto::FromThread {
+            id: from.to_owned(),
+            title: found.and_then(|t| t.title.as_ref().map(ToString::to_string)),
+            background: found.is_some_and(Thread::background),
+        }
+    });
+    let sent =
+        cx.update(|cx| crate::remote::thread_message(device, thread, text, opts.queue, from, cx));
+    let answer = match sent {
+        Ok(answer) => answer,
+        Err(err) => return fail(err),
+    };
+    match answer.await {
+        Ok(None) => ok(format!("Sent to {address}.")),
+        Ok(Some(err)) => fail(err),
+        Err(_) => fail(
+            "The other computer went away before it said whether the message arrived: it may \
+             or may not have. Don't send it again; its thread can ask for it.",
+        ),
     }
 }
 
@@ -1104,7 +1345,12 @@ async fn load_history(thread: &Entity<Thread>, cx: &mut AsyncApp) -> Result<(), 
 
 /// Wait until the thread is idle or needs the user, then report. `None`:
 /// no time limit.
-async fn wait(thread: &Entity<Thread>, timeout: Option<Duration>, cx: &mut AsyncApp) -> Reply {
+async fn wait(
+    thread: &Entity<Thread>,
+    timeout: Option<Duration>,
+    caller: Caller<'_>,
+    cx: &mut AsyncApp,
+) -> Reply {
     if let Err(err) = load_history(thread, cx).await {
         return fail(err);
     }
@@ -1133,10 +1379,12 @@ async fn wait(thread: &Entity<Thread>, timeout: Option<Duration>, cx: &mut Async
             (t.is_running() || steering || t.has_pending_dispatch(), needs_you)
         });
         if let Some(why) = needs_you {
-            return cx.update(|cx| fail(format!("Needs the user:{why}\n{}", show(thread, 3, cx))));
+            return cx.update(|cx| {
+                fail(format!("Needs the user:{why}\n{}", show(thread, 3, caller, cx)))
+            });
         }
         if !running && Instant::now() > settle {
-            return cx.update(|cx| ok(finished(thread, cx)));
+            return cx.update(|cx| ok(finished(thread, caller, cx)));
         }
         if let (Some(deadline), Some(timeout)) = (deadline, timeout)
             && Instant::now() > deadline
@@ -1145,7 +1393,7 @@ async fn wait(thread: &Entity<Thread>, timeout: Option<Duration>, cx: &mut Async
                 fail(format!(
                     "Still working after {}s.\n{}",
                     timeout.as_secs(),
-                    show(thread, 3, cx)
+                    show(thread, 3, caller, cx)
                 ))
             });
         }
@@ -1154,9 +1402,9 @@ async fn wait(thread: &Entity<Thread>, timeout: Option<Duration>, cx: &mut Async
 }
 
 /// The last turn's reply (and how it ended).
-fn finished(thread: &Entity<Thread>, cx: &App) -> String {
+fn finished(thread: &Entity<Thread>, caller: Caller<'_>, cx: &App) -> String {
     let t = thread.read(cx);
-    let mut out = format!("{} is idle.", t.id);
+    let mut out = format!("{} is idle.", caller.q(&t.id));
     let items = match t.history() {
         Ok(items) => items,
         Err(err) => return err,
@@ -1202,11 +1450,11 @@ fn env_list(env: &BTreeMap<String, String>, sep: &str) -> String {
     env.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(sep)
 }
 
-fn show(thread: &Entity<Thread>, last: usize, cx: &App) -> String {
+fn show(thread: &Entity<Thread>, last: usize, caller: Caller<'_>, cx: &App) -> String {
     let t = thread.read(cx);
     let mut out = format!(
         "{}  {}\n{}  ·  {}  ·  {}{}",
-        t.id,
+        caller.q(&t.id),
         title(t),
         status(t),
         t.cwd.display(),
@@ -1225,13 +1473,17 @@ fn show(thread: &Entity<Thread>, last: usize, cx: &App) -> String {
         out.push_str(&line);
     }
     match &t.parent {
-        Some(ThreadParent::Thread(id)) => out.push_str(&format!("\nstarted by thread {id}")),
+        Some(ThreadParent::Thread(id)) => {
+            out.push_str(&format!("\nstarted by thread {}", caller.q(id)))
+        }
         Some(ThreadParent::Plugin(id)) => out.push_str(&format!("\nstarted by plugin {id}")),
         None => {}
     }
     if t.background() {
         out.push_str("\nbackground thread (finished alerts muted)");
         if let Some(id) = &t.reports_to {
+            // A reply address stays as it is: it's what `send` takes.
+            let id = if id.starts_with(REPLY_PREFIX) { id.clone() } else { caller.q(id) };
             out.push_str(&format!(", works for thread {id}"));
         }
     }
@@ -1441,6 +1693,132 @@ mod tests {
             max_tokens,
             auto_compact_at,
         }
+    }
+
+    const SERVER: &str = "0123456789abcdef";
+    const DEVICE: &str = "00112233445566778899aabbccddeeff";
+    const FROM: &str = "5d2c0000-1111-2222-3333-444455556666";
+
+    fn remote(background: bool) -> RemoteCaller {
+        RemoteCaller {
+            device: DEVICE.into(),
+            device_name: "Ada's MacBook Pro".into(),
+            from: Some(hal_remote_proto::FromThread {
+                id: FROM.into(),
+                title: Some("Coordinator".into()),
+                background,
+            }),
+            server: SERVER.into(),
+        }
+    }
+
+    /// `hal thread <args>` run for `caller` in a bare app, to the end.
+    fn run_in(app: &gpui::TestAppContext, args_: &str, caller: &RemoteCaller) -> (bool, String) {
+        let out = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let (o, words, caller) = (out.clone(), args(args_), caller.clone());
+        app.to_async()
+            .spawn(async move |cx| {
+                let reply =
+                    run(&words, Path::new(""), Caller::Remote(&caller), &Progress::default(), cx)
+                        .await;
+                *o.borrow_mut() = Some((reply.ok, reply.output));
+            })
+            .detach();
+        app.run_until_parked();
+        out.borrow_mut().take().expect("it finished")
+    }
+
+    /// The thread a remote caller started.
+    fn worker(cx: &App) -> Entity<Thread> {
+        threads(cx).into_iter().find(|t| t.read(cx).reports_to.is_some()).expect("a worker")
+    }
+
+    #[test]
+    fn a_remote_callers_worker_reports_back_and_has_no_parent() {
+        let app = crate::plugins::registry::tests::bare_app();
+        let dir = std::env::temp_dir().join(format!("hal-330-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let caller = remote(true);
+        // No folder there: refused, nothing made.
+        let (ok, out) = run_in(&app, "new go", &caller);
+        assert!(!ok && out.contains("--cwd"), "{out}");
+        let (ok, out) = run_in(&app, "new --cwd relative go", &caller);
+        assert!(!ok && out.contains("--cwd"), "{out}");
+        let (ok, out) = run_in(&app, &format!("new --cwd {}", dir.display()), &caller);
+        assert!(ok, "{out}");
+        // Its id comes back qualified, and it works for the caller.
+        assert!(out.starts_with(&format!("Started thread remote:{SERVER}:")), "{out}");
+        assert!(out.contains("works for this thread"), "{out}");
+        app.update(|cx| {
+            let worker = worker(cx);
+            let worker = worker.read(cx);
+            assert_eq!(worker.reports_to.as_deref(), Some(&*format!("reply:{DEVICE}:{FROM}")));
+            assert_eq!(worker.parent, None);
+            // Background, as its caller is.
+            assert!(worker.background());
+            let note = worker.worker_prompt().unwrap();
+            assert!(note.contains(&format!("hal thread send reply:{DEVICE}:{FROM}")), "{note}");
+            assert!(note.contains("final reply"), "{note}");
+        });
+        // Listed and shown with qualified ids; its reply address as it is.
+        let (_, list) = run_in(&app, "list", &caller);
+        assert!(list.lines().all(|l| l.starts_with(&format!("remote:{SERVER}:"))), "{list}");
+        let id = app.update(|cx| worker(cx).read(cx).id.clone());
+        let (ok, shown) = run_in(&app, &format!("show {id}"), &caller);
+        assert!(ok && shown.starts_with(&format!("remote:{SERVER}:{id}")), "{shown}");
+        assert!(shown.contains(&format!("works for thread reply:{DEVICE}:{FROM}")), "{shown}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_remote_caller_is_told_of_missing_threads_in_its_own_ids() {
+        let app = crate::plugins::registry::tests::bare_app();
+        let (ok, out) = run_in(&app, "show zzzz", &remote(false));
+        assert!(!ok, "{out}");
+        assert!(out.contains(&format!("“remote:{SERVER}:zzzz”")), "{out}");
+        assert!(out.contains(&format!("`hal thread list --on {SERVER}`")), "{out}");
+        let (_, out) = run_in(&app, "unarchive zzzz", &remote(false));
+        assert!(out.contains(&format!("`hal thread list --archived --on {SERVER}`")), "{out}");
+    }
+
+    #[test]
+    fn a_remote_callers_messages_are_its_threads_not_the_users() {
+        let sender = remote(false).sender();
+        let Sender::Thread { id, title } = &sender else { panic!("{sender:?}") };
+        assert_eq!(id, &format!("reply:{DEVICE}:{FROM}"));
+        assert_eq!(title.as_deref(), Some("Coordinator on Ada's MacBook Pro"));
+        // Not the user: it doesn't move a background thread to the front.
+        assert!(!sender.is_user());
+        // From a terminal there (no thread): the user at that computer.
+        let user = RemoteCaller { from: None, ..remote(false) };
+        assert!(user.sender().is_user());
+        assert_eq!(user.reply_to(), None);
+        assert_eq!(Caller::Remote(&user).q("t1"), format!("remote:{SERVER}:t1"));
+        assert_eq!(Caller::Local("x").q("t1"), "t1");
+    }
+
+    #[test]
+    fn reply_addresses_and_remote_ids_are_never_local() {
+        let address = format!("reply:{DEVICE}:{FROM}");
+        assert_eq!(reply_address(&address), Some((DEVICE, FROM)));
+        for bad in [
+            format!("reply:{DEVICE}:not-a-uuid"),
+            format!("reply:abc:{FROM}"),
+            format!("remote:{SERVER}:{FROM}"),
+            FROM.to_owned(),
+        ] {
+            assert_eq!(reply_address(&bad), None, "{bad}");
+        }
+        assert!(refuse_remote(&address).unwrap_err().contains("send"));
+        assert!(refuse_remote(&format!("remote:{SERVER}:{FROM}")).is_err());
+        assert!(refuse_remote(FROM).is_ok());
+    }
+
+    #[test]
+    fn relative_paths_need_a_folder() {
+        assert_eq!(resolve(Path::new(""), "/srv/a"), Ok("/srv/a".into()));
+        assert!(resolve(Path::new(""), "a").is_err());
+        assert_eq!(resolve(Path::new("/w"), "a"), Ok("/w/a".into()));
     }
 
     #[test]

@@ -485,7 +485,7 @@ fn promotes_from_background(envelope: &Envelope) -> Foreground {
 /// first session (`session/resume` gets no appended prompt yet, T-1cq7). A
 /// direct message from the user in between is covered by its last sentence.
 pub(crate) fn worker_note(coordinator: &str) -> String {
-    format!(
+    let mut note = format!(
         "This is a background thread: the thread {coordinator} started it to work on its behalf, \
          and the user follows this work through that thread, not here. While delegated, send \
          your questions, the decisions you need and your results to that thread with `hal thread \
@@ -498,7 +498,16 @@ pub(crate) fn worker_note(coordinator: &str) -> String {
          the user something mean that thread, while you work for it. If the user writes to you \
          here directly (on this computer or over a remote connection, rather than through a \
          thread or plugin), answer them, and tell that thread what they said."
-    )
+    );
+    // A thread on another computer: its link may be down when a report goes.
+    if coordinator.starts_with(crate::plugins::cli_thread::REPLY_PREFIX) {
+        note.push_str(
+            " That thread is on another computer. When a report to it fails or its outcome is \
+             unknown, don't retry it: put the full report in your final reply, which that thread \
+             reads with `hal thread wait` or `show` once it's connected again.",
+        );
+    }
+    note
 }
 
 /// What Claude reads for a message: its text, under its sender's header
@@ -736,6 +745,10 @@ pub struct Thread {
     /// in the background, its agent sends questions and results there rather
     /// than asking the user (see [`worker_note`]).
     pub reports_to: Option<String>,
+    /// The paired computers (their server ids) this thread sent `hal`
+    /// commands to: only they may send it messages back
+    /// (`Event::ThreadMessage`). Never taken back; a fork has none.
+    pub reply_from: Vec<String>,
     /// Appended to the system prompt of every session it starts.
     pub instructions: Option<String>,
     /// Extra environment for every process it starts, resumes included (so
@@ -1085,6 +1098,7 @@ impl Thread {
             plugin_source: None,
             parent: None,
             reports_to: None,
+            reply_from: Vec::new(),
             instructions: None,
             env: BTreeMap::new(),
             rules: PermissionRules::default(),
@@ -1436,6 +1450,7 @@ impl Thread {
         thread.plugin_source = snapshot.plugin_source;
         thread.parent = snapshot.parent;
         thread.reports_to = snapshot.reports_to;
+        thread.reply_from = snapshot.reply_from;
         thread.instructions = snapshot.instructions;
         thread.env = snapshot.env;
         thread.rules = snapshot.rules;
@@ -1590,6 +1605,7 @@ impl Thread {
             plugin_source: self.plugin_source.as_deref(),
             parent: self.parent.as_ref(),
             reports_to: self.reports_to.as_deref(),
+            reply_from: &self.reply_from,
             instructions: self.instructions.as_deref(),
             env: &self.env,
             rules: &self.rules,
@@ -1851,6 +1867,16 @@ impl Thread {
         self.finished_unseen = unseen;
         self.persist_dirty = true;
         cx.notify();
+    }
+
+    /// Let paired computer `server` send this thread messages back
+    /// ([`Thread::reply_from`]): it's about to get a command from it.
+    pub fn allow_replies_from(&mut self, server: &str, cx: &mut Context<Self>) {
+        if !self.reply_from.iter().any(|s| s == server) {
+            self.reply_from.push(server.to_owned());
+            self.persist_dirty = true;
+            cx.emit(ThreadEvent::MetadataChanged);
+        }
     }
 
     /// Whether this thread runs in background mode (finished/error alerts and

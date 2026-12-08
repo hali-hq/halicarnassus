@@ -94,6 +94,12 @@ pub enum Feature {
     /// all off the connection, as it did before; an older host never grants
     /// it, so a client offers no "No project" choice to one.
     Projectless,
+    /// `hal` commands forwarded from the client's threads
+    /// ([`crate::Request::Hal`]), and replies to them
+    /// ([`crate::Event::ThreadMessage`]). **Granted only with
+    /// [`Feature::DesktopViews`]**, so only to a device paired as a
+    /// computer; an older host never grants it.
+    HalCommands,
     /// One this peer doesn't know (from a newer one): never granted.
     #[serde(other)]
     Unknown,
@@ -101,7 +107,7 @@ pub enum Feature {
 
 impl Feature {
     /// Every feature this build knows, which a host grants when asked.
-    pub const ALL: [Feature; 12] = [
+    pub const ALL: [Feature; 13] = [
         Feature::RichItems,
         Feature::ItemDetail,
         Feature::SeenApart,
@@ -114,6 +120,7 @@ impl Feature {
         Feature::DesktopEvents,
         Feature::ThreadArchive,
         Feature::Projectless,
+        Feature::HalCommands,
     ];
 
     /// The features of `asked` that `known` has too, once each, in
@@ -134,7 +141,9 @@ impl Feature {
     /// The feature this one is granted only with.
     pub fn requires(self) -> Option<Feature> {
         match self {
-            Feature::TerminalInput | Feature::DesktopEvents => Some(Feature::DesktopViews),
+            Feature::TerminalInput | Feature::DesktopEvents | Feature::HalCommands => {
+                Some(Feature::DesktopViews)
+            }
             Feature::TerminalCreate | Feature::TerminalClose => Some(Feature::TerminalInput),
             _ => None,
         }

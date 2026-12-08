@@ -18,6 +18,7 @@ mod archive;
 pub(crate) mod closing;
 mod convert;
 mod devices;
+mod hal;
 mod lan;
 mod netwatch;
 pub(crate) mod pairing;
@@ -26,6 +27,8 @@ mod server;
 mod tailscale;
 mod term_stream;
 pub(crate) mod terminals;
+
+pub use hal::thread_message;
 
 /// For `HAL_TERMINAL_DUMP`: each connection's terminal frames, parts and
 /// bytes written so far.
@@ -583,6 +586,8 @@ struct Remote {
     probing: Option<u64>,
     /// What the last failed probe said, so it's logged once.
     probe_failed: Option<String>,
+    /// Paired computers' `hal` commands running here, and replies sent back.
+    hal: hal::Hal,
 }
 
 impl Remote {
@@ -626,6 +631,7 @@ impl Remote {
             probed: None,
             probing: None,
             probe_failed: None,
+            hal: hal::Hal::default(),
         }
     }
 }
@@ -2309,6 +2315,7 @@ fn inbound(inbound: Inbound, cx: &mut App) {
             terminals::closed(conn, cx);
             views::closed(conn, cx);
             let remote = cx.global_mut::<Remote>();
+            remote.hal.closed(conn);
             if remote.conns.remove(&conn).is_some() && !has_full(remote) {
                 remote.sent_projects.clear();
                 remote.sent_threads.clear();
@@ -3224,6 +3231,11 @@ async fn answer(
             })
         }
         Request::NewThread(new) => new_thread(new, conn, &device, cx).await,
+        Request::Hal { args, from, cwd } => hal::run(conn, args, from, cwd, cx).await,
+        Request::ThreadMessageResult { op, error } => {
+            cx.update(|cx| hal::result(conn, &op, error, cx));
+            Ok(Response::Done)
+        }
         Request::Send { thread, text, images, queue, op: _ } => {
             let entity = loaded(conn, &thread, cx).await?;
             cx.update(|cx| {

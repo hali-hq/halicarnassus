@@ -373,7 +373,7 @@ pub async fn project(args: &[String], cwd: &Path, cx: &mut AsyncApp) -> Reply {
     }
 }
 
-fn list_projects(cx: &mut App) -> String {
+pub(super) fn list_projects(cx: &mut App) -> String {
     let state = app_state::get(cx).read(cx);
     if state.projects.is_empty() {
         return "No projects yet: `hal project add <folder>` opens one.".into();

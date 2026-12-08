@@ -1399,7 +1399,8 @@ fn another_computer_says_so_and_older_peers_take_it_for_a_phone() {
             "terminal_close",
             "desktop_events",
             "thread_archive",
-            "projectless"
+            "projectless",
+            "hal_commands"
         ])
     );
     // An older host reads it as a feature it doesn't know, and grants it
@@ -2528,4 +2529,75 @@ fn an_account_without_its_models_reads_as_offering_all() {
     assert!(old.models.is_empty());
     let local = Account { models: vec!["hal.claude:qwen3:8b".into()], ..old };
     assert_eq!(round_trip(&local)["models"], json!(["hal.claude:qwen3:8b"]));
+}
+
+#[test]
+fn hal_commands_and_replies_round_trip() {
+    let from = FromThread { id: "t-1".into(), title: Some("Coordinator".into()), background: true };
+    let hal = Request::Hal {
+        args: vec!["thread".into(), "list".into()],
+        from: Some(from.clone()),
+        cwd: Some("/w/app".into()),
+    };
+    assert_eq!(
+        round_trip(&ClientMessage { id: 3, request: hal }),
+        json!({"id": 3, "request": "hal", "args": ["thread", "list"],
+               "from": {"id": "t-1", "title": "Coordinator", "background": true},
+               "cwd": "/w/app"})
+    );
+    // Neither a caller nor a folder: both left out.
+    let bare = Request::Hal { args: vec!["models".into()], from: None, cwd: None };
+    assert_eq!(round_trip(&bare), json!({"request": "hal", "args": ["models"]}));
+    let output = ServerMessage::Reply {
+        id: 3,
+        result: ReplyResult::Ok(Response::HalOutput { ok: false, output: "No.".into() }),
+    };
+    assert_eq!(
+        round_trip(&output),
+        json!({"message": "reply", "id": 3,
+               "ok": {"response": "hal_output", "ok": false, "output": "No."}})
+    );
+    let message = Event::ThreadMessage {
+        op: "op-1".into(),
+        thread: "t-1".into(),
+        text: "Done.".into(),
+        queue: true,
+        from: FromThread { id: "w-9".into(), title: None, background: false },
+    };
+    assert_eq!(
+        round_trip(&ServerMessage::Event(message)),
+        json!({"message": "event", "event": "thread_message", "op": "op-1", "thread": "t-1",
+               "text": "Done.", "queue": true, "from": {"id": "w-9"}})
+    );
+    for (error, wire) in [
+        (None, json!({"id": 4, "request": "thread_message_result", "op": "op-1"})),
+        (
+            Some("No.".to_owned()),
+            json!({"id": 4, "request": "thread_message_result", "op": "op-1", "error": "No."}),
+        ),
+    ] {
+        let result = Request::ThreadMessageResult { op: "op-1".into(), error };
+        assert_eq!(round_trip(&ClientMessage { id: 4, request: result }), wire);
+    }
+}
+
+#[test]
+fn hal_commands_need_desktop_views_and_older_peers_ignore_them() {
+    // Only with desktop views: a phone never gets it.
+    assert!(!Feature::granted(&[Feature::HalCommands], &Feature::ALL).contains(&Feature::HalCommands));
+    let computer = Feature::granted(&[Feature::DesktopViews, Feature::HalCommands], &Feature::ALL);
+    assert!(computer.contains(&Feature::HalCommands));
+    // An older host doesn't know it: never granted, and the request reads
+    // as one it doesn't know, which it answers with an error.
+    let old_host = [Feature::DesktopViews];
+    assert!(!Feature::granted(&Feature::ALL, &old_host).contains(&Feature::HalCommands));
+    let request: ClientMessage =
+        serde_json::from_value(json!({"id": 1, "request": "hal_v2", "args": []})).unwrap();
+    assert_eq!(request.request, Request::Unknown);
+    // An older client ignores the event.
+    let event: Event = serde_json::from_value(
+        json!({"event": "thread_message_v2", "op": "o", "thread": "t", "text": "x"}),
+    )
+    .unwrap();
+    assert_eq!(event, Event::Unknown);
 }

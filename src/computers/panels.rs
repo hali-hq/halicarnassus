@@ -311,6 +311,14 @@ pub enum Effect {
         view: u64,
         process: String,
     },
+    /// A thread there replies to a local one ([`super::forward::deliver`]).
+    ThreadMessage {
+        op: String,
+        thread: String,
+        text: String,
+        queue: bool,
+        from: proto::FromThread,
+    },
 }
 
 impl Extension for Desktop {
@@ -445,6 +453,12 @@ impl Extension for Desktop {
                 self.terms.has_news()
             }
             Event::TerminalBoot { boot } => self.terminal_boot(boot, out),
+            // Never dropped, unlike a burst of view effects: the computer
+            // waits for its answer.
+            Event::ThreadMessage { op, thread, text, queue, from } => {
+                self.effects.push(Effect::ThreadMessage { op, thread, text, queue, from });
+                true
+            }
             // The session's own, or the phone's.
             _ => false,
         };
@@ -3272,6 +3286,9 @@ fn carry_out(server: &str, effect: Effect, touched: &mut HashSet<u64>, cx: &mut 
             }
         }
         Effect::Copy { text } => crate::dev_terminals::write_clipboard(text, cx),
+        Effect::ThreadMessage { op, thread, text, queue, from } => {
+            super::forward::deliver(server, op, thread, text, queue, from, cx);
+        }
         Effect::CopyImage { image } => copy_image(server, image, cx),
         Effect::Toast { plugin_name, key, level, title, body } => {
             let name = super::actions::server_name(server, cx);

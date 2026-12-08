@@ -51,6 +51,9 @@ pub(super) struct Granted {
     /// project" group, its threads, their archive entries and alerts, and
     /// starting one.
     pub projectless: bool,
+    /// Forwarded `hal` commands and replies back ([`Feature::HalCommands`],
+    /// only with `desktop`).
+    pub hal: bool,
 }
 
 impl Granted {
@@ -67,6 +70,7 @@ impl Granted {
             desktop_events: features.contains(&Feature::DesktopEvents),
             archive: features.contains(&Feature::ThreadArchive),
             projectless: features.contains(&Feature::Projectless),
+            hal: features.contains(&Feature::HalCommands),
         }
     }
 

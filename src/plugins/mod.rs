@@ -32,7 +32,7 @@ mod cli_log;
 mod cli_pending;
 mod cli_quota;
 mod cli_server;
-mod cli_thread;
+pub(crate) mod cli_thread;
 pub(crate) mod compile_cache;
 pub mod config;
 mod dividers;
