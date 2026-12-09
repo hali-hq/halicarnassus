@@ -427,9 +427,13 @@ private fun PairedNav(
     // The open project went from its Mac (or a remembered one no longer exists).
     val hubMachine = openHost?.let { host -> machines.firstOrNull { it.hostId == host } }
     val hubProjects = hubMachine?.projects?.collectAsStateWithLifecycle()?.value.orEmpty()
-    LaunchedEffect(hubProjects, openProject) {
+    LaunchedEffect(hubMachine, hubProjects, openProject) {
         val path = openProject ?: return@LaunchedEffect
-        if (hubProjects.isNotEmpty() && hubProjects.none { it.path == path }) {
+        // The computer's list as it is now: just after a pick on another computer,
+        // [hubProjects] still holds the old computer's for a frame, and the pick
+        // would read as gone, so the first project opened instead.
+        val listed = hubMachine?.projects?.value.orEmpty()
+        if (listed.isNotEmpty() && listed.none { it.path == path }) {
             openHost?.let { tabPrefs.setLastProject(it, null) }
             openProject = null
             // The filler below opens the next project in its place.
