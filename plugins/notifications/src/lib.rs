@@ -103,6 +103,9 @@ impl Notifications {
         if toasts.is_empty() {
             return div();
         }
+        // Paired computers' names, read once, only when one sent a toast.
+        let remote = toasts.iter().any(|n| hal_sdk::remote::server_id(&n.source).is_some());
+        let computers = remote.then(hal_sdk::remote::Computers::read);
         let hidden = toasts.len().saturating_sub(MAX_SHOWN);
         let shown = toasts.into_iter().skip(hidden);
         div()
@@ -125,7 +128,12 @@ impl Notifications {
                     ),
                 )
             })
-            .children(shown.map(|n| toast(&n)))
+            .children(shown.map(|n| {
+                let computer = (computers.as_ref())
+                    .zip(hal_sdk::remote::server_id(&n.source))
+                    .and_then(|(c, server)| c.name(server).map(str::to_owned));
+                toast(&n, computer)
+            }))
     }
 }
 
@@ -165,7 +173,23 @@ fn on_first_line(el: El) -> El {
         .child(el)
 }
 
-fn toast(n: &Notification) -> El {
+/// A small mark naming the paired computer a toast came from: its icon
+/// and name, as the sidebar shows it.
+fn computer_chip(name: String) -> El {
+    div()
+        .flex_1()
+        .min_w_0()
+        .flex_row()
+        .items_center()
+        .gap(4.)
+        .text_xs()
+        .text_color("text-faint")
+        .child(icon("cpu").size(11.).flex_none())
+        .child(div().min_w_0().truncate().child(name))
+}
+
+/// `n`'s toast; `computer`: the paired computer it came from, if another's.
+fn toast(n: &Notification, computer: Option<String>) -> El {
     let (glyph, color) = level_look(n.level);
     let urgent = !fades(n);
     let body = n.body.as_deref().map(|b| clip(b, MAX_BODY));
@@ -189,13 +213,40 @@ fn toast(n: &Notification) -> El {
         .tooltip("Dismiss")
         .on_click(action("dismiss", n.id))
         .child(icon("x").size(13.));
+    let text_column = div()
+        .flex_1()
+        .min_w(0.)
+        .flex_col()
+        .gap(4.)
+        .child(
+            text(n.title.clone())
+                .text_sm()
+                .semibold()
+                .line_height(TITLE_LINE_HEIGHT)
+                .line_clamp(MAX_TITLE_LINES),
+        )
+        .when_some(body, |d, body| {
+            d.child(text(body).text_xs().line_height(1.4).text_color("text-muted"))
+        })
+        .when(!n.actions.is_empty(), |d| {
+            d.child(div().flex_row().flex_wrap().gap(6.).pt(8.).children(n.actions.iter().map(
+                |a| button(a.label.clone()).on_click(action("act", format!("{}:{}", n.id, a.id))),
+            )))
+        });
+    // The level icon beside the title's first line, whether or not a
+    // paired computer's chip heads the toast.
+    let content = div()
+        .flex_1()
+        .min_w(0.)
+        .flex_row()
+        .items_start()
+        .gap(10.)
+        .child(on_first_line(icon(glyph).size(16.).text_color(color).flex_none()))
+        .child(text_column);
     let card = div()
         .id(card_id.clone())
         .w_full()
         .relative()
-        .flex_row()
-        .items_start()
-        .gap(10.)
         .pl(13.)
         .pr(10.)
         .py(11.)
@@ -208,34 +259,25 @@ fn toast(n: &Notification) -> El {
         .hover(|s| s.bg("surface-hover"))
         .on_click(action("open", n.id))
         .tooltip(if n.open.is_some() { "Open" } else { "Dismiss" })
-        .child(wash)
-        .child(on_first_line(icon(glyph).size(16.).text_color(color).flex_none()))
-        .child(
-            div()
-                .flex_1()
-                .min_w(0.)
-                .flex_col()
-                .gap(4.)
-                .child(
-                    text(n.title.clone())
-                        .text_sm()
-                        .semibold()
-                        .line_height(TITLE_LINE_HEIGHT)
-                        .line_clamp(MAX_TITLE_LINES),
-                )
-                .when_some(body, |d, body| {
-                    d.child(text(body).text_xs().line_height(1.4).text_color("text-muted"))
-                })
-                .when(!n.actions.is_empty(), |d| {
-                    d.child(div().flex_row().flex_wrap().gap(6.).pt(8.).children(
-                        n.actions.iter().map(|a| {
-                            button(a.label.clone())
-                                .on_click(action("act", format!("{}:{}", n.id, a.id)))
-                        }),
-                    ))
-                }),
-        )
-        .child(on_first_line(dismiss));
+        .child(wash);
+    let card = match computer {
+        // A paired computer's: its chip and the dismiss button on top, then
+        // the toast as usual.
+        Some(name) => card
+            .flex_col()
+            .gap(4.)
+            .child(
+                div()
+                    .flex_row()
+                    .items_center()
+                    .gap(8.)
+                    .min_w_0()
+                    .child(computer_chip(name))
+                    .child(dismiss),
+            )
+            .child(content),
+        None => card.flex_row().items_start().gap(10.).child(content).child(on_first_line(dismiss)),
+    };
     div().w_full().relative().child(card).child(div().halo(Halo {
         target: card_id,
         color: faded(color, rim_strength),
@@ -496,12 +538,14 @@ impl Plugin for Notifications {
         // has focus (`views`). Turns starting and ending and prompts
         // appearing (`threads`, every thread) send the thread
         // notifications; a turn's reply is read when it ends, so not
-        // `thread-items`.
+        // `thread-items`. A paired computer's toast names it, as Settings
+        // calls it (`settings`).
         interests::subscribe(&[
             Interest::all(Topic::Notifications),
             Interest::all(Topic::Keybindings),
             Interest::all(Topic::Views),
             Interest::all(Topic::Threads),
+            Interest::all(Topic::Settings),
         ]);
         self.history = history::History::load();
         if let Some(previous) = previous {

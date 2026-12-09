@@ -14,7 +14,6 @@ use std::time::Duration;
 use gpui::{App, Global, Modifiers, Window};
 
 use super::{registry, runtime::t};
-use crate::processes::grants::PendingApprovals;
 
 /// Who shows a hint, and what it shows.
 #[derive(Default)]
@@ -307,7 +306,7 @@ fn tell(indices: &[usize], held: Modifiers, cx: &mut App) {
 fn free(window: &Window, cx: &App) -> bool {
     (window.is_window_active() || crate::dev::assume_focused())
         && !super::root::modal_open(cx)
-        && cx.try_global::<PendingApprovals>().is_none_or(|p| p.0.is_empty())
+        && !super::root::approval_up(cx)
         && !super::keys::capturing(cx)
         && !legend_shown()
 }

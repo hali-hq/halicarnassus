@@ -14,6 +14,7 @@
 //! and nothing here runs; on with no phone connected, state changes stop at
 //! [`state_changed`]'s first line.
 
+mod approvals;
 mod archive;
 pub(crate) mod closing;
 pub(crate) mod convert;
@@ -49,6 +50,8 @@ pub fn terminal_counters(cx: &App) -> Vec<serde_json::Value> {
         })
         .collect()
 }
+#[cfg(test)]
+mod approvals_tests;
 #[cfg(test)]
 mod completion_tests;
 #[cfg(test)]
@@ -710,6 +713,7 @@ pub fn init(cx: &mut App) {
     let (tx, mut rx) = mpsc::unbounded();
     cx.set_global(Remote::new(tx));
     views::init(cx);
+    approvals::init(cx);
     cx.spawn(async move |cx| {
         while let Some(inbound) = rx.next().await {
             cx.update(|cx| self::inbound(inbound, cx));
@@ -2461,6 +2465,9 @@ fn welcome(out: &Outbox, granted: rich::Granted, cx: &mut App) {
         let event = ServerMessage::Event(proto::Event::Thread(summary.clone()));
         send_for(out, &event, granted, &hidden);
     }
+    if granted.approvals {
+        approvals::welcome(out, cx);
+    }
     let remote = cx.global_mut::<Remote>();
     remote.images = images;
     if !has_full(remote) {
@@ -3432,6 +3439,14 @@ async fn answer(
                 Ok(Response::Done)
             })
         }
+        request @ (Request::AnswerApproval { .. } | Request::NotificationAction { .. }) => cx
+            .update(|cx| {
+                allowed(conn, &device, cx)?;
+                if !granted(conn, cx).approvals {
+                    return Err("Update the app on this computer to do that.".into());
+                }
+                approvals::request(request, cx)
+            }),
         Request::ThreadOp { thread, op } => cx.update(|cx| {
             allowed(conn, &device, cx)?;
             if !granted(conn, cx).thread_ops {

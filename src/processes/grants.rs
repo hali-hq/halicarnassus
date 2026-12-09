@@ -37,7 +37,10 @@
 //! they're built, since building runs the project's code), and allowing it
 //! allows those too: one question per project instead of one per capability.
 
-use std::path::PathBuf;
+use std::{
+    path::PathBuf,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 use gpui::{App, Global};
 
@@ -463,11 +466,27 @@ pub enum Question {
     DiskLog { minutes: u32 },
 }
 
+/// A question on the card, with the id that answers it from a paired
+/// device ([`answer_pending`]): a new one for each question asked, and
+/// again whenever the question grows, never reused while the app runs.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Pending {
+    pub id: u64,
+    pub question: Question,
+}
+
 /// Questions waiting to be answered, oldest first. The root shows the first.
 #[derive(Default)]
-pub struct PendingApprovals(pub Vec<Question>);
+pub struct PendingApprovals(pub Vec<Pending>);
 
 impl Global for PendingApprovals {}
+
+impl PendingApprovals {
+    /// The questions, oldest first.
+    pub fn questions(&self) -> impl Iterator<Item = &Question> {
+        self.0.iter().map(|p| &p.question)
+    }
+}
 
 /// The user's answer for `grantee` and `capability`: None if not asked yet.
 pub fn is_allowed(grantee: &Grantee, capability: &str, cx: &App) -> Option<bool> {
@@ -509,7 +528,7 @@ pub fn capability_states(
 /// Whether the user is being asked about `grantee` right now.
 pub fn is_pending(grantee: &Grantee, capability: &str, cx: &App) -> bool {
     cx.try_global::<PendingApprovals>().is_some_and(|p| {
-        p.0.iter().any(|q| {
+        p.questions().any(|q| {
             matches!(q, Question::Plugin { grantee: g, capabilities, .. }
                 if g == grantee && capabilities.iter().any(|c| c == capability))
         })
@@ -576,12 +595,12 @@ fn grant_each(grantee: &Grantee, capabilities: &[String], allow: bool, cx: &mut 
 fn settle(cx: &mut App) {
     if let Some(pending) = cx.try_global::<PendingApprovals>() {
         let mut questions = pending.0.clone();
-        for question in &mut questions {
-            if let Question::Plugin { grantee, capabilities, .. } = question {
+        for pending in &mut questions {
+            if let Question::Plugin { grantee, capabilities, .. } = &mut pending.question {
                 capabilities.retain(|c| is_allowed(grantee, c, cx).is_none());
             }
         }
-        questions.retain(|q| match q {
+        questions.retain(|p| match &p.question {
             Question::Plugin { capabilities, .. } => !capabilities.is_empty(),
             Question::Project { folder, .. } => project_trust(folder, cx).is_none(),
             Question::DiskLog { .. } => true,
@@ -601,13 +620,17 @@ pub fn request_approval(grantee: Grantee, id: &str, capability: &str, cx: &mut A
         return;
     }
     // A card about this plugin is up already: add this to it.
-    if let Some(Question::Plugin { capabilities, .. }) = cx
+    // A new id for it: an answer to the card as it was (from a paired
+    // device that hasn't heard yet) mustn't allow what it didn't show.
+    if let Some(pending) = cx
         .default_global::<PendingApprovals>()
         .0
         .iter_mut()
-        .find(|q| matches!(q, Question::Plugin { grantee: g, .. } if g == &grantee))
+        .find(|p| matches!(&p.question, Question::Plugin { grantee: g, .. } if g == &grantee))
+        && let Question::Plugin { capabilities, .. } = &mut pending.question
     {
         capabilities.push(capability.to_owned());
+        pending.id = next_pending_id();
         cx.refresh_windows();
         return;
     }
@@ -638,8 +661,15 @@ pub fn request_approval(grantee: Grantee, id: &str, capability: &str, cx: &mut A
     ask(Question::Plugin { id: id.to_owned(), name, grantee, from, capabilities }, cx);
 }
 
+/// A new [`Pending::id`].
+fn next_pending_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 fn ask(question: Question, cx: &mut App) {
-    cx.default_global::<PendingApprovals>().0.push(question);
+    let id = next_pending_id();
+    cx.default_global::<PendingApprovals>().0.push(Pending { id, question });
     cx.refresh_windows();
 }
 
@@ -672,7 +702,7 @@ pub fn project_trusts(cx: &App) -> Vec<t::ProjectTrust> {
 /// Whether the user is being asked to trust the project in `folder` right now.
 pub fn is_project_pending(folder: &str, cx: &App) -> bool {
     cx.try_global::<PendingApprovals>().is_some_and(|p| {
-        p.0.iter().any(|q| matches!(q, Question::Project { folder: f, .. } if f == folder))
+        p.questions().any(|q| matches!(q, Question::Project { folder: f, .. } if f == folder))
     })
 }
 
@@ -693,7 +723,7 @@ pub fn set_project_trust(folder: &str, allow: bool, cx: &mut App) {
     let listed: ProjectPlugins = cx
         .try_global::<PendingApprovals>()
         .and_then(|p| {
-            p.0.iter().find_map(|q| match q {
+            p.questions().find_map(|q| match q {
                 Question::Project { folder: f, plugins } if f == folder => Some(plugins.clone()),
                 _ => None,
             })
@@ -729,6 +759,19 @@ pub fn answer(question: &Question, allow: bool, cx: &mut App) {
     }
 }
 
+/// Answer question `id` from a paired device: only while it's still up,
+/// so an answer to a card that was answered elsewhere since (in the
+/// window, on another device) or went away does nothing.
+pub fn answer_pending(id: u64, allow: bool, cx: &mut App) -> Result<(), String> {
+    let question = cx
+        .try_global::<PendingApprovals>()
+        .and_then(|p| p.0.iter().find(|p| p.id == id))
+        .map(|p| p.question.clone())
+        .ok_or("That question isn't waiting any more: it was answered already, or went away.")?;
+    answer(&question, allow, cx);
+    Ok(())
+}
+
 // ---- Writing the log to disk ------------------------------------------------------
 
 /// Ask the user whether the app may write its log to disk for `minutes`
@@ -745,11 +788,13 @@ pub fn request_disk_log(minutes: u32, cx: &mut App) {
 /// Whether the user is being asked about writing the log to disk.
 pub fn is_disk_log_pending(cx: &App) -> bool {
     cx.try_global::<PendingApprovals>()
-        .is_some_and(|p| p.0.iter().any(|q| matches!(q, Question::DiskLog { .. })))
+        .is_some_and(|p| p.questions().any(|q| matches!(q, Question::DiskLog { .. })))
 }
 
 fn answer_disk_log(minutes: u32, allow: bool, cx: &mut App) {
-    cx.default_global::<PendingApprovals>().0.retain(|q| !matches!(q, Question::DiskLog { .. }));
+    cx.default_global::<PendingApprovals>()
+        .0
+        .retain(|p| !matches!(p.question, Question::DiskLog { .. }));
     if allow {
         crate::log::set_disk(minutes);
         crate::plugins::log_to_disk_changed(cx);
@@ -988,8 +1033,7 @@ mod tests {
                 request_approval(grantees[i].clone(), &ids[i], capability, cx);
             }
             cx.global::<PendingApprovals>()
-                .0
-                .iter()
+                .questions()
                 .map(|q| match q {
                     Question::Plugin { grantee, capabilities, .. } => {
                         (grantee.config_key(), capabilities.clone())
@@ -999,6 +1043,32 @@ mod tests {
                 })
                 .collect()
         })
+    }
+
+    #[test]
+    fn a_card_that_grows_gets_a_new_id_and_the_old_answer_does_nothing() {
+        let mut tasks = entry("tasks", Origin::Project, "hal.tasks");
+        if let Some(m) = tasks.manifest.as_mut() {
+            m.capabilities = vec!["read-files".to_owned()];
+        }
+        let r = registry(vec![tasks]);
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            cx.set_global(UiConfig::default());
+            let grantee = grantee_of(&r.entries[0], &r).unwrap();
+            cx.set_global(r);
+            let id = |cx: &App| cx.global::<PendingApprovals>().0[0].id;
+            request_approval(grantee.clone(), "hal.tasks", "read-files", cx);
+            let shown = id(cx);
+            // A paired desktop shows the card; the plugin asks for more.
+            request_approval(grantee.clone(), "hal.tasks", "write-files", cx);
+            assert_eq!(cx.global::<PendingApprovals>().0.len(), 1, "the same card");
+            assert_ne!(id(cx), shown, "with a new id");
+            // Allow on the card as the desktop showed it: refused, nothing granted.
+            assert!(answer_pending(shown, true, cx).is_err());
+            assert_eq!(is_allowed(&grantee, "read-files", cx), None);
+            assert_eq!(is_allowed(&grantee, "write-files", cx), None);
+        });
     }
 
     #[test]

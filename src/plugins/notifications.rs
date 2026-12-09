@@ -187,6 +187,8 @@ pub fn dismiss(id: u64, cx: &mut App) {
         if notification.source == HAL {
             super::held::dismissed(&notification.key, cx);
         }
+        // A paired computer's: dismissed there too.
+        crate::computers::approvals::acted(&notification.source, &notification.key, None, cx);
         changed(cx);
     }
 }
@@ -204,6 +206,15 @@ pub fn activate(id: u64, action: Option<String>, cx: &mut App) {
         && let Some(reference) = notification.open.clone()
     {
         open(reference, &notification.source, cx);
+    }
+    // A paired computer's: its buttons act there, on its own notification.
+    if crate::computers::approvals::acted(
+        &notification.source,
+        &notification.key,
+        action.clone(),
+        cx,
+    ) {
+        return;
     }
     // Whoever's click this is (see `drive::for_plugin`) goes with it.
     let principal = super::drive::for_plugin();

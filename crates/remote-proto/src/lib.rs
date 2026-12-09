@@ -213,6 +213,10 @@
 //! - [`Feature::ThreadOps`]: [`Request::ThreadOp`] renames, forks, moves to
 //!   the background, stops a background task or sends a queued message
 //!   now, and items carry [`ItemMeta::forkable`].
+//! - [`Feature::Approvals`]: the host's approval cards
+//!   ([`Event::Approvals`], answered with [`Request::AnswerApproval`]) and
+//!   its own notifications ([`Event::AppNotifications`], acted on with
+//!   [`Request::NotificationAction`]).
 //!
 //! # Archived threads
 //!
@@ -884,10 +888,76 @@ pub enum Request {
     /// [`Feature::Completion`]. Answered with [`Response::Files`]; empty
     /// while the folder's index still loads.
     SearchFiles { cwd: String, query: String, limit: u32 },
+    /// Answer approval card `id` ([`Event::Approvals`]) as the user. Only
+    /// with [`Feature::Approvals`]. The host applies it only while that card
+    /// is still up, so an answer to one answered elsewhere since does
+    /// nothing: it answers with an error then. Answered with
+    /// [`Response::Done`].
+    AnswerApproval { id: u64, allow: bool },
+    /// The user acted on the host's app notification `id`
+    /// ([`Event::AppNotifications`]): its button `action`, or with none,
+    /// dismissed it. Only with [`Feature::Approvals`]. Answered with
+    /// [`Response::Done`].
+    NotificationAction {
+        id: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        action: Option<String>,
+    },
     /// One this host doesn't know yet (from a newer app): answer it with an
     /// error reply, keeping the connection.
     #[serde(other)]
     Unknown,
+}
+
+/// An approval card waiting on the host ([`Event::Approvals`]), in the
+/// words its own window shows it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Approval {
+    /// What [`Request::AnswerApproval`] names. Never reused while the
+    /// host runs.
+    pub id: u64,
+    pub title: String,
+    pub intro: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub items: Vec<ApprovalItem>,
+    pub outro: String,
+    /// The small print under it (how to change the answer later).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub note: String,
+}
+
+/// A line in an [`Approval`]'s list: a name, then what it means.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalItem {
+    pub name: String,
+    pub detail: String,
+}
+
+/// One of the host's own notifications ([`Event::AppNotifications`]): a
+/// failed schedule, an update, a new model. Never a thread's: those come
+/// as [`Event::Notify`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppNotification {
+    /// What [`Request::NotificationAction`] names.
+    pub id: u64,
+    pub level: ToastLevel,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+    /// A thread on the host it's about, which a click opens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<NotificationButton>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub sticky: bool,
+}
+
+/// A button on an [`AppNotification`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotificationButton {
+    pub id: String,
+    pub label: String,
 }
 
 /// The most files one [`Request::SearchFiles`] answers with.
@@ -929,9 +999,13 @@ fn is_false(value: &bool) -> bool {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum ThreadOp {
-    Rename { title: String },
+    Rename {
+        title: String,
+    },
     /// Run in the background (or not): no alerts, out of the way.
-    Background { on: bool },
+    Background {
+        on: bool,
+    },
     /// A new thread from this one's conversation: all of it, or up to item
     /// `at` ([`ItemMeta::forkable`]). `id` (a UUID, only with `at`): the
     /// fork's id, which the client chooses so it can open the fork before
@@ -944,10 +1018,14 @@ pub enum ThreadOp {
         id: Option<String>,
     },
     /// Stop background task `task` of the thread.
-    StopTask { task: String },
+    StopTask {
+        task: String,
+    },
     /// Send queued message `message` ([`Outgoing::id`]) now: it steers the
     /// turn running.
-    SendQueued { message: u64 },
+    SendQueued {
+        message: u64,
+    },
     /// One this host doesn't know yet (from a newer app): refused.
     #[serde(other)]
     Unknown,
@@ -1155,9 +1233,13 @@ pub enum Response {
         output: String,
     },
     /// [`Request::Commands`]' list.
-    Commands { commands: Vec<Command> },
+    Commands {
+        commands: Vec<Command>,
+    },
     /// [`Request::SearchFiles`]' matches, best first.
-    Files { paths: Vec<String> },
+    Files {
+        paths: Vec<String>,
+    },
     /// Done, nothing to say.
     Done,
     /// One this app doesn't know yet (from a newer host): the request it
@@ -1491,6 +1573,13 @@ pub enum Event {
         queue: bool,
         from: FromThread,
     },
+    /// Only with [`Feature::Approvals`]: every approval card waiting on the
+    /// host, oldest first. Sent once connected and whenever it changes.
+    Approvals { approvals: Vec<Approval> },
+    /// Only with [`Feature::Approvals`]: the host's own notifications not
+    /// yet handled, oldest first. Sent once connected and whenever they
+    /// change.
+    AppNotifications { notifications: Vec<AppNotification> },
     /// One this app doesn't know yet (from a newer host): ignore it.
     #[serde(other)]
     Unknown,

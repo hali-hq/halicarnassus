@@ -31,6 +31,7 @@
 
 pub mod actions;
 mod alerts;
+pub mod approvals;
 pub mod complete;
 mod driver;
 pub mod forward;
@@ -60,6 +61,8 @@ use serde::{Deserialize, Serialize};
 #[cfg(test)]
 pub(crate) use mirror::ServerInfo;
 
+#[cfg(test)]
+mod approvals_tests;
 #[cfg(test)]
 mod repair_tests;
 pub use mirror::{Presence, ServerState};
@@ -213,6 +216,17 @@ fn handle(msg: Msg, cx: &mut App) {
                 Some(hal_remote_client::Connection::Connected { .. })
             ),
         };
+        let lost = changes
+            .connection
+            .as_ref()
+            .is_some_and(|c| !matches!(c, hal_remote_client::Connection::Connected { .. }));
+        approvals::apply(
+            &server,
+            changes.approvals.take(),
+            changes.app_notifications.take(),
+            lost,
+            cx,
+        );
         let applied = cx.global_mut::<Remotes>().mirror.apply(&server, changes);
         actions::drained(&server, extra, &applied, cx);
         routing::tell(applied, cx);

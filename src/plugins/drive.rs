@@ -225,10 +225,7 @@ pub(crate) fn as_synthetic<R>(f: impl FnOnce() -> R) -> R {
 /// Refuse input while an approval card is up: it covers the window, and
 /// only the user may answer it.
 fn no_approval_waiting(cx: &App) -> Result<(), String> {
-    let waiting = cx
-        .try_global::<crate::processes::grants::PendingApprovals>()
-        .is_some_and(|p| !p.0.is_empty());
-    if waiting {
+    if super::root::approval_up(cx) {
         Err("An approval card is waiting for the user to answer it. Input from `hal` waits until they have.".into())
     } else {
         Ok(())

@@ -1434,7 +1434,8 @@ fn another_computer_says_so_and_older_peers_take_it_for_a_phone() {
             "hal_commands",
             "secret_requests",
             "completion",
-            "thread_ops"
+            "thread_ops",
+            "approvals"
         ])
     );
     // An older host reads it as a feature it doesn't know, and grants it
@@ -2721,4 +2722,33 @@ fn move_thread_to_folder_round_trips() {
     }
     let old: OldRequest = serde_json::from_value(serde_json::to_value(&request).unwrap()).unwrap();
     assert!(matches!(old, OldRequest::Unknown));
+}
+
+#[test]
+fn approvals_round_trip_and_an_older_peer_ignores_them() {
+    let event = Event::Approvals {
+        approvals: vec![Approval {
+            id: 3,
+            title: "Load plugins from “app”?".into(),
+            intro: "…".into(),
+            items: vec![ApprovalItem { name: "tasks".into(), detail: "Run programs".into() }],
+            outro: "Only load plugins from projects you trust.".into(),
+            note: String::new(),
+        }],
+    };
+    let json = serde_json::to_string(&ServerMessage::Event(event.clone())).unwrap();
+    assert_eq!(serde_json::from_str::<ServerMessage>(&json).unwrap(), ServerMessage::Event(event));
+    // An event an app doesn't know (from a newer host) reads as `Unknown`.
+    let newer = r#"{"message":"event","event":"app_notifications_v2","notifications":[]}"#;
+    assert_eq!(
+        serde_json::from_str::<ServerMessage>(newer).unwrap(),
+        ServerMessage::Event(Event::Unknown)
+    );
+    let answer: Request =
+        serde_json::from_str(r#"{"request":"answer_approval","id":3,"allow":true}"#).unwrap();
+    assert_eq!(answer, Request::AnswerApproval { id: 3, allow: true });
+    let action: Request =
+        serde_json::from_str(r#"{"request":"notification_action","id":9}"#).unwrap();
+    assert_eq!(action, Request::NotificationAction { id: 9, action: None });
+    assert_eq!(serde_json::to_string(&Feature::Approvals).unwrap(), r#""approvals""#);
 }

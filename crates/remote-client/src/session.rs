@@ -365,6 +365,12 @@ pub struct Changes {
     /// What the host granted this connection ([`Session::granted`]), when
     /// it connected: said with the [`Connection::Connected`] it brings.
     pub granted: Option<Vec<Feature>>,
+    /// The host's approval cards ([`proto::Event::Approvals`]), when they
+    /// changed.
+    pub approvals: Option<Vec<proto::Approval>>,
+    /// The host's own notifications ([`proto::Event::AppNotifications`]),
+    /// when they changed.
+    pub app_notifications: Option<Vec<proto::AppNotification>>,
 }
 
 /// A message or new thread with an op ([`Session::call`]) not answered yet.
@@ -599,6 +605,10 @@ pub struct Session<E = ()> {
     open: HashMap<String, Transcript>,
     notifications: Vec<proto::Notification>,
     withdrawn_notifications: Vec<String>,
+    /// The latest [`Changes::approvals`] and [`Changes::app_notifications`]
+    /// not taken yet.
+    approvals: Option<Vec<proto::Approval>>,
+    app_notifications: Option<Vec<proto::AppNotification>>,
     /// The Mac's plugins' names, from its last Welcome, for `hal call` rows.
     plugins: Arc<[proto::PluginName]>,
     /// Item details asked for.
@@ -671,6 +681,8 @@ impl<E: Extension> Session<E> {
             open: HashMap::new(),
             notifications: Vec::new(),
             withdrawn_notifications: Vec::new(),
+            approvals: None,
+            app_notifications: None,
             plugins: Arc::default(),
             dirty: Dirty { connection: true, ..Dirty::default() },
             reported_held: Some(Vec::new()),
@@ -1247,6 +1259,8 @@ impl<E: Extension> Session<E> {
         self.ext.clear();
         self.notifications.clear();
         self.withdrawn_notifications.clear();
+        self.approvals = Some(Vec::new());
+        self.app_notifications = Some(Vec::new());
         self.projects.clear();
         self.dirty.projects = true;
         self.thread_bytes = 0;
@@ -1951,6 +1965,10 @@ impl<E: Extension> Session<E> {
                 self.ext_done(out);
             }
             Event::ArchivedChanged => self.dirty.archive = true,
+            Event::Approvals { approvals } => self.approvals = Some(approvals),
+            Event::AppNotifications { notifications } => {
+                self.app_notifications = Some(notifications);
+            }
             Event::Unknown => return,
             // Plugin views and what their taps set off: the extension's.
             event => {
@@ -2021,6 +2039,8 @@ impl<E: Extension> Session<E> {
             details: self.details.take_updates(),
             held: self.held_changes(),
             granted: (dirty.connection && self.ready()).then(|| self.granted.clone()),
+            approvals: self.approvals.take(),
+            app_notifications: self.app_notifications.take(),
         }
     }
 

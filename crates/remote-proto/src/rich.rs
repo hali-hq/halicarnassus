@@ -115,6 +115,11 @@ pub enum Feature {
     /// [`ItemMeta::forkable`] on items. Granted to any client that asks; an
     /// older host never grants it, so a client offers none of them.
     ThreadOps,
+    /// The host's approval cards and its own notifications, sent as they
+    /// change and answered from the client ([`crate::Event::Approvals`],
+    /// [`crate::Event::AppNotifications`]). Granted to any client that
+    /// asks; an older host never grants it, so a client shows none.
+    Approvals,
     /// One this peer doesn't know (from a newer one): never granted.
     #[serde(other)]
     Unknown,
@@ -122,7 +127,7 @@ pub enum Feature {
 
 impl Feature {
     /// Every feature this build knows, which a host grants when asked.
-    pub const ALL: [Feature; 16] = [
+    pub const ALL: [Feature; 17] = [
         Feature::RichItems,
         Feature::ItemDetail,
         Feature::SeenApart,
@@ -139,6 +144,7 @@ impl Feature {
         Feature::SecretRequests,
         Feature::Completion,
         Feature::ThreadOps,
+        Feature::Approvals,
     ];
 
     /// The features of `asked` that `known` has too, once each, in

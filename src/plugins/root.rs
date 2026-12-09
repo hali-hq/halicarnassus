@@ -5,6 +5,7 @@
 
 use std::{
     collections::HashSet,
+    rc::Rc,
     sync::atomic::{AtomicBool, Ordering},
 };
 
@@ -24,6 +25,8 @@ use super::{
     runtime::t,
     view::{Mount, PluginView},
 };
+use hal_remote_proto as proto;
+
 use crate::{
     processes::grants::{PendingApprovals, Question},
     ui::{fonts, motion, scrollbar, spinner, theme},
@@ -149,6 +152,12 @@ pub fn modal_panel(cx: &App) -> Option<String> {
     cx.try_global::<Modal>()?.0.as_ref().map(|opened| opened.panel.clone())
 }
 
+/// Whether an approval card is up: this app's own, or a paired computer's.
+pub fn approval_up(cx: &App) -> bool {
+    cx.try_global::<PendingApprovals>().is_some_and(|p| !p.0.is_empty())
+        || crate::computers::approvals::first(cx).is_some()
+}
+
 pub fn modal_open(cx: &App) -> bool {
     cx.try_global::<Modal>().is_some_and(|m| m.0.is_some())
 }
@@ -157,7 +166,7 @@ pub fn modal_open(cx: &App) -> bool {
 /// `back`/`forward` command when it has one (e.g. a browser pane), else the
 /// active layout's pane history command.
 pub fn navigate_history(forward: bool, cx: &mut App) {
-    if modal_open(cx) || !cx.global::<PendingApprovals>().0.is_empty() {
+    if modal_open(cx) || approval_up(cx) {
         return;
     }
     let cmd = if forward { "forward" } else { "back" };
@@ -316,6 +325,7 @@ impl Root {
                 cx.observe_global::<Modal>(|_, cx| cx.notify()),
                 cx.observe_global::<super::config::UiConfig>(|_, cx| cx.notify()),
                 cx.observe_global::<PendingApprovals>(|_, cx| cx.notify()),
+                cx.observe_global::<crate::computers::approvals::Cards>(|_, cx| cx.notify()),
                 cx.observe_global::<crate::secrets::editor::Open>(|_, cx| cx.notify()),
                 cx.observe_global::<hint::ModifierHint>(|_, cx| cx.notify()),
                 cx.observe_global::<quit::QuitPrompt>(|_, cx| cx.notify()),
@@ -501,7 +511,7 @@ impl Root {
     /// closed it (one more is asked for), so what's drawn is checked against
     /// a frame without the modal, and before `keep_keyboard` would take it.
     fn return_keyboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let up = modal_open(cx) || !cx.global::<PendingApprovals>().0.is_empty();
+        let up = modal_open(cx) || approval_up(cx);
         self.return_focus = match (self.return_focus.take(), up) {
             (None, true) => {
                 let view = cx.try_global::<super::screen::Screen>().and_then(|s| s.focused);
@@ -842,26 +852,11 @@ fn and_list(items: &[String]) -> String {
 /// with `hal grant`/`hal revoke`). In-app rather than a native sheet, so the
 /// app can always quit and screenshots show it. One card asks about all a
 /// plugin wants, or about a project's plugins and all they want.
-fn render_approval(question: &Question, viewport: gpui::Size<gpui::Pixels>) -> AnyElement {
-    let answer = |allow: bool| {
-        let question = question.clone();
-        // Only the user answers: a click `hal` sends does nothing.
-        move |cx: &mut App| {
-            if !super::drive::synthetic() {
-                crate::processes::grants::answer(&question, allow, cx);
-            }
-        }
-    };
-    // A line in the card's list: a name in the text color, then what it means.
-    let item = |name: String, detail: String| {
-        div()
-            .flex()
-            .flex_col()
-            .text_sm()
-            .child(div().font_weight(FontWeight::MEDIUM).child(name))
-            .child(div().text_color(theme::text_muted()).child(detail))
-    };
-    let muted = |text: String| div().text_sm().text_color(theme::text_muted()).child(text);
+/// What the approval card says about `question` (pending as `id`): the
+/// same words in this window and on a paired computer that answers it
+/// ([`hal_remote_proto::Event::Approvals`]).
+pub fn approval_card(id: u64, question: &Question) -> proto::Approval {
+    let item = |name: String, detail: String| proto::ApprovalItem { name, detail };
     let (title, intro, items, outro) = match question {
         Question::Plugin { id, name, from, capabilities, .. } => {
             let words: Vec<(String, &str)> =
@@ -915,13 +910,92 @@ fn render_approval(question: &Question, viewport: gpui::Size<gpui::Pixels>) -> A
             "The log stays in memory either way (`hal log`, Settings › Plugins).",
         ),
     };
+    let note = match question {
+        Question::DiskLog { .. } => "`hal log --disk off` or Settings › Plugins stops it sooner.",
+        _ => "You can change this later in Settings › Plugins.",
+    };
+    proto::Approval { id, title, intro, items, outro: outro.to_owned(), note: note.to_owned() }
+}
+
+/// The card on top: this app's own question first, else the first a paired
+/// computer waits on (named by `computer`), with what answers it.
+pub(crate) fn top_approval(cx: &App) -> Option<(proto::Approval, Option<String>, Answer)> {
+    if let Some(pending) = cx.try_global::<PendingApprovals>().and_then(|p| p.0.first()) {
+        let question = pending.question.clone();
+        let answer: Answer = Rc::new(move |allow, cx: &mut App| {
+            crate::processes::grants::answer(&question, allow, cx);
+        });
+        return Some((approval_card(pending.id, &pending.question), None, answer));
+    }
+    let (server, card) = crate::computers::approvals::first(cx)?;
+    let name = crate::computers::panels::server_name(&server, cx);
+    let id = card.id;
+    let answer: Answer = Rc::new(move |allow, cx: &mut App| {
+        crate::computers::approvals::answer(&server, id, allow, cx);
+    });
+    Some((card, Some(name), answer))
+}
+
+/// What answers an approval card: Allow (`true`) or Don't Allow.
+pub(crate) type Answer = Rc<dyn Fn(bool, &mut App)>;
+
+fn render_approval(
+    card: &proto::Approval,
+    computer: Option<String>,
+    answer: &Answer,
+    viewport: gpui::Size<gpui::Pixels>,
+) -> AnyElement {
+    let answer = |allow: bool| {
+        let answer = answer.clone();
+        // Only the user answers: a click `hal` sends does nothing.
+        move |cx: &mut App| {
+            if !super::drive::synthetic() {
+                answer(allow, cx);
+            }
+        }
+    };
+    // A line in the card's list: a name in the text color, then what it means.
+    let item = |line: &proto::ApprovalItem| {
+        div()
+            .flex()
+            .flex_col()
+            .text_sm()
+            .child(div().font_weight(FontWeight::MEDIUM).child(line.name.clone()))
+            .child(div().text_color(theme::text_muted()).child(line.detail.clone()))
+    };
+    let muted = |text: String| div().text_sm().text_color(theme::text_muted()).child(text);
     let body = div()
         .flex()
         .flex_col()
         .gap_2()
-        .child(muted(intro))
-        .children(items)
-        .child(muted(outro.to_owned()));
+        .child(muted(card.intro.clone()))
+        .children(card.items.iter().map(item))
+        .child(muted(card.outro.clone()));
+    // Another computer's: its mark, as the sidebar shows it.
+    let chip = computer.map(|name| {
+        div()
+            .flex()
+            .min_w_0()
+            .items_center()
+            .gap_1()
+            .text_xs()
+            .text_color(theme::text_faint())
+            .child(
+                gpui::svg()
+                    .path(crate::ui::icons::Icon::Cpu.path())
+                    .size(px(11.))
+                    .flex_none()
+                    .text_color(theme::text_faint()),
+            )
+            .child(div().min_w_0().truncate().child(name))
+    });
+    // The chip heads the title, closer to it than the card's parts are.
+    let header = div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .children(chip)
+        .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(card.title.clone()));
     div()
         .id("approval-layer")
         .absolute()
@@ -937,7 +1011,7 @@ fn render_approval(question: &Question, viewport: gpui::Size<gpui::Pixels>) -> A
         .child(
             div()
                 .id("approval")
-                .w(px(460.))
+                .w((viewport.width - px(32.)).min(px(460.)))
                 .h_auto()
                 .self_start()
                 .p_5()
@@ -949,14 +1023,13 @@ fn render_approval(question: &Question, viewport: gpui::Size<gpui::Pixels>) -> A
                 .flex()
                 .flex_col()
                 .gap_3()
-                .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(title))
+                .child(header)
                 .child(body)
-                .child(div().text_xs().text_color(theme::text_faint()).child(match question {
-                    Question::DiskLog { .. } => {
-                        "`hal log --disk off` or Settings › Plugins stops it sooner."
-                    }
-                    _ => "You can change this later in Settings › Plugins.",
-                }))
+                .when(!card.note.is_empty(), |d| {
+                    d.child(
+                        div().text_xs().text_color(theme::text_faint()).child(card.note.clone()),
+                    )
+                })
                 .child(
                     div()
                         .flex()
@@ -1013,12 +1086,11 @@ pub(super) fn approval_key(keys: &str, cx: &mut App) -> bool {
     } else {
         return false;
     };
-    let Some(question) = cx.try_global::<PendingApprovals>().and_then(|p| p.0.first().cloned())
-    else {
+    let Some((_, _, answer)) = top_approval(cx) else {
         return false;
     };
     if !super::drive::synthetic() {
-        crate::processes::grants::answer(&question, allow, cx);
+        answer(allow, cx);
     }
     true
 }
@@ -1194,12 +1266,9 @@ impl Render for Root {
             }))
             // Above the modal too: a broken plugin may be the reason it's open.
             .children(self.render_corner(cx).map(|p| deferred(p).priority(4)))
-            .children(
-                cx.global::<PendingApprovals>()
-                    .0
-                    .first()
-                    .map(|q| deferred(render_approval(q, viewport)).priority(5)),
-            )
+            .children(top_approval(cx).map(|(card, computer, answer)| {
+                deferred(render_approval(&card, computer, &answer, viewport)).priority(5)
+            }))
             .children(crate::secrets::editor::shown(cx).map(|editor| {
                 deferred(
                     div()

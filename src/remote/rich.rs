@@ -62,6 +62,9 @@ pub(super) struct Granted {
     /// Thread actions ([`Feature::ThreadOps`]): [`proto::Request::ThreadOp`]
     /// and [`proto::ItemMeta::forkable`].
     pub thread_ops: bool,
+    /// Approval cards and the app's own notifications
+    /// ([`Feature::Approvals`]).
+    pub approvals: bool,
 }
 
 impl Granted {
@@ -82,6 +85,7 @@ impl Granted {
             secrets: features.contains(&Feature::SecretRequests),
             completion: features.contains(&Feature::Completion),
             thread_ops: features.contains(&Feature::ThreadOps),
+            approvals: features.contains(&Feature::Approvals),
         }
     }
 

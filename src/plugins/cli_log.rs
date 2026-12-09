@@ -172,10 +172,16 @@ async fn disk(minutes: u32, cx: &mut AsyncApp) -> Reply {
     let asked = Instant::now();
     while cx.update(|cx| crate::processes::grants::is_disk_log_pending(cx)) {
         if asked.elapsed() > ANSWER_WAIT {
-            return fail(
-                "The user hasn't answered yet: the question is still up in the window. `hal log --disk` \
-                 again later says whether it's on.",
-            );
+            let place = if crate::headless() {
+                "in Halicarnassus on each paired computer that's connected"
+            } else {
+                "in this app's window, and in Halicarnassus on each paired computer that's \
+                 connected"
+            };
+            return fail(format!(
+                "The user hasn't answered yet. The question waits {place}. `hal log --disk` \
+                 again later says whether it's on."
+            ));
         }
         cx.background_executor().timer(Duration::from_millis(250)).await;
     }
