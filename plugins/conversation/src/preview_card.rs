@@ -5,9 +5,10 @@
 //! the set as the agent showed it, at the picture clicked.
 //!
 //! A remote thread's card draws the pictures its computer sent with the
-//! call (`item-meta`'s [`PICTURE_META`] handles), from memory; a file it
-//! didn't send (a PDF) shows its name. A call that runs or failed keeps
-//! the tool row.
+//! call (`item-meta`'s [`PICTURE_META`] handles), from memory. A PDF it
+//! sent shows its name and opens in the preview, fetched from that computer
+//! (`hal_sdk::remote::is_document`); a file it didn't send shows its name
+//! and opens nothing. A call that runs or failed keeps the tool row.
 
 use std::collections::HashMap;
 
@@ -274,6 +275,8 @@ fn tile(slot: &str, ix: usize, file: &PreviewFile, picture: Option<&str>, opens:
         .bg("code-bg")
         .when(opens, |d| d.hover(|s| s.border_color("border-strong")));
     let remote = hal_sdk::is_remote(picture.unwrap_or_default());
+    // Another computer's PDF: its name, as a local one has.
+    let picture = picture.filter(|p| !hal_sdk::remote::is_document(p));
     let frame = if let Some(picture) = picture.filter(|_| !remote) {
         frame.child(thumbnail(picture).size_full().object_cover())
     } else {
@@ -485,6 +488,27 @@ mod tests {
         // A click on the PDF opens nothing, not another file.
         assert!(remote_reopen_args(&show, &pictures, Some(1)).is_none());
         assert!(remote_reopen_args(&show, &pictures, Some(9)).is_none());
+    }
+
+    #[test]
+    fn a_remote_pdf_its_computer_sent_opens_in_the_preview() {
+        let words = words_of(
+            r#"{"args": ["call", "preview", "show", "a.png", "--caption", "The PDF", "b.pdf"]}"#,
+        );
+        let show = preview_call(&words).unwrap();
+        let pdf = "remote:0123456789abcdef:document/d:00ab";
+        let meta = [
+            (format!("{PICTURE_META}0"), "remote:0123456789abcdef:image/t1/f:a".to_owned()),
+            (format!("{PICTURE_META}1"), pdf.to_owned()),
+        ];
+        let pictures = remote_pictures(show.files.len(), &meta);
+        let card = Card { show: show.clone(), remote: Some(pictures.clone()) };
+        assert!(card.opens(Some(1)), "the PDF's tile is clickable");
+        assert!(hal_sdk::remote::is_document(card.picture(1).unwrap()));
+        assert_eq!(
+            remote_reopen_args(&show, &pictures, Some(1)).unwrap(),
+            ["1", "remote:0123456789abcdef:image/t1/f:a", "--caption", "The PDF", pdf]
+        );
     }
 
     #[test]

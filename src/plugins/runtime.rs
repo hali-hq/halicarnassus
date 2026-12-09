@@ -340,6 +340,13 @@ pub enum Effect {
     },
     /// `webview-show`: (node id, the page, or none to stop).
     WebviewShow(String, Option<u32>),
+    /// `webview-open` of another computer's PDF: (the page, opened blank;
+    /// the handle to fetch into it). `computers::documents`.
+    #[cfg_attr(
+        not(target_os = "macos"),
+        allow(dead_code, reason = "remote PDFs open in WebKit pages, which only macOS has")
+    )]
+    OpenDocument(u32, String),
     /// `select-input`: focus an input with its text selected.
     SelectInput(String),
     /// `webview-focus`: give the page the keyboard.

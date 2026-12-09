@@ -55,6 +55,8 @@ mod approvals_tests;
 #[cfg(test)]
 mod completion_tests;
 #[cfg(test)]
+mod documents_tests;
+#[cfg(test)]
 mod folder_gone_tests;
 #[cfg(test)]
 mod projectless_tests;
@@ -3514,6 +3516,22 @@ async fn answer(
                 Served::Copied(png) => on_own_thread(move || copied_image(&png, &permit)).await,
             }
         }
+        Request::Document { document } => {
+            let path = cx.update(|cx| {
+                allowed(conn, &device, cx)?;
+                if !granted(conn, cx).documents {
+                    return Err("Update the app on this computer to do that.".to_owned());
+                }
+                // Only a PDF ref this computer handed out.
+                let images = &cx.global::<Remote>().images;
+                (images.get(&document))
+                    .filter(|_| convert::Images::is_document(&document))
+                    .map(std::path::Path::to_path_buf)
+                    .ok_or_else(|| "No such document.".to_owned())
+            })?;
+            let permit = permit.clone();
+            on_own_thread(move || read_document(&path, &permit)).await
+        }
         Request::Upload { name, media_type, data_base64 } => {
             let attachment = cx
                 .background_executor()
@@ -3725,6 +3743,29 @@ fn read_image(path: &std::path::Path, permit: &server::Permit) -> Result<Respons
         .map_err(|err| format!("Couldn't read it: {err}"))?;
     let data_base64 = base64::engine::general_purpose::STANDARD.encode(bytes);
     Ok(Response::Image { media_type, data_base64, scale: None })
+}
+
+/// A PDF for [`Request::Document`], at most [`proto::MAX_DOCUMENT_BYTES`]:
+/// room for its reply reserved first, then read. Blocks: not on the main
+/// thread.
+fn read_document(path: &std::path::Path, permit: &server::Permit) -> Result<Response, String> {
+    use std::io::Read as _;
+    // The app's own secrets are never served, whatever handed out the ref.
+    if is_secret(path) {
+        return Err("No such document.".into());
+    }
+    let (file, meta) = crate::plugins::fs::open_regular_file(path)
+        .map_err(|err| format!("Couldn't read it: {err}"))?;
+    if meta.len() > proto::MAX_DOCUMENT_BYTES {
+        return Err("That document is too big to send.".into());
+    }
+    permit.reserve(reply_size(meta.len()))?;
+    let mut bytes = Vec::new();
+    file.take(proto::MAX_DOCUMENT_BYTES)
+        .read_to_end(&mut bytes)
+        .map_err(|err| format!("Couldn't read it: {err}"))?;
+    let data_base64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+    Ok(Response::Document { data_base64 })
 }
 
 /// A picture a desktop view copied, for [`Request::Image`]. Blocks: not

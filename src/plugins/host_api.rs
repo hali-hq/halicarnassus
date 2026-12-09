@@ -2047,6 +2047,13 @@ impl Host for HostState {
             "open web pages",
             true,
         )?;
+        // Another computer's PDF: a blank page, which loads it once it's here.
+        #[cfg(target_os = "macos")]
+        if crate::computers::documents::is_handle(&url) {
+            let page = crate::ui::webview::open(&self.plugin_id, "", &on_change)?;
+            self.effects.push(Effect::OpenDocument(page, url));
+            return Ok(page);
+        }
         #[cfg(target_os = "macos")]
         return crate::ui::webview::open(&self.plugin_id, &url, &on_change);
         #[cfg(not(target_os = "macos"))]

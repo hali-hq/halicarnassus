@@ -114,6 +114,31 @@ impl Images {
         let (proto::ImageRef(key), Staged::File(path)) = Self::stage_file(path)? else {
             return None;
         };
+        Some(self.hand_out(key, path))
+    }
+
+    /// A PDF on this computer a transcript shows (`hal call preview show`),
+    /// for [`proto::Request::Document`]: as [`Images::file`], for PDFs.
+    pub fn document(&mut self, path: &Path) -> Option<proto::ImageRef> {
+        let (proto::ImageRef(key), path) = Self::stage_document(path)?;
+        Some(self.hand_out(key, path))
+    }
+
+    /// [`Images::document`]'s ref for `path`, handing nothing out.
+    pub fn stage_document(path: &Path) -> Option<(proto::ImageRef, PathBuf)> {
+        let pdf = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
+        let path = plain_absolute(path).filter(|_| pdf)?;
+        let key = format!("d:{:016x}", fnv(path.as_os_str().as_encoded_bytes()));
+        Some((proto::ImageRef(key), path))
+    }
+
+    /// Whether `document` is a ref [`Images::document`] makes.
+    pub fn is_document(document: &proto::ImageRef) -> bool {
+        document.0.starts_with("d:")
+    }
+
+    /// Hand out file ref `key` for `path`, within [`MAX_FILE_IMAGES`].
+    fn hand_out(&mut self, key: String, path: PathBuf) -> proto::ImageRef {
         if self.paths.insert(key.clone(), path).is_none() {
             self.files.push_back(key.clone());
             while self.files.len() > MAX_FILE_IMAGES {
@@ -122,7 +147,7 @@ impl Images {
                 }
             }
         }
-        Some(proto::ImageRef(key))
+        proto::ImageRef(key)
     }
 
     /// The web pictures' URLs in `text`, remembered for the last
@@ -148,11 +173,8 @@ impl Images {
     /// [`Images::file`]'s ref for `path`, handing nothing out: for a view's
     /// tree, which offers it only once it's sent (`views::offer_images`).
     pub fn stage_file(path: &Path) -> Option<(proto::ImageRef, Staged)> {
-        if !path.is_absolute() || path.components().any(|c| c == Component::ParentDir) {
-            return None;
-        }
         attachments::media_type_for(path)?;
-        let path: PathBuf = path.components().collect();
+        let path = plain_absolute(path)?;
         let key = format!("f:{:016x}", fnv(path.as_os_str().as_encoded_bytes()));
         Some((proto::ImageRef(key), Staged::File(path)))
     }
@@ -201,6 +223,15 @@ impl Images {
             }
         }
     }
+}
+
+/// `path` written out plainly (`/a/./b` and `/a//b` are `/a/b`), if it's
+/// absolute and has no `..`: one ref per file.
+fn plain_absolute(path: &Path) -> Option<PathBuf> {
+    if !path.is_absolute() || path.components().any(|c| c == Component::ParentDir) {
+        return None;
+    }
+    Some(path.components().collect())
 }
 
 /// FNV-1a: stable across builds and runs.
@@ -650,11 +681,16 @@ fn converted(item: &Item, ix: usize, cwd: &Path, images: &mut Images) -> (proto:
             });
             let questions = if tool.name == QUESTION_TOOL { questions(&input) } else { Vec::new() };
             // Captions stay with their pictures: only those a phone may have.
-            let shown: Vec<(proto::ImageRef, Option<String>)> =
-                tool_images(&tool.name, &input, tool.output.as_ref(), cwd)
-                    .into_iter()
-                    .filter_map(|(path, caption)| Some((images.file(&path)?, caption)))
-                    .collect();
+            let files = tool_images(&tool.name, &input, tool.output.as_ref(), cwd);
+            let shown: Vec<(proto::ImageRef, Option<String>)> = (files.iter())
+                .filter_map(|(path, caption)| Some((images.file(path)?, caption.clone())))
+                .collect();
+            // The PDFs a preview call showed, for a client to open.
+            let documents = if tool.name == hal_call::TOOL {
+                files.iter().filter_map(|(path, _)| images.document(path)).collect()
+            } else {
+                Vec::new()
+            };
             let image_captions = if shown.iter().any(|(_, caption)| caption.is_some()) {
                 shown.iter().map(|(_, caption)| caption.clone().unwrap_or_default()).collect()
             } else {
@@ -678,6 +714,7 @@ fn converted(item: &Item, ix: usize, cwd: &Path, images: &mut Images) -> (proto:
                     .collect(),
                 images: shown.iter().map(|(image, _)| image.clone()).collect(),
                 image_captions,
+                documents,
             })
         }
         ItemKind::TurnEnd { result, turn_cost } => {
@@ -1600,6 +1637,34 @@ mod tests {
             panic!("a tool item")
         };
         tool.images.iter().map(|i| images.get(i).unwrap().to_path_buf()).collect()
+    }
+
+    #[test]
+    #[cfg_attr(windows, ignore = "remote serving and POSIX picture paths on Windows (#530)")]
+    fn a_preview_call_carries_the_pdfs_it_showed() {
+        let documents = |stored: Item| {
+            let mut images = Images::default();
+            let proto::ItemKind::Tool(tool) =
+                item(&stored, 0, Path::new("/repo"), &mut images).kind
+            else {
+                panic!("a tool item")
+            };
+            let paths: Vec<PathBuf> =
+                tool.documents.iter().map(|d| images.get(d).unwrap().to_path_buf()).collect();
+            (paths, tool.images.len())
+        };
+        let show = |args: serde_json::Value, output| {
+            tool("mcp__hal__hal", &serde_json::json!({"args": args}), output)
+        };
+        let args = serde_json::json!(["call", "preview", "show", "a.png", "r.PDF", "/x/../y.pdf"]);
+        let (pdfs, pictures) = documents(show(args.clone(), Some(("Showing", false))));
+        assert_eq!(pdfs, [PathBuf::from("/repo/r.PDF")]);
+        assert_eq!(pictures, 1, "the PDF isn't a picture");
+        // Failed, still running, or a Read of a PDF: none.
+        assert!(documents(show(args.clone(), Some(("No such file", true)))).0.is_empty());
+        assert!(documents(show(args, None)).0.is_empty());
+        let read = tool("Read", &serde_json::json!({"file_path": "/a/r.pdf"}), Some(("ok", false)));
+        assert!(documents(read).0.is_empty());
     }
 
     #[test]

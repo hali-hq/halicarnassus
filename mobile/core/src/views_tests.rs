@@ -11,6 +11,7 @@ fn tool(name: &str, input: &str, summary: &str) -> proto::Tool {
         answers: Vec::new(),
         images: Vec::new(),
         image_captions: Vec::new(),
+        documents: Vec::new(),
     }
 }
 

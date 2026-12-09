@@ -217,6 +217,8 @@
 //!   ([`Event::Approvals`], answered with [`Request::AnswerApproval`]) and
 //!   its own notifications ([`Event::AppNotifications`], acted on with
 //!   [`Request::NotificationAction`]).
+//! - [`Feature::Documents`]: the PDFs a tool call showed
+//!   ([`Tool::documents`]), served whole with [`Request::Document`].
 //!
 //! # Archived threads
 //!
@@ -553,6 +555,10 @@ pub enum Request {
     },
     /// An image's bytes. Answered with [`Response::Image`].
     Image { image: ImageRef },
+    /// A document's bytes (a ref from [`Tool::documents`]), at most
+    /// [`MAX_DOCUMENT_BYTES`]. Only with [`Feature::Documents`]. Answered
+    /// with [`Response::Document`].
+    Document { document: ImageRef },
     /// Hand the host an image to attach to a later [`Request::Send`] or
     /// [`Request::NewThread`]. Answered with [`Response::Uploaded`].
     Upload { name: String, media_type: String, data_base64: String },
@@ -1181,6 +1187,10 @@ pub enum Response {
         /// Draw it at its pixel size divided by this. None from an older Mac.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         scale: Option<f32>,
+    },
+    /// [`Request::Document`]'s PDF.
+    Document {
+        data_base64: String,
     },
     Uploaded {
         upload: Upload,
@@ -2027,7 +2037,15 @@ pub struct Tool {
     /// Macs).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub image_captions: Vec<String>,
+    /// The PDFs it showed (`hal call preview show`), for
+    /// [`Request::Document`]. None from an older host.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub documents: Vec<ImageRef>,
 }
+
+/// The biggest document a host serves ([`Request::Document`]): its base64
+/// reply stays well under the transport's largest message.
+pub const MAX_DOCUMENT_BYTES: u64 = 20 << 20;
 
 /// How much text one field carries before the host cuts it short and says so.
 pub const TEXT_LIMIT: usize = 16 * 1024;

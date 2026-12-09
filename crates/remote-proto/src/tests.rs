@@ -178,6 +178,7 @@ fn items_flatten_their_kind() {
                     answers: vec![],
                     images: vec![],
                     image_captions: vec![],
+                    documents: vec![],
                 }),
                 meta: None,
             },
@@ -1435,7 +1436,8 @@ fn another_computer_says_so_and_older_peers_take_it_for_a_phone() {
             "secret_requests",
             "completion",
             "thread_ops",
-            "approvals"
+            "approvals",
+            "documents"
         ])
     );
     // An older host reads it as a feature it doesn't know, and grants it
@@ -1469,6 +1471,7 @@ fn tool_item(meta: Option<ItemMeta>) -> Item {
             answers: vec![],
             images: vec![],
             image_captions: vec![],
+            documents: vec![],
         }),
         meta: meta.map(Box::new),
     }
@@ -2751,4 +2754,21 @@ fn approvals_round_trip_and_an_older_peer_ignores_them() {
         serde_json::from_str(r#"{"request":"notification_action","id":9}"#).unwrap();
     assert_eq!(action, Request::NotificationAction { id: 9, action: None });
     assert_eq!(serde_json::to_string(&Feature::Approvals).unwrap(), r#""approvals""#);
+}
+
+#[test]
+fn documents_go_by_ref_and_older_peers_skip_them() {
+    let request: Request =
+        serde_json::from_str(r#"{"request":"document","document":"d:00ab"}"#).unwrap();
+    assert_eq!(request, Request::Document { document: ImageRef("d:00ab".into()) });
+    let reply = Response::Document { data_base64: "JVBERg==".into() };
+    let json = serde_json::to_value(&reply).unwrap();
+    assert_eq!(json["data_base64"], "JVBERg==");
+    assert_eq!(serde_json::from_value::<Response>(json).unwrap(), reply);
+    assert_eq!(serde_json::to_string(&Feature::Documents).unwrap(), r#""documents""#);
+    // A tool's PDFs: left out when there are none, and absent from an older
+    // host's.
+    let tool: Tool = serde_json::from_str(r#"{"name":"x","summary":"","input":""}"#).unwrap();
+    assert!(tool.documents.is_empty());
+    assert!(!serde_json::to_string(&tool).unwrap().contains("documents"));
 }

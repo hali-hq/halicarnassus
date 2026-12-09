@@ -33,6 +33,11 @@ pub mod actions;
 mod alerts;
 pub mod approvals;
 pub mod complete;
+#[cfg_attr(
+    not(target_os = "macos"),
+    allow(dead_code, reason = "remote PDFs open in WebKit pages, which only macOS has")
+)]
+pub mod documents;
 mod driver;
 pub mod forward;
 pub mod ids;
@@ -164,6 +169,7 @@ pub fn init(cx: &mut App) {
         crate::remote::computer_name();
     })
     .detach();
+    documents::sweep_at_launch(cx);
     let saved = crate::settings::get(|s| s.computers.clone());
     let (pins, drafts) = crate::settings::get(|s| (s.remote_pins.clone(), s.remote_drafts.clone()));
     let acting = actions::Acting::load(pins, drafts, |id| saved.iter().any(|c| c.id == id));

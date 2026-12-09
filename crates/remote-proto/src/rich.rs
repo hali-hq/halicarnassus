@@ -120,6 +120,11 @@ pub enum Feature {
     /// [`crate::Event::AppNotifications`]). Granted to any client that
     /// asks; an older host never grants it, so a client shows none.
     Approvals,
+    /// A PDF an item names, served whole ([`crate::Request::Document`],
+    /// for the refs in [`crate::Tool::documents`]), so the client can open
+    /// it. Granted to any client that asks; an older host never grants it
+    /// and sends no such refs, so a client opens none.
+    Documents,
     /// One this peer doesn't know (from a newer one): never granted.
     #[serde(other)]
     Unknown,
@@ -127,7 +132,7 @@ pub enum Feature {
 
 impl Feature {
     /// Every feature this build knows, which a host grants when asked.
-    pub const ALL: [Feature; 17] = [
+    pub const ALL: [Feature; 18] = [
         Feature::RichItems,
         Feature::ItemDetail,
         Feature::SeenApart,
@@ -145,6 +150,7 @@ impl Feature {
         Feature::Completion,
         Feature::ThreadOps,
         Feature::Approvals,
+        Feature::Documents,
     ];
 
     /// The features of `asked` that `known` has too, once each, in

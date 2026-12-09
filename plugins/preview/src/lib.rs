@@ -89,6 +89,9 @@ enum Kind {
 
 impl Kind {
     fn of(path: &str) -> Self {
+        if hal_sdk::remote::is_document(path) {
+            return Kind::Document;
+        }
         if hal_sdk::is_remote(path) {
             return Kind::Image;
         }
@@ -254,9 +257,11 @@ impl Plugin for Preview {
         } else {
             self.close_page();
         }
+        let failure = self.page.as_ref().and_then(|(_, h)| failed(&path, *h));
         let stage = match kind {
             Kind::Image => scoped_image(&path).size_full(),
             _ if kind.in_page() => match (&self.page, &self.page_error) {
+                (Some(_), _) if failure.is_some() => no_preview(&path, failure.as_deref()),
                 (Some(_), _) => {
                     // Not the whole stage for audio: its controls are a bar.
                     let page =
@@ -511,7 +516,10 @@ impl Preview {
             self.page.as_ref().is_some_and(|(p, h)| p == path && host::webview_state(*h).is_some());
         if !current {
             self.close_page();
-            match host::webview_open(&file_url(path), PAGE_CHANGED) {
+            // Another computer's PDF: the host fetches it into the page.
+            let url =
+                if hal_sdk::remote::is_document(path) { path.to_owned() } else { file_url(path) };
+            match host::webview_open(&url, PAGE_CHANGED) {
                 Ok(handle) => {
                     self.page = Some((path.to_owned(), handle));
                     self.page_error = None;
@@ -522,7 +530,9 @@ impl Preview {
                 }
             }
         }
-        let handle = self.page.as_ref().map(|(_, h)| *h);
+        // One that didn't come keeps its page (it isn't asked for again)
+        // but hides it: the reason shows instead.
+        let handle = self.page.as_ref().map(|(_, h)| *h).filter(|h| failed(path, *h).is_none());
         if self.shown != handle {
             self.shown = handle;
             host::webview_show(PAGE_NODE, handle);
@@ -542,7 +552,7 @@ impl Preview {
     fn top_bar(&self, path: &str) -> El {
         let total = self.items.len();
         let remote = hal_sdk::is_remote(path);
-        let name = if remote { "Image".to_owned() } else { file_name(path).to_owned() };
+        let name = shown_name(path).to_owned();
         let computer = if remote {
             let computers = hal_sdk::remote::Computers::read();
             computers.of(path).map(|(server, unknown)| {
@@ -712,8 +722,7 @@ impl Preview {
                         .tooltip(match self.caption(ix) {
                             // Kept narrower than the window: tooltips don't wrap.
                             Some(caption) => cut(caption, TOOLTIP_MAX),
-                            None if hal_sdk::is_remote(path) => "Image".to_owned(),
-                            None => file_name(path).to_owned(),
+                            None => shown_name(path).to_owned(),
                         })
                         .on_click(format!("go:{ix}"));
                     if kind == Kind::Image {
@@ -847,7 +856,7 @@ fn no_preview(path: &str, error: Option<&str>) -> El {
         .rounded(12.)
         .bg(rgba(0xffffff0d))
         .child(icon(Kind::of(path).icon()).size(32.).text_color(rgba(0xffffff99)))
-        .child(text(file_name(path)).text_color(rgba(0xffffffee)).semibold())
+        .child(text(shown_name(path)).text_color(rgba(0xffffffee)).semibold())
         .child(
             text(error.map_or_else(
                 || format!("There's no preview for {what}."),
@@ -856,13 +865,37 @@ fn no_preview(path: &str, error: Option<&str>) -> El {
             .text_sm()
             .text_color(rgba(0xffffff99)),
         )
-        .child(
-            div()
-                .flex_row()
-                .gap(8.)
-                .child(button("Open in its app").on_click("open"))
-                .child(button(format!("Show in {}", util::file_manager())).on_click("reveal")),
-        )
+        // Another computer's file isn't here to open or show.
+        .when(!hal_sdk::is_remote(path), |d| {
+            d.child(
+                div()
+                    .flex_row()
+                    .gap(8.)
+                    .child(button("Open in its app").on_click("open"))
+                    .child(button(format!("Show in {}", util::file_manager())).on_click("reveal")),
+            )
+        })
+}
+
+/// What file `path` is called on screen: another computer's has no name
+/// here, only what it is.
+fn shown_name(path: &str) -> &str {
+    if hal_sdk::remote::is_document(path) {
+        "PDF"
+    } else if hal_sdk::is_remote(path) {
+        "Image"
+    } else {
+        file_name(path)
+    }
+}
+
+/// Why page `handle`, showing another computer's PDF `path`, has nothing:
+/// it didn't come (offline, refused, too big).
+fn failed(path: &str, handle: u32) -> Option<String> {
+    if !hal_sdk::remote::is_document(path) {
+        return None;
+    }
+    host::webview_state(handle).and_then(|s| s.error)
 }
 
 /// A button in the top bar.
@@ -1036,6 +1069,17 @@ mod tests {
             clip(&"x".repeat(CAPTION_MAX + 50), CAPTION_MAX).chars().count(),
             CAPTION_MAX + 1
         );
+    }
+
+    #[test]
+    fn remote_pdfs_open_as_pages_named_for_what_they_are() {
+        let pdf = "remote:0123456789abcdef:document/d:00ab";
+        assert_eq!(Kind::of(pdf), Kind::Document);
+        assert_eq!(shown_name(pdf), "PDF");
+        assert_eq!(absolute(pdf, "/Users/me/proj"), pdf);
+        assert_eq!(remote_image_thread(pdf), None);
+        assert_eq!(shown_name("remote:0123456789abcdef:image/t1/f:a"), "Image");
+        assert_eq!(shown_name("/a/b.pdf"), "b.pdf");
     }
 
     #[test]

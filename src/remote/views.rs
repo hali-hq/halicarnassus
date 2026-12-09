@@ -2415,6 +2415,7 @@ fn on_phone(effect: &Effect) -> OnPhone<'_> {
         | Effect::ScrollToChild(..)
         | Effect::ScrollToNode(_)
         | Effect::WebviewShow(..)
+        | Effect::OpenDocument(..)
         | Effect::WebviewFocus(_)
         | Effect::Screenshot(..)
         | Effect::VectorZoom(..)

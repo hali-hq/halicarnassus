@@ -99,12 +99,16 @@ fn linked_in(thread: ids::Remote, item: &proto::Item, target: &str) -> Option<St
 /// draws. Only those its computer sent with the item: a PDF (or a picture
 /// an older computer names another way) has none, and its card shows its
 /// name instead.
+///
+/// A PDF it sent ([`proto::Tool::documents`]: only a computer that serves
+/// them, [`proto::Feature::Documents`], sends any) has the handle the
+/// preview opens it by ([`super::documents::handle`]).
 pub fn preview_pictures(
     thread: ids::Remote,
     tool: &proto::Tool,
     cwd: &str,
 ) -> Vec<(usize, String)> {
-    if tool.images.is_empty() || tool.name != hal_call::TOOL {
+    if (tool.images.is_empty() && tool.documents.is_empty()) || tool.name != hal_call::TOOL {
         return Vec::new();
     }
     let Ok(input) = serde_json::from_str::<serde_json::Value>(&tool.input) else {
@@ -125,11 +129,16 @@ pub fn preview_pictures(
         .iter()
         .enumerate()
         .filter_map(|(ix, file)| {
-            let (image, _) =
-                crate::remote::convert::Images::stage_file(&cwd.join(file.path.trim()))?;
-            tool.images
-                .contains(&image)
-                .then(|| (ix, images::handle(thread.server, thread.id, &image)))
+            use crate::remote::convert::Images;
+            let path = cwd.join(file.path.trim());
+            if let Some((image, _)) = Images::stage_file(&path) {
+                return (tool.images.contains(&image))
+                    .then(|| (ix, images::handle(thread.server, thread.id, &image)));
+            }
+            let (document, _) = Images::stage_document(&path)?;
+            (tool.documents)
+                .contains(&document)
+                .then(|| (ix, super::documents::handle(thread.server, &document)))
         })
         .collect()
 }

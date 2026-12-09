@@ -79,6 +79,17 @@ pub fn is_remote(id: &str) -> bool {
     id.starts_with(PREFIX)
 }
 
+/// Whether `path` is another computer's PDF, as a remote preview card hands
+/// it to the preview (`remote:<server>:document/<ref>`): opened as a page,
+/// the host fetches it from that computer.
+pub fn is_document(path: &str) -> bool {
+    path.strip_prefix(PREFIX).and_then(|rest| rest.split_once(':')).is_some_and(
+        |(server, inner)| {
+            !server.is_empty() && inner.len() > "document/".len() && inner.starts_with("document/")
+        },
+    )
+}
+
 /// Whether `id` is a new thread on another computer before (or just after)
 /// its first message: a draft (`host::remote-draft`), `remote:<server>:new-…`.
 pub fn is_draft(id: &str) -> bool {

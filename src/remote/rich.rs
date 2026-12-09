@@ -65,6 +65,8 @@ pub(super) struct Granted {
     /// Approval cards and the app's own notifications
     /// ([`Feature::Approvals`]).
     pub approvals: bool,
+    /// PDFs served whole ([`Feature::Documents`]).
+    pub documents: bool,
 }
 
 impl Granted {
@@ -86,6 +88,7 @@ impl Granted {
             completion: features.contains(&Feature::Completion),
             thread_ops: features.contains(&Feature::ThreadOps),
             approvals: features.contains(&Feature::Approvals),
+            documents: features.contains(&Feature::Documents),
         }
     }
 

@@ -962,6 +962,18 @@ fn set_error_now(web: &WKWebView, error: String) {
     }
 }
 
+/// Show `error` on page `handle` (its load failed before WebKit had it:
+/// a remote document that didn't come).
+pub fn fail(handle: u32, error: String) {
+    set_error(handle, Some(error));
+    send(Event::Changed(handle));
+}
+
+/// Whether `plugin`'s page `handle` is still open.
+pub fn is_open(plugin: &str, handle: u32) -> bool {
+    PAGES.with_borrow(|pages| pages.get(&handle).is_some_and(|p| p.plugin == plugin))
+}
+
 /// The web view of `plugin`'s page `handle`, not borrowed (WebKit may call
 /// back into this module while we use it).
 fn web_of(plugin: &str, handle: u32) -> Option<Retained<HalWebView>> {
@@ -1057,14 +1069,19 @@ pub fn close(plugin: &str, handle: u32) {
     });
     // Dropped outside the borrow: WebKit may call back while it stops, and
     // GPUI hands the keyboard back to its own view as the page leaves.
+    if page.is_some() {
+        crate::computers::documents::closed(handle);
+    }
     drop(page);
 }
 
 /// Close every page `plugin` opened (it was disabled or removed).
 pub fn close_plugin(plugin: &str) {
-    let pages: Vec<Page> = PAGES.with_borrow_mut(|pages| {
-        pages.extract_if(.., |_, p| p.plugin == plugin).map(|(_, p)| p).collect()
-    });
+    let pages: Vec<(u32, Page)> =
+        PAGES.with_borrow_mut(|pages| pages.extract_if(.., |_, p| p.plugin == plugin).collect());
+    for (handle, _) in &pages {
+        crate::computers::documents::closed(*handle);
+    }
     drop(pages);
 }
 

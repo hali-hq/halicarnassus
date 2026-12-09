@@ -2850,6 +2850,7 @@ fn reach(effect: &Effect) -> Reach {
         | Effect::PublishCatalog(_)
         | Effect::SetOffscreen(_)
         | Effect::WebviewShow(..)
+        | Effect::OpenDocument(..)
         | Effect::WebviewFocus(_)
         | Effect::ScrollToChild(..)
         | Effect::ScrollToNode(_)
@@ -3622,6 +3623,12 @@ fn apply_effects_for(plugin_id: &str, effects: Vec<Effect>, thread: Option<&str>
             }
             Effect::BackdropBlur(id, spec) => super::view::set_backdrop(plugin_id, id, spec, cx),
             Effect::WebviewShow(id, handle) => super::view::set_webview(plugin_id, id, handle, cx),
+            Effect::OpenDocument(page, handle) => {
+                #[cfg(target_os = "macos")]
+                crate::computers::documents::open(plugin_id, page, &handle, cx);
+                #[cfg(not(target_os = "macos"))]
+                let _ = (page, handle);
+            }
             Effect::WebviewFocus(handle) => {
                 #[cfg(target_os = "macos")]
                 crate::ui::webview::focus(plugin_id, handle, cx);

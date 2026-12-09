@@ -133,18 +133,46 @@ fn a_preview_cards_pictures_are_the_ones_its_computer_sent() {
         "../up.png",
     ];
     let done = sent(&preview_call(&args, Some(("Showing 4 files", false))), 3);
-    let app = app_with(vec![done]);
+    // An older computer, which serves no PDFs: it sends none.
+    let mut older = done.clone();
+    older.id = 4;
+    let proto::ItemKind::Tool(tool) = &mut older.kind else { panic!("a tool") };
+    tool.documents.clear();
+    let app = app_with(vec![done, older]);
+    let pictures = [
+        (format!("{PICTURE_META}0"), handle_of("/srv/app/a.png")),
+        (format!("{PICTURE_META}2"), handle_of("/elsewhere/b.webp")),
+    ];
     app.update(|cx| {
+        // The PDF it sent opens by its handle; the path with `..` has none.
         let mut found = meta(3, cx);
         found.sort();
-        assert_eq!(
-            found,
-            [
-                (format!("{PICTURE_META}0"), handle_of("/srv/app/a.png")),
-                (format!("{PICTURE_META}2"), handle_of("/elsewhere/b.webp")),
-            ],
-            "the PDF and the path with `..` have none"
-        );
+        let (pdf, _) = Images::stage_document(Path::new("/srv/app/report.pdf")).unwrap();
+        let mut expected = pictures.to_vec();
+        expected
+            .insert(1, (format!("{PICTURE_META}1"), crate::computers::documents::handle(A, &pdf)));
+        assert_eq!(found, expected);
+        // From the older computer the PDF has none, and its tile opens nothing.
+        let mut found = meta(4, cx);
+        found.sort();
+        assert_eq!(found, pictures);
+    });
+}
+
+#[test]
+fn a_preview_card_opens_no_pdf_its_computer_didnt_send() {
+    // Sent, but by a computer that names it another way, or not at all.
+    let args = ["call", "preview", "show", "report.pdf"];
+    let mut other = sent(&preview_call(&args, Some(("ok", false))), 1);
+    let proto::ItemKind::Tool(tool) = &mut other.kind else { panic!("a tool") };
+    tool.documents = vec![proto::ImageRef("d:0000000000000000".into())];
+    let mut none = sent(&preview_call(&args, Some(("ok", false))), 2);
+    let proto::ItemKind::Tool(tool) = &mut none.kind else { panic!("a tool") };
+    tool.documents.clear();
+    let app = app_with(vec![other, none]);
+    app.update(|cx| {
+        assert!(meta(1, cx).is_empty());
+        assert!(meta(2, cx).is_empty());
     });
 }
 
