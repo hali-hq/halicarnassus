@@ -284,8 +284,24 @@ final class ThreadUITests: XCTestCase {
         // Pictures open at the one tapped (not the first), then a sheet still opens.
         openThread("Review the landing page screenshots")
         let thumbnails = app.descendants(matching: .any).matching(identifier: "thumbnail")
-        XCTAssertTrue(thumbnails.element(boundBy: 1).waitForExistence(timeout: timeout), "fewer than two pictures")
-        thumbnails.element(boundBy: 1).tap()
+        let second = thumbnails.element(boundBy: 1)
+        XCTAssertTrue(second.waitForExistence(timeout: timeout), "fewer than two pictures")
+        // The thread opens at its end, which can leave the first strip under
+        // the bar (where XCUITest still calls it hittable, and a tap lands on
+        // the status bar): scrolled a little at a time until it is clear of
+        // the bar and the composer.
+        let window = app.windows.firstMatch
+        let clear = {
+            second.isHittable && second.frame.minY > window.frame.height * 0.15
+                && second.frame.maxY < window.frame.height * 0.75
+        }
+        for _ in 0..<12 where !clear() {
+            let from = window.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+            let down = second.frame.midY < window.frame.midY
+            from.press(forDuration: 0.05, thenDragTo: from.withOffset(CGVector(dx: 0, dy: down ? 120 : -120)))
+        }
+        XCTAssertTrue(clear(), "the second picture never came clear of the bar")
+        second.tap()
         let page = app.staticTexts["gallery.page"]
         XCTAssertTrue(page.waitForExistence(timeout: 5), "the viewer didn't open")
         XCTAssertTrue(waitUntil { page.label.hasPrefix("2 / ") }, "the viewer opened at \(page.label), not 2")
@@ -293,6 +309,9 @@ final class ThreadUITests: XCTestCase {
         shot("thread-gallery-second")
         app.buttons["gallery.close"].tap()
         XCTAssertTrue(waitUntil { !page.exists }, "the viewer didn't close")
+        // Back to the end, if reaching the picture scrolled away from it.
+        let jump = app.buttons["thread.toBottom"]
+        if jump.waitForExistence(timeout: 2) { jump.tap() }
         checkPreviewCard()
         openAndCloseModelSheet()
     }

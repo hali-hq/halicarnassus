@@ -14,9 +14,18 @@ import java.util.concurrent.ConcurrentHashMap
 
 /**
  * An image a Mac hands out by ref (an attachment, a project's icon, a web picture a view shows).
- * `hostId`: the Mac it's from; two Macs may use the same ref for different images.
+ * `hostId`: the Mac it's from; two Macs may use the same ref for different images. [maxPx]: for a
+ * thumbnail, the longest side to ask the Mac for ([thumbnailPx]); a Mac shrinks a bigger picture to
+ * it, an older one sends it whole. Null: the picture as it is (the viewer). Each size is cached on
+ * its own.
  */
-data class HalImage(val ref: String, val hostId: String)
+data class HalImage(val ref: String, val hostId: String, val maxPx: Int? = null)
+
+/** The sizes thumbnails are asked for in, so tiles of about the same size share one. */
+private val THUMBNAIL_SIZES = intArrayOf(256, 512, 1024)
+
+/** The size to ask for a thumbnail `px` pixels across in; null (the whole picture) past the largest. */
+fun thumbnailPx(px: Float): Int? = THUMBNAIL_SIZES.firstOrNull { it >= px }
 
 /**
  * Loads [HalImage]s through their Mac's core (`Request::Image`), keeping them in
@@ -41,7 +50,7 @@ class HalImageFetcher(
                 dataSource = DataSource.DISK,
             )
         }
-        val data = hub.image(image.hostId, image.ref)
+        val data = hub.image(image.hostId, image.ref, image.maxPx)
         remember(key, data.scale)
         cache?.openEditor(key)?.let { editor ->
             runCatching {
@@ -67,8 +76,9 @@ class HalImageFetcher(
     }
 
     internal companion object {
-        /** Coil's memory and disk key: the Mac and the ref. */
-        fun diskKey(image: HalImage) = "hal-image:${image.hostId}:${image.ref}"
+        /** Coil's memory and disk key: the Mac, the ref and the size asked for. */
+        fun diskKey(image: HalImage) =
+            "hal-image:${image.hostId}:${image.ref}" + (image.maxPx?.let { "@$it" } ?: "")
 
         /** The pixels per dp of the images fetched (or read from the disk cache) this run, when not 1. */
         private val scales = ConcurrentHashMap<String, Float>()

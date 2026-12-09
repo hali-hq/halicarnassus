@@ -2026,8 +2026,11 @@ fn request_ready(world: &Shared, conn: u64, request: Request) -> (ReplyResult, b
             stream_reply(world.clone(), thread, summary);
             ok(Response::Done)
         }
-        Request::Image { image } => match w.image(&image.0) {
+        // Sent whole whatever size is asked, as an older Mac does; the size
+        // is logged so a test can see the phone asked for a thumbnail.
+        Request::Image { image, max_px } => match w.image(&image.0) {
             Some((media_type, bytes)) => {
+                eprintln!("image {} max_px {max_px:?}", image.0);
                 ok(Response::Image { media_type, data_base64: BASE64.encode(bytes), scale: None })
             }
             None => err("No such image"),

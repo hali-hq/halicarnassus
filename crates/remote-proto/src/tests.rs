@@ -2774,3 +2774,25 @@ fn documents_go_by_ref_and_older_peers_skip_them() {
     assert!(tool.documents.is_empty());
     assert!(!serde_json::to_string(&tool).unwrap().contains("documents"));
 }
+
+#[test]
+fn image_sizes_are_optional_both_ways() {
+    // An older phone asks with no size: the picture as it is.
+    let old: Request = serde_json::from_str(r#"{"request":"image","image":"f:1"}"#).unwrap();
+    assert_eq!(old, Request::Image { image: ImageRef("f:1".into()), max_px: None });
+    assert_eq!(serde_json::to_string(&old).unwrap(), r#"{"request":"image","image":"f:1"}"#);
+    // A newer phone's size round-trips, and an older host, which knows
+    // only the ref, still reads the request (and sends the original).
+    let new = Request::Image { image: ImageRef("f:1".into()), max_px: Some(512) };
+    let json = serde_json::to_string(&new).unwrap();
+    assert_eq!(serde_json::from_str::<Request>(&json).unwrap(), new);
+    #[derive(Debug, serde::Deserialize, PartialEq)]
+    #[serde(tag = "request", rename_all = "snake_case")]
+    enum OlderHost {
+        Image { image: ImageRef },
+    }
+    assert_eq!(
+        serde_json::from_str::<OlderHost>(&json).unwrap(),
+        OlderHost::Image { image: ImageRef("f:1".into()) }
+    );
+}

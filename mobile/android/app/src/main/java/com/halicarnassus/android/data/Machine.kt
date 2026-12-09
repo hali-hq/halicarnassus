@@ -935,7 +935,8 @@ class Machine internal constructor(
     suspend fun answerSecret(thread: String, id: String, value: String?) =
         live { client.answerSecret(thread, id, value) }
 
-    suspend fun image(ref: String): ImageData = live { client.image(ref) }
+    /** [maxPx]: the longest side wanted, for a thumbnail; null for the picture as it is. */
+    suspend fun image(ref: String, maxPx: Int? = null): ImageData = live { client.image(ref, maxPx?.toUInt()) }
 
     /** Shrink a picked photo to a sensible size and hand it to the Mac; returns its ref. */
     suspend fun uploadPhoto(uri: Uri): String {

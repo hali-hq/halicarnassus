@@ -559,8 +559,16 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         value: Option<SecretValue>,
     },
-    /// An image's bytes. Answered with [`Response::Image`].
-    Image { image: ImageRef },
+    /// An image's bytes. Answered with [`Response::Image`]. `max_px`: the
+    /// longest side wanted, for a thumbnail. A bigger picture comes back
+    /// shrunk to it (JPEG, or PNG when it has transparency; an animated GIF
+    /// as its first frame); a smaller one, and every picture from an older
+    /// host, comes back as it is. None: the picture as it is.
+    Image {
+        image: ImageRef,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_px: Option<u32>,
+    },
     /// A document's bytes (a ref from [`Tool::documents`]), at most
     /// [`MAX_DOCUMENT_BYTES`]. Only with [`Feature::Documents`]. Answered
     /// with [`Response::Document`].
@@ -1200,8 +1208,10 @@ pub enum Response {
         media_type: String,
         data_base64: String,
         /// Its pixels per point (dp), when that isn't 1: a web picture drawn
-        /// from SVG, which phones don't decode, at a phone's resolution.
-        /// Draw it at its pixel size divided by this. None from an older Mac.
+        /// from SVG, which phones don't decode, at a phone's resolution, or a
+        /// thumbnail ([`Request::Image`]'s `max_px`), often below 1 so it keeps
+        /// the original's size in points. Draw it at its pixel size divided
+        /// by this. None from an older Mac.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         scale: Option<f32>,
     },

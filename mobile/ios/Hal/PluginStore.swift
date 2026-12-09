@@ -171,7 +171,7 @@ final class PluginStore {
 
     func image(_ ref: String) async throws -> ImageData {
         let client = client
-        return try await Task.detached { try await client.image(image: ref) }.value
+        return try await Task.detached { try await client.image(image: ref, maxPx: nil) }.value
     }
 
     /// What `changes` brought for plugin views.

@@ -185,12 +185,23 @@ final class FullOutputUITests: XCTestCase {
         row.tap()
     }
 
-    /// `element`, scrolled into view.
-    /// The lazy list only makes rows near the screen: it scrolls down to it.
+    /// `element`, scrolled into view, clear of the bar and the composer
+    /// (XCUITest calls an element under the bar hittable, and a tap there
+    /// lands on the bar). The lazy list only makes rows near the screen:
+    /// until it's made, it scrolls down to it; then a little at a time
+    /// towards it.
     private func reveal(_ element: XCUIElement) -> XCUIElement {
         _ = element.waitForExistence(timeout: 3)
-        let transcript = app.scrollViews["thread.transcript"]
-        for _ in 0..<8 where !(element.exists && element.isHittable) { transcript.swipeUp(velocity: .slow) }
+        let window = app.windows.firstMatch
+        let clear = {
+            element.exists && element.isHittable && element.frame.minY > window.frame.height * 0.15
+                && element.frame.minY < window.frame.height * 0.7
+        }
+        for _ in 0..<16 where !clear() {
+            let from = window.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+            let up = !element.exists || element.frame.minY >= window.frame.height * 0.7
+            from.press(forDuration: 0.05, thenDragTo: from.withOffset(CGVector(dx: 0, dy: up ? -200 : 120)))
+        }
         return element
     }
 

@@ -29,6 +29,7 @@ mod server;
 mod tailscale;
 mod term_stream;
 pub(crate) mod terminals;
+mod thumbnail;
 
 pub use hal::thread_message;
 
@@ -3508,7 +3509,7 @@ async fn answer(
                 })
             })
         }
-        Request::Image { image } => {
+        Request::Image { image, max_px } => {
             let source = cx.update(|cx| {
                 allowed(conn, &device, cx)?;
                 let images = &cx.global::<Remote>().images;
@@ -3534,9 +3535,13 @@ async fn answer(
             // picture also waits for its download.
             let permit = permit.clone();
             match source {
-                Served::File(path) => on_own_thread(move || read_image(&path, &permit)).await,
-                Served::Web(url) => on_own_thread(move || web_image(&url, &permit)).await,
-                Served::Copied(png) => on_own_thread(move || copied_image(&png, &permit)).await,
+                Served::File(path) => {
+                    on_own_thread(move || read_image(&path, max_px, &permit)).await
+                }
+                Served::Web(url) => on_own_thread(move || web_image(&url, max_px, &permit)).await,
+                Served::Copied(png) => {
+                    on_own_thread(move || copied_image(&png, max_px, &permit)).await
+                }
             }
         }
         Request::Document { document } => {
@@ -3771,8 +3776,13 @@ async fn on_own_thread<T: Send + 'static>(
 
 /// An image file for [`Request::Image`]: room for its reply reserved first
 /// (`permit`, waiting while the connection's other replies are written),
-/// then read. Blocks: not on the main thread.
-fn read_image(path: &std::path::Path, permit: &server::Permit) -> Result<Response, String> {
+/// then read, and shrunk to `max_px` if that asks for less (see
+/// [`thumbnail::reply`]). Blocks: not on the main thread.
+fn read_image(
+    path: &std::path::Path,
+    max_px: Option<u32>,
+    permit: &server::Permit,
+) -> Result<Response, String> {
     use std::io::Read as _;
     let media_type =
         crate::attachments::media_type_for(path).ok_or("That isn't an image.")?.to_owned();
@@ -3792,8 +3802,7 @@ fn read_image(path: &std::path::Path, permit: &server::Permit) -> Result<Respons
     file.take(MAX_IMAGE)
         .read_to_end(&mut bytes)
         .map_err(|err| format!("Couldn't read it: {err}"))?;
-    let data_base64 = base64::engine::general_purpose::STANDARD.encode(bytes);
-    Ok(Response::Image { media_type, data_base64, scale: None })
+    Ok(thumbnail::reply(&bytes, media_type, None, max_px))
 }
 
 /// A PDF for [`Request::Document`], at most [`proto::MAX_DOCUMENT_BYTES`]:
@@ -3819,16 +3828,19 @@ fn read_document(path: &std::path::Path, permit: &server::Permit) -> Result<Resp
     Ok(Response::Document { data_base64 })
 }
 
-/// A picture a desktop view copied, for [`Request::Image`]. Blocks: not
-/// on the main thread.
-fn copied_image(png: &[u8], permit: &server::Permit) -> Result<Response, String> {
+/// A picture a desktop view copied, for [`Request::Image`], shrunk to
+/// `max_px` if that asks for less. Blocks: not on the main thread.
+fn copied_image(
+    png: &[u8],
+    max_px: Option<u32>,
+    permit: &server::Permit,
+) -> Result<Response, String> {
     let len = u64::try_from(png.len()).unwrap_or(u64::MAX);
     if len > MAX_IMAGE {
         return Err("That image is too big to send.".into());
     }
     permit.reserve(reply_size(len))?;
-    let data_base64 = base64::engine::general_purpose::STANDARD.encode(png);
-    Ok(Response::Image { media_type: "image/png".into(), data_base64, scale: None })
+    Ok(thumbnail::reply(png, "image/png".into(), None, max_px))
 }
 
 /// What an image ref handed out stands for.
@@ -3841,17 +3853,12 @@ enum Served {
 }
 
 /// A web picture for [`Request::Image`], fetched first if it isn't yet
-/// (see [`crate::ui::remote_image::for_phone`]). Blocks: not on the main
-/// thread.
-fn web_image(url: &str, permit: &server::Permit) -> Result<Response, String> {
+/// (see [`crate::ui::remote_image::for_phone`]), and shrunk to `max_px`
+/// if that asks for less. Blocks: not on the main thread.
+fn web_image(url: &str, max_px: Option<u32>, permit: &server::Permit) -> Result<Response, String> {
     let picture =
         crate::ui::remote_image::for_phone(url, MAX_IMAGE, |len| permit.reserve(reply_size(len)))?;
-    let data_base64 = base64::engine::general_purpose::STANDARD.encode(picture.bytes);
-    Ok(Response::Image {
-        media_type: picture.media_type.to_owned(),
-        data_base64,
-        scale: picture.scale,
-    })
+    Ok(thumbnail::reply(&picture.bytes, picture.media_type.to_owned(), picture.scale, max_px))
 }
 
 /// About how big [`Response::Image`]'s reply is for a file of `len` bytes:
@@ -5019,7 +5026,7 @@ mod tests {
             Request::AnswerQuestion { thread: thread(), item: 1, answers: vec![] },
             Request::OpenThread { thread: thread(), last: 10 },
             Request::EarlierItems { thread: thread(), before: 1, count: 1 },
-            Request::Image { image: proto::ImageRef("i".into()) },
+            Request::Image { image: proto::ImageRef("i".into()), max_px: None },
             Request::Upload {
                 name: "a.png".into(),
                 media_type: "image/png".into(),

@@ -187,7 +187,7 @@ pub fn element(path: &str, cx: &mut App) -> Img {
 fn fetch(key: (String, String), thread: String, cx: &mut App) {
     let (server, image) = key.clone();
     let (tx, rx) = futures::channel::oneshot::channel();
-    let request = Request::Image { image: proto::ImageRef(image) };
+    let request = Request::Image { image: proto::ImageRef(image), max_px: None };
     let sent = cx.try_global::<super::Global_>().is_some_and(|g| {
         g.model.run_on(&server, Box::new(move |s: &mut Session| s.request(request, tx, None)))
     });

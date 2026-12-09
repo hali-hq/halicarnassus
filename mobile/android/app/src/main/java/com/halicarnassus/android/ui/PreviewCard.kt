@@ -46,6 +46,7 @@ import androidx.compose.ui.unit.min
 import coil3.compose.AsyncImage
 import com.halicarnassus.android.R
 import com.halicarnassus.android.data.HalImage
+import com.halicarnassus.android.data.thumbnailPx
 import com.halicarnassus.core.PictureView
 import com.halicarnassus.core.PreviewCardView
 
@@ -149,7 +150,11 @@ private fun CaptionedThumbnail(picture: PictureView, width: Dp, onClick: () -> U
         verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
         AsyncImage(
-            model = HalImage(picture.image, LocalHostId.current),
+            model = HalImage(
+                picture.image,
+                LocalHostId.current,
+                thumbnailPx(with(LocalDensity.current) { width.toPx() }),
+            ),
             contentDescription = null,
             contentScale = ContentScale.Crop,
             modifier = Modifier

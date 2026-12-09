@@ -98,6 +98,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil3.compose.AsyncImage
 import com.halicarnassus.android.R
 import com.halicarnassus.android.data.HalImage
+import com.halicarnassus.android.data.thumbnailPx
 import com.halicarnassus.android.data.Machine
 import com.halicarnassus.core.ConnectionState
 import com.halicarnassus.core.ProjectInfo
@@ -841,8 +842,9 @@ fun HalThumbnail(ref: String, size: Dp, modifier: Modifier = Modifier) {
     val shape = HalTheme.shapes.card
     val gallery = LocalGallery.current
     var viewing by remember { mutableStateOf(false) }
+    val maxPx = thumbnailPx(with(LocalDensity.current) { size.toPx() })
     AsyncImage(
-        model = HalImage(ref, LocalHostId.current),
+        model = HalImage(ref, LocalHostId.current, maxPx),
         contentDescription = stringResource(R.string.cd_image),
         contentScale = ContentScale.Crop,
         modifier = modifier

@@ -280,9 +280,11 @@ extension Machine {
         try await client.answerSecret(thread: thread, id: id, value: value)
     }
 
-    func image(_ ref: String) async throws -> ImageData {
+    /// `maxPx`: the longest side wanted, for a thumbnail; nil for the
+    /// picture as it is.
+    func image(_ ref: String, maxPx: UInt32? = nil) async throws -> ImageData {
         try live()
-        return try await client.image(image: ref)
+        return try await client.image(image: ref, maxPx: maxPx)
     }
 
     /// Shrink a picked photo to a sensible size, as JPEG, and hand it to the

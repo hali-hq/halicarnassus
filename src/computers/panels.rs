@@ -3385,7 +3385,7 @@ fn carry_out(server: &str, effect: Effect, touched: &mut HashSet<u64>, cx: &mut 
 /// pictures are and checked the same way.
 fn copy_image(server: &str, image: proto::ImageRef, cx: &mut App) {
     let (tx, rx) = futures::channel::oneshot::channel();
-    let request = Request::Image { image };
+    let request = Request::Image { image, max_px: None };
     on_session(server, move |s| s.request(request, tx, None), cx);
     cx.spawn(async move |cx| {
         let reply = rx.await.unwrap_or(Err(hal_remote_client::Error::Disconnected));

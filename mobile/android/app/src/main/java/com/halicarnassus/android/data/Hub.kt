@@ -616,9 +616,9 @@ class Hub(
         }
     }
 
-    /** An image from the Mac `hostId` hands out by ref. */
-    suspend fun image(hostId: String, ref: String): ImageData =
-        (registry[hostId] ?: throw IOException("Not paired with that computer")).image(ref)
+    /** An image from the Mac `hostId` hands out by ref; [maxPx] as [Machine.image]. */
+    suspend fun image(hostId: String, ref: String, maxPx: Int? = null): ImageData =
+        (registry[hostId] ?: throw IOException("Not paired with that computer")).image(ref, maxPx)
 
     private companion object {
         const val PAUSE_AFTER_MS = 60_000L

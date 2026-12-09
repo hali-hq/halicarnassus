@@ -649,9 +649,14 @@ impl HalClient {
     }
 
     /// An image's bytes (an attachment, a project's icon, a web picture a
-    /// view shows).
-    pub async fn image(&self, image: String) -> Result<ImageData, ClientError> {
-        match self.call(Request::Image { image: ImageRef(image) }).await? {
+    /// view shows). `max_px`: for a thumbnail, the longest side wanted; the
+    /// Mac shrinks a bigger picture to it (an older Mac sends it whole).
+    pub async fn image(
+        &self,
+        image: String,
+        max_px: Option<u32>,
+    ) -> Result<ImageData, ClientError> {
+        match self.call(Request::Image { image: ImageRef(image), max_px }).await? {
             Response::Image { media_type, data_base64, scale } => {
                 let bytes = BASE64.decode(data_base64).map_err(|_| ClientError::Unexpected)?;
                 let scale = scale.filter(|s| s.is_finite() && *s > 0.).unwrap_or(1.);

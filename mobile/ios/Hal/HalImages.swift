@@ -39,28 +39,33 @@ final class HalImages {
     }
 
     /// The picture already decoded this run at `maxPixels`, if it is.
-    func cached(_ ref: String, hostId: String, maxPixels: CGFloat) -> UIImage? {
-        memory.object(forKey: Self.key(ref, hostId, maxPixels) as NSString)
+    func cached(_ ref: String, hostId: String, maxPixels: CGFloat, thumbnail: Bool = false) -> UIImage? {
+        memory.object(forKey: Self.key(ref, hostId, maxPixels, Self.asked(maxPixels, thumbnail)) as NSString)
     }
 
     /// The picture `ref` on `machine`'s Mac, its longest side at most
     /// `maxPixels`; nil when it can't be had (or the caller was cancelled).
-    func load(_ ref: String, from machine: Machine, maxPixels: CGFloat) async -> UIImage? {
+    /// `thumbnail`: ask the Mac for a small one (see `thumbnailPixels`),
+    /// cached apart from the whole picture, which only the viewer fetches.
+    func load(_ ref: String, from machine: Machine, maxPixels: CGFloat, thumbnail: Bool = false) async -> UIImage? {
         let hostId = machine.hostId
-        let key = Self.key(ref, hostId, maxPixels)
+        let maxPx = Self.asked(maxPixels, thumbnail)
+        let key = Self.key(ref, hostId, maxPixels, maxPx)
         if let image = memory.object(forKey: key as NSString) { return image }
         let fetch: Fetch
         if let running = loading[key], !running.cancelled {
             fetch = running
         } else {
-            let file = Self.file(ref, hostId: hostId)
+            let file = Self.file(ref, hostId: hostId, maxPx: maxPx)
             fetch = Fetch(
                 task: Task { @MainActor in
                     defer { loading[key] = nil }
                     // The disk first, off the main actor.
                     var bytes: (Data, Float)? = await Self.read(file)
                     if bytes == nil {
-                        guard let data = try? await machine.image(ref), !Task.isCancelled else { return nil }
+                        guard let data = try? await machine.image(ref, maxPx: maxPx), !Task.isCancelled else {
+                            return nil
+                        }
                         bytes = (data.bytes, data.scale)
                         if let file { Self.write(data.bytes, scale: data.scale, to: file) }
                     }
@@ -103,8 +108,19 @@ final class HalImages {
         Self.disk.async { try? FileManager.default.removeItem(at: dir) }
     }
 
-    private static func key(_ ref: String, _ hostId: String, _ maxPixels: CGFloat) -> String {
-        "\(hostId):\(Int(maxPixels)):\(ref)"
+    private static func key(_ ref: String, _ hostId: String, _ maxPixels: CGFloat, _ maxPx: UInt32?) -> String {
+        "\(hostId):\(Int(maxPixels)):\(maxPx.map(String.init) ?? "-"):\(ref)"
+    }
+
+    /// The sizes thumbnails are asked for in, so tiles of about the same
+    /// size share one (Android's `thumbnailPx`).
+    nonisolated static let thumbnailSizes: [UInt32] = [256, 512, 1024]
+
+    /// The size to ask the Mac for a thumbnail `pixels` across in; nil (the
+    /// whole picture) past the largest, or when it isn't a thumbnail.
+    nonisolated static func asked(_ pixels: CGFloat, _ thumbnail: Bool) -> UInt32? {
+        guard thumbnail else { return nil }
+        return thumbnailSizes.first { CGFloat($0) >= pixels }
     }
 
     private static func cost(_ image: UIImage) -> Int {
@@ -120,8 +136,9 @@ final class HalImages {
         folder?.appendingPathComponent(hash(hostId), isDirectory: true)
     }
 
-    private nonisolated static func file(_ ref: String, hostId: String) -> URL? {
-        hostFolder(hostId)?.appendingPathComponent(hash(ref))
+    /// The whole picture keeps the name it always had; a thumbnail's names its size.
+    nonisolated static func file(_ ref: String, hostId: String, maxPx: UInt32?) -> URL? {
+        hostFolder(hostId)?.appendingPathComponent(hash(maxPx.map { "\(ref)@\($0)" } ?? ref))
     }
 
     /// Decoded straight to at most `maxPixels` on its longest side (no
@@ -219,6 +236,8 @@ extension EnvironmentValues {
 struct HalImage<Content: View, Placeholder: View>: View {
     let ref: String
     let maxPixels: CGFloat
+    /// A thumbnail: a small one asked of the Mac (`HalImages.load`).
+    var thumbnail = false
     @ViewBuilder let content: (UIImage) -> Content
     @ViewBuilder let placeholder: (_ failed: Bool) -> Placeholder
 
@@ -229,7 +248,9 @@ struct HalImage<Content: View, Placeholder: View>: View {
     var body: some View {
         Group {
             if let image = loaded.flatMap({ $0.ref == ref ? $0.image : nil })
-                ?? machine.flatMap({ HalImages.shared.cached(ref, hostId: $0.hostId, maxPixels: maxPixels) })
+                ?? machine.flatMap({
+                    HalImages.shared.cached(ref, hostId: $0.hostId, maxPixels: maxPixels, thumbnail: thumbnail)
+                })
             {
                 content(image)
             } else {
@@ -239,7 +260,9 @@ struct HalImage<Content: View, Placeholder: View>: View {
         // A new ref starts afresh; leaving the screen cancels the fetch.
         .task(id: ref) {
             guard let machine else { return }
-            if let image = await HalImages.shared.load(ref, from: machine, maxPixels: maxPixels) {
+            if let image = await HalImages.shared.load(
+                ref, from: machine, maxPixels: maxPixels, thumbnail: thumbnail)
+            {
                 loaded = (ref, image)
             } else if !Task.isCancelled {
                 failed = ref
@@ -256,7 +279,7 @@ struct HalThumbnail: View {
     @Environment(GalleryState.self) private var gallery: GalleryState?
 
     var body: some View {
-        HalImage(ref: ref, maxPixels: pixels(forPoints: size)) { image in
+        HalImage(ref: ref, maxPixels: pixels(forPoints: size), thumbnail: true) { image in
             Image(uiImage: image)
                 .resizable()
                 .scaledToFill()

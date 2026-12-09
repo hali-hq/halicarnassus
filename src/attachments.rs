@@ -14,8 +14,8 @@ const MAX_BYTES: usize = 3_700_000;
 /// Long edge we downscale to (Anthropic's recommended maximum).
 const MAX_EDGE: u32 = 1568;
 /// The biggest picture decoded to downscale it, per side and in memory.
-const MAX_DECODE_EDGE: u32 = 16_384;
-const MAX_DECODE_BYTES: u64 = 512 << 20;
+pub(crate) const MAX_DECODE_EDGE: u32 = 16_384;
+pub(crate) const MAX_DECODE_BYTES: u64 = 512 << 20;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Attachment {

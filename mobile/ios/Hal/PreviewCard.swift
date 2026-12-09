@@ -73,7 +73,7 @@ private struct CaptionedThumbnail: View {
                 Color.clear
                     .aspectRatio(16 / 11, contentMode: .fit)
                     .overlay {
-                        HalImage(ref: picture.image, maxPixels: pixels(forPoints: 160)) { image in
+                        HalImage(ref: picture.image, maxPixels: pixels(forPoints: 160), thumbnail: true) { image in
                             Image(uiImage: image).resizable().scaledToFill()
                         } placeholder: { failed in
                             ZStack {

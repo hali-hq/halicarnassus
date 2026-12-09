@@ -267,8 +267,12 @@ fn pairs_then_answers_requests() {
     );
     assert_eq!(futures_executor::block_on(models).unwrap(), vec![]);
 
-    let image = start(client.image("img".into()));
+    let image = start(client.image("img".into(), Some(512)));
     let request = mac.last(&fake.take());
+    assert_eq!(
+        request.request,
+        Request::Image { image: hal_remote_proto::ImageRef("img".into()), max_px: Some(512) }
+    );
     let data_base64 = BASE64.encode([1, 2, 3]);
     mac.reply(
         &client,
