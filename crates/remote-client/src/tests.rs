@@ -315,6 +315,159 @@ fn details_load_in_chunks_for_one_revision() {
     assert!(changes.details.iter().any(|u| matches!(u.state, DetailState::Failed(_))));
 }
 
+/// Open thread "t" holding `items`, on a connection granting the detail
+/// features. The host, ready for detail requests.
+fn open_for_details(s: &mut Session, items: Vec<Item>) -> Host {
+    let features = [Feature::RichItems, Feature::ItemDetail];
+    s.set_server(paths(), device());
+    let (mut host, _) = Host::connect(s, &features);
+    s.open_thread("t".into());
+    let open = host.read(s);
+    host.reply(s, open[0].0, transcript(items));
+    s.take_changes();
+    host
+}
+
+/// A chunk of item `item`'s output at `rev`.
+fn output_chunk(item: u64, rev: u64, offset: u64, text: &str, total: u64) -> Response {
+    Response::ItemDetail(DetailChunk {
+        item,
+        rev,
+        part: DetailPart::ToolOutput,
+        offset,
+        text: text.into(),
+        total,
+        truncated: false,
+    })
+}
+
+#[test]
+fn a_detail_mid_load_is_dropped_when_its_item_changes() {
+    let mut s = session(&[Feature::RichItems, Feature::ItemDetail]);
+    let mut host = open_for_details(&mut s, vec![item(1, 0, Some(5))]);
+    s.request_detail("t", 1, DetailPart::ToolOutput);
+    let asked = host.read(&mut s);
+    host.reply(&mut s, asked[0].0, output_chunk(1, 5, 0, "abc", 6));
+    let next = host.read(&mut s);
+    s.take_changes();
+    // The item changes before the last chunk comes.
+    host.event(
+        &mut s,
+        Event::Items { thread: "t".into(), items: vec![item(1, 0, Some(6))], len: 1 },
+    );
+    assert_eq!(s.take_changes().details[0].state, DetailState::Outdated);
+    // The old load's last chunk is dropped: nothing to show, nothing asked.
+    host.reply(&mut s, next[0].0, output_chunk(1, 5, 3, "def", 6));
+    assert!(s.take_changes().details.is_empty());
+    assert!(host.read(&mut s).is_empty());
+    // Asked again, it loads the new revision.
+    s.request_detail("t", 1, DetailPart::ToolOutput);
+    let asked = host.read(&mut s);
+    assert_eq!((asked[0].1["rev"].as_u64(), asked[0].1["offset"].as_u64()), (Some(6), Some(0)));
+}
+
+#[test]
+fn a_reconnect_outdates_details_even_at_a_reused_revision() {
+    let features = [Feature::RichItems, Feature::ItemDetail];
+    let mut s = session(&features);
+    let mut host = open_for_details(&mut s, vec![item(1, 0, Some(5))]);
+    s.request_detail("t", 1, DetailPart::ToolOutput);
+    let asked = host.read(&mut s);
+    host.reply(&mut s, asked[0].0, output_chunk(1, 5, 0, "old", 3));
+    assert!(matches!(s.take_changes().details[0].state, DetailState::Ready { .. }));
+    // The host restarted: its revisions start again, and 5 comes back.
+    let (mut host, _) = reconnect(&mut s, &host, &features);
+    let changes = s.take_changes();
+    assert!(changes.details.iter().any(|u| u.state == DetailState::Outdated));
+    let open = host.read(&mut s);
+    assert_eq!(kinds(&open), ["open_thread"]);
+    host.reply(&mut s, open[0].0, transcript(vec![item(1, 0, Some(5))]));
+    s.take_changes();
+    // Same revision, new connection: fetched afresh, not the old text.
+    s.request_detail("t", 1, DetailPart::ToolOutput);
+    let asked = host.read(&mut s);
+    assert_eq!(kinds(&asked), ["item_detail"]);
+    host.reply(&mut s, asked[0].0, output_chunk(1, 5, 0, "new", 3));
+    let ready = DetailState::Ready { text: "new".into(), truncated: false };
+    assert_eq!(s.take_changes().details[0].state, ready);
+}
+
+#[test]
+fn a_failed_detail_is_asked_for_again() {
+    let mut s = session(&[Feature::RichItems, Feature::ItemDetail]);
+    let mut host = open_for_details(&mut s, vec![item(1, 0, Some(5))]);
+    s.request_detail("t", 1, DetailPart::ToolOutput);
+    let asked = host.read(&mut s);
+    let failed =
+        ServerMessage::Reply { id: asked[0].0, result: ReplyResult::Error("Gone".into()) };
+    host.say(&mut s, &failed);
+    let update = s.take_changes().details.remove(0);
+    assert_eq!(update.state, DetailState::Failed("Gone".into()));
+    s.request_detail("t", 1, DetailPart::ToolOutput);
+    let asked = host.read(&mut s);
+    assert_eq!(kinds(&asked), ["item_detail"], "a retry asks the host again");
+    host.reply(&mut s, asked[0].0, output_chunk(1, 5, 0, "abc", 3));
+    assert!(matches!(s.take_changes().details[0].state, DetailState::Ready { .. }));
+}
+
+#[test]
+fn a_detail_asked_for_while_disconnected_fails_at_once() {
+    let mut s = session(&[Feature::RichItems, Feature::ItemDetail]);
+    let host = open_for_details(&mut s, vec![item(1, 0, Some(5))]);
+    s.on_closed(host.conn, None);
+    s.take_changes();
+    s.request_detail("t", 1, DetailPart::ToolOutput);
+    let update = s.take_changes().details.remove(0);
+    assert_eq!(update.state, DetailState::Failed("Not connected to the computer".into()));
+}
+
+#[test]
+fn opening_a_thread_again_outdates_its_details() {
+    let mut s = session(&[Feature::RichItems, Feature::ItemDetail]);
+    let mut host = open_for_details(&mut s, vec![item(1, 0, Some(5))]);
+    s.request_detail("t", 1, DetailPart::ToolOutput);
+    let asked = host.read(&mut s);
+    host.reply(&mut s, asked[0].0, output_chunk(1, 5, 0, "abc", 3));
+    assert!(matches!(s.take_changes().details[0].state, DetailState::Ready { .. }));
+    s.open_thread("t".into());
+    let update = s.take_changes().details.remove(0);
+    assert_eq!((update.key.item, update.state), (1, DetailState::Outdated));
+    // Closed: said too, and nothing more after.
+    s.request_detail("t", 1, DetailPart::ToolOutput);
+    let open = host.read(&mut s);
+    host.reply(&mut s, open[0].0, transcript(vec![item(1, 0, Some(5))]));
+    s.take_changes();
+    s.close_thread("t");
+    let updates = s.take_changes().details;
+    assert!(updates.iter().all(|u| u.state == DetailState::Outdated), "{updates:?}");
+}
+
+#[test]
+fn five_whole_details_past_the_cap_let_the_oldest_go() {
+    let mut s = session(&[Feature::RichItems, Feature::ItemDetail]);
+    let items = (1..=5).map(|id| item(id, id - 1, Some(5))).collect();
+    let mut host = open_for_details(&mut s, items);
+    let chunk = "x".repeat(proto::DETAIL_CHUNK);
+    let total = proto::MAX_DETAIL as u64;
+    for id in 1..=5 {
+        s.request_detail("t", id, DetailPart::ToolOutput);
+        let mut offset = 0;
+        while offset < total {
+            let asked = host.read(&mut s);
+            host.reply(&mut s, asked[0].0, output_chunk(id, 5, offset, &chunk, total));
+            offset += chunk.len() as u64;
+        }
+    }
+    let updates = s.take_changes().details;
+    let state = |id: u64| &updates.iter().find(|u| u.key.item == id).unwrap().state;
+    // 40 MB loaded, 32 MB held: the first went, the last ones stay.
+    assert_eq!(state(1), &DetailState::Outdated);
+    assert!(matches!(state(5), DetailState::Ready { text, .. } if text.len() == total as usize));
+    // Asked for again, the one let go loads anew.
+    s.request_detail("t", 1, DetailPart::ToolOutput);
+    assert_eq!(kinds(&host.read(&mut s)), ["item_detail"]);
+}
+
 #[test]
 fn details_need_both_features_granted() {
     let mut s = session(&[Feature::RichItems, Feature::ItemDetail]);

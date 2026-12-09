@@ -53,6 +53,16 @@ extension Strings {
     static let toolOutput = String(localized: "Output")
     static let toolError = String(localized: "Error")
     static let toolTruncated = String(localized: "Cut short: the rest is on the computer")
+    static let toolCutTap = String(localized: "Cut short · tap to see all")
+    static let openFullInput = String(localized: "Open the full input")
+    static let openFullOutput = String(localized: "Open the full output")
+    static let fullOutputLoading = String(localized: "Loading all of it…")
+    static let fullOutputChanged = String(localized: "This changed since it loaded.")
+    static let fullOutputLoadAgain = String(localized: "Load again")
+    static let fullOutputRest = String(localized: "This shows the first 8 MB. The rest is on the computer.")
+    static func fullOutputFailed(_ reason: String) -> String {
+        String(localized: "Couldn't load all of it: \(reason)")
+    }
     static let needsApproval = String(localized: "Needs approval")
     static let permissionAllow = String(localized: "Allow")
     static let permissionAlways = String(localized: "Always allow")

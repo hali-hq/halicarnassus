@@ -19,6 +19,33 @@ final class ItemBox {
     }
 }
 
+/// Which detail of a transcript: an item's part.
+struct DetailKey: Hashable {
+    let item: Int64
+    let part: DetailPart
+}
+
+/// The latest state of a detail asked for, for the item's revision `rev`.
+struct Detail: Equatable {
+    let rev: Int64
+    let state: DetailState
+}
+
+/// A tool box the thread screen shows whole: the `part` of `item`, and
+/// whether it failed.
+struct FullOutputRequest: Identifiable, Equatable {
+    let item: Int64
+    let part: DetailPart
+    /// "Input" or "Output", and the call it's from.
+    let heading: String
+    let call: String
+    let error: Bool
+    /// The text the phone has, and whether that was cut short.
+    let inline: String
+    let cut: Bool
+    var id: DetailKey { DetailKey(item: item, part: part) }
+}
+
 /// A tool group's header, as the transcript draws it.
 struct GroupHeader: Equatable {
     /// The group's first item's id: its fold is kept under it.
@@ -80,6 +107,21 @@ final class TranscriptState {
 
     @ObservationIgnored var viewers = 0
 
+    /// The whole of items that came cut short, while they're shown
+    /// (`requestDetail` to `releaseDetail`). Out of date (`.outdated`) when
+    /// the item changed, the connection was made again or the core let the
+    /// text go: ask again to load it as it is now.
+    private(set) var details: [DetailKey: Detail] = [:]
+    /// Whether the Mac sends those (never for an archived thread).
+    var supportsDetail = false
+    /// The output the thread screen shows whole, if any: set by a row's
+    /// "Show full output".
+    var fullOutput: FullOutputRequest?
+    /// Asks the core for a detail; set by the `Machine` that opened this.
+    @ObservationIgnored var fetchDetail: ((Int64, DetailPart) -> Void)?
+    /// The details shown: only their updates are kept.
+    @ObservationIgnored private var wanted: Set<DetailKey> = []
+
     /// The reader is moving the list (the list says so). Earlier items that
     /// come in meanwhile wait, with every patch after them, until it rests:
     /// rows added above under the finger would move what they're reading.
@@ -94,6 +136,28 @@ final class TranscriptState {
 
     init(thread: String) {
         self.thread = thread
+    }
+
+    /// Load the whole of `part` of `item` (again, after a failure or a change).
+    func requestDetail(item: Int64, part: DetailPart) {
+        guard let fetchDetail else { return }
+        wanted.insert(DetailKey(item: item, part: part))
+        fetchDetail(item, part)
+    }
+
+    /// No longer shown: let its text go (the core keeps it a while, so
+    /// showing it again is quick).
+    func releaseDetail(item: Int64, part: DetailPart) {
+        let key = DetailKey(item: item, part: part)
+        wanted.remove(key)
+        details[key] = nil
+    }
+
+    /// After the patches of the same take.
+    func apply(_ update: DetailUpdate) {
+        let key = DetailKey(item: update.item, part: update.part)
+        guard wanted.contains(key) else { return }
+        details[key] = Detail(rev: update.rev, state: update.state)
     }
 
     /// The items as they are now (reads every one: not for a view's body).

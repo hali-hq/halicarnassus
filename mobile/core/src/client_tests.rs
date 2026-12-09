@@ -643,9 +643,13 @@ fn paired(features: Vec<proto::Feature>) -> (Arc<Fake>, Arc<HalClient>, Mac) {
         &[
             proto::Feature::ThreadArchive,
             proto::Feature::Projectless,
-            proto::Feature::ThreadsListed
+            proto::Feature::ThreadsListed,
+            proto::Feature::RichItems,
+            proto::Feature::ItemDetail,
+            proto::Feature::Documents,
         ],
-        "the phone asks for the archive, chats with no project and the end of the thread list"
+        "the phone asks for the archive, chats with no project, the end of the thread list, \
+         rich items with their details, and PDFs"
     );
     let welcome = proto::Welcome {
         protocol: proto::PROTOCOL,
@@ -809,4 +813,90 @@ fn a_mac_that_grants_it_takes_chats_with_no_project() {
     assert!(new.projectless && new.cwd.is_empty());
     mac.reply(&client, request.id, Response::ThreadStarted { thread: "t-9".into() });
     assert_eq!(futures_executor::block_on(started).unwrap(), "t-9");
+}
+
+/// A tool call whose output came cut short, at revision `rev` (`None`: an
+/// older Mac, no meta).
+fn cut_tool(id: u64, rev: Option<u64>) -> proto::Item {
+    proto::Item {
+        id,
+        ix: 0,
+        at: None,
+        kind: proto::ItemKind::Tool(proto::Tool {
+            name: "Bash".into(),
+            summary: "cat big.log".into(),
+            input: r#"{"command":"cat big.log"}"#.into(),
+            output: Some(proto::ToolOutput { text: "x".repeat(16), error: false, truncated: true }),
+            permission: None,
+            questions: Vec::new(),
+            answers: Vec::new(),
+            images: Vec::new(),
+            image_captions: Vec::new(),
+            documents: Vec::new(),
+        }),
+        meta: rev.map(|rev| Box::new(proto::ItemMeta { rev, ..proto::ItemMeta::default() })),
+    }
+}
+
+/// Open thread "t" holding `item`.
+fn open_with(fake: &Fake, client: &HalClient, mac: &mut Mac, item: proto::Item) {
+    client.open_thread("t".into());
+    let open = mac.last(&fake.take());
+    let transcript = proto::Transcript { thread: "t".into(), items: vec![item], earlier: 0 };
+    mac.reply(client, open.id, Response::Transcript(transcript));
+    fake.take();
+    client.take_changes();
+}
+
+#[test]
+fn a_cut_output_loads_whole_from_a_mac_that_sends_details() {
+    let features = vec![proto::Feature::RichItems, proto::Feature::ItemDetail];
+    let (fake, client, mut mac) = paired(features);
+    assert!(client.supports_detail());
+    assert!(!client.supports_documents());
+    open_with(&fake, &client, &mut mac, cut_tool(7, Some(3)));
+
+    client.request_detail("t".into(), 7, DetailPart::ToolOutput);
+    let asked = mac.last(&fake.take());
+    let Request::ItemDetail(request) = &asked.request else { panic!("{asked:?}") };
+    assert_eq!((request.item, request.rev, request.offset), (7, 3, 0));
+    assert_eq!(request.part, proto::DetailPart::ToolOutput);
+    let loading = client.take_changes().details;
+    assert_eq!(
+        loading,
+        [DetailUpdate {
+            thread: "t".into(),
+            item: 7,
+            part: DetailPart::ToolOutput,
+            rev: 3,
+            state: DetailState::Loading,
+        }]
+    );
+    let whole = "y".repeat(40 * 1024);
+    let chunk = proto::DetailChunk {
+        item: 7,
+        rev: 3,
+        part: proto::DetailPart::ToolOutput,
+        offset: 0,
+        total: whole.len() as u64,
+        text: whole.clone(),
+        truncated: true,
+    };
+    mac.reply(&client, asked.id, Response::ItemDetail(chunk));
+    let ready = client.take_changes().details.remove(0);
+    assert_eq!(ready.state, DetailState::Ready { text: whole, truncated: true });
+}
+
+#[test]
+fn an_older_mac_offers_no_details_and_asking_fails_without_a_request() {
+    let (fake, client, mut mac) = paired(vec![proto::Feature::ThreadArchive]);
+    assert!(!client.supports_detail());
+    open_with(&fake, &client, &mut mac, cut_tool(7, None));
+    client.request_detail("t".into(), 7, DetailPart::ToolOutput);
+    assert!(messages(&mut mac.0, &fake.take()).is_empty(), "nothing asked of it");
+    let update = client.take_changes().details.remove(0);
+    assert!(matches!(update.state, DetailState::Failed { .. }), "{update:?}");
+    // A negative id (never the Mac's) is ignored.
+    client.request_detail("t".into(), -1, DetailPart::ToolOutput);
+    assert!(client.take_changes().details.is_empty());
 }

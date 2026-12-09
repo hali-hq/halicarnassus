@@ -76,10 +76,20 @@ extension Machine {
 
     /// Follow a thread's transcript until `closeThread`.
     func openThread(_ thread: String) -> TranscriptState {
-        let state = transcripts[thread] ?? TranscriptState(thread: thread)
+        let state = transcripts[thread] ?? newTranscript(thread)
         transcripts[thread] = state
         state.viewers += 1
         if state.viewers == 1 && !disposed { client.openThread(thread: thread) }
+        return state
+    }
+
+    private func newTranscript(_ thread: String) -> TranscriptState {
+        let state = TranscriptState(thread: thread)
+        state.supportsDetail = supportsDetail
+        state.fetchDetail = { [weak self] item, part in
+            guard let self, !self.disposed else { return }
+            self.client.requestDetail(thread: thread, item: item, part: part)
+        }
         return state
     }
 

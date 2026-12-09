@@ -233,6 +233,16 @@
     <string name="tool_output">Output</string>
     <string name="tool_error">Error</string>
     <string name="tool_truncated">Cut short: the rest is on the computer</string>
+    <string name="tool_cut_tap">Cut short · tap to see all</string>
+    <string name="full_output_open_input">Open the full input</string>
+    <string name="full_output_open_output">Open the full output</string>
+    <string name="full_output_loading">Loading all of it…</string>
+    <string name="full_output_failed">Couldn\'t load all of it: %1$s</string>
+    <string name="full_output_changed">This changed since it loaded.</string>
+    <string name="full_output_load_again">Load again</string>
+    <string name="full_output_copied_first">Copied the first %1$s characters</string>
+    <string name="full_output_copy_failed">Couldn\'t copy: %1$s</string>
+    <string name="full_output_rest_on_computer">This shows the first 8 MB. The rest is on the computer.</string>
     <plurals name="tool_group_calls">
         <item quantity="one">%d call</item>
         <item quantity="other">%d calls</item>

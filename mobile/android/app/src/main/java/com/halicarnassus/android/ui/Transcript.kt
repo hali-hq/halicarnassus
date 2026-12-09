@@ -86,7 +86,9 @@ import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.halicarnassus.android.R
+import com.halicarnassus.android.data.TranscriptState
 import com.halicarnassus.core.AnswerInfo
+import com.halicarnassus.core.DetailPart
 import com.halicarnassus.core.FolderGoneView
 import com.halicarnassus.core.ItemBody
 import com.halicarnassus.core.ItemView
@@ -658,7 +660,7 @@ private fun ToolRow(
                 ThumbnailStrip(tool.images, Modifier.padding(start = 22.dp, top = 4.dp, bottom = 6.dp))
             }
             AnimatedVisibility(open) {
-                ToolDetails(tool, Modifier.padding(start = 22.dp, top = 4.dp, bottom = 4.dp))
+                ToolDetails(tool, Modifier.padding(start = 22.dp, top = 4.dp, bottom = 4.dp), id, liveTranscript(actions))
             }
         }
     }
@@ -707,7 +709,12 @@ private fun ToolRow(
 private const val COMMAND_MAX_LINES = 40
 
 @Composable
-private fun ToolDetails(tool: ToolView, modifier: Modifier = Modifier) {
+private fun ToolDetails(
+    tool: ToolView,
+    modifier: Modifier = Modifier,
+    item: Long = 0,
+    transcript: TranscriptState? = null,
+) {
     val colors = HalTheme.colors
     Column(modifier, verticalArrangement = Arrangement.spacedBy(8.dp)) {
         val halCall = tool.halCall
@@ -723,21 +730,27 @@ private fun ToolDetails(tool: ToolView, modifier: Modifier = Modifier) {
                 )
             }
         } else if (tool.input.isNotBlank()) {
-            CodeBlock(tool.input, label = stringResource(R.string.tool_input))
+            ToolBox(
+                tool.input,
+                stringResource(R.string.tool_input),
+                DetailPart.TOOL_INPUT,
+                item,
+                tool.summary,
+                tool.inputTruncated,
+                transcript,
+            )
         }
         tool.output?.let { output ->
-            if (output.text.isNotEmpty()) {
-                CodeBlock(
+            if (output.text.isNotEmpty() || output.truncated) {
+                ToolBox(
                     output.text,
-                    label = stringResource(if (output.error) R.string.tool_error else R.string.tool_output),
-                    error = output.error,
-                )
-            }
-            if (output.truncated) {
-                Text(
-                    stringResource(R.string.tool_truncated),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = colors.textFaint,
+                    stringResource(if (output.error) R.string.tool_error else R.string.tool_output),
+                    DetailPart.TOOL_OUTPUT,
+                    item,
+                    tool.summary,
+                    output.truncated,
+                    transcript,
+                    output.error,
                 )
             }
         }

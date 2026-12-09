@@ -494,6 +494,7 @@ private struct ThreadContent: View {
             }
         }
         .archiveAction(machine: machine, request: $archiveRequest) { _ in onArchived() }
+        .fullOutputSheet(model.transcript)
         .environment(\.halMachine, machine)
         // An object, not a closure: it stays equal, so nothing reading it redraws for it.
         .environment(gallery)

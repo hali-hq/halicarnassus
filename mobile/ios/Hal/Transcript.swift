@@ -467,7 +467,8 @@ private struct ToolRow: View {
                 ThumbnailStrip(images: tool.images).padding(.leading, 22).padding(.bottom, 6)
             }
             if open {
-                ToolDetails(tool: tool).padding(.leading, 22).padding(.vertical, 4)
+                ToolDetails(tool: tool, item: id, transcript: liveTranscript(actions))
+                    .padding(.leading, 22).padding(.vertical, 4)
             }
         }
     }
@@ -478,6 +479,8 @@ private let commandMaxLines = 40
 
 private struct ToolDetails: View {
     let tool: ToolView
+    var item: Int64 = 0
+    var transcript: TranscriptState?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -487,16 +490,16 @@ private struct ToolDetails: View {
                     CodeBlock(code: call.commandLine, label: Strings.toolCommand, wrap: true, maxLines: commandMaxLines)
                 }
             } else if !tool.input.isBlank {
-                CodeBlock(code: tool.input, label: Strings.toolInput)
+                ToolBox(
+                    text: tool.input, label: Strings.toolInput, part: .toolInput, item: item, call: tool.summary,
+                    cut: tool.inputTruncated, transcript: transcript)
             }
             if let output = tool.output {
-                if !output.text.isEmpty {
-                    CodeBlock(
-                        code: output.text, label: output.error ? Strings.toolError : Strings.toolOutput,
-                        error: output.error)
-                }
-                if output.truncated {
-                    Text(Strings.toolTruncated).font(.caption2).foregroundStyle(HalColors.textFaint)
+                if !output.text.isEmpty || output.truncated {
+                    ToolBox(
+                        text: output.text, label: output.error ? Strings.toolError : Strings.toolOutput,
+                        part: .toolOutput, item: item, call: tool.summary, cut: output.truncated,
+                        transcript: transcript, error: output.error)
                 }
             }
         }

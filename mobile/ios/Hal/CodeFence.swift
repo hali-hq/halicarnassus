@@ -112,7 +112,7 @@ struct CodeBlock: View {
                 HalDivider(color: border)
                 Text(footnote)
                     .font(.caption2)
-                    .foregroundStyle(HalColors.textFaint)
+                    .foregroundStyle(HalColors.textMuted)
                     .padding(.horizontal, 12)
                     .padding(.vertical, 8)
             }

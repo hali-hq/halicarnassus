@@ -1473,10 +1473,19 @@ impl<E: Extension> Session<E> {
 
     /// A request that couldn't go out: one with an op waits for the next
     /// connection; others fail (their responder drops, which reads as
-    /// disconnected).
+    /// disconnected, and a detail says so).
     fn hold(&mut self, pending: Pending) {
-        if let Pending::Retry(held) = pending {
-            self.resend.push(*held);
+        match pending {
+            Pending::Retry(held) => self.resend.push(*held),
+            Pending::Detail { key, load } => {
+                self.details.fail(&key, load, "Not connected to the computer".to_owned());
+                self.wake();
+            }
+            Pending::Hello
+            | Pending::Open { .. }
+            | Pending::Earlier { .. }
+            | Pending::Tagged(_)
+            | Pending::Call(_) => {}
         }
     }
 

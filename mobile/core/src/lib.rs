@@ -22,12 +22,14 @@ use futures_channel::oneshot;
 use hal_remote_client::{Action, Client};
 use hal_remote_proto::{self as proto, ImageRef, Request, Response, Upload};
 
+mod detail;
 mod markdown;
 mod mounted;
 mod session;
 mod ui_tree;
 mod views;
 
+pub use detail::{DetailPart, DetailState, DetailUpdate};
 pub use markdown::{FenceMount, MdAlign, MdBlock, MdCell, MdListItem, MdPicture, MdRow, MdSpan};
 pub use mounted::{
     FenceClaim, InputEvent, LinkPanel, OpenUrl, PanelInfo, PanelScope, PhoneCatalog, UiCommand,
@@ -395,6 +397,30 @@ impl HalClient {
     /// too: offer "No project" when it's there.
     pub fn supports_projectless(&self) -> bool {
         self.lock().client.session().granted(proto::Feature::Projectless)
+    }
+
+    /// Whether the Mac sends the whole of an item cut short
+    /// ([`HalClient::request_detail`]): offer "Show full output" only then.
+    /// False until connected, and with an older Mac.
+    pub fn supports_detail(&self) -> bool {
+        let state = self.lock();
+        let session = state.client.session();
+        session.granted(proto::Feature::RichItems) && session.granted(proto::Feature::ItemDetail)
+    }
+
+    /// Whether the Mac serves the PDFs a tool call showed. False until
+    /// connected, and with an older Mac.
+    pub fn supports_documents(&self) -> bool {
+        self.lock().client.session().granted(proto::Feature::Documents)
+    }
+
+    /// Fetch the whole of `part` of item `item` of an open thread, as it is
+    /// now: [`Changes::details`] says when it's loading, ready, failed or out
+    /// of date. Asking again for one loading or loaded changes nothing; for
+    /// a failed one, it asks again. Needs [`HalClient::supports_detail`].
+    pub fn request_detail(&self, thread: String, item: i64, part: DetailPart) {
+        let Ok(item) = u64::try_from(item) else { return };
+        self.run(|s| s.request_detail(&thread, item, part.into()));
     }
 
     /// The Mac's archived threads, most recently archived first: those

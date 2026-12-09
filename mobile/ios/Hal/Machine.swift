@@ -126,6 +126,9 @@ final class Machine: Identifiable {
     /// Something to tell the user that belongs to no screen in particular.
     var notice: MachineNotice?
     @ObservationIgnored var transcripts: [String: TranscriptState] = [:]
+    /// Whether the Mac sends items cut short whole (kept through a dropped
+    /// connection, as the archive's).
+    @ObservationIgnored private(set) var supportsDetail = false
     @ObservationIgnored var returnedDrafts: [String: ReturnedDraft] = [:]
     /// Active `ThreadModel`s ready to merge returned sends into their composers.
     @ObservationIgnored var openDraftReceivers: [String: () -> Bool] = [:]
@@ -184,6 +187,10 @@ final class Machine: Identifiable {
             if state.isConnected {
                 let archive = client.supportsArchive()
                 if supportsArchive != archive { supportsArchive = archive }
+                supportsDetail = client.supportsDetail()
+                for transcript in transcripts.values where transcript.supportsDetail != supportsDetail {
+                    transcript.supportsDetail = supportsDetail
+                }
             }
             if reconnected { archiveRevision &+= 1 }
         }
@@ -201,6 +208,7 @@ final class Machine: Identifiable {
             threads = next
         }
         for patch in changes.transcripts { transcripts[patch.thread]?.apply(patch) }
+        for update in changes.details { transcripts[update.thread]?.apply(update) }
         plugins.apply(changes)
         if let text = changes.copyText {
             UIPasteboard.general.string = text

@@ -182,6 +182,9 @@ class Machine internal constructor(
     private val _threads = MutableStateFlow<Map<String, ThreadInfo>>(emptyMap())
     val threads: StateFlow<Map<String, ThreadInfo>> = _threads.asStateFlow()
 
+    /** Whether the Mac sends items cut short whole (kept through a dropped connection, as the archive's). */
+    private var supportsDetail = false
+
     /**
      * The Mac takes the archive's calls (list pages, preview, restore, delete,
      * archive), as it said when last connected. False until then, and with an
@@ -302,7 +305,11 @@ class Machine internal constructor(
             val wasConnected = _connection.value is ConnectionState.Connected
             _connection.value = nextConn
             // Kept through a dropped connection, so the archive's controls don't come and go.
-            if (nextConn is ConnectionState.Connected) _supportsArchive.value = orNull { client.supportsArchive() } == true
+            if (nextConn is ConnectionState.Connected) {
+                _supportsArchive.value = orNull { client.supportsArchive() } == true
+                supportsDetail = orNull { client.supportsDetail() } == true
+                transcripts.values.forEach { it.supportsDetail = supportsDetail }
+            }
             if (!wasConnected && nextConn is ConnectionState.Connected) {
                 // Whatever changed in the archive while away: read it again.
                 _archiveRevision.value++
@@ -410,6 +417,9 @@ class Machine internal constructor(
         for (patch in changes.transcripts) {
             transcripts[patch.thread]?.apply(patch)
         }
+        for (update in changes.details) {
+            transcripts[update.thread]?.apply(update)
+        }
         for (thread in changes.withdrawnNotifications) {
             owner.withdrawNotify(this, thread)
         }
@@ -508,6 +518,7 @@ class Machine internal constructor(
         _appPanels.value = emptyList()
         _catalogLoaded.value = false
         _supportsArchive.value = false
+        supportsDetail = false
         client.forget()
         disposed = true
         main.removeCallbacksAndMessages(timerToken)
@@ -729,7 +740,12 @@ class Machine internal constructor(
 
     /** Follow a thread's transcript until [closeThread]. Main thread only. */
     fun openThread(thread: String): TranscriptState {
-        val state = transcripts.getOrPut(thread) { TranscriptState(thread) }
+        val state = transcripts.getOrPut(thread) {
+            TranscriptState(thread).apply {
+                supportsDetail = this@Machine.supportsDetail
+                fetchDetail = { item, part -> quietly { client.requestDetail(thread, item, part) } }
+            }
+        }
         if (state.viewers++ == 0) quietly { client.openThread(thread) }
         return state
     }

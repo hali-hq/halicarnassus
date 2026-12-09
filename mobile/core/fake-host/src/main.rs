@@ -77,6 +77,7 @@ use tungstenite::{Message, WebSocket};
 
 mod archive;
 mod desktop;
+mod detail;
 mod panels;
 mod tracker;
 mod usage;
@@ -309,6 +310,8 @@ struct Conn {
     open: HashSet<String>,
     /// It asked for the archive ([`proto::Feature::ThreadArchive`]).
     archive: bool,
+    /// It asked for rich items and their details (`detail.rs`).
+    rich: bool,
 }
 
 /// What every Welcome says about where this "Mac" can be reached.
@@ -566,6 +569,29 @@ impl World {
         self.seed_long("t-site", 6);
         self.add_thread("t-hal", hal, "Coordinate the Android workers", None, None);
         self.seed_hal_calls("t-hal");
+        self.add_thread("t-logs", hal, "Read the build logs", None, None);
+        self.push(
+            "t-logs",
+            ItemKind::User {
+                text: "Read the build logs and tell me what failed".into(),
+                images: vec![],
+                sender: None,
+                from_other: None,
+            },
+        );
+        for tool in detail::seeded_tools() {
+            self.push("t-logs", ItemKind::Tool(tool));
+        }
+        self.push(
+            "t-logs",
+            ItemKind::Assistant {
+                text: "Nothing failed: every step passed. The logs are long, so they came \
+                       cut short; open a call to see all of it."
+                    .into(),
+                streaming: false,
+                images: vec![],
+            },
+        );
         // One worktree in each state, for the branch icons: merged, fresh
         // (nothing done yet) and unmerged.
         self.add_thread(
@@ -1094,9 +1120,14 @@ impl World {
     /// Send the items at `ixs` to the apps that have the thread open.
     fn tell_items(&self, thread: &str, ixs: &[usize]) {
         let Some(all) = self.items.get(thread) else { return };
-        let items = ixs.iter().filter_map(|&i| all.get(i).cloned()).collect();
-        let event = Event::Items { thread: thread.into(), items, len: all.len() as u64 };
-        self.send_to(|c| c.open.contains(thread), &frame_text(&ServerMessage::Event(event)));
+        let items: Vec<Item> = ixs.iter().filter_map(|&i| all.get(i).cloned()).collect();
+        let len = all.len() as u64;
+        let rich = detail::with_meta(&items);
+        let event = Event::Items { thread: thread.into(), items, len };
+        let open = |c: &Conn| c.open.contains(thread);
+        self.send_to(|c| open(c) && !c.rich, &frame_text(&ServerMessage::Event(event)));
+        let event = Event::Items { thread: thread.into(), items: rich, len };
+        self.send_to(|c| open(c) && c.rich, &frame_text(&ServerMessage::Event(event)));
     }
 
     fn notify(&self, thread: &str, kind: NotificationKind, body: &str) {
@@ -1533,12 +1564,19 @@ fn hello(
     let known: &[proto::Feature] = if OLD_MAC.load(Ordering::Relaxed) {
         &[proto::Feature::ThreadArchive]
     } else {
-        &[proto::Feature::ThreadArchive, proto::Feature::Projectless, proto::Feature::ThreadsListed]
+        &[
+            proto::Feature::ThreadArchive,
+            proto::Feature::Projectless,
+            proto::Feature::ThreadsListed,
+            proto::Feature::RichItems,
+            proto::Feature::ItemDetail,
+        ]
     };
     let offered: Vec<_> = known.iter().chain(desktop::offered()).copied().collect();
     let features = proto::Feature::granted(&features, &offered);
     let archive = features.contains(&proto::Feature::ThreadArchive);
-    w.conn_opened(conn, Conn { tx: tx.clone(), mode, open: HashSet::new(), archive });
+    let rich = features.contains(&proto::Feature::RichItems);
+    w.conn_opened(conn, Conn { tx: tx.clone(), mode, open: HashSet::new(), archive, rich });
     let late = LATE_CATALOG.load(Ordering::Relaxed);
     if late > 0 && mode == Mode::Full {
         // As after a restart in place: the plugins load after the phone is back.
@@ -1666,11 +1704,10 @@ fn request_ready(world: &Shared, conn: u64, request: Request) -> (ReplyResult, b
         Request::OpenThread { thread, last } => {
             let Some(items) = w.items.get(&thread) else { return err("No such thread") };
             let start = items.len().saturating_sub(last as usize);
-            let transcript = Transcript {
-                thread: thread.clone(),
-                items: items[start..].to_vec(),
-                earlier: start as u64,
-            };
+            let rich = w.conns.get(&conn).is_some_and(|c| c.rich);
+            let items =
+                if rich { detail::with_meta(&items[start..]) } else { items[start..].to_vec() };
+            let transcript = Transcript { thread: thread.clone(), items, earlier: start as u64 };
             if let Some(c) = w.conns.get_mut(&conn) {
                 c.open.insert(thread.clone());
             }
@@ -1693,12 +1730,28 @@ fn request_ready(world: &Shared, conn: u64, request: Request) -> (ReplyResult, b
                 return err("No such item");
             };
             let start = end.saturating_sub(count as usize);
+            let items = if w.conns.get(&conn).is_some_and(|c| c.rich) {
+                detail::with_meta(&items[start..end])
+            } else {
+                items[start..end].to_vec()
+            };
             std::thread::sleep(Duration::from_millis(400));
-            ok(Response::Transcript(Transcript {
-                thread,
-                items: items[start..end].to_vec(),
-                earlier: start as u64,
-            }))
+            ok(Response::Transcript(Transcript { thread, items, earlier: start as u64 }))
+        }
+        Request::ItemDetail(request) => {
+            if !w.conns.get(&conn).is_some_and(|c| c.rich) {
+                return err("This connection didn't ask for item details");
+            }
+            // As over a slow network: the loading state shows. Not under
+            // the lock, so the other phones' requests go on meanwhile.
+            drop(w);
+            std::thread::sleep(Duration::from_millis(300));
+            let w = lock(world);
+            let Some(items) = w.items.get(&request.thread) else { return err("No such thread") };
+            match detail::chunk(items, &request) {
+                Ok(chunk) => ok(Response::ItemDetail(chunk)),
+                Err(reason) => err(&reason),
+            }
         }
         Request::NewThread(new) => {
             // As the Mac does: refused, not started in the default mode.
@@ -2129,7 +2182,6 @@ fn request_ready(world: &Shared, conn: u64, request: Request) -> (ReplyResult, b
         }
         // It grants no features (a Mac from before them), so nobody asks.
         Request::MarkSeen { .. }
-        | Request::ItemDetail(_)
         | Request::ViewKey { .. }
         | Request::FocusView { .. }
         | Request::ViewKeybindings { .. }
@@ -2407,7 +2459,7 @@ mod tests {
 
     fn dummy_conn() -> Conn {
         let (tx, _rx) = mpsc::channel();
-        Conn { tx, mode: Mode::Full, open: HashSet::new(), archive: true }
+        Conn { tx, mode: Mode::Full, open: HashSet::new(), archive: true, rich: false }
     }
 
     #[test]
@@ -2634,9 +2686,10 @@ mod tests {
         let (plain_tx, plain_rx) = mpsc::channel();
         {
             let mut w = lock(&world);
-            w.conns.insert(1, Conn { tx, mode: Mode::Full, open: HashSet::new(), archive: true });
-            let plain =
-                Conn { tx: plain_tx, mode: Mode::Full, open: HashSet::new(), archive: false };
+            let open = HashSet::new();
+            w.conns.insert(1, Conn { tx, mode: Mode::Full, open, archive: true, rich: false });
+            let open = HashSet::new();
+            let plain = Conn { tx: plain_tx, mode: Mode::Full, open, archive: false, rich: false };
             w.conns.insert(2, plain);
         }
         let ask = |conn, request| match request_ready(&world, conn, request).0 {

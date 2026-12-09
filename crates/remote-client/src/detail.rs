@@ -195,14 +195,15 @@ impl Details {
         }
     }
 
-    /// Let go of every detail of `thread` (it closed or opened again).
+    /// Let go of every detail of `thread` (it closed or opened again): what
+    /// was held is out of date, and said so.
     pub(crate) fn forget_thread(&mut self, thread: &str) {
+        self.updates.retain(|key, _| key.thread != thread);
         let keys: Vec<DetailKey> =
             self.held.keys().filter(|k| k.thread == thread).cloned().collect();
         for key in keys {
-            self.forget(&key);
+            self.outdate(key);
         }
-        self.updates.retain(|key, _| key.thread != thread);
     }
 
     /// A new connection: revisions from the last one mean nothing on it,

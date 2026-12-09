@@ -492,7 +492,7 @@ fun CodeBlock(
                 Text(
                     footnote,
                     style = MaterialTheme.typography.labelSmall,
-                    color = colors.textFaint,
+                    color = colors.textMuted,
                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
                 )
             }

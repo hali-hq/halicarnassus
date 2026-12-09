@@ -134,11 +134,18 @@ fn handshake(s: &mut Session, conn: u64, secret: &str, welcome: Response) -> (Ma
     let hello = mac.read(&s.take_effects());
     assert_eq!(hello.len(), 1, "only the hello before the welcome: {hello:?}");
     assert_eq!(hello[0].1["request"], "hello");
-    // The archive, chats with no project and the end of the thread list:
-    // threads and transcripts come as they always did.
+    // The archive, chats with no project, the end of the thread list, rich
+    // items with their details, and PDFs.
     assert_eq!(
         hello[0].1["features"],
-        serde_json::json!(["thread_archive", "projectless", "threads_listed"])
+        serde_json::json!([
+            "thread_archive",
+            "projectless",
+            "threads_listed",
+            "rich_items",
+            "item_detail",
+            "documents"
+        ])
     );
     mac.reply(s, hello[0].0, welcome);
     let after = s.take_effects();

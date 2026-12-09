@@ -474,6 +474,7 @@ fun ThreadScreen(
     LaunchedEffect(vm) { vm.errors.collect { snackbar.showSnackbar(it) } }
     // Said once as it opens ("Thread restored", from its archived preview).
     LaunchedEffect(vm) { machine.takeThreadNote(threadId)?.let { snackbar.showSnackbar(it) } }
+    FullOutputHost(vm.transcript)
     val supportsArchive by machine.supportsArchive.collectAsStateWithLifecycle()
     var showActions by rememberSaveable { mutableStateOf(false) }
     val archiver = rememberArchiveController(machine) { _, result ->

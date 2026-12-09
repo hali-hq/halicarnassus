@@ -10,6 +10,7 @@ use hal_remote_client::{self as client, ExtOut, Extension};
 use hal_remote_proto::{self as proto, Event, ReplyResult, Request};
 
 use crate::Secret;
+use crate::detail::DetailUpdate;
 use crate::mounted::{
     InputEvent, LinkPanel, Mounted, OpenUrl, PanelInfo, PhoneCatalog, RawViews, UiCommands,
 };
@@ -19,10 +20,11 @@ use crate::views::{ConnectionState, NotificationInfo, ProjectInfo, ThreadInfo, T
 /// The phone's session: the remote client's, with the phone's plugin views.
 pub(crate) type Session = client::Session<Phone>;
 
-/// A session as the phone makes one: it asks only for the archive
-/// ([`proto::Feature::ThreadArchive`]), so the Mac talks to it about threads
-/// as it always has (opening a thread marks it seen, items come without
-/// their rich fields).
+/// A session as the phone makes one: it asks for the archive
+/// ([`proto::Feature::ThreadArchive`]), and for items' rich fields with the
+/// whole of what's cut short ([`proto::Feature::RichItems`],
+/// [`proto::Feature::ItemDetail`]) and PDFs ([`proto::Feature::Documents`]).
+/// Opening a thread still marks it seen.
 /// `secrets`: the app shows secret requests ([`proto::Feature::SecretRequests`]).
 pub(crate) fn session(
     device_name: String,
@@ -43,6 +45,9 @@ fn options(
         proto::Feature::ThreadArchive,
         proto::Feature::Projectless,
         proto::Feature::ThreadsListed,
+        proto::Feature::RichItems,
+        proto::Feature::ItemDetail,
+        proto::Feature::Documents,
     ];
     if secrets {
         features.push(proto::Feature::SecretRequests);
@@ -190,6 +195,11 @@ pub struct Changes {
     /// order), when that list or whether one went out changed: `None` means no
     /// change, `Some([])` means none remain.
     pub held: Option<Vec<HeldOp>>,
+    /// Item details asked for ([`crate::HalClient::request_detail`]) that
+    /// are loading, loaded, failed or out of date, the latest of each. Apply
+    /// them after `transcripts`.
+    #[uniffi(default = [])]
+    pub details: Vec<DetailUpdate>,
 }
 
 /// A message or new thread not answered yet ([`Changes::held`]).
@@ -539,6 +549,7 @@ impl PhoneSession for Session {
             open_url,
             terminals: std::mem::take(&mut phone.terminals),
             held: changes.held.map(|ops| ops.into_iter().map(HeldOp::from).collect()),
+            details: changes.details.into_iter().filter_map(DetailUpdate::from_client).collect(),
         };
         RawChanges {
             changes: phone_changes,

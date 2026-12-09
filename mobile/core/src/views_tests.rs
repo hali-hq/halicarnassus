@@ -25,7 +25,7 @@ fn plugins() -> Vec<proto::PluginName> {
 /// A `hal` call's view, from its args as JSON (and the Mac's summary).
 fn hal(args: &str, summary: &str, plugins: &[proto::PluginName]) -> HalCallView {
     let input = format!(r#"{{"args": {args}}}"#);
-    tool_view(&tool(hal_call::TOOL, &input, summary), plugins).hal_call.expect("a hal call")
+    tool_view(&tool(hal_call::TOOL, &input, summary), None, plugins).hal_call.expect("a hal call")
 }
 
 #[test]
@@ -78,18 +78,18 @@ fn an_empty_call_is_just_the_app() {
 fn input_cut_short_falls_back_to_the_summary() {
     let summary = "hal thread send fb05110c -- 'New sm…";
     let cut = r#"{"args": ["thread", "send", "fb05110c", "--", "New sm"#;
-    let call = tool_view(&tool(hal_call::TOOL, cut, summary), &plugins()).hal_call.unwrap();
+    let call = tool_view(&tool(hal_call::TOOL, cut, summary), None, &plugins()).hal_call.unwrap();
     assert_eq!(call.title, "Halicarnassus · Thread · send fb05110c");
     assert_eq!(call.detail, "'New sm…");
     assert_eq!(call.command_line, summary, "the Mac's command line, as it came");
     // Input that parses but isn't the tool's shape: the same.
-    let odd = tool_view(&tool(hal_call::TOOL, r#"{"args": "x"}"#, "hal whoami"), &[]);
+    let odd = tool_view(&tool(hal_call::TOOL, r#"{"args": "x"}"#, "hal whoami"), None, &[]);
     assert_eq!(odd.hal_call.unwrap().title, "Halicarnassus · Who am I");
 }
 
 #[test]
 fn other_tools_have_no_hal_call() {
-    let bash = tool_view(&tool("Bash", r#"{"args": ["build", "x"]}"#, "build x"), &plugins());
+    let bash = tool_view(&tool("Bash", r#"{"args": ["build", "x"]}"#, "build x"), None, &plugins());
     assert_eq!(bash.hal_call, None);
 }
 
@@ -101,7 +101,7 @@ fn shown(args: &str, images: &[&str], captions: &[&str]) -> ToolView {
         Some(proto::ToolOutput { text: "Showing".into(), error: false, truncated: false });
     call.images = images.iter().map(|i| proto::ImageRef((*i).into())).collect();
     call.image_captions = captions.iter().map(|c| (*c).into()).collect();
-    tool_view(&call, &[])
+    tool_view(&call, None, &[])
 }
 
 #[test]
@@ -150,15 +150,15 @@ fn only_a_finished_successful_show_of_pictures_is_a_card() {
     // Running, or failed.
     let mut call = tool(hal_call::TOOL, &format!(r#"{{"args": {args}}}"#), "");
     call.images = vec![proto::ImageRef("f:a".into())];
-    assert_eq!(tool_view(&call, &[]).preview, None);
+    assert_eq!(tool_view(&call, None, &[]).preview, None);
     call.output =
         Some(proto::ToolOutput { text: "No such file".into(), error: true, truncated: false });
-    assert_eq!(tool_view(&call, &[]).preview, None);
+    assert_eq!(tool_view(&call, None, &[]).preview, None);
     // A Bash call that happens to have the same words.
     let mut bash = call.clone();
     bash.name = "Bash".into();
     bash.output = Some(proto::ToolOutput { text: String::new(), error: false, truncated: false });
-    assert_eq!(tool_view(&bash, &[]).preview, None);
+    assert_eq!(tool_view(&bash, None, &[]).preview, None);
 }
 
 #[test]
@@ -185,7 +185,7 @@ fn a_cut_short_input_leaves_the_title_to_the_quoted_summary_unread() {
     call.output =
         Some(proto::ToolOutput { text: "Showing".into(), error: false, truncated: false });
     call.images = vec![proto::ImageRef("f:a".into()), proto::ImageRef("f:b".into())];
-    let card = tool_view(&call, &[]).preview.expect("still a card");
+    let card = tool_view(&call, None, &[]).preview.expect("still a card");
     assert_eq!((card.title, card.about.as_str(), card.start), (None, "2 pictures", 0));
 }
 
@@ -801,4 +801,27 @@ fn a_folder_gone_notice_offers_the_macs_buttons() {
     assert_eq!(offer(&recreate_only).unwrap().continue_label, None);
     // An older Mac, or a choice already made.
     assert_eq!(offer(&item("")), None);
+}
+
+#[test]
+fn a_cut_input_is_marked_from_the_items_meta() {
+    let input = r#"{"command":"cat big"#;
+    let item = |input_bytes: Option<u64>| proto::Item {
+        id: 1,
+        ix: 0,
+        at: None,
+        kind: proto::ItemKind::Tool(tool("Bash", input, "cat big")),
+        meta: input_bytes.map(|input_bytes| {
+            let tool = proto::ToolMeta { input_bytes, ..proto::ToolMeta::default() };
+            Box::new(proto::ItemMeta { tool: Some(tool), ..proto::ItemMeta::default() })
+        }),
+    };
+    let cut = |view: ItemView| match view.body {
+        ItemBody::Tool { tool } => tool.input_truncated,
+        _ => panic!("not a tool"),
+    };
+    assert!(cut(item_view(&item(Some(40_000)), 0, &[], &[])));
+    assert!(!cut(item_view(&item(Some(input.len() as u64)), 0, &[], &[])));
+    // An older Mac sends no meta: nothing says it was cut.
+    assert!(!cut(item_view(&item(None), 0, &[], &[])));
 }

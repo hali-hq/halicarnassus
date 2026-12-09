@@ -790,6 +790,11 @@ pub struct ToolView {
     /// The card ends a tool group (as a question card does), so it's always
     /// a row of its own, as the Mac's card is.
     pub preview: Option<PreviewCardView>,
+    /// `input` is only the start of the input: the whole of it comes as
+    /// [`crate::DetailPart::ToolInput`]. Known only from a Mac that sends
+    /// item meta.
+    #[uniffi(default = false)]
+    pub input_truncated: bool,
 }
 
 /// The pictures an agent showed the user with `hal call preview show`.
@@ -896,7 +901,10 @@ pub(crate) fn item_view(
         proto::ItemKind::Thinking { text, streaming } => {
             ItemBody::Thinking { text: text.clone(), streaming: *streaming }
         }
-        proto::ItemKind::Tool(tool) => ItemBody::Tool { tool: tool_view(tool, plugins) },
+        proto::ItemKind::Tool(tool) => {
+            let meta = item.meta.as_ref().and_then(|meta| meta.tool.as_ref());
+            ItemBody::Tool { tool: tool_view(tool, meta, plugins) }
+        }
         proto::ItemKind::TurnEnd { error, subtype, duration_ms, cost_usd } => ItemBody::TurnEnd {
             error: *error,
             subtype: subtype.clone(),
@@ -914,7 +922,12 @@ pub(crate) fn item_view(
     ItemView { id: to_i64(item.id), ix: to_i64(ix), at: item.at.map(to_i64), body }
 }
 
-fn tool_view(tool: &proto::Tool, plugins: &[proto::PluginName]) -> ToolView {
+/// `meta`: what the Mac says of the whole call, if it sends item meta.
+fn tool_view(
+    tool: &proto::Tool,
+    meta: Option<&proto::ToolMeta>,
+    plugins: &[proto::PluginName],
+) -> ToolView {
     // `None` when it isn't whole JSON (cut short, or still streaming in).
     let input = serde_json::from_str::<serde_json::Value>(&tool.input).ok();
     let call = (tool.name == hal_call::TOOL).then(|| hal_call_words(tool, input.as_ref()));
@@ -923,6 +936,8 @@ fn tool_view(tool: &proto::Tool, plugins: &[proto::PluginName]) -> ToolView {
         .map(|i| tool.image_captions.get(i).cloned().unwrap_or_default())
         .collect();
     ToolView {
+        // The whole input, as JSON, is longer than what came.
+        input_truncated: meta.is_some_and(|meta| meta.input_bytes > tool.input.len() as u64),
         preview: call.as_ref().and_then(|call| preview_card(tool, call, &image_captions)),
         hal_call: call.map(|call| hal_call_view(call.words, call.command_line, plugins)),
         image_captions,
