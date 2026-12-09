@@ -63,15 +63,24 @@ piece of guidance they all read. Claude's skills and memory don't reach the othe
   providers) belong in plugins, sharing data with other plugins over versioned channels
   (`sdk::channels`) and `call_plugin` — zero WIT churn, hot-swappable, and never locking
   tool-specific semantics into the host contract.
-- **Reviews without a Skill tool.** `rust-lint` (`lint.py`) is not the review, and reading the
-  skill yourself isn't either. Start a reviewer thread (`hal thread new --background`, unless
-  the user asks otherwise) whose brief is `.claude/skills/rust-review/SKILL.md` over your
-  branch's diff, and fix what it finds. Every Rust change that reaches `main` gets a review by
-  an agent that didn't write it, plugin-only commits made straight on `main` included. A
-  subagent of your own counts when its brief is that skill. No change is too small for it, and a coordinator reading the diff isn't the
-  review either. A review covers the diff it saw: after fixing its must or should findings,
-  or resolving a merge conflict in reviewed code, get the reviewer's sign-off on the new
-  commit, and read its result, before merging. That goes for coordinators too.
+- **Rust reviews are done by another agent.** Every Rust change that reaches `main` gets a
+  review by an agent that didn't write it, plugin-only commits made straight on `main`
+  included. No change is too small for it. The reviewer follows the `rust-review` skill
+  (`.claude/skills/rust-review/SKILL.md`) over the branch's diff from where it left `main`.
+  - **How to start one:** a subagent or a reviewer thread (`hal thread new --background`,
+    unless the user asks otherwise). On Claude Code, the `rust-review` skill runs as its own
+    subagent (`context: fork`), so running the skill is enough. On Codex, Antigravity and other providers without that skill, its brief is to
+    follow `.claude/skills/rust-review/SKILL.md`.
+  - **What isn't the review:** reading the skill and checking your own diff, running
+    `rust-lint` (`lint.py`), or a coordinator reading the diff.
+  - **Sign-off:** fix its must and should findings. A review covers the diff it saw: after
+    fixing findings, or resolving a merge conflict in reviewed code, get the reviewer's
+    sign-off on the new commit, and read its result, before merging. That goes for
+    coordinators too.
+- **Lint as you write.** Whoever writes or changes Rust code runs
+  `.claude/skills/rust-lint/scripts/lint.py` on it and fixes what it finds before calling the
+  work done. Keep a finding only for a good reason, such as a false positive or an idiom
+  `.claude/skills/rust-lint/lints.md` accepts, with a narrow `#[expect(.., reason = "..")]`.
 - **Lint before every merge.** Whoever merges Rust code into `main` runs
   `.claude/skills/rust-lint/scripts/lint.py --base <commit the branch left main at>` on the
   exact commit being merged, and reads the result. A review that "runs rust-lint too" doesn't
@@ -466,9 +475,9 @@ So waste turns into lag, not just into heat.
   - Kill only instances you started; other threads' test copies aren't yours to stop.
   - As a backstop, launch with `HAL_EXIT_AFTER=<seconds>` (say 1800), so one you forget
     still quits on its own.
-- **Updating the app you're running in:** never quit, kill or relaunch it; other threads run
-  in it. To put a host change live, rebuild with `scripts/bundle.sh`, then run
-  `hal restart`; restarting in place is safe, so you don't need to ask first. The app restarts in place on the new build. Every conversation keeps
+- **Updating the app you're running in (the main instance):** never quit, kill or relaunch
+  it; other threads run in it. Restarting it in place is fine: to put a host change live,
+  rebuild with `scripts/bundle.sh`, then run `hal restart`. You don't need to ask first. The app restarts in place on the new build. Every conversation keeps
   running, turns in progress included (yours too), and so do terminals. Run `hal whoami` first
   to check which instance you're talking to.
 - **Plugin changes need no restart.** Publishing one (`hal build <id>`) rebuilds it from the
@@ -500,8 +509,8 @@ When the user says **merge and install**, do all of these. You don't need to wai
 words: once work is finished and tested, go through these steps yourself, install included.
 Restarting in place keeps every conversation and terminal running, so it needs no permission.
 
-1. Review the Rust changes with the `rust-review` skill (it runs `rust-lint` too), over the
-   branch's diff from where it left `main`. Fix the "must fix" and "should fix" findings, or
+1. Get the Rust changes reviewed by another agent (see "Rust reviews are done by another
+   agent"). Fix the "must fix" and "should fix" findings, or
    tell the user why one stays, then run the tests again, and have the reviewer check the
    fixes before you merge. Sloppy code shouldn't reach `main`.
    While the work is still on its branch and changing, the review can wait. If the change is

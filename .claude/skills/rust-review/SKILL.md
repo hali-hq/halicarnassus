@@ -2,6 +2,7 @@
 name: rust-review
 description: Review the quality of Rust code in the Halicarnassus repo (host, plugin SDK, WIT contract, built-in plugins). Covers idiomatic Rust, error handling and panics, ownership and allocation, type and API design, GPUI concurrency, persisted-state compatibility, docs and tests. It checks the code against the Rust API Guidelines, Microsoft's Pragmatic Rust Guidelines and this project's conventions, and reports ranked findings. Use when asked to review, critique or audit Rust code here (a diff, branch, commit or paths), or before merging Rust changes. It's about quality; /code-review hunts correctness bugs and /simplify applies cleanups.
 argument-hint: "[branch | ref | paths… | all]"
+context: fork
 allowed-tools: Bash(.claude/skills/rust-lint/scripts/lint.py) Bash(.claude/skills/rust-lint/scripts/lint.py *) Bash(${CLAUDE_PROJECT_DIR}/.claude/skills/rust-lint/scripts/lint.py *) Bash(git diff *) Bash(git log *) Bash(git merge-base *)
 ---
 
@@ -17,10 +18,10 @@ Target: `$ARGUMENTS`
 
 | Argument | Review |
 | --- | --- |
-| (none) | the current branch vs `main`. On `main`: uncommitted changes. If there are none, ask. |
+| (none) | the current branch vs `main`. On `main`: uncommitted changes. If there are none, say so and stop. |
 | a branch or ref | `git diff $(git merge-base main <ref>)..<ref>` |
 | paths | those files as they stand (an audit, not a diff review) |
-| `all` | Ask first. It's about 16k lines of host and a few thousand of plugins, so propose splitting it by area with one subagent per area. |
+| `all` | Too big for one review: it's the whole host and every built-in plugin. Stop and propose a split by area, one review per area. |
 
 For a diff, read **whole functions** around each hunk, plus the callers of anything whose
 signature or behavior changed. Reading hunks alone misses most quality problems. Skip
@@ -95,6 +96,8 @@ Fix: <the specific change, with a few lines of code if that's clearer>.
 End with **Pre-existing** (optional, short) and the **lint summary** (counts in scope, and
 which lints you dismissed and why).
 
-Don't edit code during the review. If the user then asks for fixes, apply them one finding at
-a time, re-run the lint script on the same scope, and run `cargo test` for the host crate if
-host code changed. Never restart the running app: see AGENTS.md, Testing changes.
+Don't edit code: the agent that asked for the review fixes the findings, one at a time, then
+re-runs the lint script on the same scope, and `cargo test` for the host crate if host code
+changed. To try a change, use a test instance you started (AGENTS.md, Testing
+changes); restarting it is fine. Never restart the main instance, the app this conversation
+runs in, not even with `hal restart`.

@@ -1,6 +1,6 @@
 ---
 name: rust-lint
-description: Run clippy, our own Dylint lints and rustfmt over Halicarnassus's Rust (the host crate and the wasm32 plugins workspace) and report only what falls on the changed lines, grouped by lint, with a curated set of extra lints that catch swallowed errors, panics, lossy casts, held locks, undocumented unsafe and performance patterns. Use when asked to lint or run clippy, before committing or merging Rust changes, or as the mechanical first pass of a Rust review (rust-review runs it).
+description: Run clippy, our own Dylint lints and rustfmt over Halicarnassus's Rust (the host crate and the wasm32 plugins workspace) and report only what falls on the changed lines, grouped by lint, with a curated set of extra lints that catch swallowed errors, panics, lossy casts, held locks, undocumented unsafe and performance patterns. Use after writing or changing Rust code, when asked to lint or run clippy, before committing or merging Rust changes, or as the mechanical first pass of a Rust review (rust-review runs it).
 argument-hint: "[--base <ref> | --paths <path>… | --all] [--tier baseline|review|pedantic]"
 allowed-tools: Bash(${CLAUDE_SKILL_DIR}/scripts/lint.py) Bash(${CLAUDE_SKILL_DIR}/scripts/lint.py *)
 ---
@@ -40,8 +40,9 @@ Treat every finding as a lead, not a verdict. For each one in scope:
 1. Open the code and decide: **fix it**, **keep it with a reason**, or **it's noise here**.
    [lints.md](lints.md) says, lint by lint, what's real in this codebase and what's an accepted
    idiom (for example `lock().unwrap()`, or `let _ = tx.send(..)` when the receiver may be gone).
-2. Fix what's real in the code you're changing. Don't sweep through code outside the change:
-   list pre-existing findings separately if they matter, and leave them alone.
+2. Fix every finding in the code you wrote or changed. Leave one only for a good reason, such
+   as a false positive or an accepted idiom, and keep it as step 3 says. For findings in code
+   you didn't touch, see AGENTS.md, "Keep `main` clean".
 3. Keeping a lint deliberately means a narrow `#[expect(clippy::x, reason = "...")]` on the item.
    Not `#[allow]`: `expect` warns once it's no longer needed. Never a crate-wide allow. For
    one of our own lints: `#[cfg_attr(dylint_lib = "hal_lints", expect(<lint>, reason = "..."))]`.
