@@ -31,6 +31,7 @@
 
 pub mod actions;
 mod alerts;
+pub mod complete;
 mod driver;
 pub mod forward;
 pub mod ids;

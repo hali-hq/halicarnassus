@@ -57,6 +57,8 @@ pub(super) struct Granted {
     /// Secret requests shown as a password box
     /// ([`Feature::SecretRequests`]).
     pub secrets: bool,
+    /// The composer's lists ([`Feature::Completion`]).
+    pub completion: bool,
 }
 
 impl Granted {
@@ -75,6 +77,7 @@ impl Granted {
             projectless: features.contains(&Feature::Projectless),
             hal: features.contains(&Feature::HalCommands),
             secrets: features.contains(&Feature::SecretRequests),
+            completion: features.contains(&Feature::Completion),
         }
     }
 

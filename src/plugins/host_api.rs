@@ -629,6 +629,20 @@ impl Host for HostState {
     }
 
     fn thread_commands(&mut self, thread: String, skills: bool) -> Vec<t::SlashCommand> {
+        if ids::is_remote(&thread) {
+            self.reads("project-commands", &[Topic::Models], Read::List);
+            let (commands, want) =
+                crate::computers::complete::commands(&thread, skills, self.app());
+            self.effects.extend(want.map(Effect::RemoteComplete));
+            return commands
+                .into_iter()
+                .map(|c| t::SlashCommand {
+                    name: c.name,
+                    description: c.description,
+                    argument_hint: c.argument_hint,
+                })
+                .collect();
+        }
         let cx = self.app();
         let Some(t) = app_state::get(cx).read(cx).thread(&thread, cx) else { return vec![] };
         let t = t.read(cx);
@@ -642,12 +656,10 @@ impl Host for HostState {
                 // Still counts as a read, and asks for a probe when one is due.
                 self.project_commands(cwd.clone(), provider.clone(), false);
                 let Some(id) = provider else { return vec![] };
-                let commands = if skills {
-                    project::skill_commands(&cwd, &id, &names, self.app())
-                } else {
-                    project::own_commands(&cwd, &id, &names, self.app())
-                };
-                commands.iter().map(slash_command).collect()
+                project::menu_commands(&cwd, &id, Some(&names), skills, self.app())
+                    .iter()
+                    .map(slash_command)
+                    .collect()
             }
             None => self.project_commands(cwd, provider, skills),
         }
@@ -680,30 +692,16 @@ impl Host for HostState {
 
     fn search_files(&mut self, cwd: String, query: String, limit: u32) -> Vec<String> {
         self.reads("search-files", &[Topic::Files], Read::List);
-        // Another computer's folder: nothing here to index.
+        // Another computer's folder: it searches its own index.
         if ids::is_remote(&cwd) {
-            return Vec::new();
+            let (paths, want) =
+                crate::computers::complete::files(&cwd, &query, limit as usize, self.app());
+            self.effects.extend(want.map(Effect::RemoteComplete));
+            return paths;
         }
         let path = PathBuf::from(&cwd);
         self.effects.push(Effect::EnsureProject(path.clone()));
-        let cx = self.app();
-        let Some(info) = project::info(&path, cx) else {
-            return Vec::new();
-        };
-        let mut scored: Vec<(i32, &String)> = info
-            .files
-            .iter()
-            .filter_map(|f| project::fuzzy_score(&query, f).map(|s| (s, f)))
-            .collect();
-        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
-        // Never the app's own secrets (a project at the data folder, say).
-        let secret = crate::remote::secrets_under(&path);
-        scored
-            .into_iter()
-            .filter(|(_, f)| !secret(f))
-            .take(limit as usize)
-            .map(|(_, f)| f.clone())
-            .collect()
+        project::search_files(&path, &query, limit as usize, self.app())
     }
 
     fn now(&mut self) -> u64 {

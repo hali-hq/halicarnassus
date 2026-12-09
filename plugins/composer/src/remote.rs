@@ -121,11 +121,38 @@ pub(crate) fn server_connected(thread: &str) -> bool {
     })
 }
 
-/// Placeholder text for the composer input.
-pub(crate) fn placeholder(thread: &str, supports_files: bool, supports_commands: bool) -> String {
-    if supports_files && supports_commands {
+/// Placeholder text for the composer input. Another computer's thread
+/// names it, and the `@`, `/` and `$` hint follows when that computer is
+/// connected and offers them, and the line has `room` (px) for both: it
+/// never wraps the empty card.
+pub(crate) fn placeholder(
+    thread: &str,
+    supports_files: bool,
+    supports_commands: bool,
+    room: f32,
+) -> String {
+    let lists = supports_files && supports_commands;
+    if !hal_sdk::is_remote(thread) && lists {
         return crate::PLACEHOLDER.to_owned();
     }
+    match remote_place(thread) {
+        Some(place) if lists && server_connected(thread) => {
+            let both = format!("{place} · {}", crate::PLACEHOLDER);
+            if fits(&both, room) { both } else { place }
+        }
+        Some(place) => place,
+        None => "Write a message…".to_owned(),
+    }
+}
+
+/// Whether `line` fits on one line `room` px wide, at the input's text
+/// size (an average letter, with some to spare).
+pub(crate) fn fits(line: &str, room: f32) -> bool {
+    line.chars().count() as f32 * 7.5 <= room
+}
+
+/// "Message app on Ada's MacBook Pro…" for another computer's thread.
+fn remote_place(thread: &str) -> Option<String> {
     if hal_sdk::remote::is_draft(thread)
         && let Some(draft) = host::remote_draft(thread)
     {
@@ -142,14 +169,11 @@ pub(crate) fn placeholder(thread: &str, supports_files: bool, supports_commands:
             server.push_str(" (offline)");
         }
         if !project.is_empty() {
-            return format!("Message {project} on {server}…");
+            return Some(format!("Message {project} on {server}…"));
         }
-        return format!("Message {server}…");
+        return Some(format!("Message {server}…"));
     }
-    if hal_sdk::is_remote(thread) {
-        return format!("Message {}…", server_name(thread));
-    }
-    "Write a message…".to_owned()
+    hal_sdk::is_remote(thread).then(|| format!("Message {}…", server_name(thread)))
 }
 
 /// Plain text preview of a [`RemoteSend`].

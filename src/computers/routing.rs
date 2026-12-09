@@ -227,6 +227,14 @@ fn remote_support(remote: Remote, operation: &str, cx: &App) -> h::OperationSupp
     if mirror(cx).and_then(|m| m.server(remote.server)).is_none() {
         return S::Unavailable;
     }
+    // The composer's lists, from that computer (a draft's from its folder).
+    if matches!(operation, "commands" | "files") {
+        return if super::complete::offered(remote.server, cx) {
+            S::Supported
+        } else {
+            S::Unavailable
+        };
+    }
     if super::sends::is_draft(remote.id) {
         if !super::actions::is_draft(&remote.qualified(), cx) {
             return S::Unavailable;

@@ -413,6 +413,8 @@ pub enum Effect {
     Remote(crate::remote::Action),
     /// `remote-computers-act` (Settings → Remote's client actions).
     Computers(crate::computers::Action),
+    /// Ask another computer for the composer's lists.
+    RemoteComplete(crate::computers::complete::Want),
 }
 
 /// `*mut App`, valid only while the host is inside a call into the plugin.

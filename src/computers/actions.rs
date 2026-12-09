@@ -155,7 +155,7 @@ pub(super) const UNKNOWN_COMPUTER: &str = "another computer";
 /// Run `change` on server `server`'s link. Whether it has one (if not, the
 /// change is dropped, and so is any responder it holds: its waiter hears
 /// "disconnected").
-fn link(server: &str, change: super::model::Change, cx: &App) -> bool {
+pub(super) fn link(server: &str, change: super::model::Change, cx: &App) -> bool {
     cx.try_global::<Global_>().is_some_and(|g| g.model.run_on(server, change))
 }
 
@@ -1182,6 +1182,7 @@ pub fn drained(server: &str, extra: Extra, applied: &Applied, cx: &mut App) {
             fetch_models((server.to_owned(), cwd), cx);
         }
         cx.global_mut::<Remotes>().pictures.reconnected(server);
+        super::complete::reconnected(server, cx);
     }
     // Uploads that failed with the last connection go again on this one,
     // once it's there: connected, or its project list came (a reconnect

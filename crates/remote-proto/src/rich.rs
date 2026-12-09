@@ -104,6 +104,11 @@ pub enum Feature {
     /// answered with [`crate::Request::AnswerSecret`]. Granted to any client
     /// that asks; an older host never grants it.
     SecretRequests,
+    /// The composer's lists from the host: its slash commands and skills
+    /// ([`crate::Request::Commands`]) and its project files
+    /// ([`crate::Request::SearchFiles`]). Granted to any client that asks;
+    /// an older host never grants it.
+    Completion,
     /// One this peer doesn't know (from a newer one): never granted.
     #[serde(other)]
     Unknown,
@@ -111,7 +116,7 @@ pub enum Feature {
 
 impl Feature {
     /// Every feature this build knows, which a host grants when asked.
-    pub const ALL: [Feature; 14] = [
+    pub const ALL: [Feature; 15] = [
         Feature::RichItems,
         Feature::ItemDetail,
         Feature::SeenApart,
@@ -126,6 +131,7 @@ impl Feature {
         Feature::Projectless,
         Feature::HalCommands,
         Feature::SecretRequests,
+        Feature::Completion,
     ];
 
     /// The features of `asked` that `known` has too, once each, in

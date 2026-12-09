@@ -50,6 +50,8 @@ pub fn terminal_counters(cx: &App) -> Vec<serde_json::Value> {
         .collect()
 }
 #[cfg(test)]
+mod completion_tests;
+#[cfg(test)]
 mod folder_gone_tests;
 #[cfg(test)]
 mod projectless_tests;
@@ -3313,6 +3315,20 @@ async fn answer(
         }
         Request::NewThread(new) => new_thread(new, conn, &device, cx).await,
         Request::Hal { args, from, cwd } => hal::run(conn, args, from, cwd, cx).await,
+        Request::Commands { thread, cwd, model, skills } => cx.update(|cx| {
+            allowed(conn, &device, cx)?;
+            completion_granted(conn, cx)?;
+            commands(conn, thread, cwd, model, skills, cx)
+        }),
+        Request::SearchFiles { cwd, query, limit } => cx.update(|cx| {
+            allowed(conn, &device, cx)?;
+            completion_granted(conn, cx)?;
+            let path = served_folder(conn, &cwd, cx)?;
+            crate::project::ensure(&path, cx);
+            let limit = limit.min(proto::MAX_FILE_MATCHES) as usize;
+            let paths = crate::project::search_files(&path, &query, limit, cx);
+            Ok(Response::Files { paths })
+        }),
         Request::ThreadMessageResult { op, error } => {
             cx.update(|cx| hal::result(conn, &op, error, cx));
             Ok(Response::Done)
@@ -3718,6 +3734,67 @@ fn find(conn: u64, id: &str, cx: &App) -> Result<gpui::Entity<crate::thread::Thr
         .thread(id, cx)
         .filter(|_| !kept_from(conn, id, cx))
         .ok_or_else(|| "There's no such thread (it may have been archived).".to_owned())
+}
+
+/// Refuses a connection not granted [`proto::Feature::Completion`].
+fn completion_granted(conn: u64, cx: &App) -> Result<(), String> {
+    if granted(conn, cx).completion { Ok(()) } else { Err(NOT_GRANTED.into()) }
+}
+
+/// What a connection asks for without the feature that has it.
+const NOT_GRANTED: &str = "This connection didn't ask for that.";
+
+/// [`Request::Commands`]: the `/` menu this computer's composer shows for
+/// `thread`, or for a new thread in project `cwd` on `model`'s provider.
+fn commands(
+    conn: u64,
+    thread: Option<String>,
+    cwd: Option<String>,
+    model: Option<String>,
+    skills: bool,
+    cx: &mut App,
+) -> Result<Response, String> {
+    let (path, provider, own) = match (thread, cwd) {
+        (Some(thread), _) => {
+            let entity = find(conn, &thread, cx)?;
+            let t = entity.read(cx);
+            (t.cwd.clone(), t.effective_provider(cx), t.session_skills().map(<[String]>::to_vec))
+        }
+        (None, Some(cwd)) => {
+            let path = served_folder(conn, &cwd, cx)?;
+            let model = model.or_else(|| crate::agent::plugins::default_model(cx));
+            (path, model.as_deref().and_then(crate::agent::plugins::provider_of), None)
+        }
+        (None, None) => return Err("Which thread or folder?".into()),
+    };
+    let Some(provider) = provider.filter(|p| crate::agent::plugins::available(p, cx)) else {
+        return Ok(Response::Commands { commands: Vec::new() });
+    };
+    if crate::project::needs_probe(&path, &provider, cx) {
+        crate::project::probe_commands(path.clone(), provider.clone(), cx);
+    }
+    let commands = crate::project::menu_commands(&path, &provider, own.as_deref(), skills, cx)
+        .into_iter()
+        .map(|c| proto::Command {
+            name: c.name,
+            description: c.description,
+            argument_hint: c.argument_hint,
+        })
+        .collect();
+    Ok(Response::Commands { commands })
+}
+
+/// `cwd` if it's a folder this computer lists to connection `conn`: a
+/// project's, or the folder a thread it may see works in.
+fn served_folder(conn: u64, cwd: &str, cx: &App) -> Result<PathBuf, String> {
+    let path = PathBuf::from(cwd);
+    let state = app_state::get(cx).read(cx);
+    let listed = state.project_paths().contains(&path)
+        || state.all_threads().any(|t| {
+            let t = t.read(cx);
+            t.cwd == path && !kept_from(conn, &t.id, cx)
+        });
+    if listed { Ok(path) } else { Err(format!("{cwd} isn't a folder this computer lists.")) }
 }
 
 /// The thread, with its transcript read in (in the background, if it

@@ -401,7 +401,6 @@ fn presence_and_support_say_what_works() {
         // Pins are this computer's own.
         assert_eq!(host.thread_support(remote_id(), "organize".into()), S::PresentationOnly);
         for op in [
-            "files",
             "fork",
             "rename",
             "background",
@@ -409,12 +408,20 @@ fn presence_and_support_say_what_works() {
             "reset-settings",
             "send-queued",
             "stop-task",
-            "commands",
         ] {
             assert_eq!(host.thread_support(remote_id(), op.into()), S::Unavailable, "{op}");
             assert_eq!(host.thread_support(SHARED_ID.into(), op.into()), S::Supported, "{op}");
         }
         assert_eq!(host.thread_support(SHARED_ID.into(), "teleport".into()), S::Unavailable);
+        // The composer's lists come from that computer, until it turns out
+        // not to offer them (an older app), and again once it reconnects.
+        for op in ["commands", "files"] {
+            assert_eq!(host.thread_support(remote_id(), op.into()), S::Supported, "{op}");
+        }
+        crate::computers::complete::not_offered_for_test(A, cx);
+        assert_eq!(host.thread_support(remote_id(), "files".into()), S::Unavailable);
+        crate::computers::complete::reconnected(A, cx);
+        assert_eq!(host.thread_support(remote_id(), "commands".into()), S::Supported);
 
         let servers = host.remote_servers();
         assert_eq!(servers.len(), 1);
@@ -1170,4 +1177,33 @@ fn a_remote_drafts_account_hands_over_to_its_thread() {
             assert_eq!(host.thread_account(draft).as_deref(), Some("home"));
         });
     }
+}
+
+/// A remote thread's `/` menu and `@` search ask its computer, by its own
+/// id and by the folder's path there; a draft's ask by its project's path.
+#[test]
+fn the_composer_lists_ask_the_threads_computer() {
+    use crate::computers::complete::{CommandList, Want};
+    let app = colliding_app();
+    app.update(|cx| {
+        let draft = cx.global_mut::<Remotes>().acting.sends.new_draft(A, "/srv/other");
+        let mut host = host(cx);
+        let asked = |host: &mut HostState| match std::mem::take(&mut host.effects).as_slice() {
+            [Effect::RemoteComplete(want)] => want.clone(),
+            other => panic!("{other:?}"),
+        };
+        assert!(host.thread_commands(remote_id(), false).is_empty());
+        let want = Want::Commands {
+            server: A.into(),
+            list: CommandList::Thread(SHARED_ID.into()),
+            skills: false,
+        };
+        assert_eq!(asked(&mut host), want);
+        assert!(host.thread_commands(draft, true).is_empty());
+        let list = CommandList::Draft { cwd: "/srv/other".into(), model: None };
+        assert_eq!(asked(&mut host), Want::Commands { server: A.into(), list, skills: true });
+        assert!(host.search_files(remote_path(), "ma".into(), 10).is_empty());
+        let want = Want::Files { server: A.into(), cwd: SHARED_PATH.into(), query: "ma".into() };
+        assert_eq!(asked(&mut host), want);
+    });
 }

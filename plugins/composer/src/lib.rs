@@ -384,6 +384,7 @@ enum CompletionKind {
     Skill,
 }
 
+#[derive(Clone)]
 struct CompletionItem {
     icon: String,
     /// What it is, for the popup's title: "Threads", "Files", a plugin's
@@ -410,6 +411,13 @@ struct Completion {
 }
 
 impl Completion {
+    /// Whether it has something to pick, so it takes Enter, Tab and the
+    /// arrows. A notice alone (another computer offline) leaves Enter to
+    /// send and Tab to the input.
+    fn takes_keys(&self) -> bool {
+        self.items.iter().any(|i| !i.insert.is_empty())
+    }
+
     fn select(&mut self, ix: usize) {
         self.selected = ix.min(self.items.len().saturating_sub(1));
         if self.selected < self.top {
@@ -775,6 +783,18 @@ impl Plugin for Composer {
                 self.threads.entry(id).or_default().focus_pending = true
             }
             HostEvent::ViewsChanged => self.note_views(),
+            // Another computer's files for an `@` being typed came (a
+            // local index announces itself the same way).
+            HostEvent::FilesChanged(folder) if hal_sdk::is_remote(&folder) => {
+                let open: Vec<String> = (self.threads.keys())
+                    .filter(|id| hal_sdk::is_remote(id))
+                    .filter(|id| host::thread(id).is_some_and(|t| t.cwd == folder))
+                    .cloned()
+                    .collect();
+                for thread in open {
+                    self.update_completion(&thread);
+                }
+            }
             HostEvent::ActiveThreadChanged(id) => {
                 // Composers with no thread of their own follow the active one.
                 self.note_views();
@@ -1110,7 +1130,9 @@ impl Composer {
                 if let Some(thread) = state.id.strip_prefix("composer:") {
                     self.keys.ensure();
                     // A completion popup takes its keys (Enter accepts) first.
-                    let popup = self.threads.get(thread).is_some_and(|st| st.completion.is_some());
+                    let popup = self.threads.get(thread).is_some_and(|st| {
+                        st.completion.as_ref().is_some_and(Completion::takes_keys)
+                    });
                     if let Some(switch) = self.keys.switch(&key).filter(|_| !popup) {
                         self.switch(thread, switch);
                         return;
@@ -1758,6 +1780,20 @@ impl Composer {
             return;
         }
         let Some(cwd) = host::thread(thread).map(|t| t.cwd) else { return };
+        // Another computer's lists wait for it: say so, keeping the text.
+        if hal_sdk::is_remote(thread) && !remote::server_connected(thread) {
+            let notice = offline_notice(&remote::server_name(thread));
+            st.completion = Some(Completion {
+                kind,
+                start,
+                end,
+                query,
+                items: vec![notice],
+                selected: 0,
+                top: 0,
+            });
+            return;
+        }
         let items = completion_items(kind, &query, &cwd, thread);
         if items.is_empty() {
             st.completion = None;
@@ -1805,6 +1841,9 @@ impl Composer {
             })
             .collect();
         let cwd = host::thread(thread).map(|t| t.cwd).unwrap_or_default();
+        // Another computer's files: nothing here opens them, and checking
+        // each would ask that computer once per mention.
+        let remote = hal_sdk::is_remote(thread);
         let mut all_threads: Option<Vec<ThreadSummary>> = None;
         let mut sources: Option<Vec<MentionSource>> = None;
         let mut spans = Vec::new();
@@ -1819,6 +1858,7 @@ impl Composer {
             );
             let resolved = match kind {
                 _ if offered.is_some() => offered,
+                Ok(_) if remote => None,
                 Ok(path) => {
                     let abs = absolute(&cwd, &path);
                     let exists = self.file_exists(&cwd, &path, &abs);
@@ -1893,6 +1933,11 @@ impl Composer {
 
     fn accept_completion(&mut self, thread: &str, ix: usize) {
         let Some(st) = self.threads.get_mut(thread) else { return };
+        // A notice, not a choice: the menu stays.
+        if st.completion.as_ref().and_then(|c| c.items.get(ix)).is_some_and(|i| i.insert.is_empty())
+        {
+            return;
+        }
         let Some(c) = st.completion.take() else { return };
         let Some(item) = c.items.get(ix) else { return };
         if let Some((token, mentioned)) =
@@ -1901,6 +1946,7 @@ impl Composer {
             st.mentions.insert(token.to_owned(), mentioned);
         }
         if c.kind == CompletionKind::File
+            && !hal_sdk::is_remote(thread)
             && let Some(MentionKind::File(path)) =
                 mention::parse(&item.insert).first().map(|m| m.kind)
             && mention::tagged(path).is_none()
@@ -1911,6 +1957,19 @@ impl Composer {
         let id = input_id(thread);
         host::replace_input_range(&id, c.start as u32, c.end as u32, &item.insert);
         host::focus_input(&id);
+    }
+}
+
+/// The `/` or `@` menu's one row while another computer is offline: a
+/// notice, not a choice ([`Completion::takes_keys`]).
+fn offline_notice(server: &str) -> CompletionItem {
+    CompletionItem {
+        icon: "alert".into(),
+        group: "Offline".into(),
+        thread: None,
+        label: format!("{server} is offline"),
+        detail: "Its commands and files show once it's back".into(),
+        insert: String::new(),
     }
 }
 
@@ -2382,9 +2441,9 @@ impl Composer {
         // The composer's own keys (send, queue, newline, as bound), plus the
         // popup's or the menu's while one is open.
         let mut intercept = self.keys.intercepted();
-        if st.completion.is_some() {
+        if st.completion.as_ref().is_some_and(Completion::takes_keys) {
             intercept.extend(COMPLETION_KEYS.iter().map(|k| (*k).to_owned()));
-        } else if open.is_some() {
+        } else if st.completion.is_some() || open.is_some() {
             intercept.push("escape".into());
         }
         // Up in an empty input recalls the last message (`last_sent`);
@@ -2582,7 +2641,8 @@ impl Composer {
             .when_some(send, |d, send| d.child(send))
             .when_some(stop, |d, stop| d.child(stop));
 
-        let placeholder = remote::placeholder(thread, can_files, can_commands);
+        let room = if width > 0. { inner } else { f32::MAX };
+        let placeholder = remote::placeholder(thread, can_files, can_commands, room);
         let card_id = format!("composer-card-{thread}");
         let card = div()
             .id(card_id.clone())
@@ -2631,7 +2691,9 @@ impl Composer {
                     .w_full()
                     .h(0.)
                     .relative()
-                    .when_some(st.completion.as_ref(), |d, c| d.child(completion_popup(thread, c)))
+                    .when_some(st.completion.as_ref(), |d, c| {
+                        d.child(completion_popup(thread, c, tight))
+                    })
                     .when(project_ok && open == Some(Menu::Project), |d| {
                         d.child(
                             div().w_full().h(0.).flex_row().justify_center().child(
@@ -2932,8 +2994,20 @@ fn attachments(thread: &str, st: &ThreadState) -> El {
         })
 }
 
-fn completion_popup(thread: &str, c: &Completion) -> El {
+fn completion_popup(thread: &str, c: &Completion, tight: bool) -> El {
     let title = popup_title(&c.items);
+    // A notice alone takes no keys but Escape; a narrow card has room for
+    // the title only.
+    let keys = if !c.takes_keys() {
+        "esc close"
+    } else if tight {
+        ""
+    } else {
+        "↑↓ navigate · ↵ insert · esc close"
+    };
+    // A command's or skill's name matters more than its description; a
+    // file's or thread's label is the long part.
+    let names_first = c.kind != CompletionKind::File || !c.takes_keys();
     let end = (c.top + VISIBLE_ITEMS).min(c.items.len());
     let above = c.top;
     let below = c.items.len() - end;
@@ -2953,17 +3027,26 @@ fn completion_popup(thread: &str, c: &Completion) -> El {
             div()
                 .flex_row()
                 .justify_between()
+                .gap(8.)
+                .overflow_hidden()
                 .px(8.)
                 .py(4.)
                 .text_xs()
                 .text_color("text-faint")
-                .child(title)
-                .child("↑↓ navigate · ↵ insert · esc close"),
+                .child(text(title).min_w_0().truncate())
+                .when(!keys.is_empty(), |d| d.child(text(keys).flex_none())),
         )
         .when(above > 0, |d| d.child(more_row(above, "↑")))
         .children(c.items[c.top..end].iter().enumerate().map(|(row, item)| {
             let i = c.top + row;
-            let selected = i == c.selected;
+            // A notice (another computer offline) is read, not picked.
+            let notice = item.insert.is_empty();
+            let selected = i == c.selected && !notice;
+            let label = text(item.label.clone()).min_w_0().truncate().text_sm().text_color("text");
+            // A file's or thread's label (a long title) shrinks much sooner
+            // than its detail (`#12 · high`, a folder); a command's name
+            // stays whole (up to a point) and its description shrinks.
+            let label = if names_first { label.flex_none().max_w(240.) } else { label.shrink(4.) };
             div()
                 .flex_row()
                 .items_center()
@@ -2972,26 +3055,21 @@ fn completion_popup(thread: &str, c: &Completion) -> El {
                 .py(4.)
                 .rounded(8.)
                 .when(selected, |d| d.bg("surface-hover"))
-                .hover(|s| s.bg("surface-hover"))
+                .when(!notice, |d| {
+                    d.hover(|s| s.bg("surface-hover")).on_click(format!("pick:{i}:{thread}"))
+                })
                 .overflow_hidden()
-                .on_click(format!("pick:{i}:{thread}"))
                 .child(icon(&item.icon).size(14.).flex_none().text_color(if selected {
                     "accent"
+                } else if notice {
+                    "text-muted"
                 } else {
                     "text-faint"
                 }))
-                // Both shrink to fit, the label (a long issue or thread
-                // title) much sooner than the detail (`#12 · high`, a folder).
-                .child(
-                    text(item.label.clone())
-                        .shrink(4.)
-                        .min_w_0()
-                        .truncate()
-                        .text_sm()
-                        .text_color("text"),
-                )
+                .child(label)
                 .child(
                     text(item.detail.clone())
+                        .when(names_first, |d| d.flex_1())
                         .min_w_0()
                         .truncate()
                         .text_xs()
@@ -3702,6 +3780,35 @@ mod tests {
     }
 
     use super::*;
+
+    /// A remote thread's hint only joins its "Message … on …" when both fit
+    /// on one line.
+    #[test]
+    fn the_remote_hint_needs_room_for_one_line() {
+        let both = format!("Message demo-app on Build server… · {PLACEHOLDER}");
+        assert!(remote::fits(&both, 700.));
+        assert!(!remote::fits(&both, 400.));
+    }
+
+    /// An offline computer's notice leaves Enter to send what was typed;
+    /// a real choice takes it.
+    #[test]
+    fn only_a_menu_with_a_choice_takes_enter() {
+        let menu = |items| Completion {
+            kind: CompletionKind::Command,
+            start: 0,
+            end: 8,
+            query: "compact".into(),
+            items,
+            selected: 0,
+            top: 0,
+        };
+        let notice = offline_notice("Ada's MacBook Pro");
+        assert_eq!(notice.label, "Ada's MacBook Pro is offline");
+        assert!(!menu(vec![notice.clone()]).takes_keys());
+        let choice = CompletionItem { insert: "/compact ".into(), ..notice.clone() };
+        assert!(menu(vec![notice, choice]).takes_keys());
+    }
 
     #[test]
     fn queued_status_says_turn_only_while_running() {

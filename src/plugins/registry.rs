@@ -2909,6 +2909,8 @@ fn reach(effect: &Effect) -> Reach {
         // Its handler tells Settings itself, once there's news.
         | Effect::Remote(_)
         | Effect::Computers(_)
+        // Nothing draws what it brings: the composer asks again.
+        | Effect::RemoteComplete(_)
         // What it loads comes back with `thread-items-changed`.
         | Effect::LoadEarlier(_)
         // Its handler tells those who show the thread (`thread-read`).
@@ -3774,6 +3776,7 @@ fn apply_effects_for(plugin_id: &str, effects: Vec<Effect>, thread: Option<&str>
                     plugin_log!(plugin_id, "[remote] remote-send-act: {err}");
                 }
             }
+            Effect::RemoteComplete(want) => crate::computers::complete::fetch(want, cx),
             Effect::Computers(action) => {
                 // It changed since the host call checked it (rare): say so
                 // in the plugin's log.

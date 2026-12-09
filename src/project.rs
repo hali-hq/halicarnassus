@@ -76,6 +76,15 @@ pub fn info<'a>(path: &Path, cx: &'a App) -> Option<&'a ProjectInfo> {
     cx.try_global::<Projects>()?.0.get(path)
 }
 
+/// Folder `path`'s index, as if walked and watched (tests).
+#[cfg(test)]
+pub fn index_for_test(path: &Path, files: &[&str], cx: &mut App) {
+    let info = cx.default_global::<Projects>().0.entry(path.to_owned()).or_default();
+    info.files = files.iter().map(|f| (*f).to_owned()).collect();
+    info.indexed_at = Some(Instant::now());
+    info.watch = Watch::On;
+}
+
 /// Make sure the project has a file index, kept up to date from then on.
 pub fn ensure(path: &Path, cx: &mut App) {
     // Decide from a read-only look first: mutating the global notifies its
@@ -629,6 +638,36 @@ fn walk(root: &Path, dir: &Path, max: usize) -> Vec<String> {
         }
     }
     files
+}
+
+/// Up to `limit` files of project `path` that match `query` best (paths
+/// relative to it), as the composer's `@` menu lists them: empty until
+/// its index loads ([`ensure`]). Never the app's own secrets (a project at
+/// the data folder, say).
+pub fn search_files(path: &Path, query: &str, limit: usize, cx: &App) -> Vec<String> {
+    let Some(info) = info(path, cx) else { return Vec::new() };
+    let mut scored: Vec<(i32, &String)> =
+        info.files.iter().filter_map(|f| fuzzy_score(query, f).map(|s| (s, f))).collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+    let secret = crate::remote::secrets_under(path);
+    scored.into_iter().filter(|(_, f)| !secret(f)).take(limit).map(|(_, f)| f.clone()).collect()
+}
+
+/// The `/` menu's commands (or, with `skills`, its skills) for a thread in
+/// `path` on `provider`, as the composer lists them. `own`: the skills the
+/// thread's own process reported, which stand for the folder's.
+pub fn menu_commands(
+    path: &Path,
+    provider: &str,
+    own: Option<&[String]>,
+    skills: bool,
+    cx: &App,
+) -> Vec<CommandInfo> {
+    match own {
+        Some(names) if skills => skill_commands(path, provider, names, cx),
+        Some(names) => own_commands(path, provider, names, cx),
+        None => commands(path, provider, skills, cx),
+    }
 }
 
 /// Fuzzy-match `query` against `candidate`; higher is better, `None` = no match.

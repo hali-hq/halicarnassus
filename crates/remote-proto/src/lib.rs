@@ -207,6 +207,9 @@
 //!   [`ThreadSummary::secret_requests`] as a password box and answers with
 //!   [`Request::AnswerSecret`]. A client without it is told only to update
 //!   the app or answer on the desktop.
+//! - [`Feature::Completion`]: the composer's `/` and `@` lists, as the host
+//!   makes them for its own composer ([`Request::Commands`],
+//!   [`Request::SearchFiles`]).
 //!
 //! # Archived threads
 //!
@@ -852,10 +855,44 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
     },
+    /// The slash commands (or, with `skills`, the skills) a thread here
+    /// offers, as this host's own composer lists them: `thread`'s, or for a
+    /// thread not started yet, those of project folder `cwd` for `model`'s
+    /// provider (the default model's without one). Only with
+    /// [`Feature::Completion`]. Answered with [`Response::Commands`].
+    Commands {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        skills: bool,
+    },
+    /// Up to `limit` files (at most [`MAX_FILE_MATCHES`]) of folder `cwd`
+    /// (a project's, or a thread's) that match `query` best, relative to
+    /// it, as this host's own `@` menu finds them. Only with
+    /// [`Feature::Completion`]. Answered with [`Response::Files`]; empty
+    /// while the folder's index still loads.
+    SearchFiles { cwd: String, query: String, limit: u32 },
     /// One this host doesn't know yet (from a newer app): answer it with an
     /// error reply, keeping the connection.
     #[serde(other)]
     Unknown,
+}
+
+/// The most files one [`Request::SearchFiles`] answers with.
+pub const MAX_FILE_MATCHES: u32 = 50;
+
+/// A slash command or skill ([`Response::Commands`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Command {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub argument_hint: String,
 }
 
 /// A thread of the client's that runs `hal` ([`Request::Hal`]) or of the
@@ -1081,6 +1118,10 @@ pub enum Response {
         ok: bool,
         output: String,
     },
+    /// [`Request::Commands`]' list.
+    Commands { commands: Vec<Command> },
+    /// [`Request::SearchFiles`]' matches, best first.
+    Files { paths: Vec<String> },
     /// Done, nothing to say.
     Done,
     /// One this app doesn't know yet (from a newer host): the request it
