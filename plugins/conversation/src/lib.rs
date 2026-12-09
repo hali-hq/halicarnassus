@@ -38,6 +38,11 @@ const COMPOSER_MAX_W: f32 = 780.;
 /// Subagent steps shown under a collapsed, still-running Agent call.
 const LIVE_SUBAGENT_STEPS: usize = 4;
 const OUTPUT_PREVIEW_LINES: usize = 40;
+/// The newest items a long transcript draws first, after a launch, a
+/// restart or a hot-swap, before its older items are worked out.
+const FIRST_ITEMS: usize = 80;
+/// Older items worked out a frame after that, until the transcript is whole.
+const ITEMS_PER_FRAME: usize = 1000;
 /// Expanded content longer than this gets a "Collapse" at its end too.
 const COLLAPSE_FOOTER_LINES: usize = 12;
 /// A message from another thread, session or plugin longer than this many
@@ -58,6 +63,12 @@ struct Conversation {
     /// Per "<thread>|<item>": (rev, what else the row depends on, what it
     /// is to `groups`). Saves refetching unchanged items on every render.
     live: HashMap<String, (u64, Follows, Kind, bool)>,
+    /// Local transcripts still growing upward on their first draws: the id of
+    /// the oldest item drawn so far (`shown_from`).
+    growing: HashMap<String, u64>,
+    /// Local transcripts whose every item has been worked out since the
+    /// plugin started: drawn whole.
+    whole: HashSet<String>,
     /// Per "<thread>|<item>": its landmark on the scrollbar, if it is one;
     /// kept with `live`.
     landmarks: HashMap<String, landmarks::Landmark>,
@@ -1139,7 +1150,8 @@ impl Conversation {
             return;
         };
         let Some(key) = seen.key.strip_prefix(&format!("{thread}|")) else { return };
-        if seen.list != transcript_list(&thread) {
+        // Still growing: what's on screen says nothing about older items.
+        if seen.list != transcript_list(&thread) || self.growing.contains_key(&thread) {
             return;
         }
         let items = host::thread_items(&thread);
@@ -1201,10 +1213,7 @@ impl Conversation {
             }
             // Turns count from the thread's start, which isn't here yet.
             self.set_marks(view, thread, &items, &rows, keys.len(), !has_earlier, None);
-            keys.extend(rows.iter().map(|row| match row {
-                &Row::Item(ix) => self.row_key(thread, &items[ix], items.get(ix + 1), running),
-                Row::Header { group, folded } => group_key(thread, &items, group, *folded, running),
-            }));
+            keys.extend(self.row_keys(thread, &items, &rows, running));
             keys.push(format!("{thread}|end"));
             return div()
                 .size_full()
@@ -1249,17 +1258,15 @@ impl Conversation {
             }
             return empty_state(info.as_ref(), self.worktree_new());
         }
+        let start = self.shown_from(thread, &items);
+        if start > 0 {
+            return self.growing_transcript(thread, &items[start..]);
+        }
         let info = host::thread(thread);
         let running = info.as_ref().is_some_and(|t| t.status == ThreadStatus::Running);
         let unread_from = info.as_ref().map_or(u64::MAX, |t| t.unread_from);
         let rows = self.rows(thread, &items);
-        let mut keys: Vec<String> = rows
-            .iter()
-            .map(|row| match row {
-                &Row::Item(ix) => self.row_key(thread, &items[ix], items.get(ix + 1), running),
-                Row::Header { group, folded } => group_key(thread, &items, group, *folded, running),
-            })
-            .collect();
+        let mut keys = self.row_keys(thread, &items, &rows, running);
         // Only the unread items are looked at: usually a few.
         let new = unread::count(&items, |ix| self.item_info(thread, &items[ix]).2, unread_from);
         // Messages that came while the window was in the background start a
@@ -1337,6 +1344,63 @@ impl Conversation {
             landmarks::with_divider(&mut marks, first_row + row);
         }
         self.list_marks.set(view, &transcript_list(thread), marks);
+    }
+
+    /// Where a local transcript's drawn rows start in `items`. A long one
+    /// that nothing has been worked out for yet draws its last
+    /// `FIRST_ITEMS` first and grows by `ITEMS_PER_FRAME` a frame, so no
+    /// frame copies every item into the plugin. Each step starts on an item
+    /// that ends a group of calls (within a frame's batch), so growing doesn't
+    /// change the group the top row shows. 0 once it's whole.
+    fn shown_from(&mut self, thread: &str, items: &[ItemKey]) -> usize {
+        if self.whole.contains(thread) {
+            return 0;
+        }
+        let drawn_from =
+            self.growing.get(thread).map(|&oldest| items.partition_point(|k| k.id < oldest));
+        let start = grow_from(items.len(), drawn_from, |ix| {
+            self.item_info(thread, &items[ix]).1 == Kind::Other
+        });
+        if start == 0 {
+            self.growing.remove(thread);
+            self.whole.insert(thread.to_owned());
+        } else {
+            self.growing.insert(thread.to_owned(), items[start].id);
+            host::request_render();
+        }
+        start
+    }
+
+    /// A long transcript's first draws, while its older items are worked out:
+    /// the rows of `shown`, its newest items. Nothing is marked read and
+    /// there's no unread divider, pill or landmark until it's whole, so an
+    /// older unread reply isn't passed over.
+    fn growing_transcript(&mut self, thread: &str, shown: &[ItemKey]) -> El {
+        let running = host::thread(thread).is_some_and(|t| t.status == ThreadStatus::Running);
+        let rows = self.rows(thread, shown);
+        let mut keys = self.row_keys(thread, shown, &rows, running);
+        let last = shown.last().map_or(0, |k| k.id);
+        keys.push(format!("{thread}|{}@{last}", unread::END));
+        // The host reads `report_seen` only when it first makes the list, so
+        // ask for it from the first draw; `list_seen` ignores the reports
+        // while the thread grows.
+        div().size_full().relative().child(list(transcript_list(thread), keys, true).report_seen())
+    }
+
+    /// The list keys of `rows` of `items`.
+    fn row_keys(
+        &mut self,
+        thread: &str,
+        items: &[ItemKey],
+        rows: &[Row],
+        running: bool,
+    ) -> Vec<String> {
+        rows.iter()
+            .map(|row| match row {
+                &Row::Item(ix) => self.row_key(thread, &items[ix], items.get(ix + 1), running),
+                Row::Header { group, folded } => group_key(thread, items, group, *folded, running),
+            })
+            .collect()
     }
 
     /// The transcript's rows: its items, with groups of tool calls folded.
@@ -3227,6 +3291,26 @@ fn turn_end(thread: &str, item: u64, end: &TurnEnd, at: Option<u64>, forkable: b
         })
 }
 
+/// Where a growing transcript of `len` items starts its rows next:
+/// `FIRST_ITEMS` from the end on its first draw (`drawn_from` is `None`),
+/// else `ITEMS_PER_FRAME` above where they started. Then up, by at most
+/// another batch, to an item that `ends_group`, so a group isn't cut.
+fn grow_from(
+    len: usize,
+    drawn_from: Option<usize>,
+    mut ends_group: impl FnMut(usize) -> bool,
+) -> usize {
+    let mut start = match drawn_from {
+        Some(from) => from.saturating_sub(ITEMS_PER_FRAME),
+        None => len.saturating_sub(FIRST_ITEMS),
+    };
+    let floor = start.saturating_sub(ITEMS_PER_FRAME);
+    while start > floor && !ends_group(start) {
+        start -= 1;
+    }
+    start
+}
+
 /// The item before `item` in the thread, if any.
 fn previous_item(thread: &str, item: u64) -> Option<u64> {
     let items = host::thread_items(thread);
@@ -4114,6 +4198,10 @@ impl Conversation {
             })
         };
         let mut rows = self.rows(thread, &items);
+        // Every item is worked out now: draw it whole, so the row found here
+        // is the row the next render draws (also for a thread not drawn yet).
+        self.growing.remove(thread.as_str());
+        self.whole.insert(thread.clone());
         let mut row = find(&rows).ok_or_else(|| format!("Item {item} isn't in the transcript."))?;
         // In a folded group: unfold it and go to the item's own row, as the
         // rows will be once it's open.
@@ -4517,6 +4605,36 @@ export_plugin!(Conversation);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A short transcript is whole on its first draw; a long one starts
+    /// `FIRST_ITEMS` from the end and grows a batch a frame down to 0.
+    #[test]
+    fn a_long_transcript_grows_from_its_tail() {
+        let any = |_: usize| true;
+        assert_eq!(grow_from(FIRST_ITEMS, None, any), 0);
+        let len = FIRST_ITEMS + 2 * ITEMS_PER_FRAME + 5;
+        let mut from = grow_from(len, None, any);
+        assert_eq!(from, len - FIRST_ITEMS);
+        let mut steps = 0;
+        while from > 0 {
+            from = grow_from(len, Some(from), any);
+            steps += 1;
+        }
+        assert_eq!(steps, 3);
+    }
+
+    /// The top of what's drawn moves up to an item that ends a group, but
+    /// no further than another batch.
+    #[test]
+    fn growing_never_cuts_a_group_within_a_batch() {
+        let len = 10_000;
+        let first = len - FIRST_ITEMS;
+        assert_eq!(grow_from(len, None, |ix| ix == first - 7), first - 7);
+        let next = first - ITEMS_PER_FRAME;
+        assert_eq!(grow_from(len, Some(first), |ix| ix + 3 == next), next - 3);
+        // A run of calls longer than a batch is cut at the batch's edge.
+        assert_eq!(grow_from(len, Some(first), |_| false), next - ITEMS_PER_FRAME);
+    }
 
     #[test]
     fn the_users_messages_are_typed_here_or_on_their_phone() {
