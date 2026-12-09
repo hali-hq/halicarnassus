@@ -70,6 +70,51 @@ struct CodeCardHeader: View {
     }
 }
 
+/// A diff's text, colored once per change of `code` rather than on every
+/// redraw of its block (a streaming reply redraws on each delta).
+private struct DiffText: View, Equatable {
+    let code: String
+
+    var body: some View {
+        Text(DiffLine.text(code))
+    }
+}
+
+/// How a line of a diff is drawn (Android's `diffLine`).
+enum DiffLine: Equatable {
+    case added, removed, other
+
+    /// A `+` line is added and a `-` line removed; the `+++ ` and
+    /// `--- ` file headers are neither, as on the Mac.
+    init(_ line: Substring) {
+        if line.hasPrefix("+++ ") || line.hasPrefix("--- ") {
+            self = .other
+        } else if line.hasPrefix("+") {
+            self = .added
+        } else if line.hasPrefix("-") {
+            self = .removed
+        } else {
+            self = .other
+        }
+    }
+
+    /// A diff's text with its added lines green and its removed lines red.
+    static func text(_ code: String) -> AttributedString {
+        var text = AttributedString()
+        for (i, line) in code.split(separator: "\n", omittingEmptySubsequences: false).enumerated() {
+            if i > 0 { text.append(AttributedString("\n")) }
+            var run = AttributedString(line)
+            switch DiffLine(line) {
+            case .added: run.foregroundColor = HalColors.diffAddText
+            case .removed: run.foregroundColor = HalColors.diffDelText
+            case .other: break
+            }
+            text.append(run)
+        }
+        return text
+    }
+}
+
 /// Code and tool output: monospaced, bordered, with its language (or
 /// label) and Copy. Lines scroll sideways, or with `wrap` wrap and stop at
 /// `maxLines` (Copy still takes it all).
@@ -86,10 +131,13 @@ struct CodeBlock: View {
     var body: some View {
         let border = error ? HalColors.danger.opacity(0.35) : HalColors.border
         let header = label.flatMap { $0.isBlank ? nil : $0 } ?? Strings.codePlain
+        let diff = !error && label?.caseInsensitiveCompare("diff") == .orderedSame
         VStack(alignment: .leading, spacing: 0) {
             CodeCardHeader(label: header, code: code, error: error)
             HalDivider(color: border)
-            let text = Text(code)
+            let text = Group {
+                if diff { DiffText(code: code).equatable() } else { Text(code) }
+            }
                 .font(.code(13, typeSize))
                 .lineSpacing(4)
                 .foregroundStyle(error ? HalColors.danger : HalColors.text)

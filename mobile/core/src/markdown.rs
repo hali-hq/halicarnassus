@@ -1008,6 +1008,30 @@ mod tests {
         assert_eq!(props, serde_json::json!({"lang": "mermaid", "source": "graph \"x\""}));
     }
 
+    #[test]
+    fn a_long_reply_keeps_every_diff_block_whole() {
+        // The fake host's reply: lists, a table, then seven diff blocks
+        // (one line looks like a table row) at the end of about 15 KB.
+        let text = include_str!("../fake-host/src/long_diff_reply.md");
+        let blocks = parse(text);
+        let diffs: Vec<&str> = blocks
+            .iter()
+            .filter_map(|b| match b {
+                MdBlock::Code { language: Some(l), code, fence: None } if l == "diff" => {
+                    Some(code.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(diffs.len(), 7);
+        assert!(diffs[0].starts_with("# Hunk 1") && diffs[0].contains("\n-| `all` |"));
+        assert_eq!(diffs[6].lines().count(), 26);
+        assert!(
+            matches!(blocks.last(), Some(MdBlock::Code { .. })),
+            "nothing after the last block"
+        );
+    }
+
     const BADGE: &str = "https://greptile-static-assets.s3.amazonaws.com/badges/p1.svg?v=7";
 
     fn web(text: &str) -> Vec<MdBlock> {

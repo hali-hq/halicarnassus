@@ -561,6 +561,8 @@ impl World {
                 from_other: None,
             },
         );
+        self.add_thread("t-audit", site, "Audit the agent config", None, None);
+        self.seed_audit("t-audit");
         self.add_thread("t-diagrams", site, "Sketch the signup flow", None, None);
         self.seed_diagrams("t-diagrams");
         self.add_thread("t-shots", site, "Review the landing page screenshots", None, None);
@@ -850,6 +852,37 @@ impl World {
                 subtype: "success".into(),
                 duration_ms: Some(12_000),
                 cost_usd: Some(0.08),
+            },
+        );
+    }
+
+    /// A long reply (about 15 KB) that ends in seven `diff` blocks, after
+    /// lists and a table: every block must show on the phone.
+    fn seed_audit(&mut self, thread: &str) {
+        self.push(
+            thread,
+            ItemKind::User {
+                text: "Audit the agent config and propose a diff".into(),
+                images: vec![],
+                sender: None,
+                from_other: None,
+            },
+        );
+        self.push(
+            thread,
+            ItemKind::Assistant {
+                text: include_str!("long_diff_reply.md").into(),
+                streaming: false,
+                images: vec![],
+            },
+        );
+        self.push(
+            thread,
+            ItemKind::TurnEnd {
+                error: false,
+                subtype: "success".into(),
+                duration_ms: Some(95_000),
+                cost_usd: Some(0.74),
             },
         );
     }

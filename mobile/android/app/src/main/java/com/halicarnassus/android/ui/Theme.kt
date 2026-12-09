@@ -124,6 +124,9 @@ data class HalColors(
     val series: List<Color>,
     val canvasGradientTop: Color? = null,
     val canvasGradientBottom: Color? = null,
+    /** A diff's added and removed lines' text: darker than [success] and [danger] where those are too light to read on [codeBg]. */
+    val diffAddText: Color = success,
+    val diffDelText: Color = danger,
 ) {
     /** Opaque raised surface for menus, dialogs, and bottom sheets. */
     val menuBg: Color get() = surfaceRaised.compositeOver(appBg)
@@ -215,6 +218,8 @@ val LightHalColors = HalColors(
     diffAddBg = Color(0x1C16A34A),
     diffDelBg = Color(0x1CDC2626),
     series = LightSeries,
+    diffAddText = Color(0xFF166534),
+    diffDelText = Color(0xFFB91C1C),
 )
 
 /** Pure black backgrounds for OLED screens (`plugins/themes/src/lib.rs` OLED). */

@@ -319,6 +319,19 @@ wait_for "Customize tabs"
 adb shell input keyevent KEYCODE_BACK   # the sheet
 wait_for "Write the landing page copy" 5
 
+echo "== a long reply's code blocks show every line"
+tap "Audit the agent config"
+wait_for "# Hunk 7.*" 10
+# Its last diff block has 26 lines: drawn whole, not cut to its first (#599).
+# At least 10 of its 22 sp lines show, whatever the screen's density.
+line=$(views | grep -E '^# Hunk 7' | head -1)
+read -r _ top _ bottom <<< "${line#*|}"
+density=$(adb shell wm density | sed -nE 's/.*: ([0-9]+).*/\1/p' | tail -1)
+[ $((bottom - top)) -gt $((10 * 22 * density / 160)) ] \
+  || fail "the last diff block is $((bottom - top)) px tall: cut short"
+tap "Back to project"
+wait_for "Write the landing page copy" 5
+
 echo "== new-thread screen"
 # Opens New thread from project $1's hub.
 open_new_thread() {

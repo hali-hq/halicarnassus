@@ -30,6 +30,7 @@
 # - ProjectlessUITests: a Mac with no projects: the "No project" group in the
 #   drawer, a chat started there with no worktree offered, and one archived
 #   and restored.
+# - CodeBlocksUITests: a long reply's diff blocks, every line shown.
 # - HalTests: the Swift side's unit tests.
 #
 # The full suite runs once, in light. With --shots, every step's screenshot
@@ -73,7 +74,7 @@ DEVICE_NAME=${HAL_IOS_DEVICE:-hal-ios-smoke}
 DERIVED=$HERE/build/DerivedData
 # The full suite's classes, longest first (DesignShotsUITests is the
 # screenshot pass, run with --shots).
-ALL_CLASSES="ThreadUITests SettingsUITests PluginViewsUITests HalUITests ArchiveUITests ProjectlessUITests HalTests"
+ALL_CLASSES="ThreadUITests SettingsUITests PluginViewsUITests HalUITests ArchiveUITests ProjectlessUITests CodeBlocksUITests HalTests"
 
 usage() {
   echo "usage: $0 [--only <Class>[,<Class>…]] [--shots <dir>] [--dark-full]" >&2
@@ -457,6 +458,7 @@ weight() {
     PluginViewsUITests | HalUITests) echo 60 ;;
     ArchiveUITests) echo 40 ;;
     ProjectlessUITests) echo 30 ;;
+    CodeBlocksUITests) echo 20 ;;
     DesignShotsUITests) echo 40 ;;
     *) echo 5 ;;
   esac
@@ -490,7 +492,7 @@ run_pass() {
     xcrun simctl uninstall "$udid" com.halicarnassus.ios >/dev/null 2>&1 || true
   done
   # Pairing codes are used once: each class pairs with fake hosts of its own.
-  local first="" second="" third="" fourth="" fifth="" sixth="" seventh="" eighth=""
+  local first="" second="" third="" fourth="" fifth="" sixth="" seventh="" eighth="" ninth=""
   case " $classes " in *" HalUITests "*)
     start_host fake-host "Fake Mac"; first=$link
     # Enough projects for the drawer to scroll.
@@ -518,10 +520,14 @@ run_pass() {
   case " $classes " in *" ProjectlessUITests "*)
     start_host fake-host-8 "Chat Mac" --no-projects; eighth=$link ;;
   esac
+  case " $classes " in *" CodeBlocksUITests "*)
+    start_host fake-host-9 "Code Mac"; ninth=$link ;;
+  esac
   export TEST_RUNNER_HAL_PAIR_LINK="$first" TEST_RUNNER_HAL_PAIR_LINK_2="$second" \
     TEST_RUNNER_HAL_PAIR_LINK_3="$third" TEST_RUNNER_HAL_PAIR_LINK_4="$fourth" \
     TEST_RUNNER_HAL_PAIR_LINK_5="$fifth" TEST_RUNNER_HAL_PAIR_LINK_6="$sixth" \
     TEST_RUNNER_HAL_PAIR_LINK_7="$seventh" TEST_RUNNER_HAL_PAIR_LINK_8="$eighth" \
+    TEST_RUNNER_HAL_PAIR_LINK_9="$ninth" \
     TEST_RUNNER_HAL_SHOT_DIR="$SHOTS" TEST_RUNNER_HAL_SHOT_TAG="$pass" \
     TEST_RUNNER_HAL_DESIGN_SHOTS="${SHOTS:+$SHOTS/screens}" TEST_RUNNER_HAL_DESIGN_TAG="$pass"
   [ -n "$SHOTS" ] && mkdir -p "$SHOTS/screens"
@@ -587,6 +593,7 @@ PY
   [ -n "$sixth" ] && reached fake-host-6 "the design shots' fake host"
   [ -n "$seventh" ] && reached fake-host-7 "the archive's fake host"
   [ -n "$eighth" ] && reached fake-host-8 "the projectless fake host"
+  [ -n "$ninth" ] && reached fake-host-9 "the code blocks' fake host"
   if [ -n "$fourth" ]; then
     reached fake-host-4 "the conversation's fake host"
     # Read further back once, not all the way to the start in a chain.

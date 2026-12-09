@@ -156,6 +156,10 @@ struct HalPalette: Sendable {
     var series: [UInt32]
     /// Glass's backdrop runs from one to the other, top to bottom.
     var canvasGradient: (top: UInt32, bottom: UInt32)?
+    /// A diff's added and removed lines' text, where `success` and `danger`
+    /// are too light to read on `codeBg`; nil: those.
+    var diffAddText: UInt32?
+    var diffDelText: UInt32?
 
     /// The palette a theme draws in, for a light or dark appearance.
     static func of(variant: HalVariant, dark: Bool) -> HalPalette {
@@ -196,7 +200,8 @@ struct HalPalette: Sendable {
         selection: rgb(0x8B6B3D, 0x33), success: rgb(0x16A34A), danger: rgb(0xDC2626),
         dangerSoft: rgb(0xDC2626, 0x14), warning: rgb(0xB45309), warningSoft: rgb(0xF59E0B, 0x1F),
         info: rgb(0x0369A1), diffAddBg: rgb(0x16A34A, 0x1C), diffDelBg: rgb(0xDC2626, 0x1C),
-        series: [0x2563EB, 0x9E6B0B, 0x7E22CE, 0xC8521A, 0x1B8744, 0xCC2968, 0x0D8278, 0x606B7B].map { rgb($0) })
+        series: [0x2563EB, 0x9E6B0B, 0x7E22CE, 0xC8521A, 0x1B8744, 0xCC2968, 0x0D8278, 0x606B7B].map { rgb($0) },
+        diffAddText: rgb(0x166534), diffDelText: rgb(0xB91C1C))
 
     /// Pure black backgrounds for OLED screens (`plugins/themes` OLED).
     static let oled: HalPalette = {
@@ -332,6 +337,8 @@ enum HalColors {
     static let warningSoft = token(\.warningSoft)
     static let info = token(\.info)
     static let diffAddBg = token(\.diffAddBg)
+    static let diffAddText = token { $0.diffAddText ?? $0.success }
+    static let diffDelText = token { $0.diffDelText ?? $0.danger }
     static let diffDelBg = token(\.diffDelBg)
     static let menuBg = token(\.menuBg)
     static let accentCardBg = token(\.accentCardBg)

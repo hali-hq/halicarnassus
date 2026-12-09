@@ -422,6 +422,10 @@ fun CodeBlock(
     }
     val borderColor = if (error) colors.danger.copy(alpha = 0.35f) else colors.border
     val headerLabel = label?.takeIf { it.isNotBlank() } ?: stringResource(R.string.code_plain)
+    val diff = !error && label.equals("diff", ignoreCase = true)
+    val shown = remember(code, diff, colors) {
+        if (diff) diffText(code, added = colors.diffAddText, removed = colors.diffDelText) else AnnotatedString(code)
+    }
     Surface(
         color = colors.codeBg,
         contentColor = if (error) colors.danger else colors.text,
@@ -433,17 +437,21 @@ fun CodeBlock(
             Row(
                 Modifier
                     .fillMaxWidth()
-                    .padding(start = 12.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
+                    .heightIn(min = 44.dp)
+                    .padding(start = 12.dp, end = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
                     headerLabel,
                     style = MaterialTheme.typography.labelSmall,
-                    color = if (error) colors.danger else colors.textFaint,
+                    color = if (error) colors.danger else colors.textMuted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
                 Row(
                     Modifier
+                        .heightIn(min = 44.dp)
                         .clip(HalTheme.shapes.item)
                         .clickable {
                             HalHaptics.confirm(view)
@@ -454,7 +462,7 @@ fun CodeBlock(
                                 copied = true
                             }
                         }
-                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                        .padding(horizontal = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
@@ -462,18 +470,18 @@ fun CodeBlock(
                         if (copied) Icons.Outlined.Check else Icons.Outlined.ContentCopy,
                         contentDescription = null,
                         modifier = Modifier.size(15.dp),
-                        tint = if (copied) colors.success else colors.textFaint,
+                        tint = if (copied) colors.success else colors.textMuted,
                     )
                     Text(
                         stringResource(if (copied) R.string.action_copied else R.string.action_copy),
                         style = MaterialTheme.typography.labelSmall,
-                        color = if (copied) colors.success else colors.textFaint,
+                        color = if (copied) colors.success else colors.textMuted,
                     )
                 }
             }
             HorizontalDivider(color = borderColor)
             Text(
-                code,
+                shown,
                 style = MaterialTheme.typography.bodySmall.copy(
                     fontFamily = CodeFont,
                     lineHeight = 22.sp,
@@ -481,7 +489,9 @@ fun CodeBlock(
                 color = if (error) colors.danger else colors.text,
                 softWrap = wrap,
                 maxLines = maxLines,
-                overflow = TextOverflow.Ellipsis,
+                // Compose lays out unwrapped text with an ellipsis as one line,
+                // which hid every line but the first: unwrapped lines scroll instead.
+                overflow = if (wrap) TextOverflow.Ellipsis else TextOverflow.Clip,
                 modifier = Modifier
                     .fillMaxWidth()
                     .then(if (wrap) Modifier else Modifier.horizontalScroll(rememberScrollState()))
@@ -496,6 +506,29 @@ fun CodeBlock(
                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
                 )
             }
+        }
+    }
+}
+
+/** How a line of a diff is drawn. */
+enum class DiffLine { Added, Removed, Other }
+
+/** A `+` line is added and a `-` line removed; the `+++ ` and `--- ` file headers are neither, as on the Mac. */
+fun diffLine(line: String): DiffLine = when {
+    line.startsWith("+++ ") || line.startsWith("--- ") -> DiffLine.Other
+    line.startsWith("+") -> DiffLine.Added
+    line.startsWith("-") -> DiffLine.Removed
+    else -> DiffLine.Other
+}
+
+/** A diff's text with its added lines in [added] and its removed lines in [removed]. */
+private fun diffText(code: String, added: Color, removed: Color): AnnotatedString = buildAnnotatedString {
+    code.split('\n').forEachIndexed { i, line ->
+        if (i > 0) append('\n')
+        when (diffLine(line)) {
+            DiffLine.Added -> withStyle(SpanStyle(color = added)) { append(line) }
+            DiffLine.Removed -> withStyle(SpanStyle(color = removed)) { append(line) }
+            DiffLine.Other -> append(line)
         }
     }
 }
