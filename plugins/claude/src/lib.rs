@@ -966,7 +966,8 @@ impl Plugin for Claude {
         if method == "accounts" || method.starts_with("account-") {
             let mut accounts = accounts::Accounts::load();
             let result = accounts.cli(method, &args);
-            if result.is_ok() && method != "accounts" {
+            let read_only = method == "accounts" || (method == "account-env" && args.len() == 1);
+            if result.is_ok() && !read_only {
                 accounts.save();
                 self.accounts_changed();
             }

@@ -18,11 +18,15 @@
 //! A new local thread's menu ends with Environment…: variables for every
 //! process the thread starts (`set-thread-env`), typed as `KEY=VALUE`
 //! words in the filter field. Enter saves and closes the menu, Escape goes
-//! back to the models.
+//! back to the models. On Claude, it notes the variables the thread's
+//! account adds at its first launch (Settings → Claude Code → Accounts).
 
 use std::borrow::Cow;
 
-use hal_sdk::ui::{self, FilterAction};
+use hal_sdk::{
+    env_vars,
+    ui::{self, FilterAction},
+};
 
 use super::*;
 use crate::accounts::{self, Accounts};
@@ -341,7 +345,7 @@ impl Composer {
         let sections = sections(&listed, self.model_menu.query());
         let rows = flat(&sections);
         // Environment… is a row after the models.
-        let env_row = offers_env(&info) && editable(&host::thread_env(thread));
+        let env_row = offers_env(&info) && env_vars::editable(&host::thread_env(thread));
         let count = rows.len() + usize::from(env_row);
         match self.model_menu.on_key(state, key, count) {
             FilterAction::Submit(ix) => {
@@ -389,13 +393,13 @@ impl Composer {
         self.handover = None;
         self.env_edit = Some(thread.to_owned());
         self.model_menu.open(filter_id(thread), 0);
-        host::set_input_text(&filter_id(thread), &env_text(&host::thread_env(thread)));
+        host::set_input_text(&filter_id(thread), &env_vars::text(&host::thread_env(thread)));
     }
 
     /// Give `thread` the environment typed in the menu and close it; with a
     /// word that isn't `KEY=VALUE`, stay open (the menu says why).
     pub(crate) fn save_env(&mut self, thread: &str) {
-        let Ok(env) = parse_env(self.model_menu.query()) else { return };
+        let Ok(env) = env_vars::parse(self.model_menu.query()) else { return };
         host::set_thread_env(thread, &env);
         self.close_model_menu(thread);
     }
@@ -448,7 +452,7 @@ impl Composer {
     /// (always in view), then the matching models, one compact line each.
     pub(crate) fn model_menu(&self, info: &ThreadInfo) -> El {
         if self.env_edit.as_deref() == Some(info.id.as_str()) {
-            return self.env_menu();
+            return self.env_menu(info);
         }
         let accounts = self.accounts_of(&info.id);
         let (current, listed, levels, effort, loading) = menu_models(info, &accounts);
@@ -497,13 +501,13 @@ impl Composer {
             .empty(empty)
             .rows(items);
         let env = if offers_env(info) { host::thread_env(&info.id) } else { Vec::new() };
-        if offers_env(info) && editable(&env) {
+        if offers_env(info) && env_vars::editable(&env) {
             let mut row = ui::menu_item("Environment…")
                 .icon("terminal")
                 .highlighted(picked == ix)
                 .on_click(action("env-edit", ""));
             if !env.is_empty() {
-                row = row.detail(env_summary(&env)).tooltip(env_text(&env));
+                row = row.detail(env_vars::summary(&env)).tooltip(env_vars::text(&env));
             }
             view = view.footer(ui::menu_separator()).footer(row);
         }
@@ -511,20 +515,29 @@ impl Composer {
     }
 
     /// The menu editing a new thread's environment: what the field holds
-    /// (or why it can't be saved), then Save (Enter) and Cancel.
-    fn env_menu(&self) -> El {
+    /// (or why it can't be saved) and what its account adds, then Save
+    /// (Enter) and Cancel.
+    fn env_menu(&self, info: &ThreadInfo) -> El {
         let picked = self.model_menu.picked();
-        let (note, color) = match parse_env(self.model_menu.query()) {
+        let defaults = self.account_env(info).map(|(name, env)| {
+            let note = format!("Also gets {name}'s defaults: {}. Yours win.", env_vars::text(&env));
+            div().px(6.).pb(4.).text_xs().text_color("text-muted").child(note)
+        });
+        let (note, color) = match env_vars::parse(self.model_menu.query()) {
             Ok(env) if env.is_empty() => ("No extra variables".to_owned(), "text-muted"),
             Ok(_) => ("Set for every process this thread starts".to_owned(), "text-muted"),
             Err(word) => (format!("\"{word}\" isn't KEY=VALUE"), "danger"),
         };
-        self.model_menu
+        let mut view = self
+            .model_menu
             .view_ref(OverlayAnchor::AboveLeft, "close-menu", "KEY=VALUE KEY2=VALUE2")
             .width(320.)
             .max_height(280.)
-            .header(div().px(6.).pb(4.).text_xs().text_color(color).child(note))
-            .header(ui::menu_separator())
+            .header(div().px(6.).pb(4.).text_xs().text_color(color).child(note));
+        if let Some(defaults) = defaults {
+            view = view.header(defaults);
+        }
+        view.header(ui::menu_separator())
             .row(
                 ui::menu_item("Save")
                     .hint("↵")
@@ -539,42 +552,24 @@ impl Composer {
             )
             .into_el()
     }
+
+    /// The name and variables of the Claude account `info`'s thread starts
+    /// on, if it runs Claude and that account has any.
+    fn account_env(&self, info: &ThreadInfo) -> Option<(String, Vec<(String, String)>)> {
+        let (current, _) = model_name(info, &all_models());
+        if provider_of(current.as_deref()?) != CLAUDE {
+            return None;
+        }
+        let accounts = self.accounts_of(&info.id);
+        let account = accounts.resolve(current_account(info, &accounts).as_deref())?;
+        (!account.env.is_empty()).then(|| (account.name.clone(), account.env.clone()))
+    }
 }
 
 /// Whether `info`'s menu offers Environment…: a local thread that hasn't
 /// started (after that, `hal thread env` changes it).
 fn offers_env(info: &ThreadInfo) -> bool {
     !hal_sdk::is_remote(&info.id) && info.session_id.is_none()
-}
-
-/// Whether the menu's field can show `env` and give it back unchanged: no
-/// value has whitespace (one set with `hal thread env` may).
-fn editable(env: &[(String, String)]) -> bool {
-    env.iter().all(|(_, v)| !v.contains(char::is_whitespace))
-}
-
-/// Space-separated `KEY=VALUE` words as variables; the first word that
-/// isn't one is the error.
-fn parse_env(text: &str) -> Result<Vec<(String, String)>, String> {
-    text.split_whitespace()
-        .map(|word| match word.split_once('=') {
-            Some((key, value)) if !key.is_empty() => Ok((key.to_owned(), value.to_owned())),
-            _ => Err(word.to_owned()),
-        })
-        .collect()
-}
-
-/// Variables as the field shows them.
-fn env_text(env: &[(String, String)]) -> String {
-    env.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(" ")
-}
-
-/// The Environment… row's detail: its one variable's name, or how many.
-fn env_summary(env: &[(String, String)]) -> String {
-    match env {
-        [(key, _)] => key.clone(),
-        _ => format!("{} variables", env.len()),
-    }
 }
 
 impl Composer {
@@ -745,23 +740,6 @@ mod tests {
     }
 
     #[test]
-    fn env_is_typed_as_key_value_words() {
-        let env = parse_env("  A=1 B=x=y  C= ").unwrap();
-        let want = [("A", "1"), ("B", "x=y"), ("C", "")]
-            .map(|(k, v)| (k.to_owned(), v.to_owned()))
-            .to_vec();
-        assert_eq!(env, want);
-        assert_eq!(env_text(&env), "A=1 B=x=y C=");
-        assert!(parse_env("").unwrap().is_empty());
-        assert_eq!(parse_env("A=1 oops"), Err("oops".to_owned()));
-        assert_eq!(parse_env("=1"), Err("=1".to_owned()));
-        assert_eq!(env_summary(&env[..1]), "A");
-        assert_eq!(env_summary(&env), "3 variables");
-        assert!(editable(&env));
-        assert!(!editable(&[("A".into(), "x y".into())]));
-    }
-
-    #[test]
     fn typing_finds_models_by_name_before_id() {
         let models = [
             model("claude-opus-5-5", "Opus 5.5"),
@@ -853,6 +831,7 @@ mod tests {
             name: name.into(),
             initials: name.chars().take(1).collect(),
             models: models.iter().map(|m| (*m).to_owned()).collect(),
+            env: Vec::new(),
         };
         Accounts {
             default: "work".into(),

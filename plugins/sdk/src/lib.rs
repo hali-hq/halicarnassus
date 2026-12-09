@@ -124,6 +124,7 @@ pub mod agent;
 pub mod allowance;
 pub mod channels;
 mod el;
+pub mod env_vars;
 /// How a call of the `hal` tool reads in a transcript row (shared with the
 /// phone apps).
 pub use hal_call;

@@ -48,7 +48,9 @@ pub const HELP: &str = "\
                                     --title <t>, --instructions <text> or --instructions-file
                                     <path> (added to its system prompt), --env KEY=VALUE
                                     (repeatable; set for every process it starts, resumes and
-                                    forks included, not for subthreads), --allow/--deny/--ask
+                                    forks included, not for subthreads; a Claude thread also
+                                    gets its account's variables, under these, at its first
+                                    launch), --allow/--deny/--ask
                                     <rule> (repeatable, Claude Code rule syntax such as
                                     'Bash(git push:*)'), --parent <id>|none (default: the
                                     thread running `hal`, which it nests under). Omitted model

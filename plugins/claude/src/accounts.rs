@@ -3,10 +3,14 @@
 //! `CLAUDE_CONFIG_DIR` set to its folder.
 //!
 //! Kept in storage under `accounts` as `{"default": id, "list": [{"id",
-//! "name", "initials", "dir"}]}`, and published on [`CHANNEL`] for the host
+//! "name", "initials", "dir", "env"}]}`, and published on [`CHANNEL`] for the host
 //! and the composer, each with the `models` its folder's CLI lists (ids,
 //! from [`MODELS`]). With nothing stored yet there's one account, `main`,
 //! on the folder Claude used before accounts.
+//!
+//! An account's `env` is the variables its new threads start with: the
+//! host copies them into a thread at its first launch, under the thread's
+//! own (`src/thread.rs`), so changing them later moves no thread.
 
 use std::collections::BTreeMap;
 
@@ -26,6 +30,9 @@ Claude accounts (Settings → Claude Code → Accounts), for a run with no windo
   hal call claude account-default <id>            threads naming no account run on it
   hal call claude account-rename <id> <name>
   hal call claude account-remove <id>             its threads move to the default
+  hal call claude account-env <id> [KEY=VALUE…] [--clear]
+                                                  show the variables its new threads start
+                                                  with, or replace them (--clear: none)
 Also: provider.set-enabled on|off, provider.detect.";
 /// Storage: each account's models, `{account id: [Model]}`.
 pub(super) const MODELS: &str = "models";
@@ -39,8 +46,10 @@ pub(super) struct Account {
     pub name: String,
     pub initials: String,
     pub dir: String,
+    /// The variables its new threads start with.
+    pub env: BTreeMap<String, String>,
 }
-persist!(Account { id, name, initials, dir });
+persist!(Account { id, name, initials, dir, env });
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct Accounts {
@@ -63,7 +72,13 @@ impl Accounts {
     }
 
     pub(super) fn first(dir: String) -> Self {
-        let main = Account { id: "main".into(), name: "Main".into(), initials: "M".into(), dir };
+        let main = Account {
+            id: "main".into(),
+            name: "Main".into(),
+            initials: "M".into(),
+            dir,
+            env: BTreeMap::new(),
+        };
         Self { default: main.id.clone(), list: vec![main] }
     }
 
@@ -135,8 +150,16 @@ impl Accounts {
             name: name.into(),
             initials: initials(name),
             dir: dir.into(),
+            env: BTreeMap::new(),
         });
         Ok(())
+    }
+
+    /// Give account `id` the variables `env` for its new threads.
+    pub(super) fn set_env(&mut self, id: &str, env: Vec<(String, String)>) {
+        if let Some(a) = self.list.iter_mut().find(|a| a.id == id) {
+            a.env = env.into_iter().collect();
+        }
     }
 
     pub(super) fn rename(&mut self, id: &str, name: &str) {
@@ -187,10 +210,23 @@ impl Accounts {
                 self.rename(arg(0), arg(1));
                 self.describe()
             }),
+            ("account-env", 1..) => known(arg(0)).and_then(|()| {
+                let words = &args[1..];
+                if words.is_empty() {
+                    let env = self.resolve(Some(arg(0))).map(|a| &a.env);
+                    let lines = env.into_iter().flatten().map(|(k, v)| format!("{k}={v}"));
+                    let lines = lines.collect::<Vec<_>>().join("\n");
+                    return Ok(if lines.is_empty() { "No variables.".into() } else { lines });
+                }
+                let env = if words == ["--clear"] { Vec::new() } else { parse_env(words)? };
+                self.set_env(arg(0), env);
+                Ok(self.describe())
+            }),
             ("account-add", _) => Err("account-add <name> <folder>".into()),
             ("account-default", _) => Err("account-default <id>".into()),
             ("account-remove", _) => Err("account-remove <id>".into()),
             ("account-rename", _) => Err("account-rename <id> <name>".into()),
+            ("account-env", _) => Err("account-env <id> [KEY=VALUE…] [--clear]".into()),
             _ => Err(format!("There's no method `{method}`.")),
         }
     }
@@ -202,10 +238,28 @@ impl Accounts {
         }
         let lines = self.list.iter().map(|a| {
             let default = if a.id == self.default { "  (default)" } else { "" };
-            format!("{}  {}  {}{default}", a.id, a.name, a.dir)
+            let env = if a.env.is_empty() {
+                String::new()
+            } else {
+                format!("  env: {}", a.env.keys().cloned().collect::<Vec<_>>().join(" "))
+            };
+            format!("{}  {}  {}{default}{env}", a.id, a.name, a.dir)
         });
         lines.collect::<Vec<_>>().join("\n")
     }
+}
+
+/// `KEY=VALUE` arguments, one variable each (a value may have spaces).
+fn parse_env(words: &[String]) -> Result<Vec<(String, String)>, String> {
+    words
+        .iter()
+        .map(|word| match word.split_once('=') {
+            Some((key, value)) if !key.is_empty() && !word.contains('\0') => {
+                Ok((key.to_owned(), value.to_owned()))
+            }
+            _ => Err(format!("`{word}` isn't KEY=VALUE.")),
+        })
+        .collect()
 }
 
 /// Each account's models, as last listed ([`MODELS`]).
@@ -242,6 +296,33 @@ mod tests {
         // Written back in the same shape, without the extras.
         let again = Accounts::parse(Some(&accounts.to_json().to_string())).unwrap();
         assert_eq!(again, accounts);
+    }
+
+    /// Variables are kept per account and published with it; a record
+    /// stored before they existed has none.
+    #[test]
+    fn each_account_keeps_its_own_variables() {
+        let old = r#"{"default":"main","list":[{"id":"main","name":"Main","dir":"~/.claude"}]}"#;
+        assert!(Accounts::parse(Some(old)).unwrap().list[0].env.is_empty());
+        let mut accounts = Accounts::first("~/.claude".into());
+        accounts.add("Work", "~/.claude-work").unwrap();
+        assert!(accounts.list.iter().all(|a| a.env.is_empty()));
+        let env = vec![("B".to_owned(), "2".to_owned()), ("A".to_owned(), "1".to_owned())];
+        accounts.set_env("work", env);
+        accounts.set_env("gone", vec![("C".into(), "3".into())]);
+        let again = Accounts::parse(Some(&accounts.to_json().to_string())).unwrap();
+        assert_eq!(again, accounts);
+        let work = &again.list[1].env;
+        assert_eq!(
+            work.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>(),
+            ["A=1", "B=2"]
+        );
+        assert!(again.list[0].env.is_empty());
+        let published = accounts.with_models(&BTreeMap::new());
+        let list = published.get("list").and_then(Value::as_array).unwrap();
+        assert_eq!(list[1].get("env").and_then(|e| e.get("A")).and_then(Value::as_str), Some("1"));
+        accounts.set_env("work", Vec::new());
+        assert!(accounts.list[1].env.is_empty());
     }
 
     #[test]
@@ -302,6 +383,17 @@ mod tests {
         let left = run("account-remove", &["main"]).unwrap();
         assert_eq!(left, "work  Job  /Users/me/.claude-work  (default)");
         assert_eq!(run("account-remove", &[]).unwrap_err(), "account-remove <id>");
+        // Variables: shown, replaced (a value may have spaces), cleared.
+        assert_eq!(run("account-env", &["work"]).unwrap(), "No variables.");
+        let set = run("account-env", &["work", "B=two words", "A=1"]).unwrap();
+        assert!(set.ends_with("(default)  env: A B"), "{set}");
+        assert_eq!(run("account-env", &["work"]).unwrap(), "A=1\nB=two words");
+        assert!(run("account-env", &["work", "oops"]).is_err());
+        assert!(run("account-env", &["work", "=1"]).is_err());
+        assert!(run("account-env", &["gone", "A=1"]).is_err());
+        assert!(run("account-env", &[]).is_err());
+        run("account-env", &["work", "--clear"]).unwrap();
+        assert_eq!(run("account-env", &["work"]).unwrap(), "No variables.");
         assert!(run("account-nope", &[]).is_err());
     }
 }

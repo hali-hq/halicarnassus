@@ -2925,6 +2925,22 @@ impl Thread {
         }
     }
 
+    /// Before its first launch: add its account's variables
+    /// ([`accounts::env_for`]) to its own, which win. Copied once, so later
+    /// changes to the account leave it alone.
+    fn take_account_env(&mut self, cx: &mut Context<Self>) {
+        let before = self.env.len();
+        for (key, value) in accounts::env_for(self.account.as_deref(), cx) {
+            if env_var_ok(&key, &value) {
+                self.env.entry(key).or_insert(value);
+            }
+        }
+        if self.env.len() != before {
+            self.persist_dirty = true;
+            cx.emit(ThreadEvent::MetadataChanged);
+        }
+    }
+
     /// The account it runs on, as a remote client sees it
     /// ([`accounts::remote_account`]).
     pub fn remote_account(&self, cx: &App) -> Option<hal_remote_proto::Account> {
@@ -4712,6 +4728,10 @@ impl Thread {
         }
         if provider == agent::CLAUDE {
             self.pin_account(cx);
+            // Only a new thread: one handed over to Claude has run before.
+            if !self.has_started() && self.past_sessions.is_empty() {
+                self.take_account_env(cx);
+            }
         }
         let claude_dir = (provider == agent::CLAUDE).then(|| self.claude_dir(cx));
         let drawing_note = crate::instance::drawing_note(&provider, cx);
@@ -6311,6 +6331,53 @@ mod tests {
         let env: BTreeMap<_, _> = t.launch_env().into_iter().collect();
         assert_eq!(env["EXAMPLE_FLAG"], "1");
         assert_eq!(env["HAL_THREAD"], t.id);
+    }
+
+    /// A new thread takes its account's variables under its own, once:
+    /// changing the account's later leaves it alone, and with no list
+    /// published it gets none.
+    #[test]
+    fn a_new_thread_copies_its_accounts_variables_under_its_own() {
+        let app = gpui::TestAppContext::single();
+        let publish = |work_env: &str, cx: &mut App| {
+            let list = format!(
+                r#"{{"default":"main","list":[{{"id":"main","name":"Main","dir":"/hal-a"}},
+                    {{"id":"work","name":"Work","dir":"/hal-b","env":{work_env}}}]}}"#
+            );
+            crate::plugins::channels::publish_for_test(
+                agent::CLAUDE,
+                "hal.claude.accounts/v1",
+                "list",
+                &list,
+                cx,
+            );
+        };
+        app.update(|cx| {
+            let none = cx.new(|_| started_on_claude());
+            none.update(cx, |t, cx| t.take_account_env(cx));
+            assert!(none.read(cx).env.is_empty(), "no list published");
+
+            publish(r#"{"SHARED":"work","ONLY_WORK":"1","BAD=KEY":"x"}"#, cx);
+            let thread = cx.new(|_| {
+                let mut t = started_on_claude();
+                t.account = Some("work".into());
+                t.env = BTreeMap::from([("SHARED".to_owned(), "mine".to_owned())]);
+                t
+            });
+            let on_default = cx.new(|_| started_on_claude());
+            thread.update(cx, |t, cx| t.take_account_env(cx));
+            on_default.update(cx, |t, cx| t.take_account_env(cx));
+            let want = BTreeMap::from([
+                ("ONLY_WORK".to_owned(), "1".to_owned()),
+                ("SHARED".to_owned(), "mine".to_owned()),
+            ]);
+            assert_eq!(thread.read(cx).env, want, "its own win; a bad name is dropped");
+            assert!(thread.read(cx).persist_dirty);
+            assert!(on_default.read(cx).env.is_empty(), "Main has none");
+
+            publish(r#"{"ONLY_WORK":"2"}"#, cx);
+            assert_eq!(thread.read(cx).env, want, "copied, not read again");
+        });
     }
 
     /// A thread with no account stays where its session last ran when the

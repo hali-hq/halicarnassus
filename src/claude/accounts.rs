@@ -1,8 +1,13 @@
 //! Claude accounts, as the Claude plugin publishes them: a name and a config
 //! folder each. A thread runs on its account's folder, pinned at its first
 //! launch ([`Accounts::pin`]); one whose account is gone runs on the default.
+//! A thread's first launch also copies its account's variables into it
+//! ([`env_for`]).
 
-use std::path::{Path, PathBuf};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 
 use gpui::App;
 use serde::Deserialize;
@@ -19,6 +24,9 @@ pub struct Account {
     #[serde(default)]
     pub initials: String,
     pub dir: String,
+    /// The variables its new threads start with.
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
     /// The model ids its folder's CLI lists (bare: `opus`).
     #[serde(default)]
     pub models: Vec<String>,
@@ -118,6 +126,14 @@ pub fn pinned(account: Option<&str>, last: Option<&Path>, cx: &App) -> Option<St
     published(cx).and_then(|accounts| accounts.pin(account, last))
 }
 
+/// The variables account `account` ([`Accounts::resolve`]) gives a new
+/// thread; none while the Claude plugin isn't publishing a list.
+pub fn env_for(account: Option<&str>, cx: &App) -> BTreeMap<String, String> {
+    published(cx)
+        .and_then(|accounts| Some(accounts.resolve(account)?.env.clone()))
+        .unwrap_or_default()
+}
+
 /// The config folder a thread on `account` runs in.
 pub fn dir_for(account: Option<&str>, cx: &App) -> PathBuf {
     published(cx).map_or_else(config_dir::default_dir, |accounts| accounts.dir(account))
@@ -133,9 +149,11 @@ mod tests {
             r#"{"default":"work","list":[
                 {"id":"main","name":"Main","initials":"M","dir":"/a"},
                 {"id":"work","name":"Work","initials":"W","dir":"/b","extra":1,
-                 "models":["opus","qwen3:8b"]}]}"#,
+                 "models":["opus","qwen3:8b"],"env":{"EXAMPLE_FLAG":"1"}}]}"#,
         )
         .unwrap();
+        assert!(accounts.resolve(Some("main")).unwrap().env.is_empty(), "stored before env");
+        assert_eq!(accounts.resolve(None).unwrap().env["EXAMPLE_FLAG"], "1");
         assert_eq!(accounts.dir(Some("main")), PathBuf::from("/a"));
         assert_eq!(accounts.dir(None), PathBuf::from("/b"));
         assert_eq!(accounts.dir(Some("removed")), PathBuf::from("/b"));

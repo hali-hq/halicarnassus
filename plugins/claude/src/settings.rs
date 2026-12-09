@@ -1,6 +1,7 @@
 //! Settings contributed by the Claude Code provider.
 
 use hal_sdk::{
+    env_vars,
     token_setting::{self, Handled, TokenSetting},
     *,
 };
@@ -10,6 +11,7 @@ use super::accounts::Accounts;
 const NAME_INPUT: &str = "account-name";
 const DIR_INPUT: &str = "account-dir";
 const RENAME_INPUT: &str = "account-rename";
+const ENV_INPUT: &str = "account-env";
 /// Compacting idle threads before Claude's cache expires: its own plugin,
 /// whose panel the Claude section shows under Prompt cache.
 const IDLE_COMPACT: &str = "hal.idle-compact";
@@ -41,6 +43,8 @@ pub(super) struct Settings {
     add_error: Option<String>,
     /// The account being renamed, and its name as typed.
     renaming: Option<(String, String)>,
+    /// The account whose variables are being edited, and what's typed.
+    editing_env: Option<(String, String)>,
     /// Why the last prompt cache change wasn't saved.
     cache_error: Option<String>,
     /// Why turning Claude Code off was refused (the last provider on).
@@ -55,6 +59,7 @@ impl Default for Settings {
             new_dir: String::new(),
             add_error: None,
             renaming: None,
+            editing_env: None,
             cache_error: None,
             claude_off_error: None,
         }
@@ -70,7 +75,11 @@ pub(super) fn manifest(builder: ManifestBuilder) -> ManifestBuilder {
             "Usage allowance",
             "claude quota limit allowance remaining session week reset",
         )
-        .setting("accounts", "Accounts", "account login profile config folder CLAUDE_CONFIG_DIR")
+        .setting(
+            "accounts",
+            "Accounts",
+            "account login profile config folder CLAUDE_CONFIG_DIR environment variables env",
+        )
         .setting(
             "auto-compact",
             "Auto-compact",
@@ -105,6 +114,11 @@ impl Settings {
                             name.clone_from(&state.text);
                         }
                     }
+                    ENV_INPUT => {
+                        if let Some((_, typed)) = &mut self.editing_env {
+                            typed.clone_from(&state.text);
+                        }
+                    }
                     _ => return false,
                 }
                 self.add_error = None;
@@ -114,6 +128,7 @@ impl Settings {
                 match state.id.as_str() {
                     NAME_INPUT | DIR_INPUT => self.add_account(),
                     RENAME_INPUT => self.finish_rename(),
+                    ENV_INPUT => self.save_env(),
                     _ => return false,
                 }
                 return true;
@@ -138,11 +153,26 @@ impl Settings {
             "account-rename" => {
                 let accounts = Accounts::load();
                 let name = accounts.resolve(Some(arg)).map(|a| a.name.clone()).unwrap_or_default();
+                self.editing_env = None;
                 self.renaming = Some((arg.to_owned(), name.clone()));
                 host::set_input_text(RENAME_INPUT, &name);
             }
             "account-rename-save" => self.finish_rename(),
             "account-rename-cancel" => self.renaming = None,
+            "account-env" => {
+                let accounts = Accounts::load();
+                let env: Vec<_> = accounts
+                    .resolve(Some(arg))
+                    .map(|a| a.env.clone().into_iter().collect())
+                    .unwrap_or_default();
+                let typed = env_vars::text(&env);
+                self.renaming = None;
+                self.editing_env = Some((arg.to_owned(), typed.clone()));
+                host::set_input_text(ENV_INPUT, &typed);
+                host::focus_input(ENV_INPUT);
+            }
+            "account-env-save" => self.save_env(),
+            "account-env-cancel" => self.editing_env = None,
             _ => return false,
         }
         true
@@ -170,6 +200,17 @@ impl Settings {
         }
     }
 
+    /// Give the account being edited the variables typed; with a word that
+    /// isn't `KEY=VALUE`, keep editing (the row says why).
+    fn save_env(&mut self) {
+        let Some((id, typed)) = &self.editing_env else { return };
+        let Ok(env) = env_vars::parse(typed) else { return };
+        let mut accounts = Accounts::load();
+        accounts.set_env(id, env);
+        accounts.save();
+        self.editing_env = None;
+    }
+
     /// Each account: its initials, name and folder, and what can be done
     /// with it; then a row to add one.
     fn accounts(&self) -> El {
@@ -177,7 +218,25 @@ impl Settings {
         let rows = accounts.list.iter().map(|a| {
             let is_default = a.id == accounts.default;
             let renaming = self.renaming.as_ref().is_some_and(|(id, _)| *id == a.id);
-            let label = if renaming {
+            let editing_env =
+                self.editing_env.as_ref().filter(|(id, _)| *id == a.id).map(|(_, t)| t.as_str());
+            let env: Vec<_> = a.env.clone().into_iter().collect();
+            let label = if let Some(typed) = editing_env {
+                let (hint, color) = match env_vars::parse(typed) {
+                    Ok(env) if env.is_empty() => ("No variables".to_owned(), "text-muted"),
+                    Ok(_) => ("Copied into each new thread on it".to_owned(), "text-muted"),
+                    Err(word) => (format!("\"{word}\" isn't KEY=VALUE"), "danger"),
+                };
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex_col()
+                    .gap(4.)
+                    .child(field(
+                        text_input(ENV_INPUT, "KEY=VALUE KEY2=VALUE2").mono().max_lines(1),
+                    ))
+                    .child(text(hint).text_xs().text_color(color))
+            } else if renaming {
                 div().flex_1().min_w_0().child(field(text_input(RENAME_INPUT, "Name").max_lines(1)))
             } else {
                 div()
@@ -195,8 +254,23 @@ impl Settings {
                             }),
                     )
                     .child(text(a.dir.clone()).text_xs().mono().text_color("text-muted").truncate())
+                    .when(!env.is_empty(), |d| {
+                        d.child(
+                            text(env_vars::text(&env))
+                                .text_xs()
+                                .mono()
+                                .text_color("text-faint")
+                                .truncate(),
+                        )
+                    })
             };
-            let buttons = if renaming {
+            let buttons = if editing_env.is_some() {
+                div()
+                    .flex_row()
+                    .gap(6.)
+                    .child(primary_button("Save").on_click("account-env-save"))
+                    .child(button("Cancel").on_click("account-env-cancel"))
+            } else if renaming {
                 div()
                     .flex_row()
                     .gap(6.)
@@ -208,6 +282,11 @@ impl Settings {
                     .gap(6.)
                     .when(!is_default, |d| {
                         d.child(button("Make default").on_click(action("account-default", &a.id)))
+                    })
+                    // A value with spaces (set with `account-env`) can't
+                    // round-trip through the one-line field.
+                    .when(env_vars::editable(&env), |d| {
+                        d.child(button("Environment…").on_click(action("account-env", &a.id)))
                     })
                     .child(button("Rename").on_click(action("account-rename", &a.id)))
                     .child(button("Remove").on_click(action("account-remove", &a.id)))
@@ -304,7 +383,10 @@ impl Settings {
                 "Each account is a Claude Code config folder (CLAUDE_CONFIG_DIR) with its own \
                  login, settings and sessions. New threads start on the default, and changing it \
                  doesn't move existing ones; pick another in the model menu. To log in to a \
-                 new folder, run `CLAUDE_CONFIG_DIR=<folder> claude` in a terminal.",
+                 new folder, run `CLAUDE_CONFIG_DIR=<folder> claude` in a terminal. An \
+                 account's environment variables are copied into each new thread on it when \
+                 the thread starts; a thread's own variables win, and later changes leave \
+                 existing threads alone.",
             ))
             .child(self.accounts())
             .child(div().h(6.))

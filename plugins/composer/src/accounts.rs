@@ -6,7 +6,7 @@
 use hal_sdk::{channels, host, json::Value};
 
 /// Where `hal.claude` publishes `{"default", "list": [{"id", "name",
-/// "initials", "dir", "models"}]}`.
+/// "initials", "dir", "env", "models"}]}`.
 pub(crate) const CHANNEL: &str = "hal.claude.accounts/v1";
 
 #[derive(Clone, Default)]
@@ -18,6 +18,9 @@ pub(crate) struct Account {
     /// computer's full values (`hal.claude:claude-opus-5-5`); empty until
     /// it's been asked, or for all of Claude's.
     pub models: Vec<String>,
+    /// The variables its new threads start with (none for another
+    /// computer's: its menu has no Environment…).
+    pub env: Vec<(String, String)>,
 }
 
 impl Account {
@@ -56,6 +59,15 @@ impl Accounts {
                     .and_then(Value::as_array)
                     .map(|ids| ids.iter().filter_map(Value::as_str).map(str::to_owned).collect())
                     .unwrap_or_default(),
+                env: a
+                    .get("env")
+                    .and_then(Value::as_object)
+                    .map(|env| {
+                        let value =
+                            |(k, v): (&String, &Value)| Some((k.clone(), v.as_str()?.into()));
+                        env.iter().filter_map(value).collect()
+                    })
+                    .unwrap_or_default(),
             })
             .collect();
         Self { default: value.as_ref().map(|v| field(v, "default")).unwrap_or_default(), list }
@@ -66,7 +78,13 @@ impl Accounts {
     pub(crate) fn remote(thread: &str) -> Self {
         let list: Vec<Account> = host::remote_accounts(thread)
             .into_iter()
-            .map(|a| Account { id: a.id, name: a.name, initials: a.initials, models: a.models })
+            .map(|a| Account {
+                id: a.id,
+                name: a.name,
+                initials: a.initials,
+                models: a.models,
+                env: Vec::new(),
+            })
             .collect();
         Self { default: list.first().map(|a| a.id.clone()).unwrap_or_default(), list }
     }
