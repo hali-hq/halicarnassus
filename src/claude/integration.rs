@@ -28,8 +28,10 @@ fn hal_permission_rules() -> Vec<String> {
 /// says "allow" for those and nothing otherwise, so messages to other Claude
 /// sessions still get the usual check), and have the app decide about each
 /// call of the `hal` tool by its command (`hal hook hal-tool`; see
-/// [`hal_rules`]). A thread's own `rules` (from the plugin that started it) go
-/// on top, with its rules for `hal` commands written for the CLI too
+/// [`hal_rules`]), and send thinking summaries (without
+/// `showThinkingSummaries`, Claude Code leaves a thinking block's text out).
+/// A thread's own `rules` (from the plugin that started it) go on top, with
+/// its rules for `hal` commands written for the CLI too
 /// ([`hal_rules::for_claude`]): Claude Code merges them with the user's
 /// settings, and a deny wins over any allow.
 pub fn session_settings(rules: &PermissionRules) -> String {
@@ -46,6 +48,7 @@ pub fn session_settings(rules: &PermissionRules) -> String {
     }
     serde_json::json!({
         "permissions": permissions,
+        "showThinkingSummaries": true,
         "hooks": {
             "PreToolUse": [
                 { "matcher": "SendMessage", "hooks": hook("send-message") },
@@ -80,6 +83,7 @@ mod tests {
         let rules =
             PermissionRules { deny: vec!["hal(thread send)".into()], ..PermissionRules::default() };
         let settings: serde_json::Value = serde_json::from_str(&session_settings(&rules)).unwrap();
+        assert_eq!(settings["showThinkingSummaries"], true);
         let hooks = settings["hooks"]["PreToolUse"].as_array().unwrap();
         let tool = hooks.iter().find(|h| h["matcher"] == hal_rules::TOOL).unwrap();
         assert!(tool["hooks"][0]["command"].as_str().unwrap().ends_with(" hook hal-tool"));

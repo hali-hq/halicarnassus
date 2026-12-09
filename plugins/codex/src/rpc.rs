@@ -441,6 +441,13 @@ pub fn events(method: &str, params: &Value) -> Vec<Event> {
         "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => {
             delta(params, Delta::Thinking)
         }
+        // A new summary part: keep it apart from the one before, as
+        // `item/completed` does.
+        "item/reasoning/summaryPartAdded"
+            if params.get("summaryIndex").and_then(Value::as_f64).is_some_and(|i| i > 0.0) =>
+        {
+            vec![Event::BlockDelta { index: 0, delta: Delta::Thinking("\n\n".into()) }]
+        }
         "item/completed" => {
             let Some(item) = item else { return Vec::new() };
             let block = match item_type {
@@ -816,6 +823,23 @@ mod tests {
                 blocks: vec![ContentBlock::Text { text: "done".into() }],
                 cache: None,
             }
+        );
+    }
+
+    #[test]
+    fn reasoning_summary_parts_stream_apart() {
+        let part = |i: u64| {
+            events("item/reasoning/summaryPartAdded", &parse(&format!(r#"{{"summaryIndex":{i}}}"#)))
+        };
+        assert_eq!(part(0), []);
+        assert_eq!(
+            part(1),
+            [Event::BlockDelta { index: 0, delta: Delta::Thinking("\n\n".into()) }]
+        );
+        let delta = parse(r#"{"itemId":"r1","delta":"Reading"}"#);
+        assert_eq!(
+            events("item/reasoning/summaryTextDelta", &delta),
+            [Event::BlockDelta { index: 0, delta: Delta::Thinking("Reading".into()) }]
         );
     }
 

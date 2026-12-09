@@ -845,6 +845,8 @@ impl Codex {
                     ("approvalPolicy".to_owned(), string(rpc::policy(mode).0)),
                     ("approvalsReviewer".to_owned(), string(rpc::approvals_reviewer(mode))),
                     ("sandboxPolicy".to_owned(), rpc::sandbox_policy(mode)),
+                    // Without it Codex sends reasoning items with no text.
+                    ("summary".to_owned(), string("detailed")),
                 ]);
                 if let Some(model) = sess.model.clone().filter(|m| m != "default") {
                     params.insert("model".into(), string(&model));
