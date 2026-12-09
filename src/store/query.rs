@@ -4,10 +4,8 @@ use std::time::Duration;
 use anyhow::{Result, bail, ensure};
 use serde_json::{Value, json};
 use turso::{Connection, Database};
-use turso_parser::{
-    ast::{Cmd, Stmt},
-    parser::Parser,
-};
+use turso_ast::{Cmd, Stmt};
+use turso_parser::parser::Parser;
 
 // The project index includes archived threads and maps worktrees to their parent project.
 // A conversation with no project (live or archived) has the project '' and a retained but
