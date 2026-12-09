@@ -64,7 +64,12 @@ const MONO_FONTS_PC: [FontChoice; 4] = [
 /// host keeps it opaque on Windows (`hal.root`), where it would show the
 /// desktop unblurred.
 fn can_see_through() -> bool {
-    hal_sdk::util::host_os() != "windows"
+    see_through_on(hal_sdk::util::host_os())
+}
+
+/// Whether the window can show the desktop through it on `os`.
+fn see_through_on(os: &str) -> bool {
+    os != "windows"
 }
 
 /// Whether the host blurs what shows through: only the Mac's has a backdrop
@@ -430,40 +435,48 @@ fn apply_motion(level: usize) {
     host::set_motion(windows, panes);
 }
 
+/// `theme`'s tokens at `see_through` percent transparency. At 0 every
+/// theme's `app-bg` is opaque, Glass's included.
+fn theme_tokens(theme: &Theme, see_through: u8) -> Vec<(String, u32)> {
+    let alpha = (u32::from(100 - see_through.min(SLIDER_MAX)) * 255 + 50) / 100;
+    let mut tokens: Vec<(String, u32)> =
+        theme.tokens.iter().map(|&(t, rgba)| (t.to_owned(), rgba)).collect();
+    if see_through > 0 || theme.id == "glass" {
+        // The panes go transparent: the background at the level's opacity,
+        // the sidebar a lighter tint over it (it's drawn on top). Glass's
+        // sidebar is a tint already.
+        let base = |token: &str| {
+            tokens
+                .iter()
+                .find(|(t, _)| t == token)
+                .map(|(_, v)| *v)
+                .or_else(|| DARK_PANES.iter().find(|(t, _)| *t == token).map(|(_, v)| *v))
+        };
+        let mut set = vec![];
+        if let Some(bg) = base("app-bg") {
+            set.push(("app-bg", (bg & 0xffff_ff00) | alpha));
+        }
+        if theme.id != "glass"
+            && let Some(sidebar) = base("sidebar-bg")
+        {
+            set.push(("sidebar-bg", (sidebar & 0xffff_ff00) | (alpha / 2)));
+        }
+        for (token, value) in set {
+            tokens.retain(|(t, _)| t != token);
+            tokens.push((token.to_owned(), value));
+        }
+    }
+    tokens
+}
+
 impl Themes {
     fn apply(&mut self, id: &str) {
         let Some(theme) = find(id) else { return };
         theme.id.clone_into(&mut self.current);
-        self.see_through = saved_transparency(theme.id);
-        let alpha = (u32::from(100 - self.see_through) * 255 + 50) / 100;
-        let mut tokens: Vec<(String, u32)> =
-            theme.tokens.iter().map(|&(t, rgba)| (t.to_owned(), rgba)).collect();
-        if self.see_through > 0 || theme.id == "glass" {
-            // The panes go transparent: the background at the level's opacity,
-            // the sidebar a lighter tint over it (it's drawn on top). Glass's
-            // sidebar is a tint already.
-            let base = |token: &str| {
-                tokens
-                    .iter()
-                    .find(|(t, _)| t == token)
-                    .map(|(_, v)| *v)
-                    .or_else(|| DARK_PANES.iter().find(|(t, _)| *t == token).map(|(_, v)| *v))
-            };
-            let mut set = vec![];
-            if let Some(bg) = base("app-bg") {
-                set.push(("app-bg", (bg & 0xffff_ff00) | alpha));
-            }
-            if theme.id != "glass"
-                && let Some(sidebar) = base("sidebar-bg")
-            {
-                set.push(("sidebar-bg", (sidebar & 0xffff_ff00) | (alpha / 2)));
-            }
-            for (token, value) in set {
-                tokens.retain(|(t, _)| t != token);
-                tokens.push((token.to_owned(), value));
-            }
-        }
-        host::set_theme(&tokens);
+        // On Windows the window stays opaque (`hal.root`), so a translucent
+        // `app-bg` would only blend with the window's own grey.
+        self.see_through = if can_see_through() { saved_transparency(theme.id) } else { 0 };
+        host::set_theme(&theme_tokens(theme, self.see_through));
     }
 
     fn set_transparency(&mut self, level: u8) {
@@ -1019,5 +1032,46 @@ mod tests {
         assert_eq!(default_transparency("glass"), 12);
         assert_eq!(transparency_key("light"), LIGHT_TRANSPARENCY_KEY);
         assert_eq!(transparency_key("dark"), TRANSPARENCY_KEY);
+    }
+
+    fn token(tokens: &[(String, u32)], name: &str) -> Option<u32> {
+        tokens.iter().find(|(t, _)| t == name).map(|&(_, v)| v)
+    }
+
+    #[test]
+    fn oled_is_pure_black_at_zero_transparency() {
+        let oled = find("oled").unwrap();
+        let tokens = theme_tokens(oled, 0);
+        assert_eq!(token(&tokens, "app-bg"), Some(0x0000_00ff));
+    }
+
+    #[test]
+    fn only_windows_keeps_the_window_opaque() {
+        assert!(see_through_on("macos"));
+        assert!(see_through_on("linux"));
+        assert!(!see_through_on("windows"));
+    }
+
+    #[test]
+    fn see_through_makes_app_bg_translucent_on_the_mac_and_linux() {
+        let dark = find("dark").unwrap();
+        let tokens = theme_tokens(dark, 12);
+        assert_eq!(token(&tokens, "app-bg").map(|v| v & 0xff), Some(224));
+    }
+
+    #[test]
+    fn glass_is_opaque_at_zero_transparency() {
+        let glass = find("glass").unwrap();
+        assert_eq!(token(&theme_tokens(glass, 0), "app-bg"), Some(0x1617_1dff));
+        assert_eq!(token(&theme_tokens(glass, 12), "app-bg").map(|v| v & 0xff), Some(224));
+    }
+
+    #[test]
+    fn every_theme_has_an_opaque_app_bg_at_zero_transparency() {
+        for theme in THEMES {
+            let tokens = theme_tokens(theme, 0);
+            let bg = token(&tokens, "app-bg").or(Some(DARK_PANES[0].1));
+            assert_eq!(bg.map(|v| v & 0xff), Some(0xff), "{}", theme.id);
+        }
     }
 }
