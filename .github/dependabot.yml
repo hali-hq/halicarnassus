@@ -1,6 +1,5 @@
 # Update PRs for the GitHub Actions the workflows pin by commit SHA (the tag
-# is in the comment after each pin). Only actions: Rust dependencies move
-# with Cargo.lock by hand.
+# is in the comment after each pin), and for the Cargo workspaces.
 version: 2
 updates:
   - package-ecosystem: github-actions
@@ -13,3 +12,25 @@ updates:
       # rust-version; Dependabot would move it to v1, which needs a
       # `toolchain` input.
       - dependency-name: dtolnay/rust-toolchain
+
+  # The host (with crates/), the plugins and the mobile core: one weekly PR
+  # per workspace with the minor and patch bumps, one PR per major bump.
+  # Security updates come on their own as soon as an advisory lands.
+  # lints/ isn't here: it's tied to a pinned nightly and clippy_utils.
+  - package-ecosystem: cargo
+    directories:
+      - /
+      - /plugins
+      - /mobile/core
+    schedule:
+      interval: weekly
+    groups:
+      cargo-minor-patch:
+        applies-to: version-updates
+        update-types:
+          - minor
+          - patch
+    ignore:
+      # Git dependencies pinned to a commit; moved by hand.
+      - dependency-name: gpui
+      - dependency-name: gpui_platform
