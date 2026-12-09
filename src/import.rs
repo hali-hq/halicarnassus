@@ -538,10 +538,10 @@ pub fn create(plugin: &str, id: &str, conversation: Conversation, cx: &mut App) 
         id: id.to_owned(),
         session: conversation.session.clone(),
     };
-    let fallback = app_state::get(cx).read(cx).projects.first().map(|p| p.path.clone());
+    let projects = app_state::get(cx).read(cx).project_paths();
     let (cwd, project) = (conversation.cwd.clone(), conversation.project.clone());
     let folder = cx.background_spawn(async move {
-        app_state::import_folder(&cwd, project.as_deref(), fallback.as_deref())
+        app_state::import_folder(&cwd, project.as_deref(), &projects)
     });
     cx.spawn(async move |cx| {
         let folder = folder.await;

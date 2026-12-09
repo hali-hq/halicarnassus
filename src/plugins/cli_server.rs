@@ -498,10 +498,29 @@ pub(crate) async fn open_project(path: PathBuf, cx: &mut AsyncApp) -> Result<Ope
             }
         })
         .await?;
-    cx.update(|cx| add_project(&path, cx))
+    let shown = path.display().to_string();
+    let added = cx.update(|cx| start_adding(&path, cx))?;
+    let Some(added) = added else {
+        return Ok(Opened::Already(format!("{shown} is a project already.")));
+    };
+    // Cancelled only if the app quits first. Nothing else to wait for then.
+    added.await.map_err(|futures::channel::oneshot::Canceled| {
+        format!("Couldn't open {shown}: the app is closing.")
+    })?;
+    let own = cx.update(|cx| app_state::get(cx).read(cx).projects.iter().any(|p| p.path == path));
+    Ok(Opened::New(if own {
+        format!("Opened {shown} as a project.")
+    } else {
+        format!("Opened {shown}, in its repository's project (`hal project` lists it).")
+    }))
 }
 
-fn add_project(path: &Path, cx: &mut App) -> Result<Opened, String> {
+/// Start opening `path` as a project: `None` if it is one already, else
+/// what hears once its thread is there.
+fn start_adding(
+    path: &Path,
+    cx: &mut App,
+) -> Result<Option<futures::channel::oneshot::Receiver<()>>, String> {
     if crate::scratch::is_inside(path) {
         return Err(format!(
             "{} is a folder the app made for a conversation with no project: it can't be a \
@@ -510,17 +529,10 @@ fn add_project(path: &Path, cx: &mut App) -> Result<Opened, String> {
         ));
     }
     let state = app_state::get(cx);
-    let shown = path.display().to_string();
-    let known = state.read(cx).projects.iter().any(|p| p.path == path);
-    if known {
-        return Ok(Opened::Already(format!("{shown} is a project already.")));
+    if state.read(cx).projects.iter().any(|p| p.path == path) {
+        return Ok(None);
     }
-    state.update(cx, |s, cx| s.add_project(path.to_path_buf(), cx));
-    Ok(Opened::New(if state.read(cx).projects.iter().any(|p| p.path == path) {
-        format!("Opened {shown} as a project.")
-    } else {
-        format!("Opened {shown}, in its repository's project (`hal project` lists it).")
-    }))
+    Ok(Some(state.update(cx, |s, cx| s.add_project(path.to_path_buf(), Vec::new(), cx))))
 }
 
 /// Close the project named `which` (its folder name) or at `given` (its

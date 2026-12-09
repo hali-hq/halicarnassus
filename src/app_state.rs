@@ -464,7 +464,7 @@ impl AppState {
 
         let restored = index.active_thread.as_deref().and_then(|id| this.thread(id, cx));
         match (explicit_project, restored) {
-            (Some(path), _) => this.add_project(path, cx),
+            (Some(path), _) => this.add_project_now(path, cx),
             // The last local thread stays the local one under a remote one.
             (None, Some(thread)) => this.activate(thread, cx),
             // In a remote thread: no new local one to go to instead.
@@ -484,7 +484,7 @@ impl AppState {
     /// never the home folder. Once, here, never from a view.
     fn open_somewhere(&mut self, cx: &mut Context<Self>) {
         if let Some(path) = self.projects.first().map(|p| p.path.clone()) {
-            self.add_project(path, cx);
+            self.add_project_now(path, cx);
         } else if let Some(first) = self.projectless.threads.first().cloned() {
             self.activate(first, cx);
         } else {
@@ -1149,22 +1149,74 @@ impl AppState {
 
     /// A new thread in `cwd`'s project (or the active thread's, in its
     /// folder rather than the worktree the active thread may be in), reusing
-    /// an untouched one rather than piling up empty threads.
-    /// With no project yet, it asks for a folder instead.
+    /// an untouched one rather than piling up empty threads. The folder is
+    /// looked up off the main thread ([`AppState::add_project`]).
     /// With no project, or from a conversation with no project, it starts
     /// a conversation with no project ([`AppState::new_projectless_thread`]).
     pub fn new_thread(&mut self, cwd: Option<PathBuf>, cx: &mut Context<Self>) {
         match cwd.or_else(|| self.default_folder()) {
-            Some(path) => self.add_project(path, cx),
+            Some(path) => drop(self.add_project(path, Vec::new(), cx)),
             None => self.new_projectless_thread(&[], cx),
         }
     }
 
     /// A new thread in `path` (or where to go instead if it's gone: see
-    /// [`AppState::live_folder`]), in its project, added if need be. A
-    /// folder the app made for a conversation is no project: a new
-    /// conversation with no project starts instead.
-    pub fn add_project(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+    /// [`live_folder`]), in its project, added if need be, reusing an
+    /// untouched one that isn't in `skip`. The folder and its project are
+    /// looked up off the main thread; the thread starts when they answer,
+    /// and the receiver hears then (dropping it changes nothing). A folder
+    /// the app made for a conversation is no project: a new conversation
+    /// with no project starts instead.
+    pub fn add_project(
+        &mut self,
+        path: PathBuf,
+        skip: Vec<String>,
+        cx: &mut Context<Self>,
+    ) -> futures::channel::oneshot::Receiver<()> {
+        let (done, added) = futures::channel::oneshot::channel();
+        if crate::scratch::is_inside(&path) {
+            self.new_projectless_thread(&skip, cx);
+            done.send(()).ok();
+            return added;
+        }
+        let projects = self.project_paths();
+        let placed = {
+            let projects = projects.clone();
+            cx.background_spawn(async move { place(path, &projects) })
+        };
+        // Where the user was: if they've gone elsewhere by the time the
+        // lookup answers, the project is added but the window stays put.
+        let was = (self.active.clone(), self.remote_active.clone());
+        cx.spawn(async move |this, cx| {
+            let Placed { folder, project } = placed.await;
+            this.update(cx, |this, cx| {
+                // Removed while it was looked up: not brought back.
+                let removed =
+                    projects.contains(&project) && !this.projects.iter().any(|p| p.path == project);
+                if removed {
+                    return;
+                }
+                let moved_on = (&this.active, &this.remote_active) != (&was.0, &was.1);
+                match this.project_at(project) {
+                    Some(ix) if !moved_on => drop(this.new_thread_in(ix, Some(folder), &skip, cx)),
+                    None if !moved_on => this.new_projectless_thread(&skip, cx),
+                    Some(_) => {
+                        this.schedule_save(cx);
+                        this.list_changed(cx);
+                    }
+                    None => {}
+                }
+            })
+            .ok();
+            done.send(()).ok();
+        })
+        .detach();
+        added
+    }
+
+    /// [`AppState::add_project`], looked up on the main thread: only at
+    /// launch, before the window shows, and in tests.
+    pub fn add_project_now(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         if crate::scratch::is_inside(&path) {
             self.new_projectless_thread(&[], cx);
             return;
@@ -1288,16 +1340,8 @@ impl AppState {
         cx: &mut Context<Self>,
     ) {
         match cwd.or_else(|| self.default_folder()) {
-            Some(path) if !crate::scratch::is_inside(&path) => {
-                let path = self.live_folder(path);
-                match self.ensure_project(path.clone()) {
-                    Some(ix) => {
-                        self.new_thread_in(ix, Some(path), on_screen, cx);
-                    }
-                    None => self.new_projectless_thread(on_screen, cx),
-                }
-            }
-            _ => self.new_projectless_thread(on_screen, cx),
+            Some(path) => drop(self.add_project(path, on_screen.to_vec(), cx)),
+            None => self.new_projectless_thread(on_screen, cx),
         }
     }
 
@@ -1336,15 +1380,24 @@ impl AppState {
         }
         match find_project(path, self.projects.iter().map(|p| p.path.as_path())) {
             Ok(ix) => Some(ix),
-            Err(path) => {
-                // A linked worktree's main checkout, checked too.
-                if crate::scratch::is_inside(&path) {
-                    return None;
-                }
-                self.projects.insert(0, Project::new(path, Vec::new(), Vec::new()));
-                Some(0)
-            }
+            // A linked worktree's main checkout, checked too.
+            Err(path) => self.project_at(path),
         }
+    }
+
+    /// Index of the project whose folder is exactly `path` (as
+    /// [`project_folder_for`] answers), adding it at the top if there's
+    /// none: a second add of the same folder finds the first. `None` for a
+    /// path in the scratch root. Doesn't read the disk.
+    fn project_at(&mut self, path: PathBuf) -> Option<usize> {
+        if crate::scratch::is_inside(&path) {
+            return None;
+        }
+        let found = self.projects.iter().position(|p| p.path == path);
+        if found.is_none() {
+            self.projects.insert(0, Project::new(path, Vec::new(), Vec::new()));
+        }
+        Some(found.unwrap_or(0))
     }
 
     /// Every project's folder, in sidebar order (for [`project_folder_for`]).
@@ -1489,13 +1542,16 @@ impl AppState {
     /// joins that conversation's group and shares its folder (a subthread
     /// working beside it); anywhere else in the scratch root (the root
     /// itself, say) it's a new conversation with no project instead.
-    pub fn start_thread_with(
+    ///
+    /// `placed` is where it goes, found off the main thread with [`place`].
+    pub fn start_thread_placed(
         &mut self,
-        cwd: PathBuf,
+        placed: Placed,
         id: Option<String>,
         setup: NewThread,
         cx: &mut Context<Self>,
     ) -> Entity<Thread> {
+        let Placed { folder: cwd, project } = placed;
         match crate::scratch::place(&cwd) {
             crate::scratch::Place::Outside => {}
             crate::scratch::Place::Folder(scratch) if self.holds_scratch(&scratch, cx) => {
@@ -1506,11 +1562,23 @@ impl AppState {
             }
             _ => return self.start_projectless_with(id, setup, cx),
         }
-        let cwd = self.live_folder(cwd);
-        match self.ensure_project(cwd.clone()) {
+        match self.project_at(project) {
             Some(ix) => self.start_thread_at(Group::Project(ix), cwd, id, setup, cx),
             None => self.start_projectless_with(id, setup, cx),
         }
+    }
+
+    /// [`AppState::start_thread_placed`] in `cwd`, placed on the main thread.
+    #[cfg(test)]
+    pub fn start_thread_with(
+        &mut self,
+        cwd: PathBuf,
+        id: Option<String>,
+        setup: NewThread,
+        cx: &mut Context<Self>,
+    ) -> Entity<Thread> {
+        let placed = place(cwd, &self.project_paths());
+        self.start_thread_placed(placed, id, setup, cx)
     }
 
     /// [`AppState::start_thread_with`] for a new conversation with no
@@ -1720,11 +1788,11 @@ impl AppState {
         folder: ImportFolder,
         cx: &mut Context<Self>,
     ) -> String {
-        let ImportFolder { cwd, note } = folder;
+        let ImportFolder { cwd, project, note } = folder;
         // Never a project in the scratch root: a conversation with no
         // project, in a new folder of its own (none of the app's folders
         // is an imported conversation's to keep).
-        let project = cwd.and_then(|cwd| Some((self.ensure_project(cwd.clone())?, cwd)));
+        let project = cwd.zip(project).and_then(|(cwd, p)| Some((self.project_at(p)?, cwd)));
         let (group, cwd, scratch) = match project {
             Some((ix, cwd)) => (Group::Project(ix), cwd, None),
             None => {
@@ -1926,7 +1994,7 @@ impl AppState {
         self.archive_rev += 1;
         let thread = cx.new(|_| Thread::from_snapshot(snapshot));
         self.register_thread(&thread, cx);
-        let project = (!entry.projectless).then(|| self.ensure_project(entry.project.clone()));
+        let project = (!entry.projectless).then(|| self.project_at(entry.project.clone()));
         let group = if let Some(Some(ix)) = project {
             Group::Project(ix)
         } else {
@@ -2441,13 +2509,14 @@ impl AppState {
             if let Ok(Ok(Some(mut paths))) = paths.await
                 && let Some(path) = paths.pop()
             {
-                this.update(cx, |this, cx| this.add_project(path, cx)).ok();
+                this.update(cx, |this, cx| drop(this.add_project(path, Vec::new(), cx))).ok();
             }
         })
         .detach();
     }
 
     /// Open (or return to) the thread that works on a plugin's source.
+    /// Its project is looked up off the main thread first.
     pub fn open_plugin_thread(
         &mut self,
         plugin_id: &str,
@@ -2456,7 +2525,29 @@ impl AppState {
         first_message: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        let Some(pix) = self.ensure_project(dir.clone()) else {
+        let projects = self.project_paths();
+        let placed = cx.background_spawn(async move { place(dir, &projects) });
+        let plugin_id = plugin_id.to_owned();
+        cx.spawn(async move |this, cx| {
+            let placed = placed.await;
+            this.update(cx, |this, cx| {
+                this.open_plugin_thread_placed(&plugin_id, placed, title, first_message, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn open_plugin_thread_placed(
+        &mut self,
+        plugin_id: &str,
+        placed: Placed,
+        title: String,
+        first_message: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Placed { folder: dir, project } = placed;
+        let Some(pix) = self.project_at(project) else {
             log!("[plugins] {plugin_id}: {} can't be a project", dir.display());
             return;
         };
@@ -3222,15 +3313,30 @@ pub struct ImportFolder {
     /// The folder, or none: the conversation carries on with no project,
     /// in a new folder of its own.
     pub cwd: Option<PathBuf>,
+    /// The folder of `cwd`'s project ([`project_folder_for`]).
+    pub project: Option<PathBuf>,
     /// Why it isn't the one the conversation ran in, when it isn't.
     pub note: Option<String>,
+}
+
+/// [`carry_on_folder`] among `projects` (the first is the fallback), with
+/// the project it goes to. Reads the disk: not on the main thread.
+pub fn import_folder(
+    cwd: &Path,
+    project: Option<&Path>,
+    projects: &[PathBuf],
+) -> Result<ImportFolder, String> {
+    let mut found = carry_on_folder(cwd, project, projects.first().map(PathBuf::as_path))?;
+    found.project = found.cwd.clone().map(|cwd| project_folder_for(cwd, projects));
+    Ok(found)
 }
 
 /// The folder a conversation that ran in `cwd` carries on in once imported:
 /// `cwd` if it's still there, else its `project`'s folder, else
 /// [`live_folder`]'s (with `fallback`, the first project). Errors if none is
-/// there. Reads the disk: not on the main thread.
-pub fn import_folder(
+/// there. No project yet ([`import_folder`] adds it). Reads the disk: not on
+/// the main thread.
+fn carry_on_folder(
     cwd: &Path,
     project: Option<&Path>,
     fallback: Option<&Path>,
@@ -3238,7 +3344,7 @@ pub fn import_folder(
     // A folder the app made for one of its own conversations is never an
     // imported one's: it's not this conversation's to keep.
     if cwd.is_dir() && may_be_project(cwd) {
-        return Ok(ImportFolder { cwd: Some(cwd.to_path_buf()), note: None });
+        return Ok(ImportFolder { cwd: Some(cwd.to_path_buf()), project: None, note: None });
     }
     let instead = project
         .filter(|p| p.is_dir())
@@ -3250,7 +3356,7 @@ pub fn import_folder(
             "This conversation ran in {}, which isn't there for it, so it carries on with no project.",
             cwd.display()
         );
-        return Ok(ImportFolder { cwd: None, note: Some(note) });
+        return Ok(ImportFolder { cwd: None, project: None, note: Some(note) });
     }
     if !instead.is_dir() {
         return Err(format!("{} is gone, and there's no folder to carry on in.", cwd.display()));
@@ -3260,7 +3366,7 @@ pub fn import_folder(
         cwd.display(),
         instead.display()
     );
-    Ok(ImportFolder { cwd: Some(instead), note: Some(note) })
+    Ok(ImportFolder { cwd: Some(instead), project: None, note: Some(note) })
 }
 
 /// Whether `path` may be a project's folder: not the scratch root or in it,
@@ -3291,11 +3397,14 @@ fn find_project<'a>(
     path: PathBuf,
     projects: impl Iterator<Item = &'a Path> + Clone,
 ) -> Result<usize, PathBuf> {
+    // A project's own folder: no need to read the disk.
+    if let Some(ix) = projects.clone().position(|p| p == path) {
+        return Ok(ix);
+    }
     let candidates = worktree_project_candidates(&path);
     projects
         .clone()
-        .position(|p| p == path)
-        .or_else(|| projects.clone().position(|p| same_path(p, &path)))
+        .position(|p| same_path(p, &path))
         .or_else(|| {
             candidates
                 .iter()
@@ -3303,6 +3412,29 @@ fn find_project<'a>(
         })
         // A worktree of a repository not open yet: its main checkout.
         .ok_or_else(|| candidates.last().cloned().unwrap_or(path))
+}
+
+/// Where a new thread asked for in a folder goes, found by [`place`].
+#[derive(Debug, Clone)]
+pub struct Placed {
+    /// The folder it runs in.
+    folder: PathBuf,
+    /// Its project's folder, known or to be added.
+    project: PathBuf,
+}
+
+/// Where a new thread asked for in `path` goes, among `projects`
+/// ([`AppState::project_paths`]): the folder it runs in ([`live_folder`],
+/// falling back to the first project) and its project's folder
+/// ([`project_folder_for`]). A path in the scratch root stays as it is.
+/// Reads the disk: not on the main thread.
+pub fn place(path: PathBuf, projects: &[PathBuf]) -> Placed {
+    if crate::scratch::is_inside(&path) {
+        return Placed { folder: path.clone(), project: path };
+    }
+    let folder = live_folder(path, projects.first().map(PathBuf::as_path));
+    let project = project_folder_for(folder.clone(), projects);
+    Placed { folder, project }
 }
 
 /// The folder of the project a new thread in `path` goes to, among
@@ -3960,17 +4092,17 @@ mod tests {
 
         // Still there: no note.
         assert_eq!(
-            import_folder(&here, Some(&project), None),
-            Ok(ImportFolder { cwd: Some(here.clone()), note: None })
+            carry_on_folder(&here, Some(&project), None),
+            Ok(ImportFolder { cwd: Some(here.clone()), project: None, note: None })
         );
         // Gone: its project, then the fallback, saying so.
-        let moved = import_folder(&gone, Some(&project), Some(&here)).unwrap();
+        let moved = carry_on_folder(&gone, Some(&project), Some(&here)).unwrap();
         assert_eq!(moved.cwd, Some(project));
         assert!(moved.note.is_some_and(|n| n.contains(&*gone.to_string_lossy())));
-        assert_eq!(import_folder(&gone, Some(&gone), Some(&here)).unwrap().cwd, Some(here));
+        assert_eq!(carry_on_folder(&gone, Some(&gone), Some(&here)).unwrap().cwd, Some(here));
         // Nothing left to carry on in.
         assert_eq!(
-            import_folder(&gone, None, Some(&tmp.join("also-gone"))),
+            carry_on_folder(&gone, None, Some(&tmp.join("also-gone"))),
             Err(format!("{} is gone, and there's no folder to carry on in.", gone.display()))
         );
         let _ = std::fs::remove_dir_all(&tmp);
@@ -4700,7 +4832,11 @@ mod scratch_tests {
         let gone = testing::removed_worktree(&main, "fix");
         let app = gpui::TestAppContext::single();
         let state = fresh(&app);
+        // The launch chat is up first: a new thread asked for while it's
+        // made would find the user gone elsewhere.
+        app.run_until_parked();
         app.update(|cx| state.update(cx, |s, cx| s.new_thread(Some(main.clone()), cx)));
+        app.run_until_parked();
         let thread = app.update(|cx| state.read(cx).projects[0].threads[0].clone());
         let id = app.update(|cx| {
             thread.update(cx, |t, cx| {
@@ -4962,7 +5098,9 @@ mod scratch_tests {
             scratch::root().join(scratch::new_id()).join(".."),
         ];
         for path in spellings {
-            app.update(|cx| state.update(cx, |s, cx| s.add_project(path.clone(), cx)));
+            app.update(|cx| {
+                state.update(cx, |s, cx| drop(s.add_project(path.clone(), Vec::new(), cx)))
+            });
             app.run_until_parked();
             app.update(|cx| {
                 let s = state.read(cx);
@@ -4972,10 +5110,11 @@ mod scratch_tests {
             });
         }
         // Nor is a chat's folder, nor somewhere a move leads into the root.
-        let thread = app.update(|cx| {
-            state.update(cx, |s, cx| s.add_project(std::env::temp_dir(), cx));
-            state.read(cx).projects[0].threads[0].clone()
+        app.update(|cx| {
+            state.update(cx, |s, cx| drop(s.add_project(std::env::temp_dir(), Vec::new(), cx)));
         });
+        app.run_until_parked();
+        let thread = app.update(|cx| state.read(cx).projects[0].threads[0].clone());
         let id = app.update(|cx| thread.read(cx).id.clone());
         let into = move_folder(&shouted_root()).unwrap();
         app.update(|cx| {
@@ -5027,10 +5166,11 @@ mod scratch_tests {
         git(&repo, &["worktree", "add", "-q", elsewhere.to_str().unwrap()]);
         let project = elsewhere.with_file_name(format!("hal-project-{}", scratch::new_id()));
         std::fs::create_dir(&project).unwrap();
-        let thread = app.update(|cx| {
-            state.update(cx, |s, cx| s.add_project(project.clone(), cx));
-            state.read(cx).projects[0].threads[0].clone()
+        app.update(|cx| {
+            state.update(cx, |s, cx| drop(s.add_project(project.clone(), Vec::new(), cx)));
         });
+        app.run_until_parked();
+        let thread = app.update(|cx| state.read(cx).projects[0].threads[0].clone());
         let id = app.update(|cx| thread.read(cx).id.clone());
         let to = move_folder(&elsewhere).unwrap();
         let moved =
@@ -5051,7 +5191,7 @@ mod scratch_tests {
         let thread = chat(&state, &app);
         let theirs = app.update(|cx| thread.read(cx).cwd.clone());
         // The folder found for it is never the chat's, nor a project.
-        let folder = import_folder(&theirs, Some(&theirs), None).unwrap();
+        let folder = import_folder(&theirs, Some(&theirs), &[]).unwrap();
         assert!(folder.cwd.is_none() && folder.note.is_some());
         let conversation: import::Conversation =
             serde_json::from_value(serde_json::json!({ "cwd": theirs, "items": [] })).unwrap();
@@ -5139,7 +5279,10 @@ mod scratch_tests {
         let state = fresh(&app);
         app.run_until_parked();
         let project = dunce::canonicalize(std::env::temp_dir()).unwrap();
-        app.update(|cx| state.update(cx, |s, cx| s.add_project(project.clone(), cx)));
+        app.update(|cx| {
+            state.update(cx, |s, cx| drop(s.add_project(project.clone(), Vec::new(), cx)))
+        });
+        app.run_until_parked();
         let chat = app.update(|cx| state.read(cx).projectless.threads[0].clone());
         app.update(|cx| {
             assert_ne!(state.read(cx).active.as_ref(), Some(&chat), "in the project now");
@@ -5153,6 +5296,133 @@ mod scratch_tests {
             assert_eq!(s.projectless.threads, std::slice::from_ref(&chat));
             assert_eq!(s.active.as_ref(), Some(&chat));
         });
+    }
+
+    /// Opening a folder looks it up off the main thread: the project is
+    /// there once that answers, and two opens of it at once make one
+    /// project with one thread.
+    #[test]
+    fn adding_a_project_answers_after_the_lookup() {
+        let app = gpui::TestAppContext::single();
+        let state = fresh(&app);
+        app.run_until_parked();
+        let folder = dunce::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("hal-add-{}", scratch::new_id()));
+        std::fs::create_dir(&folder).unwrap();
+        let (first, second) = app.update(|cx| {
+            state.update(cx, |s, cx| {
+                let first = s.add_project(folder.clone(), Vec::new(), cx);
+                let second = s.add_project(folder.clone(), Vec::new(), cx);
+                assert!(s.project_paths().is_empty(), "not before the lookup answers");
+                (first, second)
+            })
+        });
+        app.run_until_parked();
+        assert_eq!(futures::executor::block_on(first), Ok(()));
+        assert_eq!(futures::executor::block_on(second), Ok(()));
+        app.update(|cx| {
+            let s = state.read(cx);
+            assert_eq!(s.project_paths(), std::slice::from_ref(&folder));
+            let threads = &s.projects[0].threads;
+            assert_eq!(threads.len(), 1, "the second reuses the untouched first");
+            assert_eq!(threads[0].read(cx).cwd, folder);
+            assert_eq!(s.active.as_ref(), Some(&threads[0]));
+        });
+        drop(std::fs::remove_dir_all(&folder));
+    }
+
+    /// A project removed while its lookup runs isn't brought back, and a
+    /// lookup that answers after the user went elsewhere adds the project
+    /// but leaves the window where it is.
+    #[test]
+    fn a_late_lookup_neither_revives_a_project_nor_moves_the_window() {
+        let app = gpui::TestAppContext::single();
+        let state = fresh(&app);
+        app.run_until_parked();
+        let base = dunce::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("hal-late-{}", scratch::new_id()));
+        let (one, two) = (base.join("one"), base.join("two"));
+        std::fs::create_dir_all(&one).unwrap();
+        std::fs::create_dir_all(&two).unwrap();
+        app.update(|cx| state.update(cx, |s, cx| s.add_project_now(one.clone(), cx)));
+        // Removed meanwhile.
+        app.update(|cx| {
+            state.update(cx, |s, cx| {
+                drop(s.add_project(one.clone(), Vec::new(), cx));
+                s.remove_project(&one, cx).unwrap();
+            });
+        });
+        app.run_until_parked();
+        app.update(|cx| assert!(state.read(cx).project_paths().is_empty(), "not brought back"));
+        // Gone elsewhere meanwhile: a new chat is up when it answers.
+        let chat = app.update(|cx| {
+            state.update(cx, |s, cx| {
+                drop(s.add_project(two.clone(), Vec::new(), cx));
+                s.start_projectless_with(None, NewThread::default(), cx)
+            })
+        });
+        app.update(|cx| state.update(cx, |s, cx| s.activate(chat.clone(), cx)));
+        app.run_until_parked();
+        app.update(|cx| {
+            let s = state.read(cx);
+            assert_eq!(s.project_paths(), std::slice::from_ref(&two));
+            assert!(s.projects[0].threads.is_empty(), "no thread started there");
+            assert_eq!(s.active.as_ref(), Some(&chat));
+        });
+        drop(std::fs::remove_dir_all(&base));
+    }
+
+    /// Two threads placed in the same new folder before either starts: one
+    /// project holds both.
+    #[test]
+    fn two_threads_placed_in_one_new_folder_share_its_project() {
+        let app = gpui::TestAppContext::single();
+        let state = fresh(&app);
+        app.run_until_parked();
+        let folder = dunce::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("hal-placed-{}", scratch::new_id()));
+        std::fs::create_dir(&folder).unwrap();
+        let (a, b) = (place(folder.clone(), &[]), place(folder.clone(), &[]));
+        app.update(|cx| {
+            state.update(cx, |s, cx| {
+                s.start_thread_placed(a, None, NewThread::default(), cx);
+                s.start_thread_placed(b, None, NewThread::default(), cx);
+                assert_eq!(s.project_paths(), std::slice::from_ref(&folder));
+                assert_eq!(s.projects[0].threads.len(), 2);
+            });
+        });
+        drop(std::fs::remove_dir_all(&folder));
+    }
+
+    /// A folder that's gone by the time the lookup runs: the thread starts
+    /// in what's left (here the first project), and nothing breaks.
+    #[test]
+    fn adding_a_folder_that_vanished_goes_where_live_folder_says() {
+        let app = gpui::TestAppContext::single();
+        let state = fresh(&app);
+        app.run_until_parked();
+        let base = dunce::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("hal-gone-{}", scratch::new_id()));
+        let (kept, gone) = (base.join("kept"), base.join("gone"));
+        std::fs::create_dir_all(&kept).unwrap();
+        std::fs::create_dir_all(&gone).unwrap();
+        app.update(|cx| state.update(cx, |s, cx| s.add_project_now(kept.clone(), cx)));
+        let added =
+            app.update(|cx| state.update(cx, |s, cx| s.add_project(gone.clone(), Vec::new(), cx)));
+        std::fs::remove_dir(&gone).unwrap();
+        app.run_until_parked();
+        assert_eq!(futures::executor::block_on(added), Ok(()));
+        app.update(|cx| {
+            let s = state.read(cx);
+            assert_eq!(s.project_paths(), std::slice::from_ref(&kept));
+            let active = s.active.as_ref().unwrap().read(cx);
+            assert_eq!(active.cwd, kept);
+        });
+        drop(std::fs::remove_dir_all(&base));
     }
 
     #[test]

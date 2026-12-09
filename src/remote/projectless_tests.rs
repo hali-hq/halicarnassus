@@ -48,7 +48,7 @@ impl Setup {
         let state = app.update(|cx| {
             let state = cx.new(|cx| AppState::new(None, crate::store::Index::default(), cx));
             cx.set_global(app_state::AppStateHandle(state.clone()));
-            state.update(cx, |s, cx| s.add_project(dir, cx));
+            state.update(cx, |s, cx| s.add_project_now(dir, cx));
             let (tx, _rx) = mpsc::unbounded();
             let mut remote = Remote::new(tx);
             for (conn, features) in [

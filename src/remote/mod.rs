@@ -4047,9 +4047,10 @@ async fn new_thread(
         });
     }
     let (cwd, worktree, auto_worktree) = (new.cwd.clone(), new.worktree.clone(), new.new_worktree);
+    let projects = cx.update(|cx| app_state::get(cx).read(cx).project_paths());
     let folder = cx
         .background_executor()
-        .spawn(async move { thread_folder(&cwd, worktree.as_deref(), auto_worktree) })
+        .spawn(async move { thread_folder(&cwd, worktree.as_deref(), auto_worktree, &projects) })
         .await;
     cx.update(|cx| {
         let folder = folder?;
@@ -4080,9 +4081,11 @@ enum Place {
 }
 
 struct ThreadFolder {
-    dir: PathBuf,
     named: Option<Result<crate::git::NewWorktree, String>>,
     auto_main: Option<PathBuf>,
+    /// Where it starts when not in a named worktree: `auto_main`, else the
+    /// folder asked for.
+    placed: app_state::Placed,
 }
 
 /// Where a new thread in `cwd` starts: any folder of this computer, as the
@@ -4091,6 +4094,7 @@ fn thread_folder(
     cwd: &str,
     worktree: Option<&str>,
     auto_worktree: bool,
+    projects: &[PathBuf],
 ) -> Result<ThreadFolder, String> {
     // Never relative to wherever the app runs, and never the "No project"
     // group's key, which isn't a folder.
@@ -4109,7 +4113,8 @@ fn thread_folder(
     } else {
         None
     };
-    Ok(ThreadFolder { dir, named, auto_main })
+    let placed = app_state::place(auto_main.clone().unwrap_or(dir), projects);
+    Ok(ThreadFolder { named, auto_main, placed })
 }
 
 fn start_new_thread(
@@ -4144,13 +4149,12 @@ fn start_new_thread(
         }
         (None, Some(main)) => {
             let thread = app_state::get(cx)
-                .update(cx, |s, cx| s.start_thread_with(main.clone(), None, setup, cx));
+                .update(cx, |s, cx| s.start_thread_placed(folder.placed, None, setup, cx));
             thread.update(cx, |t, cx| t.move_to_titled_worktree_in(main, &new.prompt, cx))?;
             thread
         }
-        (None, None) => {
-            app_state::get(cx).update(cx, |s, cx| s.start_thread_with(folder.dir, None, setup, cx))
-        }
+        (None, None) => app_state::get(cx)
+            .update(cx, |s, cx| s.start_thread_placed(folder.placed, None, setup, cx)),
     };
     Ok(send_first(new, &thread, attachments, conn, device, cx))
 }
@@ -4431,10 +4435,11 @@ mod tests {
             let state = cx.new(|cx| app_state::AppState::new(None, Default::default(), cx));
             cx.set_global(app_state::AppStateHandle(state.clone()));
             if keep_parent {
-                state
-                    .update(cx, |s, cx| s.add_project(project.parent().unwrap().to_path_buf(), cx));
+                state.update(cx, |s, cx| {
+                    s.add_project_now(project.parent().unwrap().to_path_buf(), cx)
+                });
             }
-            state.update(cx, |s, cx| s.add_project(project.clone(), cx));
+            state.update(cx, |s, cx| s.add_project_now(project.clone(), cx));
             let id = state.read(cx).active_id(cx).unwrap();
             drop(state);
             let projects = convert::projects(cx, &mut convert::Images::default());

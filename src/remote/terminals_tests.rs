@@ -546,8 +546,8 @@ fn live_catalog(project: &std::path::Path, gone: &std::path::Path, cx: &mut App)
 
     let state = cx.new(|cx| app_state::AppState::new(None, Default::default(), cx));
     cx.set_global(app_state::AppStateHandle(state.clone()));
-    state.update(cx, |s, cx| s.add_project(gone.to_path_buf(), cx));
-    state.update(cx, |s, cx| s.add_project(project.to_path_buf(), cx));
+    state.update(cx, |s, cx| s.add_project_now(gone.to_path_buf(), cx));
+    state.update(cx, |s, cx| s.add_project_now(project.to_path_buf(), cx));
     let id = state.read(cx).active_id(cx).unwrap();
     drop(state);
     let projects = convert::projects(cx, &mut convert::Images::default());

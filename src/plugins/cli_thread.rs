@@ -1123,6 +1123,7 @@ async fn new(
     if let Err(err) = cx.update(|cx| super::cli::check_target(&show, cx)) {
         return fail(err);
     }
+    // Where it goes, worked out off the main thread.
     let worktree = match worktree {
         Some(name) => {
             let from = dir.clone();
@@ -1130,21 +1131,30 @@ async fn new(
                 .background_executor()
                 .spawn(async move { crate::git::new_worktree(&from, &name) });
             match checked.await {
-                Ok(worktree) => Some(worktree),
+                Ok(worktree) => Where::Worktree(worktree),
                 Err(err) => return fail(err),
             }
         }
-        None => None,
+        None => {
+            let (from, projects) =
+                (dir.clone(), cx.update(|cx| app_state::get(cx).read(cx).project_paths()));
+            Where::Folder(
+                cx.background_executor()
+                    .spawn(async move { app_state::place(from, &projects) })
+                    .await,
+            )
+        }
     };
     let thread = cx.update(|cx| {
         let state = app_state::get(cx);
-        let thread =
-            match worktree {
-                Some(worktree) => state
-                    .update(cx, |state, cx| state.start_in_worktree(worktree, None, setup, cx))?,
-                None => state
-                    .update(cx, |state, cx| state.start_thread_with(dir.clone(), None, setup, cx)),
-            };
+        let thread = match worktree {
+            Where::Worktree(worktree) => {
+                state.update(cx, |state, cx| state.start_in_worktree(worktree, None, setup, cx))?
+            }
+            Where::Folder(placed) => {
+                state.update(cx, |state, cx| state.start_thread_placed(placed, None, setup, cx))
+            }
+        };
         if let Some(account) = opts.account.take() {
             thread.update(cx, |t, cx| t.set_account(Some(account), cx));
         }
@@ -1706,6 +1716,14 @@ fn age(secs: u64) -> String {
         3600..86400 => format!("{}h", secs / 3600),
         _ => format!("{}d", secs / 86400),
     }
+}
+
+/// Where `hal thread new` starts a thread.
+enum Where {
+    /// In a new git worktree.
+    Worktree(crate::git::NewWorktree),
+    /// In a folder, placed off the main thread.
+    Folder(app_state::Placed),
 }
 
 #[cfg(test)]

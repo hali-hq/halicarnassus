@@ -3783,18 +3783,22 @@ fn apply_effects_for(plugin_id: &str, effects: Vec<Effect>, thread: Option<&str>
                 // A way into the scratch root (a symlink, another spelling)
                 // is where it leads, found off the main thread: a chat's
                 // folder joins that chat, the root makes a new one.
+                // Its project is looked up there too.
                 let state = state.clone();
+                let projects = state.read(cx).project_paths();
                 let resolved = cx.background_executor().spawn(async move {
-                    match crate::scratch::resolve_place(&cwd) {
+                    let cwd = match crate::scratch::resolve_place(&cwd) {
                         (_, crate::scratch::Place::Outside) => cwd,
                         (real, _) => real,
-                    }
+                    };
+                    crate::app_state::place(cwd, &projects)
                 });
                 cx.spawn(async move |cx| {
-                    let cwd = resolved.await;
+                    let placed = resolved.await;
                     cx.update(|cx| {
-                        let thread = state
-                            .update(cx, |s, cx| s.start_thread_with(cwd, Some(id), *setup, cx));
+                        let thread = state.update(cx, |s, cx| {
+                            s.start_thread_placed(placed, Some(id), *setup, cx)
+                        });
                         thread.update(cx, |t, cx| t.set_account(account, cx));
                         if !prompt.trim().is_empty() {
                             thread
