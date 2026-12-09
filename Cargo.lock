@@ -4062,6 +4062,7 @@ dependencies = [
  "objc2-quartz-core 0.3.2",
  "objc2-security",
  "objc2-web-kit",
+ "percent-encoding",
  "pulldown-cmark",
  "qrcodegen",
  "raw-window-handle",

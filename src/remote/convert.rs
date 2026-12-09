@@ -227,7 +227,27 @@ impl Images {
 
 /// `path` written out plainly (`/a/./b` and `/a//b` are `/a/b`), if it's
 /// absolute and has no `..`: one ref per file.
+///
+/// A path that starts with `/` is read the same way everywhere, so a
+/// Windows desktop names a Mac's or a Linux server's files as that computer
+/// does ([`crate::computers::links::preview_pictures`]); on Windows it's
+/// also this drive's.
 fn plain_absolute(path: &Path) -> Option<PathBuf> {
+    if let Some(rooted) = path.to_str().filter(|p| p.starts_with('/')) {
+        let separators: &[char] = if cfg!(windows) { &['/', '\\'] } else { &['/'] };
+        let mut plain = String::with_capacity(rooted.len());
+        for part in rooted.split(separators).filter(|p| !p.is_empty() && *p != ".") {
+            if part == ".." {
+                return None;
+            }
+            plain.push('/');
+            plain.push_str(part);
+        }
+        if plain.is_empty() {
+            plain.push('/');
+        }
+        return Some(PathBuf::from(plain));
+    }
     if !path.is_absolute() || path.components().any(|c| c == Component::ParentDir) {
         return None;
     }
@@ -985,7 +1005,7 @@ fn local_path(dest: &str) -> Option<PathBuf> {
     if !dest.get(..7)?.eq_ignore_ascii_case("file://") {
         return None;
     }
-    url::Url::parse(dest).ok()?.to_file_path().ok()
+    crate::ui::markdown::file_url_path(&url::Url::parse(dest).ok()?).map(PathBuf::from)
 }
 
 /// How a turn ended, as the phone shows it: stopped (by the user, here or
@@ -1562,7 +1582,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(windows, ignore = "remote serving and POSIX picture paths on Windows (#530)")]
     fn a_picture_has_one_ref_however_its_path_is_written() {
         let mut images = Images::default();
         let plain = images.file(Path::new("/repo/shots/a.png")).unwrap();
@@ -1575,7 +1594,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(windows, ignore = "remote serving and POSIX picture paths on Windows (#530)")]
     fn view_pictures_are_staged_not_handed_out() {
         let mut images = Images::default();
         let text = "<img src=\"https://x.y/badge.svg?v=1\"> ![](https://x.y/b.png) \
@@ -1595,7 +1613,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(windows, ignore = "remote serving and POSIX picture paths on Windows (#530)")]
     fn only_the_latest_file_refs_are_kept() {
         let mut images = Images::default();
         let icon = images.icon(Path::new("/p/logo.png")).unwrap();
@@ -1640,7 +1657,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(windows, ignore = "remote serving and POSIX picture paths on Windows (#530)")]
     fn a_preview_call_carries_the_pdfs_it_showed() {
         let documents = |stored: Item| {
             let mut images = Images::default();
@@ -1668,7 +1684,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(windows, ignore = "remote serving and POSIX picture paths on Windows (#530)")]
     fn tools_that_read_or_show_pictures_carry_them() {
         let paths = |item: Item| tool_images_of(&item);
         let read =
@@ -1753,7 +1768,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(windows, ignore = "remote serving and POSIX picture paths on Windows (#530)")]
     fn replies_carry_the_pictures_they_link_to() {
         let text = "See [the shot](/tmp/a.png), ![inline](file:///tmp/b%20c.jpg) and \
             [again](/tmp/a.png). Not `[code](/tmp/x.png)`, [web](https://x.y/z.png), \
@@ -1794,7 +1808,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(windows, ignore = "remote serving and POSIX picture paths on Windows (#530)")]
     fn archived_transcripts_hand_out_a_bounded_set_of_pictures() {
         let mut images = Images::default();
         let live = images.file(Path::new("/shots/live.png")).unwrap();

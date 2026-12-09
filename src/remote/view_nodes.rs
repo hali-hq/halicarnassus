@@ -570,7 +570,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(windows, ignore = "remote serving and POSIX picture paths on Windows (#530)")]
     fn trees_convert_with_pictures_as_refs_and_scenes_named() {
         let mut images = Images::default();
         let mut text =
@@ -770,7 +769,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(windows, ignore = "remote serving and POSIX picture paths on Windows (#530)")]
     fn a_phone_gets_overlays_under_text_and_a_desktop_view_never() {
         let mut overlay = node(t::NodeKind::Overlay(t::OverlayAnchor::BelowLeft));
         overlay.on = vec![t::Handler { event: t::EventKind::Click, action: "pick".into() }];

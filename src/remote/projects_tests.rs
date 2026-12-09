@@ -91,14 +91,18 @@ fn a_connection_without_the_feature_is_refused() {
 
 #[test]
 fn a_path_starting_with_a_tilde_is_in_this_computers_home() {
-    let home = Path::new("/home/ada");
-    assert_eq!(host_path("~", Some(home)), Ok(PathBuf::from("/home/ada")));
-    assert_eq!(host_path(" ~/src/app ", Some(home)), Ok(PathBuf::from("/home/ada/src/app")));
-    assert_eq!(host_path("/srv/app", Some(home)), Ok(PathBuf::from("/srv/app")));
+    // This computer's own paths, by its own rules: Windows wants a drive.
+    let root = if cfg!(windows) { "C:" } else { "" };
+    let full = |path: &str| PathBuf::from(format!("{root}{path}"));
+    let home = full("/home/ada");
+    let home = Some(home.as_path());
+    assert_eq!(host_path("~", home), Ok(full("/home/ada")));
+    assert_eq!(host_path(" ~/src/app ", home), Ok(full("/home/ada/src/app")));
+    assert_eq!(host_path(&format!("{root}/srv/app"), home), Ok(full("/srv/app")));
     // Another user's home, or no home known: not a full path.
-    assert!(host_path("~bob/app", Some(home)).is_err());
+    assert!(host_path("~bob/app", home).is_err());
     assert!(host_path("~/app", None).is_err());
-    assert!(host_path("", Some(home)).is_err());
+    assert!(host_path("", home).is_err());
 }
 
 #[test]

@@ -941,8 +941,7 @@ fn local_file_link(url: &str) -> Option<Cow<'_, str>> {
         return None;
     }
     let url = url::Url::parse(url).ok()?;
-    let path = url.to_file_path().ok()?;
-    let mut path = path.into_os_string().into_string().ok()?;
+    let mut path = file_url_path(&url)?;
     // `#L<line>` opens the viewer at that line, for every file type.
     if let Some(fragment) = url.fragment()
         && let Some(line) = fragment
@@ -955,6 +954,21 @@ fn local_file_link(url: &str) -> Option<Cow<'_, str>> {
         path.push_str(&line.to_string());
     }
     Some(Cow::Owned(path))
+}
+
+/// The path `file:` URL `url` names: as this computer reads it, or else
+/// as written (`file:///srv/a.rs` on Windows, which has no drive): a path
+/// another computer's text names, or one rooted on this drive, as a plain
+/// `/srv/a.rs` is.
+pub(crate) fn file_url_path(url: &url::Url) -> Option<String> {
+    if let Ok(path) = url.to_file_path() {
+        return path.into_os_string().into_string().ok();
+    }
+    if url.host_str().is_some_and(|h| !h.is_empty() && !h.eq_ignore_ascii_case("localhost")) {
+        return None;
+    }
+    let path = percent_encoding::percent_decode_str(url.path()).decode_utf8().ok()?;
+    path.starts_with('/').then(|| path.into_owned())
 }
 
 /// A link the app opens without help: one of its references, or a web page.
@@ -1676,6 +1690,10 @@ mod tests {
         assert_eq!(file("file:///srv/app/main.rs#L7").as_deref(), Some("/srv/app/main.rs:7"));
         // An `@file` mention's reference.
         assert_eq!(file("file:/srv/app/a.rs").as_deref(), Some("/srv/app/a.rs"));
+        // Another computer's file names on any desktop, Windows too, where
+        // it has no drive.
+        let parse = |url| url::Url::parse(url).unwrap();
+        assert_eq!(file_url_path(&parse("file:///srv/b%20c.rs")).as_deref(), Some("/srv/b c.rs"));
         for other in
             ["https://example.com/a.rs", "thread:t1", "src/a.rs", "//host/a", "mailto:a@b.c"]
         {
