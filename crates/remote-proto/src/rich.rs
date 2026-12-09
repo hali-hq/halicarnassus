@@ -130,6 +130,12 @@ pub enum Feature {
     /// it. Granted to any client that asks; an older host never grants it
     /// and sends no such refs, so a client opens none.
     Documents,
+    /// [`crate::Event::ThreadsListed`] after the last thread a connection's
+    /// start sends, so the client drops the threads it held that the new
+    /// list left out (archived or deleted while it was away). Granted to any
+    /// client that asks; an older host never sends it, and a client keeps
+    /// what it held.
+    ThreadsListed,
     /// One this peer doesn't know (from a newer one): never granted.
     #[serde(other)]
     Unknown,
@@ -137,7 +143,7 @@ pub enum Feature {
 
 impl Feature {
     /// Every feature this build knows, which a host grants when asked.
-    pub const ALL: [Feature; 19] = [
+    pub const ALL: [Feature; 20] = [
         Feature::RichItems,
         Feature::ItemDetail,
         Feature::SeenApart,
@@ -157,6 +163,7 @@ impl Feature {
         Feature::Approvals,
         Feature::Projects,
         Feature::Documents,
+        Feature::ThreadsListed,
     ];
 
     /// The features of `asked` that `known` has too, once each, in

@@ -2470,6 +2470,9 @@ fn welcome(out: &Outbox, granted: rich::Granted, cx: &mut App) {
         let event = ServerMessage::Event(proto::Event::Thread(summary.clone()));
         send_for(out, &event, granted, &hidden);
     }
+    if granted.threads_listed {
+        out.send(&ServerMessage::Event(proto::Event::ThreadsListed));
+    }
     if granted.approvals {
         approvals::welcome(out, cx);
     }

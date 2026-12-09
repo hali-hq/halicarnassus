@@ -69,6 +69,9 @@ pub(super) struct Granted {
     pub projects: bool,
     /// PDFs served whole ([`Feature::Documents`]).
     pub documents: bool,
+    /// [`proto::Event::ThreadsListed`] after the start's threads
+    /// ([`Feature::ThreadsListed`]).
+    pub threads_listed: bool,
 }
 
 impl Granted {
@@ -92,6 +95,7 @@ impl Granted {
             approvals: features.contains(&Feature::Approvals),
             projects: features.contains(&Feature::Projects),
             documents: features.contains(&Feature::Documents),
+            threads_listed: features.contains(&Feature::ThreadsListed),
         }
     }
 

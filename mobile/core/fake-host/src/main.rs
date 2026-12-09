@@ -1490,7 +1490,7 @@ fn hello(
     let known: &[proto::Feature] = if OLD_MAC.load(Ordering::Relaxed) {
         &[proto::Feature::ThreadArchive]
     } else {
-        &[proto::Feature::ThreadArchive, proto::Feature::Projectless]
+        &[proto::Feature::ThreadArchive, proto::Feature::Projectless, proto::Feature::ThreadsListed]
     };
     let offered: Vec<_> = known.iter().chain(desktop::offered()).copied().collect();
     let features = proto::Feature::granted(&features, &offered);
@@ -1520,6 +1520,11 @@ fn hello(
         threads.sort_by(|a, b| a.id.cmp(&b.id));
         for t in threads {
             let _ = tx.send(frame_text(&ServerMessage::Event(Event::Thread(t))));
+        }
+        // As the Mac does: the end of the list, so the phone drops the
+        // threads it held that aren't in it.
+        if features.contains(&proto::Feature::ThreadsListed) {
+            let _ = tx.send(frame_text(&ServerMessage::Event(Event::ThreadsListed)));
         }
     }
     let welcome = Welcome {
@@ -2104,6 +2109,14 @@ fn request_ready(world: &Shared, conn: u64, request: Request) -> (ReplyResult, b
         | Request::AnswerSecret { .. }
         | Request::Hal { .. }
         | Request::ThreadMessageResult { .. }
+        | Request::ThreadOp { .. }
+        | Request::Document { .. }
+        | Request::Commands { .. }
+        | Request::SearchFiles { .. }
+        | Request::AnswerApproval { .. }
+        | Request::NotificationAction { .. }
+        | Request::AddProject { .. }
+        | Request::RemoveProject { .. }
         | Request::Unknown => err("This Mac doesn't know that request"),
     }
 }

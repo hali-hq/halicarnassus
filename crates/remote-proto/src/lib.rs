@@ -222,6 +222,9 @@
 //!   `hal project add|remove` does.
 //! - [`Feature::Documents`]: the PDFs a tool call showed
 //!   ([`Tool::documents`]), served whole with [`Request::Document`].
+//! - [`Feature::ThreadsListed`]: [`Event::ThreadsListed`] follows the last
+//!   [`Event::Thread`] a full connection's start sends, so the client drops
+//!   the threads it held that weren't sent again.
 //!
 //! # Archived threads
 //!
@@ -1398,6 +1401,10 @@ pub enum Event {
     Thread(ThreadSummary),
     /// A thread was deleted or archived: drop it.
     ThreadRemoved { thread: String },
+    /// A full connection's start has sent every thread: a thread the client
+    /// holds from before that this connection didn't send is gone. Only with
+    /// [`Feature::ThreadsListed`].
+    ThreadsListed,
     /// The archive changed (a thread archived, restored or deleted, here or
     /// on another device): a list of it shown is out of date. Only with
     /// [`Feature::ThreadArchive`].

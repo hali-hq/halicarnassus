@@ -2028,3 +2028,117 @@ fn a_request_its_caller_stopped_waiting_for_is_forgotten_before_the_next() {
     assert!(matches!(kept.try_recv(), Ok(Some(Ok(Response::FileLines { start: 500, .. })))));
     assert_eq!(s.pending_len(), 1);
 }
+
+/// A device that asks for [`Feature::ThreadsListed`].
+fn listing_session() -> Session {
+    Session::new(Options { features: vec![Feature::ThreadsListed], ..options() }, ())
+}
+
+/// A welcome that grants `features`.
+fn welcome_with(features: &[Feature]) -> Response {
+    let Response::Welcome(welcome) = welcome(None) else { unreachable!() };
+    Response::Welcome(Welcome { features: features.to_vec(), ..welcome })
+}
+
+/// Connect a paired device to a host granting `features`.
+fn connected_with(s: &mut Session, features: &[Feature]) -> Mac {
+    s.set_server(paths(), device());
+    let conn = opened(&s.take_effects());
+    let (mac, _) = handshake(s, conn, TOKEN, welcome_with(features));
+    mac
+}
+
+/// Drop `mac`'s connection and connect again to a host granting `features`.
+fn reconnected_with(s: &mut Session, mac: &Mac, features: &[Feature]) -> Mac {
+    let conn = reconnect(s, mac.conn);
+    let (mac, _) = handshake(s, conn, TOKEN, welcome_with(features));
+    mac
+}
+
+fn ids(changes: &Changes) -> Vec<&str> {
+    let mut ids: Vec<&str> = changes.threads.iter().map(|t| t.id.as_str()).collect();
+    ids.sort_unstable();
+    ids
+}
+
+#[test]
+fn threads_gone_while_away_go_at_the_end_of_the_new_list() {
+    let mut s = listing_session();
+    let mut mac = connected_with(&mut s, &[Feature::ThreadsListed]);
+    assert!(s.granted(Feature::ThreadsListed));
+    // "a" is archived, "b" deleted and "c" finishes while the device is away;
+    // "p" is a parent whose subthreads were "a" and "b".
+    let child =
+        |id: &str| ThreadSummary { parent: Some("p".into()), ..summary(id, ThreadStatus::Running) };
+    for thread in [
+        child("a"),
+        child("b"),
+        summary("c", ThreadStatus::Running),
+        summary("p", ThreadStatus::Idle),
+    ] {
+        mac.event(&mut s, Event::Thread(thread));
+    }
+    mac.event(&mut s, Event::ThreadsListed);
+    let changes = s.take_changes();
+    assert_eq!(ids(&changes), ["a", "b", "c", "p"]);
+    assert!(changes.removed_threads.is_empty(), "nothing held before: nothing goes");
+
+    let mut mac = reconnected_with(&mut s, &mac, &[Feature::ThreadsListed]);
+    mac.event(&mut s, Event::Thread(summary("c", ThreadStatus::Idle)));
+    mac.event(&mut s, Event::Thread(summary("p", ThreadStatus::Idle)));
+    let changes = s.take_changes();
+    assert!(changes.removed_threads.is_empty(), "the list doesn't empty before its end");
+    assert_eq!(ids(&changes), ["c", "p"]);
+
+    mac.event(&mut s, Event::ThreadsListed);
+    let changes = s.take_changes();
+    assert_eq!(changes.removed_threads, ["a", "b"], "the parent counts no subthreads now");
+    assert!(changes.threads.is_empty());
+
+    // A second marker on the same connection changes nothing.
+    mac.event(&mut s, Event::ThreadsListed);
+    assert!(s.take_changes().removed_threads.is_empty());
+}
+
+#[test]
+fn an_older_host_without_the_marker_keeps_what_was_held() {
+    let mut s = listing_session();
+    let mut mac = connected_with(&mut s, &[]);
+    assert!(!s.granted(Feature::ThreadsListed));
+    mac.event(&mut s, Event::Thread(summary("a", ThreadStatus::Running)));
+    mac.event(&mut s, Event::Thread(summary("b", ThreadStatus::Running)));
+    s.take_changes();
+
+    let mut mac = reconnected_with(&mut s, &mac, &[]);
+    mac.event(&mut s, Event::Thread(summary("b", ThreadStatus::Idle)));
+    // Not granted: one that comes anyway means nothing.
+    mac.event(&mut s, Event::ThreadsListed);
+    let changes = s.take_changes();
+    assert!(changes.removed_threads.is_empty(), "as before: only ThreadRemoved drops one");
+    assert_eq!(ids(&changes), ["b"]);
+}
+
+#[test]
+fn a_list_cut_off_by_a_dropped_connection_removes_nothing() {
+    let mut s = listing_session();
+    let mut mac = connected_with(&mut s, &[Feature::ThreadsListed]);
+    for id in ["a", "b", "c"] {
+        mac.event(&mut s, Event::Thread(summary(id, ThreadStatus::Running)));
+    }
+    mac.event(&mut s, Event::ThreadsListed);
+    s.take_changes();
+
+    // The connection drops after "a", before the rest and the marker.
+    let mut mac = reconnected_with(&mut s, &mac, &[Feature::ThreadsListed]);
+    mac.event(&mut s, Event::Thread(summary("a", ThreadStatus::Idle)));
+    let mut mac = reconnected_with(&mut s, &mac, &[Feature::ThreadsListed]);
+    assert!(s.take_changes().removed_threads.is_empty());
+
+    // The next connection's list counts on its own: "a" isn't kept by the
+    // cut-off one, and "c" went in between.
+    mac.event(&mut s, Event::Thread(summary("b", ThreadStatus::Idle)));
+    mac.event(&mut s, Event::ThreadsListed);
+    let mut removed = s.take_changes().removed_threads;
+    removed.sort();
+    assert_eq!(removed, ["a", "c"]);
+}

@@ -39,7 +39,11 @@ fn options(
     hosts: proto::Hosts,
     secrets: bool,
 ) -> client::Options {
-    let mut features = vec![proto::Feature::ThreadArchive, proto::Feature::Projectless];
+    let mut features = vec![
+        proto::Feature::ThreadArchive,
+        proto::Feature::Projectless,
+        proto::Feature::ThreadsListed,
+    ];
     if secrets {
         features.push(proto::Feature::SecretRequests);
     }

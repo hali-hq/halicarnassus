@@ -4,7 +4,7 @@
 //! Nothing here blocks, sleeps or touches a socket, so tests drive it with a
 //! script.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use futures_channel::oneshot;
@@ -603,6 +603,10 @@ pub struct Session<E = ()> {
     /// exactly ([`Session::exact_new_threads`]).
     exact_new_threads: bool,
     threads: HashMap<String, proto::ThreadSummary>,
+    /// The threads this connection's start has sent so far, until its
+    /// [`Event::ThreadsListed`] (only from a host granting
+    /// [`Feature::ThreadsListed`]): then those held and not in it go.
+    listed: Option<HashSet<String>>,
     /// What `threads` holds, by [`limits::summary_bytes`].
     thread_bytes: usize,
     /// Threads the app shows, and their transcripts.
@@ -681,6 +685,7 @@ impl<E: Extension> Session<E> {
             projects_fresh: false,
             exact_new_threads: false,
             threads: HashMap::new(),
+            listed: None,
             thread_bytes: 0,
             open: HashMap::new(),
             notifications: Vec::new(),
@@ -1839,6 +1844,9 @@ impl<E: Extension> Session<E> {
         }
         // What this connection may use: what was asked and granted both.
         self.granted = Feature::granted(&self.features, &welcome.features);
+        // The threads come again now; held ones stay shown until the end
+        // of the list says which are gone.
+        self.listed = self.granted(Feature::ThreadsListed).then(HashSet::new);
         // Item revisions are this connection's (they start again with the
         // host): details held from the last one are out of date.
         self.details.outdate_all();
@@ -1911,6 +1919,15 @@ impl<E: Extension> Session<E> {
         self.threads.insert(summary.id.clone(), summary);
     }
 
+    /// Forget a thread the host no longer lists.
+    fn drop_thread(&mut self, thread: String) {
+        if let Some(old) = self.threads.remove(&thread) {
+            self.thread_bytes -= limits::summary_bytes(&old);
+            self.dirty.threads.remove(&thread);
+            self.dirty.removed.insert(thread);
+        }
+    }
+
     fn event(&mut self, event: Event) {
         match event {
             Event::Projects { projects } => {
@@ -1925,12 +1942,20 @@ impl<E: Extension> Session<E> {
                     self.arm_hold_check();
                 }
             }
-            Event::Thread(summary) => self.keep_thread(summary),
-            Event::ThreadRemoved { thread } => {
-                if let Some(old) = self.threads.remove(&thread) {
-                    self.thread_bytes -= limits::summary_bytes(&old);
-                    self.dirty.threads.remove(&thread);
-                    self.dirty.removed.insert(thread);
+            Event::Thread(summary) => {
+                if let Some(listed) = &mut self.listed {
+                    listed.insert(summary.id.clone());
+                }
+                self.keep_thread(summary);
+            }
+            Event::ThreadRemoved { thread } => self.drop_thread(thread),
+            Event::ThreadsListed => {
+                // Archived or deleted while this client was away.
+                let Some(listed) = self.listed.take() else { return };
+                let gone: Vec<String> =
+                    self.threads.keys().filter(|id| !listed.contains(*id)).cloned().collect();
+                for thread in gone {
+                    self.drop_thread(thread);
                 }
             }
             Event::Items { thread, items, len } => {

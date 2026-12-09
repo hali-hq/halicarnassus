@@ -640,8 +640,12 @@ fn paired(features: Vec<proto::Feature>) -> (Arc<Fake>, Arc<HalClient>, Mac) {
     let Request::Hello { features: asked, .. } = &hello.request else { panic!() };
     assert_eq!(
         asked,
-        &[proto::Feature::ThreadArchive, proto::Feature::Projectless],
-        "the phone asks for the archive and chats with no project"
+        &[
+            proto::Feature::ThreadArchive,
+            proto::Feature::Projectless,
+            proto::Feature::ThreadsListed
+        ],
+        "the phone asks for the archive, chats with no project and the end of the thread list"
     );
     let welcome = proto::Welcome {
         protocol: proto::PROTOCOL,

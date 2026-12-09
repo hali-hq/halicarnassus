@@ -11,7 +11,9 @@ use gpui::{AppContext as _, Entity, TestAppContext};
 use hal_remote_proto::{self as proto, Mode, Request, Response};
 
 use super::test_resources::{TempProject, TestPairing};
-use super::{Conn, Hidden, NO_PROJECTLESS, Remote, convert, devices, find, for_conn, rich, server};
+use super::{
+    Conn, Hidden, NO_PROJECTLESS, Remote, convert, devices, find, for_conn, rich, server, welcome,
+};
 use crate::app_state::{self, AppState};
 use crate::thread::{ItemKind, Thread};
 
@@ -404,6 +406,39 @@ fn alerts_and_withdrawals_reach_only_a_connection_that_asked() {
             assert!(old.is_empty(), "an older phone heard of the chat: {old:?}");
         } else {
             assert_eq!(old, ["notify", "withdraw_notify"]);
+        }
+    }
+}
+
+/// A connection's start ends its threads with [`proto::Event::ThreadsListed`]
+/// when granted it ([`proto::Feature::ThreadsListed`]), and only then.
+#[test]
+fn the_end_of_the_list_follows_the_last_thread() {
+    let setup = Setup::new();
+    let (id, _) = setup.chat();
+    for (features, marked) in [
+        (vec![proto::Feature::Projectless, proto::Feature::ThreadsListed], true),
+        (vec![proto::Feature::Projectless], false),
+    ] {
+        let (outbox, rx, _) = server::Outbox::detached();
+        setup.app.update(|cx| welcome(&outbox, rich::Granted::of(&features), cx));
+        let kinds: Vec<String> = rx
+            .try_iter()
+            .filter_map(|out| match out {
+                server::Out::Message(text, _) => {
+                    serde_json::from_str::<serde_json::Value>(&text).ok()
+                }
+                _ => None,
+            })
+            .filter_map(|json| Some(json.get("event")?.as_str()?.to_owned()))
+            .collect();
+        let last_thread = kinds.iter().rposition(|k| k == "thread");
+        let marker = kinds.iter().position(|k| k == "threads_listed");
+        assert!(last_thread.is_some(), "the chat {id} is listed: {kinds:?}");
+        if marked {
+            assert_eq!(marker, last_thread.map(|at| at + 1), "{kinds:?}");
+        } else {
+            assert_eq!(marker, None, "an older client gets none: {kinds:?}");
         }
     }
 }
