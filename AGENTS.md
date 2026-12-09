@@ -558,7 +558,8 @@ Restarting in place keeps every conversation and terminal running, so it needs n
    threads don't count: their worktrees can be removed. Keep the checkout and branch while an
    active thread depends on them or if you cannot verify the paths. Once unused, verify the
    branch tip is the one you squash-merged before removing its worktree and deleting the
-   branch. Git's ancestry check cannot recognize a squash merge, so use `git branch -D <branch>` only after verifying that tip landed in full.
+   branch. Git's ancestry check cannot recognize a squash merge, so use `git branch -D <branch>`
+   only after verifying that tip landed in full.
 
 "Merge" on its own means all of these steps, install included. Skip the install only when the
 user says so.
