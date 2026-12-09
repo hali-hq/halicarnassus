@@ -430,13 +430,139 @@ pub(crate) fn panel_row(
         .when(menu_open, |d| d.child(panel_menu(&panel.panel, shown_elsewhere)))
 }
 
-/// Right-click menu for a remote project header.
-pub(crate) fn project_menu(project_id: &str) -> El {
-    ui::menu_frame(OverlayAnchor::BelowLeft, "close-remote-project-menu")
-        .id(format!("remote-project-menu-{project_id}"))
+/// Right-click menu for a remote project header on computer `computer`:
+/// a new thread there, or archive the project there (`closable`: that
+/// computer can). `confirm`: archiving was chosen, so it asks first.
+pub(crate) fn project_menu(
+    project: &RemoteProject,
+    computer: &str,
+    closable: bool,
+    confirm: bool,
+) -> El {
+    let id = &project.id;
+    let menu = ui::menu_frame(OverlayAnchor::BelowLeft, "close-remote-project-menu")
+        .id(format!("remote-project-menu-{id}"))
+        .mt(2.)
+        .w(240.);
+    if !confirm {
+        return menu.child(ui::menu_item("New thread").on_click(action("new-in", id))).when(
+            closable,
+            |d| {
+                d.child(ui::menu_separator()).child(
+                    ui::menu_item("Archive project").on_click(action("remote-remove-project", id)),
+                )
+            },
+        );
+    }
+    let note = format!(
+        "Its threads on {computer} will be archived; restoring one brings the project back. \
+         Running ones stop."
+    );
+    menu.child(
+        div()
+            .flex_col()
+            .gap(6.)
+            .px(10.)
+            .py(6.)
+            .child(div().text_sm().text_color("text").child(format!("Archive {}?", project.name)))
+            .child(div().text_xs().text_color("text-muted").child(note))
+            .child(
+                div()
+                    .flex_row()
+                    .gap(6.)
+                    .justify_end()
+                    .child(crate::small_button(
+                        "Cancel",
+                        "text-muted",
+                        "close-remote-project-menu".to_owned(),
+                    ))
+                    .child(crate::small_button(
+                        "Archive",
+                        "danger",
+                        action("remote-remove-project-confirmed", id),
+                    )),
+            ),
+    )
+}
+
+/// Whether computer `server` opens and closes project folders for this one.
+pub(crate) fn opens_folders(server: &str) -> bool {
+    hal_sdk::remote::supports(&folder(server, "~"), "projects")
+}
+
+/// Whether computer `server`'s header (its `status`) offers "Open folder…".
+pub(crate) fn header_opens_folders(server: &str, status: &ServerStatus) -> bool {
+    !status.needs_settings && opens_folders(server)
+}
+
+/// Folder `path` on computer `server`, qualified.
+pub(crate) fn folder(server: &str, path: &str) -> String {
+    format!("remote:{server}:{path}")
+}
+
+/// The path field "Open folder…" shows under a computer's header.
+pub(crate) const OPEN_FOLDER: &str = "remote-open-folder";
+
+/// What a path field starts with: empty, the placeholder shows the form.
+pub(crate) const OPEN_FOLDER_START: &str = "";
+
+/// Right-click menu for a computer's header (`server`'s id).
+pub(crate) fn server_menu(server: &str) -> El {
+    ui::menu_frame(OverlayAnchor::BelowLeft, "close-remote-server-menu")
+        .id(format!("remote-server-menu-{server}"))
         .mt(2.)
         .w(200.)
-        .child(ui::menu_item("New thread").on_click(action("new-in", project_id)))
+        .child(
+            ui::menu_item("Open folder…")
+                .icon("folder-open")
+                .on_click(action("remote-open-folder", server)),
+        )
+}
+
+/// The path field under computer `server`'s header (`name`): a folder on
+/// that computer, never one picked here.
+pub(crate) fn open_folder_form(server: &str, name: &str) -> El {
+    div()
+        .id(format!("remote-open-folder-{server}"))
+        .mx(4.)
+        .px(8.)
+        .py(6.)
+        .rounded(6.)
+        .border_1()
+        .border_color("border")
+        .bg("surface")
+        .flex_col()
+        .gap(6.)
+        .child(div().text_xs().text_color("text-muted").child(format!("A folder on {name}")))
+        .child(
+            div()
+                .px(6.)
+                .py(3.)
+                .rounded(6.)
+                .text_sm()
+                .bg("surface-raised")
+                .border_1()
+                .border_color("border-strong")
+                .child(
+                    text_input(OPEN_FOLDER, "~/path/to/folder").max_lines(1).intercept(&["escape"]),
+                ),
+        )
+        .child(
+            div()
+                .flex_row()
+                .gap(6.)
+                .justify_end()
+                .child(crate::small_button(
+                    "Cancel",
+                    "text-muted",
+                    "remote-open-folder-cancel".to_owned(),
+                ))
+                .child(crate::small_button(
+                    "Open",
+                    "accent",
+                    "remote-open-folder-submit".to_owned(),
+                )),
+        )
 }
 
 /// Server section header row: collapse chevron, cpu icon, server name, status
@@ -450,6 +576,7 @@ pub(crate) fn server_header(
     cursor: bool,
     has_divider: bool,
 ) -> El {
+    let opens_folders = header_opens_folders(&server.id, status);
     let tip = match status.settings_note {
         Some(note) => format!("{name} — {note}"),
         None => format!("{name} · {}", status.label),
@@ -477,6 +604,7 @@ pub(crate) fn server_header(
                 .hover(|s| s.bg("surface-hover").text_color("text"))
                 .when(cursor, |d| d.bg("selection").text_color("text"))
                 .on_click(click)
+                .when(opens_folders, |d| d.on_right_click(action("remote-server-menu", &server.id)))
                 .tooltip(tip)
                 .child(
                     icon(if collapsed { "chevron-right" } else { "chevron-down" })
@@ -486,6 +614,14 @@ pub(crate) fn server_header(
                 )
                 .child(icon("cpu").size(12.).flex_none().text_color("text-faint"))
                 .child(div().flex_1().min_w_0().truncate().child(name.to_owned()))
+                .when(opens_folders, |d| {
+                    d.child(
+                        icon_button("folder-open")
+                            .size(18.)
+                            .tooltip(format!("Open a folder on {name}…"))
+                            .on_click(action("remote-open-folder", &server.id)),
+                    )
+                })
                 .child(
                     div()
                         .flex_none()

@@ -2992,6 +2992,7 @@ fn reach(effect: &Effect) -> Reach {
         | Effect::UnpinThread(..)
         | Effect::MoveThreadToFolder(..)
         | Effect::RemoveProject(..)
+        | Effect::AddProject(..)
         | Effect::SetProjectIcon(..)
         | Effect::MoveToWorktree { .. }
         | Effect::NewPaneThread(..)
@@ -3153,6 +3154,15 @@ fn apply_effects_for(plugin_id: &str, effects: Vec<Effect>, thread: Option<&str>
                 if let Err(err) = state.update(cx, |s, cx| s.remove_project(&path, cx)) {
                     plugin_log!(plugin_id, "[plugins] remove-project: {err}");
                 }
+            }
+            Effect::AddProject(path) => {
+                let plugin_id = plugin_id.to_owned();
+                cx.spawn(async move |cx| {
+                    if let Err(err) = super::open_project(path, cx).await {
+                        plugin_log!(&plugin_id, "[plugins] add-project: {err}");
+                    }
+                })
+                .detach();
             }
             Effect::SetProjectIcon(path, image) => {
                 state.update(cx, |s, cx| s.set_project_icon(&path, image, cx))

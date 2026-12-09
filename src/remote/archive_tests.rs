@@ -45,7 +45,14 @@ impl Setup {
             let (tx, _rx) = mpsc::unbounded();
             let mut remote = Remote::new(tx);
             for (conn, features) in [
-                (1, vec![proto::Feature::ThreadArchive, proto::Feature::ThreadOps]),
+                (
+                    1,
+                    vec![
+                        proto::Feature::ThreadArchive,
+                        proto::Feature::ThreadOps,
+                        proto::Feature::Projects,
+                    ],
+                ),
                 (2, vec![]),
                 (3, vec![proto::Feature::ThreadArchive]),
             ] {

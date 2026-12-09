@@ -2431,6 +2431,7 @@ fn on_phone(effect: &Effect) -> OnPhone<'_> {
         | Effect::UnarchiveThread(_)
         | Effect::MoveProject(..)
         | Effect::RemoveProject(_)
+        | Effect::AddProject(_)
         | Effect::SetProjectIcon(..)
         | Effect::SyncProjectName(_)
         | Effect::MoveThread(..)

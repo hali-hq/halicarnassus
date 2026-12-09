@@ -309,7 +309,8 @@ hal: drive the running Halicarnassus app.
                                     paired computer's, by its id or a 4+ character prefix as `hal
                                     computers` lists them, for `hal thread new --cwd` there)
   hal project add <folder>          open a folder as a project, so clients can start threads in it
-  hal project remove <folder|name>  close a project, archiving its threads
+                                    (--on <computer>: a full path on that computer)
+  hal project remove <folder|name>  close a project, archiving its threads (--on works here too)
   hal secret ask <NAME> --why <reason…> [--replace]
                                     ask the user for a secret the calling thread needs (a token,
                                     a password): a password box shows in the thread, on the
@@ -422,7 +423,8 @@ pub(super) fn usage(help: &str, command: &str) -> Option<String> {
 }
 
 /// A `hal` command a paired computer sent over its link for one of its
-/// threads (`Request::Hal`): `thread`, `models` and the project list only.
+/// threads (`Request::Hal`): `thread`, `models` and `project` (list, add and
+/// remove) only.
 /// Whether it succeeded, and its output.
 pub async fn run_forwarded(
     args: &[String],
@@ -455,7 +457,12 @@ async fn forwarded(
         }
         ["models"] => super::cli_thread::models(cwd, caller, cx).await,
         ["project"] | ["project", "list"] => ok(cx.update(super::cli_server::list_projects)),
-        ["project", ..] => fail("Only the list of projects is offered to another computer."),
+        // As the other computer's own Open folder does it.
+        ["project", "add", folder] => {
+            crate::remote::projects::add(folder, cwd, cx).await.map_or_else(fail, ok)
+        }
+        ["project", "remove", _] => super::cli_server::project(&args[1..], cwd, cx).await,
+        ["project", ..] => fail("Another computer may list, add and remove projects here."),
         ["models", ..] => fail("`hal models` takes no arguments."),
         _ => {
             fail("Another computer may run only `hal thread`, `hal models` and `hal project` here.")
@@ -1847,18 +1854,21 @@ mod tests {
     }
 
     #[test]
-    fn a_paired_computer_runs_only_thread_models_and_the_project_list() {
+    fn a_paired_computer_runs_only_thread_models_and_project() {
         let app = super::super::registry::tests::bare_app();
         for allowed in ["thread list", "models", "project", "project list"] {
             let (ok, out) = forwarded_in(&app, allowed);
             assert!(ok, "{allowed}: {out}");
         }
-        for refused in ["project add /tmp", "project remove x", "call hal.x y", "query x", ""] {
+        for refused in ["project add rel", "project rename x", "call hal.x y", "query x", ""] {
             let (ok, out) = forwarded_in(&app, refused);
             assert!(!ok, "{refused}: {out}");
         }
-        let (_, out) = forwarded_in(&app, "project add /tmp");
-        assert!(out.contains("list of projects"), "{out}");
+        let (_, out) = forwarded_in(&app, "project add rel");
+        assert!(out.contains("full path"), "{out}");
+        // Adding and removing run `hal project`'s own code.
+        let (ok, out) = forwarded_in(&app, "project remove /nowhere/x");
+        assert!(!ok && out.contains("No project"), "{out}");
         let (_, out) = forwarded_in(&app, "models foo");
         assert!(out.contains("no arguments"), "{out}");
     }

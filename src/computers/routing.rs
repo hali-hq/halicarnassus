@@ -182,6 +182,7 @@ pub fn existence(id: &str, cx: &App) -> h::Existence {
 /// The operations [`support`] knows, for local threads all supported.
 const OPERATIONS: &[&str] = &[
     "read",
+    "projects",
     "select",
     "expand",
     "load-earlier",
@@ -228,6 +229,10 @@ fn remote_support(remote: Remote, operation: &str, cx: &App) -> h::OperationSupp
     let Some(server) = mirror(cx).and_then(|m| m.server(remote.server)) else {
         return S::Unavailable;
     };
+    // Opening and closing project folders there (`remote`: any folder).
+    if operation == "projects" {
+        return if server.grants(proto::Feature::Projects) { S::Supported } else { S::Unavailable };
+    }
     // The composer's lists, from that computer (a draft's from its folder).
     if matches!(operation, "commands" | "files") {
         return if server.grants(proto::Feature::Completion) {
@@ -785,6 +790,8 @@ fn effect_name(effect: &Effect) -> &'static str {
         Effect::PinThread(..) => "pin-thread",
         Effect::UnpinThread(_) => "unpin-thread",
         Effect::MoveThreadToFolder(..) => "move-thread-to-folder",
+        Effect::AddProject(_) => "add-project",
+        Effect::RemoveProject(_) => "remove-project",
         Effect::Interrupt(_) => "interrupt",
         Effect::StopTask(..) => "stop-task",
         Effect::Unqueue(..) => "unqueue-message",
@@ -840,6 +847,16 @@ fn effect_paths(effect: &Effect) -> Vec<&str> {
 /// Where `effect` goes. A remote thread's effect goes to [`apply`]; one
 /// with a remote folder or path, or a malformed remote id, nowhere.
 pub fn route(effect: &Effect) -> Route {
+    // A project folder opened or closed on another computer: that computer
+    // does it.
+    if let Effect::AddProject(path) | Effect::RemoveProject(path) = effect
+        && let Some(path) = path.to_str().filter(|p| ids::is_remote(p))
+    {
+        return match ids::target(path) {
+            Ok(_) => Route::Remote,
+            Err(err) => Route::Refused(err),
+        };
+    }
     // A new thread in a remote project: a draft there.
     if let Effect::NewThread(Some(cwd)) | Effect::NewPaneThread(Some(cwd)) = effect
         && ids::is_remote(cwd)
@@ -878,6 +895,16 @@ pub fn route(effect: &Effect) -> Route {
 /// drop what isn't available for one, saying so in the plugin's log.
 pub fn apply(plugin: &str, effect: &Effect, cx: &mut App) {
     use super::actions::{self, Answer, Setting};
+    if let Effect::AddProject(path) | Effect::RemoveProject(path) = effect {
+        let Some(folder) = path.to_str().and_then(ids::remote) else { return };
+        if support(&folder.qualified(), "projects", cx) == h::OperationSupport::Supported {
+            let add = matches!(effect, Effect::AddProject(_));
+            super::projects::change(folder, add, cx);
+        } else {
+            unavailable(plugin, effect, folder, cx);
+        }
+        return;
+    }
     if let Effect::NewThread(Some(cwd)) | Effect::NewPaneThread(Some(cwd)) = effect {
         if let Some(folder) = ids::remote(cwd) {
             actions::new_draft(plugin, folder, cx);

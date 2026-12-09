@@ -217,6 +217,9 @@
 //!   ([`Event::Approvals`], answered with [`Request::AnswerApproval`]) and
 //!   its own notifications ([`Event::AppNotifications`], acted on with
 //!   [`Request::NotificationAction`]).
+//! - [`Feature::Projects`]: the client adds and removes project folders
+//!   here ([`Request::AddProject`], [`Request::RemoveProject`]), as
+//!   `hal project add|remove` does.
 //! - [`Feature::Documents`]: the PDFs a tool call showed
 //!   ([`Tool::documents`]), served whole with [`Request::Document`].
 //!
@@ -853,12 +856,13 @@ pub enum Request {
         modifiers: term::Modifiers,
     },
     /// Run a `hal` command here for the client's thread `from` (only with
-    /// [`Feature::HalCommands`]): `thread …`, `models`, or `project` with no
-    /// arguments. Thread ids in what it prints are qualified with this
-    /// host's id (`remote:<mac id>:<id>`). `cwd`: where relative paths in it
-    /// resolve; without one, a command that needs a folder fails. Answered
-    /// with [`Response::HalOutput`] once it's done, which for a wait may
-    /// take as long as the wait; it ends with the connection. Never resent.
+    /// [`Feature::HalCommands`]): `thread …`, `models`, or `project` (a
+    /// newer host also takes `project add|remove`). Thread ids in what it
+    /// prints are qualified with this host's id (`remote:<mac id>:<id>`).
+    /// `cwd`: where relative paths in it resolve; without one, a command
+    /// that needs a folder fails. Answered with [`Response::HalOutput`] once
+    /// it's done, which for a wait may take as long as the wait; it ends
+    /// with the connection. Never resent.
     Hal {
         args: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -909,6 +913,16 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         action: Option<String>,
     },
+    /// Open folder `path` here as a project, as `hal project add` does: an
+    /// absolute path, or one starting with `~` for this host's home. Only
+    /// with [`Feature::Projects`]. Answered with [`Response::Done`] (the
+    /// project then comes in [`Event::Projects`]), or an error saying why
+    /// not: no such folder, the app's own folder, …
+    AddProject { path: String },
+    /// Close project `path` here (its folder, as [`Project::path`] has it),
+    /// archiving its threads, as `hal project remove` does. Only with
+    /// [`Feature::Projects`]. Answered with [`Response::Done`], or an error.
+    RemoveProject { path: String },
     /// One this host doesn't know yet (from a newer app): answer it with an
     /// error reply, keeping the connection.
     #[serde(other)]

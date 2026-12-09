@@ -1437,6 +1437,7 @@ fn another_computer_says_so_and_older_peers_take_it_for_a_phone() {
             "completion",
             "thread_ops",
             "approvals",
+            "projects",
             "documents"
         ])
     );

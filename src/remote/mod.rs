@@ -23,6 +23,7 @@ mod hal;
 mod lan;
 mod netwatch;
 pub(crate) mod pairing;
+pub(crate) mod projects;
 mod rich;
 mod server;
 mod tailscale;
@@ -60,6 +61,8 @@ mod documents_tests;
 mod folder_gone_tests;
 #[cfg(test)]
 mod projectless_tests;
+#[cfg(test)]
+mod projects_tests;
 #[cfg(test)]
 mod secret_tests;
 #[cfg(test)]
@@ -3328,6 +3331,9 @@ async fn answer(
         }
         Request::NewThread(new) => new_thread(new, conn, &device, cx).await,
         Request::Hal { args, from, cwd } => hal::run(conn, args, from, cwd, cx).await,
+        request @ (Request::AddProject { .. } | Request::RemoveProject { .. }) => {
+            projects::request(conn, &device, request, cx).await
+        }
         Request::Commands { thread, cwd, model, skills } => cx.update(|cx| {
             allowed(conn, &device, cx)?;
             completion_granted(conn, cx)?;

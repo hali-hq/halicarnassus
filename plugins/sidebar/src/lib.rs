@@ -149,6 +149,13 @@ struct Sidebar {
     project_menu: Option<ProjectMenu>,
     /// The remote project (qualified id) whose right-click menu is open.
     remote_project_menu: Option<String>,
+    /// That menu's "Archive project" was chosen: it asks first.
+    remote_project_confirm: bool,
+    /// The paired computer (its id) whose header's right-click menu is open.
+    server_menu: Option<String>,
+    /// The paired computer (its id) whose "Open folder…" path field shows,
+    /// and what it holds.
+    opening_folder: Option<(String, String)>,
     /// The remote app panel (qualified reference) whose right-click menu is open.
     remote_panel_menu: Option<String>,
     /// Choosing a project to move a thread to.
@@ -633,15 +640,27 @@ impl Plugin for Sidebar {
                     let server_on = on(&server_entry);
                     let server_node_id = server_entry.node_id();
                     entries.push((server_entry, group_ix));
-                    let mut section = div().flex_col().gap(6.).child(remote::server_header(
-                        server_node_id,
-                        server,
-                        name,
-                        &status,
-                        srv_collapsed,
-                        server_on,
-                        has_above,
-                    ));
+                    let opens_folders = remote::header_opens_folders(&server.id, &status);
+                    let mut section = div().flex_col().gap(6.).child(
+                        remote::server_header(
+                            server_node_id,
+                            server,
+                            name,
+                            &status,
+                            srv_collapsed,
+                            server_on,
+                            has_above,
+                        )
+                        .when(
+                            opens_folders && self.server_menu.as_deref() == Some(&server.id),
+                            |d| d.child(remote::server_menu(&server.id)),
+                        ),
+                    );
+                    if opens_folders
+                        && self.opening_folder.as_ref().is_some_and(|(s, _)| *s == server.id)
+                    {
+                        section = section.child(remote::open_folder_form(&server.id, name));
+                    }
                     if status.needs_settings && !searching {
                         section = section.child(remote::settings_callout(&server.id, &status));
                     }
@@ -719,7 +738,14 @@ impl Plugin for Sidebar {
                                         .when(
                                             self.remote_project_menu.as_deref()
                                                 == Some(project.id.as_str()),
-                                            |d| d.child(remote::project_menu(&project.id)),
+                                            |d| {
+                                                d.child(remote::project_menu(
+                                                    project,
+                                                    name,
+                                                    opens_folders,
+                                                    self.remote_project_confirm,
+                                                ))
+                                            },
                                         )
                                 };
                                 let mut group = div().flex_col().gap(1.).child(header);
@@ -985,6 +1011,32 @@ impl Plugin for Sidebar {
                         }
                     }
                 }
+                return;
+            }
+            UiEvent::Timer(t) if t == "focus-open-folder" => {
+                if let Some((_, text)) = &self.opening_folder {
+                    host::set_input_text(remote::OPEN_FOLDER, text);
+                    host::focus_input(remote::OPEN_FOLDER);
+                }
+                return;
+            }
+            UiEvent::InputChanged(state) if state.id == remote::OPEN_FOLDER => {
+                if let Some((_, text)) = &mut self.opening_folder {
+                    *text = state.text;
+                }
+                return;
+            }
+            UiEvent::InputSubmit(state) if state.id == remote::OPEN_FOLDER => {
+                if let Some((_, text)) = &mut self.opening_folder {
+                    *text = state.text;
+                }
+                self.open_remote_folder();
+                return;
+            }
+            UiEvent::InputKey((state, key))
+                if state.id == remote::OPEN_FOLDER && key == "escape" =>
+            {
+                self.opening_folder = None;
                 return;
             }
             UiEvent::Timer(t) if t == "focus-rename" => {
@@ -1262,10 +1314,35 @@ impl Plugin for Sidebar {
                 self.moving = None;
                 self.project_menu = None;
                 self.remote_panel_menu = None;
+                self.server_menu = None;
+                self.remote_project_confirm = false;
                 let same = self.remote_project_menu.as_deref() == Some(arg);
                 self.remote_project_menu = (!same).then(|| arg.to_owned());
             }
             "close-remote-project-menu" => self.remote_project_menu = None,
+            "remote-remove-project" => self.remote_project_confirm = true,
+            "remote-remove-project-confirmed" => {
+                self.remote_project_menu = None;
+                host::remove_project(arg);
+            }
+            "remote-server-menu" => {
+                self.menu = None;
+                self.moving = None;
+                self.project_menu = None;
+                self.remote_project_menu = None;
+                self.remote_panel_menu = None;
+                let same = self.server_menu.as_deref() == Some(arg);
+                self.server_menu = (!same).then(|| arg.to_owned());
+            }
+            "close-remote-server-menu" => self.server_menu = None,
+            "remote-open-folder" => {
+                self.server_menu = None;
+                self.opening_folder = Some((arg.to_owned(), remote::OPEN_FOLDER_START.to_owned()));
+                // Once the field has rendered.
+                host::set_timer(30, "focus-open-folder");
+            }
+            "remote-open-folder-cancel" => self.opening_folder = None,
+            "remote-open-folder-submit" => self.open_remote_folder(),
             "remote-panel-menu" => {
                 self.menu = None;
                 self.moving = None;
@@ -1554,6 +1631,7 @@ impl Sidebar {
                 && self.project_menu.take().is_none()
                 && self.remote_project_menu.take().is_none()
                 && self.remote_panel_menu.take().is_none()
+                && self.server_menu.take().is_none()
             {
                 leave();
             }
@@ -2087,6 +2165,19 @@ impl Sidebar {
     /// with some.
     fn thread_fold(&self, id: &str) -> Option<bool> {
         self.thread_folds.iter().find(|(t, _)| t == id).map(|(_, folded)| *folded)
+    }
+
+    /// Open the folder typed under a computer's header there, as a project.
+    /// The project shows in its section once that computer lists it; a
+    /// toast says why if it can't. Nothing typed yet (or only `~`): the
+    /// field stays.
+    fn open_remote_folder(&mut self) {
+        let Some((server, text)) =
+            self.opening_folder.take_if(|(_, t)| !matches!(t.trim(), "" | "~" | "~/"))
+        else {
+            return;
+        };
+        host::add_project(&remote::folder(&server, text.trim()));
     }
 
     /// Show all of a project's threads, or back to the limit.

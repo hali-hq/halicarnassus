@@ -49,6 +49,7 @@ mod network;
 pub mod outgoing;
 mod panel_nodes;
 pub mod panels;
+mod projects;
 pub mod routing;
 pub(crate) mod secrets;
 pub(crate) mod sends;
@@ -68,6 +69,8 @@ pub(crate) use mirror::ServerInfo;
 
 #[cfg(test)]
 mod approvals_tests;
+#[cfg(test)]
+mod projects_tests;
 #[cfg(test)]
 mod repair_tests;
 pub use mirror::{Presence, ServerState};

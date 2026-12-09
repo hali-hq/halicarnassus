@@ -444,29 +444,13 @@ pub async fn project(args: &[String], cwd: &Path, cx: &mut AsyncApp) -> Reply {
     let arg = |i: usize| args.get(i).map(String::as_str);
     match (arg(0), arg(1), arg(2)) {
         (None | Some("list"), None, _) => ok(cx.update(list_projects)),
-        (Some("add"), Some(folder), None) => {
-            let path = cwd.join(folder);
-            // Resolved off the main thread. `AppState::add_project` itself
-            // looks for a worktree's main checkout, as opening a folder does.
-            let resolved = cx
-                .background_spawn(async move {
-                    let path = dunce::canonicalize(&path)
-                        .map_err(|err| format!("{}: {err}", path.display()))?;
-                    if path.is_dir() {
-                        Ok(path)
-                    } else {
-                        Err(format!("{} isn't a folder.", path.display()))
-                    }
-                })
-                .await;
-            match resolved {
-                Ok(path) => cx.update(|cx| add_project(&path, cx)),
-                Err(err) => fail(err),
-            }
-        }
+        (Some("add"), Some(folder), None) => match open_project(cwd.join(folder), cx).await {
+            Ok(Opened::New(said) | Opened::Already(said)) => ok(said),
+            Err(err) => fail(err),
+        },
         (Some("remove"), Some(which), None) => {
             let given = cwd.join(which);
-            cx.update(|cx| remove_project(which, &given, cx))
+            cx.update(|cx| remove_project(which, &given, cx)).map_or_else(fail, ok)
         }
         _ => fail(format!(
             "Usage:\n{}",
@@ -491,9 +475,35 @@ pub(super) fn list_projects(cx: &mut App) -> String {
         .join("\n")
 }
 
-fn add_project(path: &Path, cx: &mut App) -> Reply {
+/// What [`open_project`] did, in words.
+pub(crate) enum Opened {
+    New(String),
+    /// It was a project already.
+    Already(String),
+}
+
+/// Open folder `path` as a project, as `hal project add` and a paired
+/// computer's Open folder (`Request::AddProject`) do. Resolved off the
+/// main thread; `AppState::add_project` itself looks for a worktree's
+/// main checkout, as opening a folder does.
+pub(crate) async fn open_project(path: PathBuf, cx: &mut AsyncApp) -> Result<Opened, String> {
+    let path = cx
+        .background_spawn(async move {
+            let path =
+                dunce::canonicalize(&path).map_err(|err| format!("{}: {err}", path.display()))?;
+            if path.is_dir() {
+                Ok(path)
+            } else {
+                Err(format!("{} isn't a folder.", path.display()))
+            }
+        })
+        .await?;
+    cx.update(|cx| add_project(&path, cx))
+}
+
+fn add_project(path: &Path, cx: &mut App) -> Result<Opened, String> {
     if crate::scratch::is_inside(path) {
-        return fail(format!(
+        return Err(format!(
             "{} is a folder the app made for a conversation with no project: it can't be a \
              project.",
             path.display()
@@ -503,19 +513,19 @@ fn add_project(path: &Path, cx: &mut App) -> Reply {
     let shown = path.display().to_string();
     let known = state.read(cx).projects.iter().any(|p| p.path == path);
     if known {
-        return ok(format!("{shown} is a project already."));
+        return Ok(Opened::Already(format!("{shown} is a project already.")));
     }
     state.update(cx, |s, cx| s.add_project(path.to_path_buf(), cx));
-    if state.read(cx).projects.iter().any(|p| p.path == path) {
-        ok(format!("Opened {shown} as a project."))
+    Ok(Opened::New(if state.read(cx).projects.iter().any(|p| p.path == path) {
+        format!("Opened {shown} as a project.")
     } else {
-        ok(format!("Opened {shown}, in its repository's project (`hal project` lists it)."))
-    }
+        format!("Opened {shown}, in its repository's project (`hal project` lists it).")
+    }))
 }
 
 /// Close the project named `which` (its folder name) or at `given` (its
 /// folder, resolved against the caller's).
-fn remove_project(which: &str, given: &Path, cx: &mut App) -> Reply {
+pub(crate) fn remove_project(which: &str, given: &Path, cx: &mut App) -> Result<String, String> {
     let state = app_state::get(cx);
     let found: Vec<PathBuf> = state
         .read(cx)
@@ -525,21 +535,19 @@ fn remove_project(which: &str, given: &Path, cx: &mut App) -> Reply {
         .map(|p| p.path.clone())
         .collect();
     let path = match &found[..] {
-        [] => return fail(format!("No project “{which}”. `hal project` lists them.")),
+        [] => return Err(format!("No project “{which}”. `hal project` lists them.")),
         [one] => one.clone(),
         _ => {
             let paths: Vec<String> = found.iter().map(|p| p.display().to_string()).collect();
-            return fail(format!(
+            return Err(format!(
                 "{} projects are called “{which}”: name one by its folder ({}).",
                 found.len(),
                 paths.join(", ")
             ));
         }
     };
-    match state.update(cx, |s, cx| s.remove_project(&path, cx)) {
-        Ok(()) => ok(format!("Closed {}; its threads are archived.", path.display())),
-        Err(err) => fail(err),
-    }
+    state.update(cx, |s, cx| s.remove_project(&path, cx))?;
+    Ok(format!("Closed {}; its threads are archived.", path.display()))
 }
 
 /// `hal computers …`: the computers this one is a client of. Listing is

@@ -34,6 +34,7 @@ mod cli_pending;
 mod cli_quota;
 pub(crate) mod cli_secret;
 mod cli_server;
+pub(crate) use cli_server::{Opened, open_project, remove_project};
 pub(crate) mod cli_thread;
 pub(crate) mod compile_cache;
 pub mod config;

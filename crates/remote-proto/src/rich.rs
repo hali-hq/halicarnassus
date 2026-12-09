@@ -120,6 +120,11 @@ pub enum Feature {
     /// [`crate::Event::AppNotifications`]). Granted to any client that
     /// asks; an older host never grants it, so a client shows none.
     Approvals,
+    /// Adding and removing the host's project folders
+    /// ([`crate::Request::AddProject`], [`crate::Request::RemoveProject`]).
+    /// Granted to any client that asks; an older host never grants it, so a
+    /// client offers neither.
+    Projects,
     /// A PDF an item names, served whole ([`crate::Request::Document`],
     /// for the refs in [`crate::Tool::documents`]), so the client can open
     /// it. Granted to any client that asks; an older host never grants it
@@ -132,7 +137,7 @@ pub enum Feature {
 
 impl Feature {
     /// Every feature this build knows, which a host grants when asked.
-    pub const ALL: [Feature; 18] = [
+    pub const ALL: [Feature; 19] = [
         Feature::RichItems,
         Feature::ItemDetail,
         Feature::SeenApart,
@@ -150,6 +155,7 @@ impl Feature {
         Feature::Completion,
         Feature::ThreadOps,
         Feature::Approvals,
+        Feature::Projects,
         Feature::Documents,
     ];
 

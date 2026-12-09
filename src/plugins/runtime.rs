@@ -112,6 +112,8 @@ pub enum Effect {
     MoveProject(PathBuf, usize),
     /// `remove-project`: path.
     RemoveProject(PathBuf),
+    /// `add-project`: path.
+    AddProject(PathBuf),
     /// `set-project-icon`: path, the image to copy (none: back to the default).
     SetProjectIcon(PathBuf, Option<PathBuf>),
     /// `set-project-settings`: refresh project display name and icon initials.
