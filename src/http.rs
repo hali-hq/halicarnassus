@@ -997,10 +997,14 @@ mod tests {
 
     #[test]
     fn connection_refused_says_nothing_is_listening() {
-        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        // Port 1 (tcpmux) has no server, and no test binds it. A port freed
+        // from a 127.0.0.1:0 listener isn't safe: a test running beside this
+        // one can bind it first.
+        // (A socket bound but not listening refuses on Linux, but macOS drops
+        // the connection, so the request only times out.)
         let (reg, _pokes) = registry();
-        let url = format!("http://127.0.0.1:{port}/");
-        let handle = reg.start(PLUGIN, spec("GET", &url), "r".into()).unwrap();
+        let url = "http://127.0.0.1:1/";
+        let handle = reg.start(PLUGIN, spec("GET", url), "r".into()).unwrap();
         let info = wait_for(&reg, handle, |i| i.done);
         let error = info.error.unwrap();
         assert!(error.contains("Nothing is listening"), "{error}");

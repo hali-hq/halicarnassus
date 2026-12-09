@@ -758,11 +758,21 @@ fn only_private_network_peers_use_the_local_network() {
 #[test]
 fn a_stopped_local_network_listener_lets_go_of_its_port() {
     let fixture = Fixture::new("lan-stop", false);
-    let (lan, addr) = fixture.lan();
+    // A port below the ephemeral range (macOS 49152+, Linux 32768+), so no
+    // test running alongside can take it between `stop` and the restart:
+    // their port-0 binds and outgoing connections never get one. (`lan()`'s
+    // port 0 pick could, and did under the full parallel run.)
+    let (lan, addr) = (20_000..30_000)
+        .find_map(|port| {
+            let addr = SocketAddr::from(([127, 0, 0, 1], port));
+            Server::start(Listen::Lan(addr), None, fixture.shared.clone(), fixture.tx.clone())
+                .ok()
+                .map(|lan| (lan, addr))
+        })
+        .expect("a free port below the ephemeral range");
     assert!(fixture.ws_lan(addr, &[]).is_ok());
     // Joined: the port is free once `stop` returns, so it starts again on
-    // the same port at once (off and on), no waiting. (Not "nothing answers
-    // there": a test running alongside may take the port meanwhile.)
+    // the same port at once (off and on), no waiting.
     lan.stop();
     let (tx, _rx) = unbounded();
     let again = Server::start(Listen::Lan(addr), None, fixture.shared.clone(), tx)
@@ -1302,9 +1312,10 @@ fn a_probe_tells_this_app_from_a_bad_gateway() {
     });
     assert_eq!(probe("127.0.0.1", port), Probe::BadGateway);
     answer.join().unwrap();
-    // Nothing there at all.
-    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-    assert!(matches!(probe("127.0.0.1", free), Probe::Failed(_)));
+    // Nothing there at all: port 1 (tcpmux) has no server and no test binds
+    // it. A port freed from a 127.0.0.1:0 listener isn't safe: a test running
+    // beside this one can bind it first.
+    assert!(matches!(probe("127.0.0.1", 1), Probe::Failed(_)));
 }
 
 #[test]
