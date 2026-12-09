@@ -26,6 +26,7 @@ mod detail;
 mod markdown;
 mod mounted;
 mod session;
+mod tool_input;
 mod ui_tree;
 mod views;
 
@@ -36,6 +37,10 @@ pub use mounted::{
     UiCommands,
 };
 pub use session::{CapabilityNotice, Changes, Credentials, HeldOp, MacPaths, TerminalChanged};
+pub use tool_input::{
+    InputLine, InputView, LineKind, StepStatus, SubStepView, TodoStatus, TodoView, read_sub_steps,
+    read_tool_input,
+};
 pub use ui_tree::*;
 pub use views::*;
 

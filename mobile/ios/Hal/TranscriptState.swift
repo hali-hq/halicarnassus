@@ -43,6 +43,8 @@ struct FullOutputRequest: Identifiable, Equatable {
     /// The text the phone has, and whether that was cut short.
     let inline: String
     let cut: Bool
+    /// The tool's name, to read its input by (`readToolInput`).
+    var tool = ""
     var id: DetailKey { DetailKey(item: item, part: part) }
 }
 

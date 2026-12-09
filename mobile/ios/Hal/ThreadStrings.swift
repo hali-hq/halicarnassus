@@ -62,6 +62,22 @@ extension Strings {
     static let fullOutputChanged = String(localized: "This changed since it loaded.")
     static let fullOutputLoadAgain = String(localized: "Load again")
     static let fullOutputRest = String(localized: "This shows the first 8 MB. The rest is on the computer.")
+    static let toolSource = String(localized: "Source")
+    static let todoDone = String(localized: "Done")
+    static let todoInProgress = String(localized: "In progress")
+    static let todoPending = String(localized: "Pending")
+    static let toolFormatted = String(localized: "Formatted")
+    static let toolStepsHeading = String(localized: "Steps")
+    static let toolStepsLoading = String(localized: "Loading the steps…")
+    static func toolStepsFailed(_ reason: String) -> String {
+        String(localized: "Couldn't load the steps: \(reason)")
+    }
+    static func toolSteps(_ count: Int) -> String {
+        count == 1 ? String(localized: "1 step") : String(localized: "\(count) steps")
+    }
+    static func toolMoreLines(_ count: Int) -> String {
+        String(localized: "… \(count) more lines · tap to see all")
+    }
     static func fullOutputFailed(_ reason: String) -> String {
         String(localized: "Couldn't load all of it: \(reason)")
     }

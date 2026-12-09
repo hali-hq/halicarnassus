@@ -480,6 +480,9 @@ private struct ToolRow: View {
             if !tool.images.isEmpty {
                 ThumbnailStrip(images: tool.images).padding(.leading, 22).padding(.bottom, 6)
             }
+            if tool.steps > 0, !open {
+                StepsLine(steps: tool.steps, last: tool.lastStep).padding(.leading, 26).padding(.bottom, 4)
+            }
             if open {
                 ToolDetails(tool: tool, item: id, transcript: liveTranscript(actions))
                     .padding(.leading, 22).padding(.vertical, 4)
@@ -523,10 +526,15 @@ private struct ToolDetails: View {
             } else if !tool.input.isBlank {
                 ToolBox(
                     text: tool.input, label: Strings.toolInput, part: .toolInput, item: item, call: tool.summary,
-                    cut: tool.inputTruncated, transcript: transcript)
+                    cut: tool.inputTruncated, transcript: transcript, tool: tool.name, view: tool.inputView)
+            }
+            if tool.steps > 0, let transcript, transcript.supportsDetail {
+                SubSteps(item: item, transcript: transcript)
             }
             if let output = tool.output {
-                if !output.text.isBlank || output.truncated {
+                if let report = output.report {
+                    AgentReport(blocks: report)
+                } else if !output.text.isBlank || output.truncated {
                     ToolBox(
                         text: output.text, label: output.error ? Strings.toolError : Strings.toolOutput,
                         part: .toolOutput, item: item, call: tool.summary, cut: output.truncated,

@@ -7,6 +7,7 @@
 
 use std::ops::Range;
 use std::path::Path;
+use std::sync::Arc;
 
 use hal_remote_proto::{self as proto, Feature};
 
@@ -173,13 +174,47 @@ pub(super) fn delta(
     Some(proto::Event::Items { thread: thread.to_owned(), items, len: revs.len() as u64 })
 }
 
+/// A detail's whole text, written out once ([`DetailStep::Write`]) and held
+/// for the chunks after the first, so a big input isn't written out again
+/// for each of them. Only the latest: it goes once its last chunk is sent,
+/// the next fetch's replaces it, or its connection closes. Cut just past
+/// [`proto::MAX_DETAIL`] ([`held_text`]), so it never holds much more.
+pub(super) struct HeldDetail {
+    pub conn: u64,
+    pub thread: String,
+    pub item: u64,
+    pub rev: u64,
+    pub part: proto::DetailPart,
+    pub text: Arc<str>,
+}
+
+impl HeldDetail {
+    pub fn is_for(&self, conn: u64, request: &proto::DetailRequest) -> bool {
+        self.conn == conn
+            && self.thread == request.thread
+            && self.item == request.item
+            && self.rev == request.rev
+            && self.part == request.part
+    }
+}
+
+/// What answers a detail request.
+pub(super) enum DetailStep {
+    Chunk(proto::DetailChunk),
+    /// Write this out as JSON (off the main thread), then cut the chunk
+    /// from it ([`chunk_of`]) and hold it for the next.
+    Write(serde_json::Value),
+}
+
 /// A chunk of an item's detail ([`proto::Request::ItemDetail`]), from the
-/// thread's `history` with revisions `revs`.
+/// thread's `history` with revisions `revs`. `held`: the detail's text
+/// already written out, for this request's item, revision and part.
 pub(super) fn detail_chunk(
     history: &[Item],
     revs: &[u64],
     request: &proto::DetailRequest,
-) -> Result<proto::DetailChunk, String> {
+    held: Option<&str>,
+) -> Result<DetailStep, String> {
     let ix = history
         .iter()
         .position(|item| item.id == request.item)
@@ -188,23 +223,50 @@ pub(super) fn detail_chunk(
     if rev != request.rev {
         return Err("The item changed since: ask again for it as it is now.".into());
     }
-    let text = convert::item_detail(&history[ix], request.part)?;
+    if let Some(text) = held {
+        return chunk_of(text, request).map(DetailStep::Chunk);
+    }
+    match convert::item_detail(&history[ix], request.part)? {
+        convert::Detail::Text(text) => chunk_of(text, request).map(DetailStep::Chunk),
+        convert::Detail::Json(value) => Ok(DetailStep::Write(value)),
+    }
+}
+
+/// The chunk of a detail's whole `text` that `request` asks for. The
+/// caller checked its revision.
+pub(super) fn chunk_of(
+    text: &str,
+    request: &proto::DetailRequest,
+) -> Result<proto::DetailChunk, String> {
     let truncated = text.len() > proto::MAX_DETAIL;
-    let total = floor_boundary(&text, proto::MAX_DETAIL);
+    let total = floor_boundary(text, proto::MAX_DETAIL);
     let offset = usize::try_from(request.offset).unwrap_or(usize::MAX);
     if offset > total || !text.is_char_boundary(offset) {
         return Err("That's not where a chunk of it starts.".into());
     }
-    let end = floor_boundary(&text, (offset + proto::DETAIL_CHUNK).min(total));
+    let end = floor_boundary(text, (offset + proto::DETAIL_CHUNK).min(total));
     Ok(proto::DetailChunk {
         item: request.item,
-        rev,
+        rev: request.rev,
         part: request.part,
         offset: request.offset,
         text: text.get(offset..end).ok_or("That's not where a chunk of it starts.")?.to_owned(),
         total: total as u64,
         truncated,
     })
+}
+
+/// A detail's text written out, to hold: cut at the first character
+/// boundary past [`proto::MAX_DETAIL`], which still says it was cut short.
+pub(super) fn held_text(mut text: String) -> Arc<str> {
+    if text.len() > proto::MAX_DETAIL + 1 {
+        let mut end = proto::MAX_DETAIL + 1;
+        while !text.is_char_boundary(end) {
+            end += 1;
+        }
+        text.truncate(end);
+    }
+    text.into()
 }
 
 /// The last character boundary of `text` at or before `at`.
@@ -253,6 +315,18 @@ mod tests {
         }
     }
 
+    /// The chunk `request` asks for, of an output (written out at once).
+    fn chunk(
+        history: &[Item],
+        revs: &[u64],
+        request: &proto::DetailRequest,
+    ) -> Result<proto::DetailChunk, String> {
+        match detail_chunk(history, revs, request, None)? {
+            DetailStep::Chunk(chunk) => Ok(chunk),
+            DetailStep::Write(_) => panic!("an output is never written out"),
+        }
+    }
+
     #[test]
     fn only_a_rich_connection_gets_meta() {
         let history = [tool(7, "ok")];
@@ -274,24 +348,46 @@ mod tests {
     fn details_come_in_chunks_of_the_revision_asked_for() {
         let big = "é".repeat(proto::DETAIL_CHUNK); // two bytes each
         let history = [tool(7, &big)];
-        let first = detail_chunk(&history, &[4], &request(4, 0)).unwrap();
+        let first = chunk(&history, &[4], &request(4, 0)).unwrap();
         assert_eq!(first.total, big.len() as u64);
         assert_eq!(first.text.len(), proto::DETAIL_CHUNK);
         assert!(!first.done() && !first.truncated);
-        let second = detail_chunk(&history, &[4], &request(4, first.text.len() as u64)).unwrap();
+        let second = chunk(&history, &[4], &request(4, first.text.len() as u64)).unwrap();
         assert!(second.done());
         assert_eq!(first.text + &second.text, big);
         // Another revision, or not a boundary: refused.
-        assert!(detail_chunk(&history, &[5], &request(4, 0)).is_err());
-        assert!(detail_chunk(&history, &[4], &request(4, 1)).is_err());
+        assert!(chunk(&history, &[5], &request(4, 0)).is_err());
+        assert!(chunk(&history, &[4], &request(4, 1)).is_err());
     }
 
     #[test]
     fn details_stop_at_the_cap() {
         let huge = "x".repeat(proto::MAX_DETAIL + 10);
         let history = [tool(7, &huge)];
-        let chunk = detail_chunk(&history, &[1], &request(1, 0)).unwrap();
+        let chunk = chunk(&history, &[1], &request(1, 0)).unwrap();
         assert!(chunk.truncated);
         assert_eq!(chunk.total, proto::MAX_DETAIL as u64);
+        // What's held for the next chunks keeps no more than that.
+        let held = held_text(huge);
+        assert_eq!(held.len(), proto::MAX_DETAIL + 1);
+        assert_eq!(chunk_of(&held, &request(1, 0)).unwrap(), chunk);
+    }
+
+    #[test]
+    fn an_input_is_written_out_once_then_cut_from_what_is_held() {
+        let history = [tool(7, "ok")];
+        let input = proto::DetailRequest { part: proto::DetailPart::ToolInput, ..request(4, 0) };
+        let Ok(DetailStep::Write(value)) = detail_chunk(&history, &[4], &input, None) else {
+            panic!("an input is written out off the main thread")
+        };
+        let text = value.to_string();
+        let first = chunk_of(&text, &input).unwrap();
+        assert!(first.done() && first.text == r#"{"command":"cargo test"}"#);
+        // What's held answers without writing it out again; a new revision doesn't.
+        let Ok(DetailStep::Chunk(again)) = detail_chunk(&history, &[4], &input, Some(&text)) else {
+            panic!()
+        };
+        assert_eq!(again, first);
+        assert!(detail_chunk(&history, &[5], &input, Some(&text)).is_err());
     }
 }

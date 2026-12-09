@@ -595,6 +595,10 @@ impl World {
                 images: vec![],
             },
         );
+        self.add_thread("t-tools", hal, "Tidy the parser module", None, None);
+        for tool in detail::tool_inputs() {
+            self.push("t-tools", ItemKind::Tool(tool));
+        }
         // One worktree in each state, for the branch icons: merged, fresh
         // (nothing done yet) and unmerged.
         self.add_thread(

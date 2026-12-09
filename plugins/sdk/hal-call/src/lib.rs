@@ -34,6 +34,30 @@ pub struct HalCall {
     pub detail: String,
 }
 
+/// A subagent's report as an Agent or Task call's row draws it (markdown):
+/// without Claude Code's hand-back frame (the preamble up to "The report
+/// follows:", the `agentId:` footer, the `<usage>` block) and without its
+/// common indentation. The Mac's row and the phones' read it the same way.
+pub fn agent_report(content: &str) -> String {
+    let body = content.split_once("The report follows:").map_or(content, |(_, rest)| rest);
+    let body = body.split("\nagentId:").next().unwrap_or(body);
+    let body = body.split("\n<usage>").next().unwrap_or(body);
+    let lines: Vec<&str> = body.lines().collect();
+    let indent = lines
+        .iter()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| l.len() - l.trim_start().len())
+        .min()
+        .unwrap_or(0);
+    lines
+        .iter()
+        .map(|l| l.get(indent..).unwrap_or_else(|| l.trim_start()))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_owned()
+}
+
 /// The command's words from the host's one-line summary (`hal call tasks
 /// list`), for calls whose input isn't there (subagent steps) or won't parse
 /// (cut short). Quoted words come out split, which only touches the detail.
@@ -554,6 +578,14 @@ mod tests {
         );
         assert_eq!(row("call preview show-at x a.png").0, "Preview · show-at");
         assert_eq!(row("call preview close"), ("Preview · close".into(), String::new()));
+    }
+
+    #[test]
+    fn agent_reports_lose_their_frame() {
+        let raw =
+            "Done. The report follows:\n\n    ## Found\n    - a\n\nagentId: x1\n<usage>9</usage>";
+        assert_eq!(agent_report(raw), "## Found\n- a");
+        assert_eq!(agent_report("  plain\n  text"), "plain\ntext");
     }
 
     #[test]

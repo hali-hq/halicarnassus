@@ -3190,7 +3190,7 @@ fn tool_call(thread: &str, id: u64, tool: &ToolItem, thread_running: bool) -> El
                         .border_color("border")
                         .text_sm()
                         .text_color("text")
-                        .child(markdown(clean_agent_output(&output.content)))
+                        .child(markdown(hal_sdk::hal_call::agent_report(&output.content)))
                 } else {
                     tool_output(&output.content, output.is_error)
                 })
@@ -4093,28 +4093,6 @@ fn subagent_steps(steps: &[SubStep], tail: Option<usize>) -> El {
                 }
             }
         }))
-}
-
-/// The subagent's own report, without Claude Code's hand-back framing
-/// (preamble, `agentId:` footer, `<usage>` block) and its indentation.
-fn clean_agent_output(content: &str) -> String {
-    let body = content.split_once("The report follows:").map_or(content, |(_, rest)| rest);
-    let body = body.split("\nagentId:").next().unwrap_or(body);
-    let body = body.split("\n<usage>").next().unwrap_or(body);
-    let lines: Vec<&str> = body.lines().collect();
-    let indent = lines
-        .iter()
-        .filter(|l| !l.trim().is_empty())
-        .map(|l| l.len() - l.trim_start().len())
-        .min()
-        .unwrap_or(0);
-    lines
-        .iter()
-        .map(|l| l.get(indent..).unwrap_or_else(|| l.trim_start()))
-        .collect::<Vec<_>>()
-        .join("\n")
-        .trim()
-        .to_owned()
 }
 
 // ---- Small components -----------------------------------------------------------------

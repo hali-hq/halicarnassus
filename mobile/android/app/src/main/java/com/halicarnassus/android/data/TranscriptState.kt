@@ -32,6 +32,8 @@ data class FullOutputRequest(
     val error: Boolean,
     val inline: String,
     val cut: Boolean,
+    /** The tool's name, to read its input by ([com.halicarnassus.core.readToolInput]). */
+    val tool: String = "",
 )
 
 /**

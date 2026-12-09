@@ -7,6 +7,12 @@
 //! (past [`proto::MAX_DETAIL`]: it ends there) and a flaky one whose every
 //! other fetch fails, for the retry, and a Write whose 33 KB input comes cut
 //! short too.
+//!
+//! "Tidy the parser module" (`t-tools`, [`tool_inputs`]) has one call of
+//! each input shape the phones read (a command, Claude's and Codex's edits,
+//! a path-only approval, a checklist, a plan, an unknown tool), an Edit whose
+//! 40 KB input comes cut short, and an Agent with a report and steps whose
+//! every other fetch fails.
 
 use std::collections::hash_map::DefaultHasher;
 use std::fmt::Write as _;
@@ -20,12 +26,115 @@ use hal_remote_proto::{
 /// The file the seeded Write writes.
 const REPORT: &str = "notes/build-report.md";
 
-/// The whole input of the seeded Write, as JSON (`None` for another tool).
+/// The file the seeded cut Edit changes.
+const TABLE: &str = "src/token_table.rs";
+
+/// The seeded Agent's summary.
+const SURVEY: &str = "Survey the parser";
+
+/// The whole input of the seeded Write and cut Edit, as JSON (`None` for
+/// another tool).
 fn whole_input(tool: &Tool) -> Option<String> {
+    if tool.summary == TABLE {
+        let row = |n: &str| format!("    Token::Word(\"{n}\"),\n");
+        let old: String = (0..900).map(|i| row(&format!("w{i}"))).collect();
+        let new: String = (0..900).map(|i| row(&format!("word_{i}"))).collect();
+        let input = serde_json::json!({ "file_path": TABLE, "old_string": old, "new_string": new });
+        return Some(input.to_string());
+    }
     (tool.summary == REPORT).then(|| {
         let content = "## Step ok\nCache warm, 12 ms, nothing to rebuild.\n".repeat(700);
         serde_json::json!({ "file_path": REPORT, "content": content }).to_string()
     })
+}
+
+/// The seeded Agent's steps.
+fn steps() -> Vec<proto::SubStep> {
+    let tool = |id: &str, name: &str, summary: &str, status| proto::SubStep::Tool {
+        id: id.into(),
+        name: name.into(),
+        summary: summary.into(),
+        status,
+    };
+    vec![
+        proto::SubStep::Text { text: "I'll start with the **lexer**.".into() },
+        tool("s1", "Read", "src/lexer.rs", proto::SubStepStatus::Done),
+        tool("s2", "Grep", "fn parse_", proto::SubStepStatus::Done),
+        tool("s3", "Bash", "cargo test -p parser", proto::SubStepStatus::Failed),
+        tool("s4", "Read", "src/parser.rs", proto::SubStepStatus::Done),
+    ]
+}
+
+/// Whether the next fetch of the Agent's steps fails.
+static FLAKY_STEPS: AtomicBool = AtomicBool::new(true);
+
+/// One call of each input shape the phones read, as the Mac sends them.
+pub fn tool_inputs() -> Vec<Tool> {
+    let json = |value: serde_json::Value| value.to_string();
+    let call = |name: &str, summary: &str, input: serde_json::Value| {
+        crate::tool(name, summary, &json(input), "")
+    };
+    let diff = "diff --git a/src/lexer.rs b/src/lexer.rs\n--- a/src/lexer.rs\n+++ b/src/lexer.rs\n\
+                @@ -3,2 +3,2 @@\n-fn skip(s: &str) {\n+fn skip_space(s: &str) {\n     trim(s)\n\
+                diff --git a/src/parser.rs b/src/parser.rs\n--- a/src/parser.rs\n+++ b/src/parser.rs\n\
+                @@ -10 +10 @@\n-    skip(s);\n+    skip_space(s);";
+    let mut cut = crate::tool("Edit", TABLE, "", "Edited src/token_table.rs");
+    let mut input = whole_input(&cut).unwrap_or_default();
+    proto::truncate(&mut input);
+    cut.input = input;
+    let mut approval =
+        call("Edit", "src/lexer.rs", serde_json::json!({ "file_path": "src/lexer.rs" }));
+    approval.output = None;
+    approval.permission =
+        Some(proto::Permission::Pending { description: None, can_remember: false });
+    let mut agent =
+        call("Agent", SURVEY, serde_json::json!({ "prompt": "Find every parse entry point." }));
+    agent.output = Some(proto::ToolOutput {
+        text: "Async agent finished. The report follows:\n\n    ## Entry points\n\n    - `parse_expr` in **src/parser.rs**\n    - `parse_stmt`, which calls it\n\nagentId: a5f0\n<usage>tokens: 812</usage>".into(),
+        error: false,
+        truncated: false,
+    });
+    vec![
+        call(
+            "Bash",
+            "cargo test -p parser",
+            serde_json::json!({ "command": "cargo test -p parser \\\n  -- --nocapture" }),
+        ),
+        call(
+            "Edit",
+            "src/lexer.rs",
+            serde_json::json!({ "file_path": "src/lexer.rs", "old_string": "fn skip(s: &str) {", "new_string": "fn skip_space(s: &str) {\n    // Spaces and tabs." }),
+        ),
+        call(
+            "MultiEdit",
+            "src/parser.rs",
+            serde_json::json!({ "file_path": "src/parser.rs", "edits": [{ "old_string": "skip(s);", "new_string": "skip_space(s);" }, { "old_string": "let n = 1;", "new_string": "let n = 2;" }] }),
+        ),
+        call(
+            "Edit",
+            "2 files",
+            serde_json::json!({ "file_path": "src/lexer.rs", "files": ["src/lexer.rs", "src/parser.rs"], "diff": diff }),
+        ),
+        cut,
+        call(
+            "Write",
+            "src/span.rs",
+            serde_json::json!({ "file_path": "src/span.rs", "content": "pub struct Span {\n    pub start: usize,\n    pub end: usize,\n}" }),
+        ),
+        call(
+            "TodoWrite",
+            "3 tasks",
+            serde_json::json!({ "todos": [{ "content": "Rename skip", "status": "completed" }, { "content": "Split the parser", "status": "in_progress" }, { "content": "Write the tests", "status": "pending" }] }),
+        ),
+        call(
+            "ExitPlanMode",
+            "plan",
+            serde_json::json!({ "plan": "## Plan\n\n1. Rename `skip` to `skip_space`.\n2. Move statements to **stmt.rs**." }),
+        ),
+        call("Frobnicate", "the parser", serde_json::json!({ "level": 3, "dry_run": true })),
+        agent,
+        approval,
+    ]
 }
 
 /// The seeded commands and how much they print.
@@ -77,10 +186,15 @@ pub fn with_meta(items: &[Item]) -> Vec<Item> {
         .map(|item| {
             let mut item = item.clone();
             let tool = match &item.kind {
-                ItemKind::Tool(tool) => Some(ToolMeta {
-                    input_bytes: whole_input(tool).map_or(tool.input.len(), |w| w.len()) as u64,
-                    ..ToolMeta::default()
-                }),
+                ItemKind::Tool(tool) => {
+                    let steps = if tool.summary == SURVEY { steps() } else { Vec::new() };
+                    Some(ToolMeta {
+                        input_bytes: whole_input(tool).map_or(tool.input.len(), |w| w.len()) as u64,
+                        sub_steps: steps.len() as u32,
+                        last_step: (!steps.is_empty()).then(|| "Read src/parser.rs".into()),
+                        ..ToolMeta::default()
+                    })
+                }
                 _ => None,
             };
             let meta = ItemMeta { rev: rev(&item.kind), tool, ..ItemMeta::default() };
@@ -115,6 +229,12 @@ pub fn chunk(items: &[Item], request: &DetailRequest) -> Result<DetailChunk, Str
             whole_output(tool)
                 .or_else(|| tool.output.as_ref().map(|o| o.text.clone()))
                 .unwrap_or_default()
+        }
+        DetailPart::SubSteps if tool.summary == SURVEY => {
+            if request.offset == 0 && FLAKY_STEPS.fetch_xor(true, Ordering::Relaxed) {
+                return Err("The steps couldn't be read just now".into());
+            }
+            serde_json::to_string(&steps()).map_err(|e| e.to_string())?
         }
         DetailPart::SubSteps | DetailPart::Unknown => return Err("No such detail".into()),
     };
@@ -192,6 +312,48 @@ mod tests {
         // The flaky one fails, then loads.
         assert!(fetch(&items, 3).is_err());
         assert_eq!(fetch(&items, 3).unwrap().0.len(), 24 * 1024);
+    }
+
+    #[test]
+    fn the_agents_steps_fail_then_load_and_the_cut_edit_comes_whole() {
+        let items: Vec<Item> = tool_inputs()
+            .into_iter()
+            .enumerate()
+            .map(|(i, tool)| Item {
+                id: i as u64 + 1,
+                ix: i as u64,
+                at: None,
+                kind: ItemKind::Tool(tool),
+                meta: None,
+            })
+            .collect();
+        let items = with_meta(&items);
+        let find = |summary: &str| {
+            items
+                .iter()
+                .find(|i| matches!(&i.kind, ItemKind::Tool(t) if t.summary == summary))
+                .unwrap()
+        };
+        let ask = |item: &Item, part| DetailRequest {
+            thread: "t-tools".into(),
+            item: item.id,
+            rev: item.meta.as_ref().unwrap().rev,
+            part,
+            offset: 0,
+        };
+        let agent = find(SURVEY);
+        assert_eq!(agent.meta.as_ref().unwrap().tool.as_ref().unwrap().sub_steps, 5);
+        assert!(chunk(&items, &ask(agent, DetailPart::SubSteps)).is_err());
+        let steps = chunk(&items, &ask(agent, DetailPart::SubSteps)).unwrap();
+        assert!(steps.done());
+        let parsed: Vec<proto::SubStep> = serde_json::from_str(&steps.text).unwrap();
+        assert_eq!(parsed.len(), 5);
+        let edit = find(TABLE);
+        let ItemKind::Tool(tool) = &edit.kind else { panic!() };
+        assert!(serde_json::from_str::<serde_json::Value>(&tool.input).is_err(), "cut short");
+        let whole = chunk(&items, &ask(edit, DetailPart::ToolInput)).unwrap();
+        assert!(whole.done());
+        assert!(serde_json::from_str::<serde_json::Value>(&whole.text).is_ok());
     }
 
     #[test]

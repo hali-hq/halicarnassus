@@ -686,6 +686,9 @@ private fun ToolRow(
             if (tool.images.isNotEmpty()) {
                 ThumbnailStrip(tool.images, Modifier.padding(start = 22.dp, top = 4.dp, bottom = 6.dp))
             }
+            if (tool.steps > 0u && !open) {
+                StepsLine(tool.steps, tool.lastStep, Modifier.padding(start = 26.dp, bottom = 4.dp))
+            }
             AnimatedVisibility(open) {
                 ToolDetails(tool, Modifier.padding(start = 22.dp, top = 4.dp, bottom = 4.dp), id, liveTranscript(actions))
             }
@@ -769,11 +772,19 @@ private fun ToolDetails(
                     tool.summary,
                     tool.inputTruncated,
                     transcript,
+                    tool = tool.name,
+                    view = tool.inputView,
                 )
             }
         }
+        if (tool.steps > 0u && transcript?.supportsDetail == true) {
+            SubSteps(item, transcript)
+        }
         tool.output?.let { output ->
-            if (output.text.isNotBlank() || output.truncated) {
+            val report = output.report
+            if (report != null) {
+                SelectionContainer { AgentReport(report) }
+            } else if (output.text.isNotBlank() || output.truncated) {
                 SelectionContainer {
                     ToolBox(
                         output.text,

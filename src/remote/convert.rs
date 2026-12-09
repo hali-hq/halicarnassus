@@ -866,23 +866,30 @@ fn item_meta(item: &Item, out: &proto::Item, input_bytes: usize, rev: u64) -> pr
     meta
 }
 
-/// The whole of `part` of `item` ([`proto::Request::ItemDetail`]), before
-/// it's cut into chunks.
-pub fn item_detail(
-    item: &Item,
-    part: proto::DetailPart,
-) -> Result<std::borrow::Cow<'_, str>, String> {
+/// The whole of `part` of an item ([`item_detail`]), before it's cut into
+/// chunks.
+pub enum Detail<'a> {
+    /// Its text, borrowed: each chunk copies only its own slice of a long
+    /// output.
+    Text(&'a str),
+    /// A value to write out as JSON first (a tool's input, a subagent's
+    /// steps). Slow for a big one (8 ms for 8 MB), so it's written off the
+    /// main thread, once for all its chunks.
+    Json(Value),
+}
+
+/// The whole of `part` of `item` ([`proto::Request::ItemDetail`]).
+pub fn item_detail(item: &Item, part: proto::DetailPart) -> Result<Detail<'_>, String> {
     let ItemKind::Tool(tool) = &item.kind else {
         return Err("Only tool calls have details.".into());
     };
     match part {
         proto::DetailPart::ToolInput => {
             let input = tool_input(tool);
-            Ok(if input.is_null() { String::new() } else { input.to_string() }.into())
+            Ok(if input.is_null() { Detail::Text("") } else { Detail::Json(input) })
         }
-        // Borrowed: each chunk copies only its own slice of a long output.
         proto::DetailPart::ToolOutput => {
-            Ok(tool.output.as_ref().map_or("", |o| o.content.as_str()).into())
+            Ok(Detail::Text(tool.output.as_ref().map_or("", |o| o.content.as_str())))
         }
         proto::DetailPart::SubSteps => {
             let steps: Vec<proto::SubStep> = tool
@@ -906,7 +913,7 @@ pub fn item_detail(
                     }
                 })
                 .collect();
-            serde_json::to_string(&steps).map(Into::into).map_err(|e| e.to_string())
+            serde_json::to_value(&steps).map(Detail::Json).map_err(|e| e.to_string())
         }
         proto::DetailPart::Unknown => {
             Err("The remote computer doesn't know that detail: update it.".into())

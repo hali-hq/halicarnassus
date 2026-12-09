@@ -825,3 +825,33 @@ fn a_cut_input_is_marked_from_the_items_meta() {
     // An older Mac sends no meta: nothing says it was cut.
     assert!(!cut(item_view(&item(None), 0, &[], &[])));
 }
+
+#[test]
+fn a_tool_row_reads_its_input_steps_and_report() {
+    let meta = proto::ToolMeta {
+        input_bytes: 40_000,
+        sub_steps: 7,
+        last_step: Some("Read a.rs".into()),
+        ..proto::ToolMeta::default()
+    };
+    // A cut Edit isn't read: its source shows, marked cut.
+    let cut = tool_view(&tool("Edit", r#"{"old_string": "a"#, ""), Some(&meta), &[]);
+    assert!(cut.input_truncated);
+    assert_eq!(cut.input_view, None);
+    let edit = tool_view(&tool("Edit", r#"{"old_string": "a", "new_string": "b"}"#, ""), None, &[]);
+    assert!(matches!(edit.input_view, Some(InputView::Lines { .. })));
+    // An agent: its steps from the meta, its report without the frame.
+    let mut agent = tool("Agent", r#"{"prompt": "look"}"#, "look");
+    agent.output = Some(proto::ToolOutput {
+        text: "The report follows:\n  Found **it**\nagentId: a1".into(),
+        error: false,
+        truncated: false,
+    });
+    let view = tool_view(&agent, Some(&meta), &[]);
+    assert_eq!((view.steps, view.last_step.as_deref()), (7, Some("Read a.rs")));
+    let report = view.output.unwrap().report.expect("a report");
+    assert_eq!(report, markdown::parse("Found **it**"));
+    // Cut short or failed: the text as it came.
+    agent.output.as_mut().unwrap().truncated = true;
+    assert_eq!(tool_view(&agent, None, &[]).output.unwrap().report, None);
+}

@@ -21,15 +21,25 @@ struct ToolBox: View {
     let cut: Bool
     let transcript: TranscriptState?
     var error = false
+    var tool = ""
+    /// How the input reads, when it reads as more than its source.
+    var view: InputView?
 
     var body: some View {
         let hint: String? =
             !cut ? nil : transcript?.supportsDetail == true ? Strings.toolCutTap : Strings.toolTruncated
-        let box = CodeBlock(code: text, label: label, error: error, footnote: hint)
+        let box = Group {
+            if let view {
+                ReadableBox(view: view, label: label, source: text, footnote: hint)
+            } else {
+                CodeBlock(code: text, label: label, error: error, footnote: hint)
+            }
+        }
         if let transcript {
             let open = {
                 transcript.fullOutput = FullOutputRequest(
-                    item: item, part: part, heading: label, call: call, error: error, inline: text, cut: cut)
+                    item: item, part: part, heading: label, call: call, error: error, inline: text, cut: cut,
+                    tool: tool)
             }
             // VoiceOver keeps the box's parts (its Copy button too) and gets one
             // more button, over its foot, that opens it. Taps pass through it.
@@ -80,6 +90,9 @@ private struct FullOutputViewer: View {
     let request: FullOutputRequest
     @Environment(\.dismiss) private var dismiss
     @State private var copied = false
+    /// How the input reads (a diff, a checklist), once read; its source a tap away.
+    @State private var readable: InputView?
+    @State private var source = false
 
     private var fetch: Bool { request.cut && transcript.supportsDetail }
 
@@ -108,6 +121,12 @@ private struct FullOutputViewer: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button(Strings.close) { dismiss() } }
+                if readable != nil {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button(source ? Strings.toolFormatted : Strings.toolSource) { source.toggle() }
+                            .accessibilityIdentifier("fullOutput.source")
+                    }
+                }
                 if let shown {
                     ToolbarItem(placement: .primaryAction) {
                         Button(copied ? Strings.copied : Strings.copy, systemImage: copied ? "checkmark" : "doc.on.doc") {
@@ -125,6 +144,14 @@ private struct FullOutputViewer: View {
                 }
             }
         }
+        .task(id: shown) {
+            guard request.part == .toolInput, let shown else {
+                readable = nil
+                return
+            }
+            let tool = request.tool
+            readable = await Task.detached { readToolInput(name: tool, input: shown) }.value
+        }
         .onAppear { if fetch { load() } }
         .onDisappear { if fetch { transcript.releaseDetail(item: request.item, part: request.part) } }
     }
@@ -132,7 +159,9 @@ private struct FullOutputViewer: View {
     private func load() { transcript.requestDetail(item: request.item, part: request.part) }
 
     @ViewBuilder private func content(_ state: DetailState?) -> some View {
-        if !fetch {
+        if !fetch, let view = readable, !source {
+            ReadableViewer(view: view, note: nil)
+        } else if !fetch {
             OutputLines(text: request.inline, note: request.cut ? Strings.toolTruncated : nil, error: request.error)
         } else {
             detail(state)
@@ -151,6 +180,8 @@ private struct FullOutputViewer: View {
             message(Strings.fullOutputFailed(reason), action: Strings.retry)
         case .outdated:
             message(Strings.fullOutputChanged, action: Strings.fullOutputLoadAgain)
+        case .ready(_, let truncated) where readable != nil && !source:
+            if let readable { ReadableViewer(view: readable, note: truncated ? Strings.fullOutputRest : nil) }
         case .ready(let text, let truncated):
             OutputLines(text: text, note: truncated ? Strings.fullOutputRest : nil, error: request.error)
         }

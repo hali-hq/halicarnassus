@@ -88,13 +88,67 @@ final class FullOutputUITests: XCTestCase {
         close()
     }
 
+    /// Tool inputs read as the Mac's do, a cut one fetched and read, an
+    /// Agent's report and its steps, whose first fetch fails (#606).
+    func testToolInputsReadAsTheMacsDo() throws {
+        let link = try XCTUnwrap(env["HAL_PAIR_LINK_FULL"], "HAL_PAIR_LINK_FULL isn't set")
+        openLogs(link, thread: "Tidy the parser module")
+
+        // Codex's diff, with each file's headers; the viewer keeps the source a tap away.
+        openRow("2 files")
+        XCTAssertTrue(reveal(text("diff --git a/src/parser.rs b/src/parser.rs")).exists, "no second file")
+        shot("input-codex-diff")
+        reveal(box("transcript.toolInput")).tap()
+        let source = app.buttons["fullOutput.source"]
+        XCTAssertTrue(source.waitForExistence(timeout: timeout), "no Source toggle")
+        shot("input-viewer-formatted")
+        source.tap()
+        XCTAssertTrue(text("  \"file_path\": \"src/lexer.rs\",").waitForExistence(timeout: timeout), "no source")
+        shot("input-viewer-source")
+        close()
+        openRow("2 files")
+
+        // A cut Edit: its source, then read once the whole of it is in.
+        openRow("src/token_table.rs")
+        XCTAssertTrue(reveal(app.staticTexts["Cut short · tap to see all"]).exists, "no cut hint")
+        reveal(box("transcript.toolInput")).tap()
+        XCTAssertTrue(
+            app.descendants(matching: .any)["fullOutput.readable"].waitForExistence(timeout: timeout),
+            "the whole input wasn't read")
+        shot("input-cut-edit-read")
+        close()
+        openRow("src/token_table.rs")
+
+        openRow("3 tasks")
+        XCTAssertTrue(reveal(text("Split the parser")).exists, "no checklist")
+        shot("input-todos")
+        openRow("3 tasks")
+
+        // The Agent: steps from the meta; open, the first fetch fails, Retry loads them.
+        let steps = app.descendants(matching: .any)["transcript.steps"]
+        XCTAssertTrue(reveal(steps).exists, "no steps line")
+        XCTAssertTrue(steps.label.hasPrefix("5 steps"), "steps line: \(steps.label)")
+        openRow("Survey the parser")
+        let retry = app.buttons["Retry"]
+        XCTAssertTrue(reveal(retry).waitForExistence(timeout: timeout), "no failure with Retry")
+        shot("steps-failed")
+        retry.tap()
+        XCTAssertTrue(reveal(text("src/lexer.rs")).waitForExistence(timeout: timeout), "the steps didn't load")
+        XCTAssertTrue(reveal(text("Entry points")).exists, "no report")
+        shot("steps-and-report")
+    }
+
+    private func text(_ label: String) -> XCUIElement {
+        app.staticTexts.matching(NSPredicate(format: "label == %@", label)).firstMatch
+    }
+
     /// The tool box `id` of the open row.
     private func box(_ id: String) -> XCUIElement {
         app.descendants(matching: .any).matching(identifier: id).firstMatch
     }
 
-    /// Pair with `link` and open "Read the build logs", its calls unfolded.
-    private func openLogs(_ link: String) {
+    /// Pair with `link` and open `thread`, its calls unfolded.
+    private func openLogs(_ link: String, thread: String = "Read the build logs") {
         app.launchArguments = ["-hal-reset"]
         app.launch()
         let field = app.textFields["pair.link"]
@@ -110,19 +164,24 @@ final class FullOutputUITests: XCTestCase {
         XCTAssertTrue(project.waitForExistence(timeout: timeout), "halicarnassus isn't listed")
         project.tap()
         let row = app.buttons.matching(identifier: "hub.thread")
-            .matching(NSPredicate(format: "label CONTAINS %@", "Read the build logs")).firstMatch
+            .matching(NSPredicate(format: "label CONTAINS %@", thread)).firstMatch
         XCTAssertTrue(row.waitForExistence(timeout: timeout), "the thread isn't in the hub")
         row.tap()
         XCTAssertTrue(app.scrollViews["thread.transcript"].waitForExistence(timeout: timeout), "no transcript")
         let group = app.buttons["toolGroup"].firstMatch
-        if group.waitForExistence(timeout: 5) { group.tap() }
+        // A group holding a pending approval starts open already.
+        if group.waitForExistence(timeout: 5), !app.buttons["transcript.tool"].firstMatch.exists { group.tap() }
     }
 
     /// Tap the call whose row names `command` (opens or closes it).
     private func openRow(_ command: String) {
         let row = app.buttons.matching(identifier: "transcript.tool")
             .matching(NSPredicate(format: "label CONTAINS %@", command)).firstMatch
-        XCTAssertTrue(row.waitForExistence(timeout: timeout), "no row for \(command)")
+        _ = row.waitForExistence(timeout: timeout)
+        // The transcript opens at its end: a row may be above it, or below.
+        let transcript = app.scrollViews["thread.transcript"]
+        for _ in 0..<8 where !(row.exists && row.isHittable) { transcript.swipeDown(velocity: .slow) }
+        XCTAssertTrue(reveal(row).exists, "no row for \(command)")
         row.tap()
     }
 

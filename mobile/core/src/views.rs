@@ -10,6 +10,7 @@ use hal_remote_proto as proto;
 
 use crate::Secret;
 use crate::markdown::{self, MdBlock};
+use crate::tool_input::{self, InputView};
 
 /// Where the connection to the Mac stands.
 #[derive(Clone, Debug, PartialEq, uniffi::Enum)]
@@ -795,6 +796,19 @@ pub struct ToolView {
     /// item meta.
     #[uniffi(default = false)]
     pub input_truncated: bool,
+    /// How `input` reads (a command, a diff, a checklist, a plan). `None`:
+    /// show `input` itself, as for a cut or streaming one; the viewer reads
+    /// the whole input ([`crate::read_tool_input`]). The source stays a tap
+    /// away either way.
+    #[uniffi(default = None)]
+    pub input_view: Option<InputView>,
+    /// How many steps its subagent took, and the last as a line, from a Mac
+    /// that sends item meta. The open row fetches them all
+    /// ([`crate::DetailPart::SubSteps`], read with [`crate::read_sub_steps`]).
+    #[uniffi(default = 0)]
+    pub steps: u32,
+    #[uniffi(default = None)]
+    pub last_step: Option<String>,
 }
 
 /// The pictures an agent showed the user with `hal call preview show`.
@@ -837,6 +851,10 @@ pub struct ToolOutputView {
     pub text: String,
     pub error: bool,
     pub truncated: bool,
+    /// An Agent or Task call's report, whole and without Claude Code's
+    /// frame, as markdown: draw it instead of `text`.
+    #[uniffi(default = None)]
+    pub report: Option<Vec<MdBlock>>,
 }
 
 #[derive(Clone, Debug, PartialEq, uniffi::Enum)]
@@ -938,6 +956,12 @@ fn tool_view(
     ToolView {
         // The whole input, as JSON, is longer than what came.
         input_truncated: meta.is_some_and(|meta| meta.input_bytes > tool.input.len() as u64),
+        input_view: input
+            .as_ref()
+            .filter(|_| meta.is_none_or(|meta| meta.input_bytes <= tool.input.len() as u64))
+            .and_then(|input| tool_input::read(&tool.name, input)),
+        steps: meta.map_or(0, |meta| meta.sub_steps),
+        last_step: meta.and_then(|meta| meta.last_step.clone()),
         preview: call.as_ref().and_then(|call| preview_card(tool, call, &image_captions)),
         hal_call: call.map(|call| hal_call_view(call.words, call.command_line, plugins)),
         image_captions,
@@ -949,6 +973,8 @@ fn tool_view(
             .and_then(|value| serde_json::to_string_pretty(value).ok())
             .unwrap_or_else(|| tool.input.clone()),
         output: tool.output.as_ref().map(|o| ToolOutputView {
+            report: (matches!(tool.name.as_str(), "Agent" | "Task") && !o.error && !o.truncated)
+                .then(|| markdown::parse_linking(&hal_call::agent_report(&o.text), &[], &[])),
             text: o.text.clone(),
             error: o.error,
             truncated: o.truncated,

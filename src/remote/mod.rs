@@ -574,6 +574,8 @@ struct Remote {
     /// of ([`archive::tell_changed`]).
     sent_archive_rev: u64,
     images: Images,
+    /// The detail being fetched, written out once for its chunks.
+    held_detail: Option<rich::HeldDetail>,
     /// Images uploaded and not sent yet: (upload id, device, the stored copy).
     uploads: VecDeque<(String, String, Attachment)>,
     tailscale: Ts,
@@ -638,6 +640,7 @@ impl Remote {
             sent_threads: HashMap::new(),
             sent_archive_rev: 0,
             images: Images::default(),
+            held_detail: None,
             uploads: VecDeque::new(),
             tailscale: Ts::default(),
             devices_loaded: false,
@@ -2370,6 +2373,9 @@ fn inbound(inbound: Inbound, cx: &mut App) {
             views::closed(conn, cx);
             let remote = cx.global_mut::<Remote>();
             remote.hal.closed(conn);
+            if remote.held_detail.as_ref().is_some_and(|held| held.conn == conn) {
+                remote.held_detail = None;
+            }
             if remote.conns.remove(&conn).is_some() && !has_full(remote) {
                 remote.sent_projects.clear();
                 remote.sent_threads.clear();
@@ -3327,10 +3333,18 @@ async fn answer(
         }),
         Request::ItemDetail(request) => {
             let entity = loaded(conn, &request.thread, cx).await?;
-            cx.update(|cx| {
+            let step = cx.update(|cx| {
                 allowed(conn, &device, cx)?;
                 item_detail(conn, &request, &entity, cx)
-            })
+            })?;
+            match step {
+                rich::DetailStep::Chunk(chunk) => Ok(Response::ItemDetail(chunk)),
+                rich::DetailStep::Write(value) => {
+                    let text: Arc<str> =
+                        on_own_thread(move || Ok(rich::held_text(value.to_string()))).await?;
+                    cx.update(|cx| hold_detail(conn, &request, text, cx)).map(Response::ItemDetail)
+                }
+            }
         }
         Request::NewThread(new) => new_thread(new, conn, &device, cx).await,
         Request::Hal { args, from, cwd } => hal::run(conn, args, from, cwd, cx).await,
@@ -3697,19 +3711,47 @@ fn mark_seen(conn: u64, thread: &str, cx: &mut App) -> Result<Response, String> 
 }
 
 /// [`Request::ItemDetail`]: a chunk of an item's detail, for a connection
-/// that asked for details.
+/// that asked for details, or the value to write out first. The chunks after
+/// the first are cut from the text held for them ([`hold_detail`]).
 fn item_detail(
     conn: u64,
     request: &proto::DetailRequest,
     entity: &gpui::Entity<crate::thread::Thread>,
-    cx: &App,
-) -> Result<Response, String> {
+    cx: &mut App,
+) -> Result<rich::DetailStep, String> {
     if !granted(conn, cx).detail {
         return Err("This connection didn't ask for item details.".into());
     }
+    let remote = cx.global::<Remote>();
+    let held =
+        remote.held_detail.as_ref().filter(|h| h.is_for(conn, request)).map(|h| h.text.clone());
     let revs = app_state::get(cx).read(cx).item_revs(&request.thread);
     let history = entity.read(cx).history()?;
-    rich::detail_chunk(history, revs, request).map(Response::ItemDetail)
+    let step = rich::detail_chunk(history, revs, request, held.as_deref())?;
+    if held.is_some() && matches!(&step, rich::DetailStep::Chunk(chunk) if chunk.done()) {
+        cx.global_mut::<Remote>().held_detail = None;
+    }
+    Ok(step)
+}
+
+/// The first chunk of a detail written out off the main thread, holding
+/// `text` for the chunks after it (in place of any other held).
+fn hold_detail(
+    conn: u64,
+    request: &proto::DetailRequest,
+    text: Arc<str>,
+    cx: &mut App,
+) -> Result<proto::DetailChunk, String> {
+    let chunk = rich::chunk_of(&text, request)?;
+    cx.global_mut::<Remote>().held_detail = (!chunk.done()).then(|| rich::HeldDetail {
+        conn,
+        thread: request.thread.clone(),
+        item: request.item,
+        rev: request.rev,
+        part: request.part,
+        text,
+    });
+    Ok(chunk)
 }
 
 /// Run `f` on a thread of its own (it may block a while, which mustn't tie
@@ -4792,7 +4834,7 @@ mod tests {
             offset: 0,
         };
         let detail = app.update(|cx| item_detail(2, &request, &thread, cx)).unwrap();
-        let Response::ItemDetail(chunk) = detail else { panic!() };
+        let rich::DetailStep::Chunk(chunk) = detail else { panic!() };
         assert!(chunk.done() && chunk.text == output);
         // The phone asked for neither details nor marking seen itself.
         assert!(app.update(|cx| item_detail(1, &request, &thread, cx)).is_err());

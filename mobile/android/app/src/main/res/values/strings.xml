@@ -236,6 +236,19 @@
     <string name="tool_no_output">(no output)</string>
     <string name="item_unknown">Update the app to see this item</string>
     <string name="tool_cut_tap">Cut short · tap to see all</string>
+    <string name="tool_more_lines">… %1$d more lines · tap to see all</string>
+    <string name="tool_source">Source</string>
+    <string name="todo_done">Done</string>
+    <string name="todo_in_progress">In progress</string>
+    <string name="todo_pending">Pending</string>
+    <string name="tool_formatted">Formatted</string>
+    <string name="tool_steps_heading">Steps</string>
+    <string name="tool_steps_loading">Loading the steps…</string>
+    <string name="tool_steps_failed">Couldn\'t load the steps: %1$s</string>
+    <plurals name="tool_steps">
+        <item quantity="one">%1$d step</item>
+        <item quantity="other">%1$d steps</item>
+    </plurals>
     <string name="full_output_open_input">Open the full input</string>
     <string name="full_output_open_output">Open the full output</string>
     <string name="full_output_loading">Loading all of it…</string>

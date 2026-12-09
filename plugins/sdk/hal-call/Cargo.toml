@@ -1,7 +1,8 @@
 # How a call of the `hal` tool reads in a transcript row. Pure and without
 # dependencies: the conversation plugin and the preview use it through
 # `hal_sdk::hal_call`, the mobile core (mobile/core) and the host's phone
-# conversion by path. It also reads the preview's `show` words. It lives in the SDK's folder so the
+# conversion by path. It also reads the preview's `show` words and cleans a
+# subagent's report (`agent_report`). It lives in the SDK's folder so the
 # app's SDK copy, which customized and project plugins build against,
 # carries it.
 [package]

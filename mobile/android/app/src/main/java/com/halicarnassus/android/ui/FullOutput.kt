@@ -42,6 +42,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -76,6 +77,8 @@ import com.halicarnassus.android.data.FullOutputRequest
 import com.halicarnassus.android.data.TranscriptState
 import com.halicarnassus.core.DetailPart
 import com.halicarnassus.core.DetailState
+import com.halicarnassus.core.InputView
+import com.halicarnassus.core.readToolInput
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -99,6 +102,8 @@ internal fun ToolBox(
     cut: Boolean,
     transcript: TranscriptState?,
     error: Boolean = false,
+    tool: String = "",
+    view: InputView? = null,
 ) {
     val hint = when {
         !cut -> null
@@ -114,10 +119,14 @@ internal fun ToolBox(
         Modifier
             .clip(HalTheme.shapes.card)
             .clickable(onClickLabel = open, role = Role.Button) {
-                transcript.fullOutput = FullOutputRequest(item, part, label, call, error, text, cut)
+                transcript.fullOutput = FullOutputRequest(item, part, label, call, error, text, cut, tool)
             }
     }
-    CodeBlock(text, modifier, label = label, error = error, footnote = hint)
+    if (view != null) {
+        ReadableBox(view, label, text, modifier, hint)
+    } else {
+        CodeBlock(text, modifier, label = label, error = error, footnote = hint)
+    }
 }
 
 /**
@@ -168,6 +177,16 @@ private fun FullOutputViewer(transcript: TranscriptState, request: FullOutputReq
         state is DetailState.Ready -> state.text
         else -> null
     }
+    // An input reads as its tool's does (a diff, a checklist), its source a tap away.
+    val readable by produceState<InputView?>(null, shown, request.tool) {
+        value = if (part == DetailPart.TOOL_INPUT && shown != null) {
+            withContext(Dispatchers.Default) { readToolInput(request.tool, shown) }
+        } else {
+            null
+        }
+    }
+    var source by remember { mutableStateOf(false) }
+    val formatted = readable.takeIf { !source }
     val context = LocalContext.current
     val view = LocalView.current
     // Android 13+ confirms a copy itself; older ones get the check for a moment.
@@ -232,6 +251,11 @@ private fun FullOutputViewer(transcript: TranscriptState, request: FullOutputReq
                             )
                         }
                     }
+                    if (readable != null) {
+                        TextButton(onClick = { source = !source }) {
+                            Text(stringResource(if (source) R.string.tool_formatted else R.string.tool_source))
+                        }
+                    }
                     if (shown != null) {
                         IconButton(onClick = {
                             HalHaptics.confirm(view)
@@ -269,6 +293,7 @@ private fun FullOutputViewer(transcript: TranscriptState, request: FullOutputReq
                 }
                 val retry = { transcript.requestDetail(item, part) }
                 when {
+                    !fetch && formatted != null -> ReadableViewer(formatted, null)
                     !fetch -> OutputLines(
                         request.inline,
                         if (request.cut) stringResource(R.string.tool_truncated) else null,
@@ -294,6 +319,10 @@ private fun FullOutputViewer(transcript: TranscriptState, request: FullOutputReq
                         )
                         OutlinedButton(onClick = retry) { Text(stringResource(R.string.full_output_load_again)) }
                     }
+                    state is DetailState.Ready && formatted != null -> ReadableViewer(
+                        formatted,
+                        if (state.truncated) stringResource(R.string.full_output_rest_on_computer) else null,
+                    )
                     state is DetailState.Ready -> OutputLines(
                         state.text,
                         if (state.truncated) stringResource(R.string.full_output_rest_on_computer) else null,
