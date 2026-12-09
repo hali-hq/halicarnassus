@@ -570,7 +570,7 @@ impl Onboarding {
             project.threads.contains(id)
                 && host::thread(id)
                     .is_some_and(|t| t.session_id.is_none() && t.status == ThreadStatus::Idle)
-                && host::thread_items(id).is_empty()
+                && host::thread_item_count(id) == 0
         });
         let mut included: Vec<String> = existing
             .as_ref()

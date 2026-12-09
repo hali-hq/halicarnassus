@@ -404,6 +404,10 @@ struct Prs {
     /// Threads currently shown in conversation drawer / summary views (drives
     /// narrowed `Topic::ThreadItems` subscription).
     drawer_threads: HashSet<String>,
+    /// Recent threads an open PR list scans for links (`run_thread_scans`):
+    /// their items are heard too, so one whose history was still loading is
+    /// scanned again once it's in.
+    list_threads: HashSet<String>,
     /// Cached `owner/repo#n` → `(thread_id, title)` for O(1) lookup in `render`.
     pr_to_thread: HashMap<String, (String, String)>,
     /// `(thread_id, owner/repo#n)` pairs the user explicitly unlinked (newest
@@ -3049,8 +3053,9 @@ impl Prs {
             Interest::all(Topic::Plugins),
             Interest::all(Topic::Keybindings),
         ];
-        if !self.drawer_threads.is_empty() {
-            wanted.push(Interest::threads(Topic::ThreadItems, self.drawer_threads.iter().cloned()));
+        if !self.drawer_threads.is_empty() || !self.list_threads.is_empty() {
+            let threads = self.drawer_threads.iter().chain(&self.list_threads).cloned();
+            wanted.push(Interest::threads(Topic::ThreadItems, threads));
         }
         interests::subscribe(&wanted);
     }
@@ -3165,10 +3170,20 @@ impl Prs {
     /// `render`.
     fn linked_thread_for(&mut self, key: &Key, _head_branch: &str) -> Option<ThreadSummary> {
         self.probe_project_repos();
-        for t in host::threads() {
+        let since = host::now().saturating_sub(drawer::LIST_SCAN_RECENT_SECS);
+        for t in host::threads().into_iter().filter(|t| t.updated_at >= since) {
             let links = self.thread_links.entry(t.id.clone()).or_default();
-            links.transcript.scan(&t.id);
-            links.scanned = true;
+            let mut scan = links.transcript.scan(&t.id, usize::MAX);
+            if scan == threads::Scan::Loading {
+                // A click reads once: `thread-item` loads and keeps the whole
+                // history, so the next scan sees every item rather than miss
+                // the thread's links.
+                if let Some(first) = host::thread_items(&t.id).first() {
+                    host::thread_item(&t.id, first.id);
+                }
+                scan = links.transcript.scan(&t.id, usize::MAX);
+            }
+            links.scanned = scan == threads::Scan::Done;
         }
         self.rebuild_pr_thread_map();
         let pr_name = key.to_string();

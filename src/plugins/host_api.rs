@@ -47,6 +47,22 @@ impl HostState {
 }
 
 impl HostState {
+    /// Whether local thread `id`'s history is still on disk for this caller.
+    /// Then it starts loading in the background, `thread-items-changed`
+    /// follows once it's in, and the caller is told "not yet" rather than the
+    /// whole transcript being read on the main thread (an 8,000-item one took
+    /// up to a second). Agent providers never wait: they build what they send
+    /// the agent from it.
+    fn still_loading(&mut self, thread: &gpui::Entity<Thread>, id: &str) -> bool {
+        if thread.read(self.app()).history_ready() || self.is_provider().is_ok() {
+            return false;
+        }
+        if !self.effects.iter().any(|e| matches!(e, Effect::LoadHistory(t) if t == id)) {
+            self.effects.push(Effect::LoadHistory(id.to_owned()));
+        }
+        true
+    }
+
     /// The calling plugin declared the `importer` capability. It needs no
     /// approval either: reading another app's files takes "read-files".
     fn is_importer(&self) -> Result<(), String> {
@@ -246,6 +262,51 @@ impl Host for HostState {
         let entity = app_state::get(cx).read(cx).thread(&thread, cx)?;
         let thread = entity.read(cx);
         Some(convert_item(&thread.item(item)?.kind, &thread.cwd))
+    }
+
+    fn thread_items_of(
+        &mut self,
+        thread: String,
+        kinds: Vec<t::ItemKind>,
+        tools: Vec<String>,
+    ) -> Option<Vec<t::ItemKey>> {
+        self.reads("thread-items-of", &[Topic::ThreadItems], Read::Thread(&thread));
+        let keep = |kind: t::ItemKind, tool: Option<&str>| {
+            kinds.contains(&kind) || tool.is_some_and(|name| tools.iter().any(|t| t == name))
+        };
+        if ids::is_remote(&thread) {
+            let cx = self.app();
+            return Some(
+                ids::remote(&thread)
+                    .map(|r| routing::item_keys_where(r, keep, cx))
+                    .unwrap_or_default(),
+            );
+        }
+        let Some(entity) = ({
+            let cx = self.app();
+            app_state::get(cx).read(cx).thread(&thread, cx)
+        }) else {
+            return Some(Vec::new());
+        };
+        if self.still_loading(&entity, &thread) {
+            return None;
+        }
+        let cx = self.app();
+        let revs = app_state::get(cx).read(cx).item_revs(&thread);
+        Some(keys_where(&thread, entity.read(cx), revs, keep))
+    }
+
+    /// Its item count, from the thread's header (a remote thread's: the items
+    /// held of it): no transcript is read.
+    fn thread_item_count(&mut self, thread: String) -> u64 {
+        self.reads("thread-item-count", &[Topic::ThreadItems], Read::Thread(&thread));
+        let cx = self.app();
+        let count = if ids::is_remote(&thread) {
+            ids::remote(&thread).map_or(0, |r| routing::item_count(r, cx))
+        } else {
+            app_state::get(cx).read(cx).thread(&thread, cx).map_or(0, |t| t.read(cx).item_count())
+        };
+        u64::try_from(count).unwrap_or(u64::MAX)
     }
 
     fn item_sender(&mut self, thread: String, item: u64) -> Option<t::MessageSender> {
@@ -3198,6 +3259,43 @@ fn local_utc_offset() -> i32 {
     crate::log::local_time(crate::store::now_unix()).map_or(0, |t| t.utc_offset)
 }
 
+/// The keys of a loaded thread's items that `keep` takes, by kind and tool name.
+fn keys_where(
+    id: &str,
+    thread: &Thread,
+    revs: &[u64],
+    keep: impl Fn(t::ItemKind, Option<&str>) -> bool,
+) -> Vec<t::ItemKey> {
+    let items = match thread.history() {
+        Ok(items) => items,
+        Err(err) => {
+            log!("[store] couldn't read items of {id}: {err}");
+            return Vec::new();
+        }
+    };
+    items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| {
+            let (kind, tool) = kind_of(&item.kind);
+            keep(kind, tool)
+        })
+        .map(|(ix, item)| t::ItemKey { id: item.id, rev: revs.get(ix).copied().unwrap_or(0) })
+        .collect()
+}
+
+/// Which case of `item` it is, and a tool call's tool name.
+fn kind_of(kind: &ItemKind) -> (t::ItemKind, Option<&str>) {
+    match kind {
+        ItemKind::User { .. } => (t::ItemKind::User, None),
+        ItemKind::Assistant { .. } => (t::ItemKind::Assistant, None),
+        ItemKind::Thinking { .. } => (t::ItemKind::Thinking, None),
+        ItemKind::Tool(tool) => (t::ItemKind::Tool, Some(&tool.name)),
+        ItemKind::TurnEnd { .. } => (t::ItemKind::TurnEnd, None),
+        ItemKind::Notice { .. } => (t::ItemKind::Notice, None),
+    }
+}
+
 fn convert_item(kind: &ItemKind, cwd: &Path) -> t::Item {
     match kind {
         ItemKind::User { text, attachments, .. } => {
@@ -3385,6 +3483,129 @@ mod tests {
                 assert_eq!(Host::keys_for(&mut host, "mention".into()), local_mention);
             });
         });
+    }
+
+    /// A cold thread (its history on disk) saved with notices 1 and 2, in the
+    /// app's thread list.
+    fn cold_thread(dir: &std::path::Path) -> (gpui::TestAppContext, gpui::Entity<Thread>) {
+        use gpui::AppContext as _;
+        let doc = serde_json::json!({"id":"cold","cwd":"/test","mode":"Ask","total_cost":0.0,
+            "created_at":1,"updated_at":2,"items":[
+                {"id":1,"kind":{"Notice":{"text":"one","error":false}}},
+                {"id":2,"kind":{"Notice":{"text":"two","error":false}}}]});
+        let reader = crate::store::database::reader_for_test(dir, &doc);
+        let app = registry::tests::bare_app();
+        let thread = app.update(|cx| {
+            let thread = cx.new(|_| Thread::restore(reader, false).unwrap().unwrap());
+            app_state::get(cx).update(cx, |s, cx| s.insert_for_test(thread.clone(), cx));
+            thread
+        });
+        (app, thread)
+    }
+
+    fn plugin_host(cx: &mut App, provider: bool) -> HostState {
+        let mut host = HostState::new(Default::default(), cx as *mut App, None);
+        host.plugin_id = if provider { "hal.local" } else { "hal.agents" }.into();
+        if provider {
+            host.capabilities = vec![agent::plugins::CAPABILITY.into()];
+        }
+        host
+    }
+
+    fn loads(host: &HostState) -> usize {
+        host.effects.iter().filter(|e| matches!(e, Effect::LoadHistory(id) if id == "cold")).count()
+    }
+
+    /// `thread-items-of` on a cold thread: "not yet" and one background load
+    /// per call, nothing read on the main thread; the count comes from its
+    /// header; an agent provider gets the items at once; once loaded, all
+    /// plugins do. `thread-items` keeps its meaning: the items, always.
+    #[test]
+    fn a_cold_threads_filtered_items_load_in_the_background() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let (app, thread) = cold_thread(&dir);
+        let notices = || vec![t::ItemKind::Notice];
+        app.update(|cx| {
+            let mut host = plugin_host(cx, false);
+            assert_eq!(Host::thread_items_of(&mut host, "cold".into(), notices(), vec![]), None);
+            assert_eq!(
+                Host::thread_items_of(&mut host, "cold".into(), vec![], vec!["Edit".into()]),
+                None
+            );
+            assert_eq!(loads(&host), 1);
+            assert_eq!(Host::thread_item_count(&mut host, "cold".into()), 2);
+            assert!(!thread.read(cx).history_ready(), "nothing was read on this thread");
+
+            let mut provider = plugin_host(cx, true);
+            let ids = Host::thread_items_of(&mut provider, "cold".into(), notices(), vec![]);
+            assert_eq!(ids.unwrap().iter().map(|k| k.id).collect::<Vec<_>>(), [1, 2]);
+            assert_eq!(loads(&provider), 0);
+        });
+        app.update(|cx| registry::load_history("cold".into(), cx));
+        app.run_until_parked();
+        app.update(|cx| {
+            assert!(thread.read(cx).history_ready());
+            let mut host = plugin_host(cx, false);
+            let ids = Host::thread_items_of(&mut host, "cold".into(), notices(), vec![]);
+            assert_eq!(ids.unwrap().iter().map(|k| k.id).collect::<Vec<_>>(), [1, 2]);
+            let none = Host::thread_items_of(
+                &mut host,
+                "cold".into(),
+                vec![t::ItemKind::User],
+                vec!["Edit".into()],
+            );
+            assert_eq!(none, Some(Vec::new()));
+            assert_eq!(loads(&host), 0);
+        });
+        let other = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let (app, _) = cold_thread(&other);
+        app.update(|cx| {
+            let mut host = plugin_host(cx, false);
+            assert_eq!(Host::thread_items(&mut host, "cold".into()).len(), 2);
+            assert_eq!(loads(&host), 0);
+        });
+        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(other).unwrap();
+    }
+
+    /// Reading one item of a cold thread loads and keeps its whole history, so
+    /// `thread-items-of` answers at once after it (github-pr's Resolve relies on
+    /// this).
+    #[test]
+    fn reading_one_item_makes_the_history_ready() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let (app, thread) = cold_thread(&dir);
+        app.update(|cx| {
+            let mut host = plugin_host(cx, false);
+            assert!(Host::thread_item(&mut host, "cold".into(), 1).is_some());
+            assert!(thread.read(cx).history_ready());
+            let keys =
+                Host::thread_items_of(&mut host, "cold".into(), vec![t::ItemKind::Notice], vec![]);
+            assert_eq!(keys.map(|k| k.len()), Some(2));
+            assert_eq!(loads(&host), 0);
+        });
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A load that fails (an item went missing from the database) leaves the
+    /// thread on disk, and the next read asks for it again.
+    #[test]
+    fn a_failed_background_load_is_asked_for_again() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let (app, thread) = cold_thread(&dir);
+        crate::store::database::delete_item_for_test(&dir, "cold", 2);
+        app.update(|cx| registry::load_history("cold".into(), cx));
+        app.run_until_parked();
+        app.update(|cx| {
+            assert!(!thread.read(cx).history_ready());
+            let mut host = plugin_host(cx, false);
+            assert_eq!(
+                Host::thread_items_of(&mut host, "cold".into(), vec![t::ItemKind::Notice], vec![]),
+                None
+            );
+            assert_eq!(loads(&host), 1);
+        });
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

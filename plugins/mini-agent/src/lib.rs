@@ -379,7 +379,7 @@ impl Plugin for MiniAgent {
             }
             HostEvent::ActiveThreadChanged(Some(thread)) => {
                 // A hand-off's new thread: fresh, so not one you switched to.
-                if self.pending_send.is_some() && host::thread_items(&thread).is_empty() {
+                if self.pending_send.is_some() && host::thread_item_count(&thread) == 0 {
                     let text = self.pending_send.take().unwrap_or_default();
                     host::send(&thread, &text, &[]);
                 }

@@ -413,6 +413,28 @@ pub struct ThreadReader {
     db: Database,
 }
 
+/// Delete item `item` of thread `thread` from the database in `dir` behind
+/// the app's back, so its saved count no longer matches.
+#[cfg(test)]
+pub(crate) fn delete_item_for_test(dir: &Path, thread: &str, item: u64) {
+    let (db, _, _) = block_on(open(dir)).unwrap();
+    let c = db.connect().unwrap();
+    let item = i64::try_from(item).unwrap();
+    block_on(c.execute("DELETE FROM items WHERE thread_id=? AND item_id=?", (thread, item)))
+        .unwrap();
+}
+
+/// A reader of thread `doc` (its JSON, with `id` and `items`), saved in a
+/// new database under `dir`, as a restore at launch finds it.
+#[cfg(test)]
+pub(crate) fn reader_for_test(dir: &Path, doc: &Value) -> ThreadReader {
+    let (db, _, _) = block_on(open(dir)).unwrap();
+    let id = doc["id"].as_str().unwrap().to_owned();
+    let write = ThreadWrite::new(id.clone(), serde_json::to_vec(doc).unwrap());
+    block_on(commit(&db, &[&write], &[], None)).unwrap();
+    ThreadReader { id, db }
+}
+
 impl ThreadReader {
     pub fn new(id: &str) -> Result<Self> {
         Ok(Self { id: id.to_owned(), db: database()?.clone() })

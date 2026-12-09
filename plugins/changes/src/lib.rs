@@ -681,7 +681,11 @@ impl Changes {
     /// Note the files the thread's edit tools wrote, from the items not read yet.
     fn read_edits(&mut self, thread: &str) {
         let Some(state) = self.subjects.get_mut(thread) else { return };
-        for key in host::thread_items(thread) {
+        // None yet while its history loads: `thread-items-changed` follows.
+        let Some(keys) = host::thread_items_of(thread, &[], &EDITORS.map(str::to_owned)) else {
+            return;
+        };
+        for key in keys {
             if !state.read.insert(key.id) {
                 continue;
             }

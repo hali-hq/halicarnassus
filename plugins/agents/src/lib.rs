@@ -286,7 +286,20 @@ impl Agents {
         let child_items: std::collections::HashSet<_> =
             tasks.iter().filter(|t| t.kind == "local_agent").filter_map(|t| t.item).collect();
         let transcript = self.transcripts.entry(thread.to_owned()).or_default();
-        let keys = host::thread_items(thread);
+        // Only agent calls and the tasks' items are fetched: fetching every
+        // item to learn its kind held the window for an 8,000-item thread.
+        // None yet while its history loads: `thread-items-changed` follows.
+        let Some(mut keys) = host::thread_items_of(thread, &[], &AGENT_TOOLS.map(str::to_owned))
+        else {
+            return Vec::new();
+        };
+        if !child_items.is_empty() {
+            let named: std::collections::HashSet<u64> = keys.iter().map(|k| k.id).collect();
+            let tools = host::thread_items_of(thread, &[ItemKind::Tool], &[]).unwrap_or_default();
+            keys.extend(
+                tools.into_iter().filter(|k| child_items.contains(&k.id) && !named.contains(&k.id)),
+            );
+        }
         for key in &keys {
             let slot = transcript.seen.entry(key.id);
             if let Entry::Occupied(seen) = &slot {

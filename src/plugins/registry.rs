@@ -2852,6 +2852,28 @@ fn with_thread(
     }
 }
 
+/// Load thread `id`'s history off the main thread for the plugins that read
+/// it before it was in (`HostState::still_loading`), then tell them its
+/// items changed. A load already under way (a pane's, the active thread's) is
+/// shared; one that fails is logged and not tried again until a plugin asks.
+pub(super) fn load_history(id: String, cx: &mut App) {
+    let Some(thread) = app_state::get(cx).read(cx).thread(&id, cx) else { return };
+    let load = thread.update(cx, |t, cx| t.load_history(cx));
+    cx.spawn(async move |cx| {
+        if let Some(load) = load
+            && let Err(err) = load.await
+        {
+            log!("[store] couldn't load thread {id} for plugins: {err}");
+            return;
+        }
+        cx.update(|cx| {
+            let count = thread.read(cx).item_count();
+            super::items_changed(id, u64::try_from(count).unwrap_or(u64::MAX), cx);
+        });
+    })
+    .detach();
+}
+
 /// Whose views must render again after an effect is applied.
 enum Reach {
     /// No one's: it changes nothing a plugin's render reads, or its handler
@@ -2947,6 +2969,7 @@ fn reach(effect: &Effect) -> Reach {
         | Effect::RemoteDraft(..)
         // What it loads comes back with `thread-items-changed`.
         | Effect::LoadEarlier(_)
+        | Effect::LoadHistory(_)
         // Its handler tells those who show the thread (`thread-read`).
         | Effect::MarkRead(..)
         // Its handler tells the views showing the thread.
@@ -3818,6 +3841,7 @@ fn apply_effects_for(plugin_id: &str, effects: Vec<Effect>, thread: Option<&str>
             Effect::LogToDiskChanged => super::log_to_disk_changed(cx),
             Effect::Remote(action) => crate::remote::act(action, cx),
             Effect::LoadEarlier(thread) => crate::computers::routing::load_earlier(&thread, cx),
+            Effect::LoadHistory(thread) => load_history(thread, cx),
             Effect::MarkRead(thread, item) => {
                 let mut moved = false;
                 with_thread(&thread, cx, |t, cx| moved = t.mark_read(item, cx));

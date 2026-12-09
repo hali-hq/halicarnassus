@@ -1987,6 +1987,9 @@ interface types {
         error: option<string>,
     }
 
+    /// Which case of `item` an item is, without its content.
+    enum item-kind { user, assistant, thinking, tool, turn-end, notice }
+
     variant item {
         user(tuple<string, list<attachment>>),
         /// (text, still streaming)
@@ -2505,7 +2508,7 @@ interface host {
         slash-command, permission-mode, plugin-status, plugin-update, plugin-build, plugin-source, source-git, surface-ref, command-ref, command-state,
         settings-section, settings-item, keybinding,
         toolchain-info, spawn-options, process-info, process-read-result, claude-config-info, thread-defaults, project-settings, auto-archive,
-        file-info, file-view-info, file-find-info, folder-entry, reference, placement, view-entry, workspace-context, catalog-entry, catalog-item, entry-status, backdrop-spec,
+        item-kind, file-info, file-view-info, file-find-info, folder-entry, reference, placement, view-entry, workspace-context, catalog-entry, catalog-item, entry-status, backdrop-spec,
         input-span, input-chip, message-sender, work-location, worktree-status, mention-source, send-options,
         background-task, extension, extension-ref, axis, drag-state, drag-card, reference-hover,
         notification-spec, notification,
@@ -2582,6 +2585,18 @@ interface host {
     /// Cheap: ids + revisions only. Fetch content with `thread-item`.
     thread-items: func(thread: string) -> list<item-key>;
     thread-item: func(thread: string, item: u64) -> option<item>;
+    /// How many items the thread has, without reading its transcript: ask
+    /// this, not `thread-items`, whether a thread is empty. For a paired
+    /// computer's thread, how many items of it are held here.
+    thread-item-count: func(thread: string) -> u64;
+    /// `thread-items`, keeping only the items of `kinds` and the tool calls
+    /// named in `tools`: a plugin that reads a few kinds of item fetches
+    /// those, not every item to learn what it is. Never reads a transcript
+    /// from disk on the window's thread: `none` while the history of a
+    /// thread not shown since the app started is still loading, and
+    /// `thread-items-changed` follows once it's in. Plugins with the
+    /// `agent-provider` capability always get the items at once.
+    thread-items-of: func(thread: string, kinds: list<item-kind>, tools: list<string>) -> option<list<item-key>>;
     /// Who sent a `user` item that wasn't typed at this Mac: another thread, a
     /// plugin or another Claude session; or `mobile:<device id>`, the user on
     /// their phone, so the message is the user's own (`message-sender`'s

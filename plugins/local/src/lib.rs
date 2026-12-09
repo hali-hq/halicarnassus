@@ -219,7 +219,7 @@ impl Local {
     fn found_thread(&mut self, thread: &str) {
         let Some(prompt) = self.finding.take() else { return };
         Self::subscribe(false);
-        if host::thread_items(thread).is_empty() {
+        if host::thread_item_count(thread) == 0 {
             host::call_plugin(COMPOSER, "insert", &[prompt]);
         }
     }

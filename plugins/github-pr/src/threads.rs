@@ -13,7 +13,7 @@
 //! of every item it has already read, so streaming threads don't re-read old
 //! items.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map::Entry};
 use std::path::Path;
 
 use hal_sdk::{json::Value, *};
@@ -29,6 +29,18 @@ const SHELL_TOOLS: [&str; 3] = ["Bash", "run_command", "shell"];
 /// If a single user message pastes more than this many distinct PR URLs, treat
 /// it as a list/triage dump rather than linking every PR in it.
 const MAX_USER_URLS_PER_MSG: usize = 2;
+
+/// How far [`TranscriptLinks::scan`] got.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Scan {
+    /// Every item is read.
+    Done,
+    /// It stopped at its budget: more items wait.
+    More,
+    /// The history is still loading: nothing was read, and
+    /// `thread-items-changed` follows once it's in.
+    Loading,
+}
 
 /// What a thread's transcript has produced or mentioned so far.
 #[derive(Default)]
@@ -46,12 +58,23 @@ pub struct TranscriptLinks {
 }
 
 impl TranscriptLinks {
-    /// Scan any new or updated items of `thread`.
-    pub fn scan(&mut self, thread: &str) {
-        for item_key in host::thread_items(thread) {
-            if self.seen.insert(item_key.id, item_key.rev) == Some(item_key.rev) {
+    /// Scan the new or updated items of `thread`, at most `budget` of them.
+    pub fn scan(&mut self, thread: &str, budget: usize) -> Scan {
+        let shells = SHELL_TOOLS.map(str::to_owned);
+        let Some(keys) = host::thread_items_of(thread, &[ItemKind::User], &shells) else {
+            return Scan::Loading;
+        };
+        let mut fetched = 0;
+        for item_key in keys {
+            let slot = self.seen.entry(item_key.id);
+            if matches!(&slot, Entry::Occupied(seen) if *seen.get() == item_key.rev) {
                 continue;
             }
+            if fetched == budget {
+                return Scan::More;
+            }
+            fetched += 1;
+            slot.insert_entry(item_key.rev);
             let Some(item) = host::thread_item(thread, item_key.id) else {
                 continue;
             };
@@ -67,6 +90,7 @@ impl TranscriptLinks {
                 | Item::TurnEnd(_) => {}
             }
         }
+        Scan::Done
     }
 
     fn note_user_text(&mut self, text: &str) {

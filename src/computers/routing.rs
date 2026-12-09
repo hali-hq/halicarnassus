@@ -511,9 +511,35 @@ pub fn unseen(thread: Remote, cx: &App) -> bool {
 /// The items held of remote thread `thread`, with their revisions. Kinds
 /// this app doesn't know are left out.
 pub fn item_keys(thread: Remote, cx: &App) -> Vec<t::ItemKey> {
+    item_keys_where(thread, |_, _| true, cx)
+}
+
+/// How many items of remote thread `thread` are held (kinds this app
+/// doesn't know left out), without listing them.
+pub fn item_count(thread: Remote, cx: &App) -> usize {
+    let Some(held) = mirror(cx).and_then(|m| m.transcript(thread)) else { return 0 };
+    held.entries().filter(|(item, _)| !matches!(item.kind, proto::ItemKind::Unknown)).count()
+}
+
+/// [`item_keys`], only those `keep` takes, by kind and (for a tool call)
+/// tool name.
+pub fn item_keys_where(
+    thread: Remote,
+    keep: impl Fn(t::ItemKind, Option<&str>) -> bool,
+    cx: &App,
+) -> Vec<t::ItemKey> {
+    use proto::ItemKind as K;
     let Some(held) = mirror(cx).and_then(|m| m.transcript(thread)) else { return Vec::new() };
     held.entries()
-        .filter(|(item, _)| !matches!(item.kind, proto::ItemKind::Unknown))
+        .filter(|(item, _)| match &item.kind {
+            K::User { .. } => keep(t::ItemKind::User, None),
+            K::Assistant { .. } => keep(t::ItemKind::Assistant, None),
+            K::Thinking { .. } => keep(t::ItemKind::Thinking, None),
+            K::Tool(tool) => keep(t::ItemKind::Tool, Some(&tool.name)),
+            K::TurnEnd { .. } => keep(t::ItemKind::TurnEnd, None),
+            K::Notice { .. } => keep(t::ItemKind::Notice, None),
+            K::Unknown => false,
+        })
         .map(|(item, rev)| t::ItemKey { id: item.id, rev })
         .collect()
 }

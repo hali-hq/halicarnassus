@@ -35,6 +35,13 @@ pub(crate) const THREAD_SETTLE_MS: u32 = 1200;
 /// Maximum non-drawer threads whose transcripts are scanned per timer tick, so
 /// opening the PR list with many threads never stalls the main thread.
 const NON_DRAWER_SCAN_BUDGET: usize = 4;
+/// How recent a thread's activity must be for the PR list to scan its
+/// transcript for links (seconds). Older threads' histories stay on disk:
+/// scanning all of them loaded every transcript into memory.
+pub(crate) const LIST_SCAN_RECENT_SECS: u64 = 7 * 24 * 60 * 60;
+/// Transcript items fetched per thread per tick: a thread with thousands of
+/// shell commands took ~0.4 s in one call (their output comes with them).
+const SCAN_ITEMS_PER_TICK: usize = 100;
 /// Re-arm delay when more non-drawer threads still need an initial scan.
 const SCAN_BATCH_MS: u32 = 50;
 
@@ -299,15 +306,28 @@ impl Prs {
     pub(crate) fn run_thread_scans(&mut self) {
         let now = host::now();
         self.probe_project_repos();
-        // When a list view is open, queue an initial incremental scan for live
-        // threads so transcript PR links appear in rows.
+        // When a list view is open, queue an initial incremental scan for the
+        // threads active lately, so transcript PR links appear in rows.
         if self.any_list() {
-            for t in host::threads() {
-                let entry = self.thread_links.entry(t.id).or_default();
+            let since = now.saturating_sub(LIST_SCAN_RECENT_SECS);
+            let recent: HashSet<String> = host::threads()
+                .into_iter()
+                .filter(|t| t.updated_at >= since)
+                .map(|t| t.id)
+                .collect();
+            for id in &recent {
+                let entry = self.thread_links.entry(id.clone()).or_default();
                 if !entry.scanned {
                     entry.dirty = true;
                 }
             }
+            if recent != self.list_threads {
+                self.list_threads = recent;
+                self.declare();
+            }
+        } else if !self.list_threads.is_empty() {
+            self.list_threads.clear();
+            self.declare();
         }
         // Drawer threads first (all of them), then at most NON_DRAWER_SCAN_BUDGET
         // non-drawer threads this tick.
@@ -351,9 +371,17 @@ impl Prs {
                 let Some(entry) = self.thread_links.get_mut(&thread_id) else { continue };
                 let need_scan = entry.dirty || !entry.scanned;
                 entry.dirty = false;
-                entry.scanned = true;
                 if need_scan {
-                    entry.transcript.scan(&thread_id);
+                    match entry.transcript.scan(&thread_id, SCAN_ITEMS_PER_TICK) {
+                        threads::Scan::Done => entry.scanned = true,
+                        // The rest in the next tick.
+                        threads::Scan::More => {
+                            entry.dirty = true;
+                            extra_remaining = true;
+                        }
+                        // Scanned again once it's in.
+                        threads::Scan::Loading => entry.scanned = false,
+                    }
                 }
                 // Only drawer threads run `gh pr view` for unknown branch PRs;
                 // non-drawer threads match loaded lists/PRs in memory via `branch_matches`.

@@ -376,6 +376,9 @@ pub enum Effect {
     Watch(PathBuf, bool),
     /// `load-earlier`: read further back in a remote thread.
     LoadEarlier(String),
+    /// A plugin read a local thread whose history is still on disk: load it
+    /// in the background, then say its items changed.
+    LoadHistory(String),
     /// `mark-read`: (thread, item) the user saw.
     MarkRead(String, u64),
     /// `remote-send-act`: cancel, retry or forget a send to another

@@ -806,7 +806,7 @@ impl Plugin for Composer {
                 // focus it too (never for a thread that doesn't support send).
                 if let Some(id) = id
                     && hal_sdk::remote::supports(&id, "send")
-                    && host::thread_items(&id).is_empty()
+                    && host::thread_item_count(&id) == 0
                 {
                     self.threads.entry(id).or_default().focus_pending = true;
                 }
@@ -2174,7 +2174,7 @@ fn thread_items(query: &str, current: &str) -> Vec<CompletionItem> {
     let query = query.to_lowercase();
     let mut threads: Vec<ThreadSummary> = host::threads()
         .into_iter()
-        .filter(|t| t.id != current && t.title.is_some() && !host::thread_items(&t.id).is_empty())
+        .filter(|t| t.id != current && t.title.is_some() && host::thread_item_count(&t.id) > 0)
         .filter(|t| {
             let title = t.title.as_deref().unwrap_or_default();
             let (lower, slugged) = (title.to_lowercase(), slug(title));
@@ -3635,7 +3635,7 @@ fn is_fresh(info: &ThreadInfo) -> bool {
             && host::remote_draft(&info.id).is_some_and(|d| d.thread.is_none())
             && host::remote_sends(&info.id).is_empty();
     }
-    info.session_id.is_none() && info.outbox.is_empty() && host::thread_items(&info.id).is_empty()
+    info.session_id.is_none() && info.outbox.is_empty() && host::thread_item_count(&info.id) == 0
 }
 
 /// Whether `info`'s thread can be moved to another local project before its
@@ -3652,7 +3652,7 @@ fn is_starting(thread: &str, info: &ThreadInfo) -> bool {
         && info.session_id.is_none()
         && info.status != ThreadStatus::Running
         && info.outbox.first().is_some_and(|o| !host::outgoing_unconfirmed(thread, o.id))
-        && host::thread_items(thread).is_empty()
+        && host::thread_item_count(thread) == 0
 }
 
 /// The thread can open the worktree selector: it hasn't started and it's in

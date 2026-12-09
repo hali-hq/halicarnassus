@@ -861,7 +861,7 @@ impl Schedules {
         let s = self.list.remove(ix);
         // Its header is empty unless the user wrote in it: then it stays.
         if let Some(header) = &s.header
-            && host::thread_items(header).is_empty()
+            && host::thread_item_count(header) == 0
         {
             host::archive_thread(header);
         }

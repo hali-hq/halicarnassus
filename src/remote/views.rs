@@ -2603,6 +2603,7 @@ fn on_phone(effect: &Effect) -> OnPhone<'_> {
         | Effect::RemoteComplete(_)
         | Effect::RemoteDraft(..)
         | Effect::LoadEarlier(_)
+        | Effect::LoadHistory(_)
         | Effect::MarkRead(..)
         | Effect::RemoteSend(..) => Keep,
     }

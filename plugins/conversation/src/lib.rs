@@ -344,7 +344,7 @@ impl Plugin for Conversation {
                     .filter(|info| {
                         info.session_id.is_none()
                             && info.outbox.is_empty()
-                            && host::thread_items(&info.id).is_empty()
+                            && host::thread_item_count(&info.id) == 0
                     });
                 if let Some(info) = fresh {
                     // Nothing unread: its first rows are read as they come.

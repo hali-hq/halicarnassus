@@ -1352,6 +1352,11 @@ impl Thread {
         self.deferred.as_ref().map_or(self.items.len(), |stored| stored.count)
     }
 
+    /// Its items are in memory: reading them doesn't touch the database.
+    pub fn history_ready(&self) -> bool {
+        self.deferred.as_ref().is_none_or(|stored| stored.body.get().is_some())
+    }
+
     /// Plugins can ask for keys alone, even across all sidebar threads.
     pub fn item_ids(&self) -> anyhow::Result<impl Iterator<Item = u64> + '_> {
         let mut keys = &[][..];
