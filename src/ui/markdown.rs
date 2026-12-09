@@ -942,13 +942,9 @@ fn local_file_link(url: &str) -> Option<Cow<'_, str>> {
     }
     let url = url::Url::parse(url).ok()?;
     let path = url.to_file_path().ok()?;
-    let markdown = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("md") || e.eq_ignore_ascii_case("markdown"));
     let mut path = path.into_os_string().into_string().ok()?;
-    if markdown
-        && let Some(fragment) = url.fragment()
+    // `#L<line>` opens the viewer at that line, for every file type.
+    if let Some(fragment) = url.fragment()
         && let Some(line) = fragment
             .strip_prefix('L')
             .and_then(|s| s.split('-').next())
@@ -1530,7 +1526,8 @@ mod tests {
         for (url, path) in [
             ("file:///tmp/compare-dark.png", "/tmp/compare-dark.png"),
             ("file:///tmp/my%20notes.md#L42-L48", "/tmp/my notes.md:42"),
-            ("file://localhost/tmp/a%20b%23c.rs#L143-L185", "/tmp/a b#c.rs"),
+            ("file://localhost/tmp/a%20b%23c.rs#L143-L185", "/tmp/a b#c.rs:143"),
+            ("file:///tmp/notes.txt#heading", "/tmp/notes.txt"),
             ("/tmp/a%20b#c.rs", "/tmp/a%20b#c.rs"),
         ] {
             assert_eq!(local_file_link(url).as_deref(), Some(path));
@@ -1676,6 +1673,7 @@ mod tests {
         assert_eq!(file("/srv/app/a.rs:12").as_deref(), Some("/srv/app/a.rs:12"));
         assert_eq!(file("file:///srv/app/b%20c.rs").as_deref(), Some("/srv/app/b c.rs"));
         assert_eq!(file("file:///srv/app/notes.md#L4").as_deref(), Some("/srv/app/notes.md:4"));
+        assert_eq!(file("file:///srv/app/main.rs#L7").as_deref(), Some("/srv/app/main.rs:7"));
         // An `@file` mention's reference.
         assert_eq!(file("file:/srv/app/a.rs").as_deref(), Some("/srv/app/a.rs"));
         for other in

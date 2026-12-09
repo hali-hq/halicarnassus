@@ -191,8 +191,8 @@ impl Plugin for Viewer {
         else {
             return notice("No file to show.", None);
         };
-        let (path, line) = markdown_location(&reference);
-        // A literal filename such as "notes.md:2" still opens from Files.
+        let (path, line) = location(&reference);
+        // A literal filename such as "notes.txt:2" still opens from Files.
         let (path, line) = if line.is_some() && self.handle(&reference).is_some() {
             (reference.as_str(), None)
         } else {
@@ -536,7 +536,7 @@ impl Viewer {
         let view =
             hal_sdk::panes::all_views().into_iter().find(|v| v.id == id && v.plugin == ID)?;
         let r = Ref::parse(&view.reference)?;
-        let path = markdown_location(r.id_of(Ref::FILE)?).0.to_owned();
+        let path = location(r.id_of(Ref::FILE)?).0.to_owned();
         Some(slot.insert(path).clone())
     }
 
@@ -849,7 +849,7 @@ impl Viewer {
             .chain(host::offscreen())
             .filter_map(|r| Some(Ref::parse(&r)?.id_of(Ref::FILE)?.to_owned()))
             .flat_map(|path| {
-                let (base, line) = markdown_location(&path);
+                let (base, line) = location(&path);
                 let base = line.map(|_| base.to_owned());
                 std::iter::once(path).chain(base)
             })
@@ -1194,13 +1194,21 @@ fn line_fragment(fragment: &str) -> Option<u64> {
     first.strip_prefix('L')?.parse().ok().filter(|&n| n > 0)
 }
 
-fn markdown_location(reference: &str) -> (&str, Option<u64>) {
-    let suffix = reference
-        .rsplit_once(':')
-        .and_then(|(p, s)| Some((p, s.parse::<u64>().ok()?)))
+/// A trailing `:<n>` of `reference`: what comes before it, and `n`.
+fn number_suffix(reference: &str) -> Option<(&str, u64)> {
+    reference.rsplit_once(':').and_then(|(p, s)| Some((p, s.parse().ok()?)))
+}
+
+/// The file `reference` names and the line it points at, for any file:
+/// `path:<line>`, `path:<line>:<col>` (the column is ignored for now) or
+/// `path#L<line>`. The caller opens the whole `reference` first, in case a
+/// file has that literal name.
+fn location(reference: &str) -> (&str, Option<u64>) {
+    let suffix = number_suffix(reference)
+        .map(|(p, n)| number_suffix(p).unwrap_or((p, n)))
         .or_else(|| reference.rsplit_once('#').and_then(|(p, s)| Some((p, line_fragment(s)?))));
     match suffix {
-        Some((path, line)) if line > 0 && preview::is_markdown(path) => (path, Some(line)),
+        Some((path, line)) if line > 0 && !path.is_empty() => (path, Some(line)),
         _ => (reference, None),
     }
 }
@@ -1212,11 +1220,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn markdown_source_locations() {
-        assert_eq!(markdown_location("/tmp/notes.MD:20"), ("/tmp/notes.MD", Some(20)));
-        assert_eq!(markdown_location("/tmp/a.markdown#L4-L7"), ("/tmp/a.markdown", Some(4)));
-        for path in ["/tmp/a.md", "/tmp/a.md:0", "/tmp/a.md#heading", "/tmp/a.rs:3"] {
-            assert_eq!(markdown_location(path), (path, None));
+    fn source_locations() {
+        // Markdown, as before.
+        assert_eq!(location("/tmp/notes.MD:20"), ("/tmp/notes.MD", Some(20)));
+        assert_eq!(location("/tmp/a.markdown#L4-L7"), ("/tmp/a.markdown", Some(4)));
+        // Every other file type too, with or without a column.
+        assert_eq!(location("/tmp/notes.txt:42"), ("/tmp/notes.txt", Some(42)));
+        assert_eq!(location("/tmp/main.rs:10:5"), ("/tmp/main.rs", Some(10)));
+        assert_eq!(location("/tmp/main.rs#L3"), ("/tmp/main.rs", Some(3)));
+        // A colon in the name that isn't a line number stays in the name.
+        assert_eq!(location("/tmp/a:b.txt:7"), ("/tmp/a:b.txt", Some(7)));
+        // A line past the end is still a line: the view clamps it.
+        assert_eq!(location("/tmp/a.txt:99999999"), ("/tmp/a.txt", Some(99_999_999)));
+        for path in
+            ["/tmp/a.md", "/tmp/a.md:0", "/tmp/a.md#heading", "/tmp/a:b.txt", "/tmp/a.txt:", ":3"]
+        {
+            assert_eq!(location(path), (path, None));
         }
     }
 
