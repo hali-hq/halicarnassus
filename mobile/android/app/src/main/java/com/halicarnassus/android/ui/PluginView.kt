@@ -1158,7 +1158,7 @@ private fun RenderUiNode(
                 var inlineView by remember(scene.key) { mutableStateOf(VectorView()) }
                 val handleHotspot: (String) -> Unit = { action ->
                     if (action.startsWith("http://", true) || action.startsWith("https://", true)) {
-                        runCatching { uriHandler.openUri(action) }
+                        val _ = runCatching { uriHandler.openUri(action) }
                     } else {
                         state.machine.viewAction(tree.view, action)
                     }

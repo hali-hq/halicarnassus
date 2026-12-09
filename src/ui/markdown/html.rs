@@ -135,10 +135,9 @@ fn translate(raw: &str) -> Vec<Item<'static>> {
 }
 
 fn translate_tag(tag: &html5ever::tokenizer::Tag, items: &mut Vec<Item<'static>>) {
-    let attr = |name: &str| {
-        tag.attrs.iter().find(|a| a.name.local.as_ref() == name).map(|a| a.value.as_ref())
-    };
-    let name = tag.name.as_ref();
+    let attr =
+        |name: &str| tag.attrs.iter().find(|a| &*a.name.local == name).map(|a| a.value.as_ref());
+    let name: &str = &tag.name;
     let open = tag.kind == TagKind::StartTag;
     let width = attr("width").and_then(Width::parse);
     let group = || Group {

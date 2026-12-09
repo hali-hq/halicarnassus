@@ -1,12 +1,12 @@
 [versions]
 agp = "9.5.3"
-kotlin = "2.4.21"
-composeBom = "2026.11.01"
+kotlin = "2.5.0"
+composeBom = "2026.12.00"
 activityCompose = "1.13.0"
 coreKtx = "1.19.1"
 lifecycle = "2.11.1"
 navigation3 = "1.2.2"
-coil = "3.6.3"
+coil = "3.7.0"
 # HalImages hands Coil an okio Buffer (Coil brings it too).
 okio = "3.18.2"
 jna = "5.19.1"

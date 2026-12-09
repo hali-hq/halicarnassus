@@ -109,11 +109,11 @@ internal class NotificationClient(
     fun dispose() {
         if (disposed) return
         disposed = true
-        runCatching { client.forget() }
+        val _ = runCatching { client.forget() }
         main.removeCallbacksAndMessages(timerToken)
         scope.cancel()
         transport.closeAll()
-        runCatching { client.close() }
+        val _ = runCatching { client.close() }
     }
 
     override fun openSocket(conn: ULong, host: String, port: UShort) {

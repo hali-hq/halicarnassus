@@ -879,7 +879,7 @@ pub fn start(cx: &mut App) {
     }
     // Kick off the startup pre-commit pipeline synchronously on `bg` BEFORE
     // `cx.spawn`, because `cx.spawn` only enqueues on the main-thread executor
-    // and won't be polled until `cx.open_window()` returns.
+    // and won't be polled until startup's `run` callback returns.
     let projects_for_discover = projects.clone();
     let bg_for_prepare = bg.clone();
     let prepare = bg.spawn(async move {

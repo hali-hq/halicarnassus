@@ -1399,18 +1399,15 @@ mod tests {
 
     #[gpui::test]
     fn arm_reveal_draws_root_without_double_leasing(cx: &mut gpui::TestAppContext) {
-        use gpui::{AppContext as _, BorrowAppContext as _};
+        use gpui::BorrowAppContext as _;
 
-        let window = cx.update(|cx| {
+        cx.update(|cx| {
             cx.default_global::<plugins::config::UiConfig>();
             cx.set_global(plugins::registry::RenderEpoch(0));
             cx.set_global(plugins::registry::PluginRegistry::default());
             cx.set_global(plugins::inputs::Inputs::default());
-            cx.open_window(gpui::WindowOptions::default(), |window, cx| {
-                cx.new(|cx| plugins::root::Root::new(window, cx))
-            })
-            .unwrap()
         });
+        let window = cx.add_window(plugins::root::Root::new);
         let restored = RestoredWindow {
             bounds: WindowBounds::Windowed(Bounds::new(
                 point(px(0.), px(0.)),

@@ -119,7 +119,7 @@ fun shareLabel(tokens: Long, max: Long): String {
 /** Whether `model` is the one the thread runs (by the id the Mac lists it under), on its account. */
 fun isCurrentModel(thread: ThreadInfo, model: ModelInfo): Boolean =
     model.value == (thread.modelId ?: thread.model) &&
-        (model.account == null || model.account?.id == thread.account?.id)
+        (model.account == null || model.account.id == thread.account?.id)
 
 /** The account choosing `model` moves the thread to, if another than its own. */
 fun accountChange(thread: ThreadInfo, model: ModelInfo): String? =

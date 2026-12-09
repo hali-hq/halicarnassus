@@ -17,13 +17,14 @@ name = "hal"
 path = "src/bin/hal/main.rs"
 
 [dependencies]
-# GPUI tracks Zed's main branch; the crates.io release lags by a year.
+# GPUI lives in its own repository (zed-industries/gpui, moved out of Zed's on
+# 2026-12-09) and tracks its main branch; the crates.io release lags by a year.
 # Pinned to a specific commit for reproducible builds — bump deliberately.
-gpui = { git = "https://github.com/zed-industries/zed", rev = "da3a2740330a76c4c5985a4e34186962b5486db4" }
+gpui = { git = "https://github.com/zed-industries/gpui", rev = "95b60d62ff82b1cc466fbce20dbd8e3567ae1dc4" }
 # - `font-kit`: the macOS text system. Without it GPUI renders *no text at all*.
 # - `runtime_shaders`: compile Metal shaders at launch instead of build time, so
 #   we don't depend on Xcode's separately-downloaded Metal Toolchain component.
-gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "da3a2740330a76c4c5985a4e34186962b5486db4", features = ["font-kit", "runtime_shaders"] }
+gpui_platform = { git = "https://github.com/zed-industries/gpui", rev = "95b60d62ff82b1cc466fbce20dbd8e3567ae1dc4", features = ["font-kit", "runtime_shaders"] }
 
 anyhow = "1"
 base64 = "0.23"
@@ -57,7 +58,7 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 # already in the dependency tree through GPUI).
 resvg = { version = "0.49", default-features = false, features = ["text", "system-fonts", "memmap-fonts"] }
 pulldown-cmark = { version = "0.13", default-features = false }
-html5ever = "0.35"
+html5ever = "0.40"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 turso_parser = "=0.9.0-pre.6"
@@ -95,9 +96,9 @@ hal-remote-client = { path = "crates/remote-client" }
 # How `hal` tool calls read, and the preview's `show` words (src/remote/convert.rs):
 # the one parser the plugins and the phones use too.
 hal-call = { path = "plugins/sdk/hal-call" }
-tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }
+tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 qrcodegen = "1.8"
-getrandom = "0.3"
+getrandom = "0.4"
 
 # mDNS advertising for a Linux server (`src/remote/lan.rs`), which has no
 # Bonjour daemon to ask. Pure Rust with no async runtime: its own thread on
@@ -158,7 +159,7 @@ objc2-security = { version = "0.3", default-features = false, features = ["std",
 objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFArray", "CFData", "CFDictionary", "CFString", "CFNumber", "CFBase"] }
 raw-window-handle = "0.6"
 # Splitting the app's memory up by VM region for the task manager (`src/usage.rs`).
-mach2 = "0.7"
+mach2 = "0.8"
 
 [features]
 default = ["window-capture"]

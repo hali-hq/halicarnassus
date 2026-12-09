@@ -272,7 +272,7 @@ private fun PictureText(
         val ref = span.picture?.image
         when {
             action != null && pluginAction != null -> pluginAction(action)
-            link != null -> runCatching { uriHandler.openUri(link) }
+            link != null -> { val _ = runCatching { uriHandler.openUri(link) } }
             ref != null -> gallery?.open(ref)
         }
     }

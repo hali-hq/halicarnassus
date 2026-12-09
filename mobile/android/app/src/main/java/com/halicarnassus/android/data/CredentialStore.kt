@@ -190,7 +190,7 @@ class CredentialStore(private val prefs: KeyValues, private val sealer: TokenSea
     /** Forget every Mac. */
     fun clear() {
         prefs.clearAll()
-        runCatching { sealer.deleteKey() }
+        val _ = runCatching { sealer.deleteKey() }
     }
 
     private fun hostIds(): List<String> =

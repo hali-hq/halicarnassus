@@ -388,7 +388,7 @@ class Hub(
                     },
                     onPathsChanged = { paths ->
                         registry[paths.macId]?.updatePaths(paths)
-                        scope.launch(storeIo) { runCatching { store.savePaths(paths) } }
+                        scope.launch(storeIo) { val _ = runCatching { store.savePaths(paths) } }
                         refreshServiceStatus()
                     },
                 )
@@ -486,7 +486,7 @@ class Hub(
     fun select(hostId: String) {
         if (!registry.select(hostId)) return
         publish()
-        scope.launch(storeIo) { runCatching { store.setActive(hostId) } }
+        scope.launch(storeIo) { val _ = runCatching { store.setActive(hostId) } }
     }
 
     // -----------------------------------------------------------------------
@@ -544,7 +544,7 @@ class Hub(
 
     override fun pathsChanged(machine: Machine, paths: MacPaths) {
         if (registry[paths.macId] !== machine) return
-        scope.launch(storeIo) { runCatching { store.savePaths(paths) } }
+        scope.launch(storeIo) { val _ = runCatching { store.savePaths(paths) } }
         if (notificationServiceRunning) refreshServiceStatus()
     }
 

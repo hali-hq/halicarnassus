@@ -155,7 +155,7 @@ class LanDiscovery(
     }
 
     private fun stop() {
-        listener?.let { runCatching { nsd.stopServiceDiscovery(it) } }
+        listener?.let { val _ = runCatching { nsd.stopServiceDiscovery(it) } }
         listener = null
         queue.clear()
         seen.clear()

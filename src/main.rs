@@ -260,45 +260,59 @@ fn main() {
         let hide_on_open = cfg!(target_os = "macos") && (dev::background() || dev::float());
         let focus = if defer_reveal || hide_on_open { false } else { focus };
         let show = !defer_reveal && !hide_on_open;
-        let window = cx
-            .open_window(
-                WindowOptions {
-                    window_bounds: Some(bounds),
-                    display_id,
-                    titlebar: Some(TitlebarOptions {
-                        title: Some(locations::APP_NAME.into()),
-                        appears_transparent: true,
-                        traffic_light_position: Some(point(px(14.), px(15.))),
-                    }),
-                    window_min_size: Some(size(px(720.), px(480.))),
-                    // Layouts draw their own title bars and move the window with the
-                    // `window-drag` style. Without this, AppKit turns any drag in the
-                    // top ~28px into a window move, so things in a title bar (pane
-                    // grips, split dividers) can't be dragged.
-                    app_owns_titlebar_drag: true,
-                    focus,
-                    show,
-                    ..Default::default()
-                },
-                |window, cx| cx.new(|cx| plugins::root::Root::new(window, cx)),
-            )
-            .expect("failed to open window");
-        handoff::mark("window open");
-        if launch_inactive {
-            cx.set_activation_policy(gpui::ActivationPolicy::Regular);
-            // AppKit can make the Dock tile again with the bundle's icon.
-            set_dock_icon();
-        }
-        if defer_reveal && let Some(restored) = restored {
-            handoff::arm_reveal(window.into(), restored, cx);
-        } else if focus {
-            cx.activate(true);
-        }
-        #[cfg(target_os = "macos")]
-        frames::start(window.into(), cx);
-        dev::install(Some(window), defer_reveal, cx);
-        pricing::start(cx);
-        updater::start(cx);
+        // GPUI opens windows asynchronously: the rest of startup waits for it. Tasks
+        // that plugins and the app state queued above run before the window exists.
+        let open = cx.open_window(
+            WindowOptions {
+                window_bounds: Some(bounds),
+                display_id,
+                titlebar: Some(TitlebarOptions {
+                    title: Some(locations::APP_NAME.into()),
+                    appears_transparent: true,
+                    traffic_light_position: Some(point(px(14.), px(15.))),
+                }),
+                window_min_size: Some(size(px(720.), px(480.))),
+                // Layouts draw their own title bars and move the window with the
+                // `window-drag` style. Without this, AppKit turns any drag in the
+                // top ~28px into a window move, so things in a title bar (pane
+                // grips, split dividers) can't be dragged.
+                app_owns_titlebar_drag: true,
+                focus,
+                show,
+                ..Default::default()
+            },
+            |window, cx| cx.new(|cx| plugins::root::Root::new(window, cx)),
+        );
+        cx.spawn(async move |cx| {
+            let window = match open.await {
+                Ok(window) => window,
+                // Quitting before the first pass, or no window to be had: nothing to show.
+                Err(err) => {
+                    log!("[app] the window didn't open: {err:#}");
+                    cx.update(|cx| cx.quit());
+                    return;
+                }
+            };
+            cx.update(|cx| {
+                handoff::mark("window open");
+                if launch_inactive {
+                    cx.set_activation_policy(gpui::ActivationPolicy::Regular);
+                    // AppKit can make the Dock tile again with the bundle's icon.
+                    set_dock_icon();
+                }
+                if defer_reveal && let Some(restored) = restored {
+                    handoff::arm_reveal(window.into(), restored, cx);
+                } else if focus {
+                    cx.activate(true);
+                }
+                #[cfg(target_os = "macos")]
+                frames::start(window.into(), cx);
+                dev::install(Some(window), defer_reveal, cx);
+                pricing::start(cx);
+                updater::start(cx);
+            })
+        })
+        .detach();
     });
 }
 

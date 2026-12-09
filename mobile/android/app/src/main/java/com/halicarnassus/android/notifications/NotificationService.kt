@@ -123,7 +123,7 @@ class NotificationService : Service() {
     override fun onDestroy() {
         if (blockReceiverRegistered) {
             blockReceiverRegistered = false
-            runCatching { unregisterReceiver(blockStateReceiver) }
+            val _ = runCatching { unregisterReceiver(blockStateReceiver) }
         }
         scope.cancel()
         (application as? HalApp)?.hub?.setNotificationServiceRunning(false)
@@ -139,7 +139,7 @@ class NotificationService : Service() {
         }.isSuccess
 
         fun stop(context: Context) {
-            runCatching {
+            val _ = runCatching {
                 context.stopService(Intent(context, NotificationService::class.java))
             }
         }

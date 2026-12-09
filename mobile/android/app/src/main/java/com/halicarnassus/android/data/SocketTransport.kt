@@ -119,7 +119,7 @@ internal class SocketTransport(
             shutDown()
             sockets.remove(conn, this)
             if (!closed) {
-                runCatching { client.onClosed(conn, failure.get() ?: error) }
+                val _ = runCatching { client.onClosed(conn, failure.get() ?: error) }
             }
         }
 
@@ -171,7 +171,7 @@ internal class SocketTransport(
 
         private fun shutDown() {
             writer.shutdownNow()
-            runCatching { socket.close() }
+            val _ = runCatching { socket.close() }
         }
     }
 

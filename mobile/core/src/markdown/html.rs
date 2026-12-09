@@ -116,7 +116,7 @@ impl TokenSink for Sink {
 
 fn item(tag: &Tag) -> Option<Item> {
     let attr = |name: &str| {
-        tag.attrs.iter().find(|a| a.name.local.as_ref() == name).map(|a| a.value.as_ref())
+        tag.attrs.iter().find(|a| &*a.name.local == name).map(|a| a.value.as_ref())
     };
     let open = tag.kind == TagKind::StartTag;
     let name = tag.name.as_ref();
