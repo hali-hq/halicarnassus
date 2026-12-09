@@ -546,6 +546,9 @@ impl Host for HostState {
     fn item_time(&mut self, thread: String, item: u64) -> Option<u64> {
         self.reads("item-time", &[Topic::ThreadItems], Read::Thread(&thread));
         let cx = self.app();
+        if ids::is_remote(&thread) {
+            return routing::time(ids::remote(&thread)?, item, cx);
+        }
         let entity = app_state::get(cx).read(cx).thread(&thread, cx)?;
         let thread = entity.read(cx);
         thread.item(item)?.at

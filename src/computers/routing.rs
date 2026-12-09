@@ -633,6 +633,12 @@ pub fn meta(thread: Remote, item: u64, cx: &App) -> Vec<(String, String)> {
     }
 }
 
+/// When item `item` of remote thread `thread` entered its transcript, in
+/// Unix seconds on its computer's clock, as its server sent it.
+pub fn time(thread: Remote, item: u64, cx: &App) -> Option<u64> {
+    mirror(cx)?.transcript(thread)?.item(item)?.at
+}
+
 /// Whether remote thread `thread` can fork from item `item`, as its
 /// computer says.
 pub fn forkable(thread: Remote, item: u64, cx: &App) -> bool {

@@ -755,6 +755,28 @@ fn a_remote_divider_notice_is_marked_as_one() {
     });
 }
 
+/// A mirrored thread's items carry the time their server sent; an item
+/// without one, one not held, and the local thread with the same id have
+/// none.
+#[test]
+fn a_remote_items_time_is_what_its_server_sent() {
+    let app = colliding_app();
+    app.update(|cx| {
+        let mut timed = notice(8, 1, "timed");
+        timed.at = Some(1_700_000_000);
+        let mut untimed = notice(9, 2, "untimed");
+        untimed.at = None;
+        let remotes = cx.global_mut::<Remotes>();
+        let changes = vec![patch(SHARED_ID, false, vec![timed, untimed], 3)];
+        remotes.mirror.apply(A, Changes { transcripts: changes, ..Default::default() });
+        let mut host = host(cx);
+        assert_eq!(host.item_time(remote_id(), 8), Some(1_700_000_000));
+        assert_eq!(host.item_time(remote_id(), 9), None);
+        assert_eq!(host.item_time(remote_id(), 42), None);
+        assert_eq!(host.item_time(SHARED_ID.into(), 8), None);
+    });
+}
+
 #[test]
 fn a_remote_turn_counts_from_the_hosts_start() {
     let idle = summary("t1", "/p");
