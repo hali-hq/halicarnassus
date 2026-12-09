@@ -584,6 +584,41 @@ struct TranscriptList: View {
     @State private var viewport: CGFloat = 0
     /// The dot that reads further back is within a screen of the top.
     @State private var earlierInReach = false
+    /// The question whose reply was scrolled into view, and whether to follow
+    /// new items still (until the reader scrolls): answering it goes on below.
+    @State private var revealed: Int64?
+    @State private var following = false
+    /// The list has appeared once: appearing again (after the picture viewer
+    /// closes, say) leaves the reader where they were.
+    @State private var opened = false
+
+    /// The newest item changed, or became a question: follow it to the end,
+    /// or show the top of the reply above a question waiting, which a card
+    /// taller than the screen would hide (#593).
+    private func newest(_ proxy: ScrollViewProxy, opening: Bool = false) {
+        guard !scrolling else { return }
+        let question = pendingQuestionReply(model.transcript.rows)
+        // Its first rows: the list opens at its end, but may not have settled there yet.
+        let atBottom = atBottom || opening
+        switch followAction(atBottom: atBottom, following: following, revealed: revealed, question: question) {
+        case .stay:
+            break
+        case .end:
+            following = false
+            proxy.scrollTo(bottomId, anchor: .bottom)
+        case .reveal:
+            guard let question else { return }
+            revealed = question.question
+            following = true
+            proxy.scrollTo(bottomId, anchor: .bottom)
+            Task { @MainActor in
+                // Once the list has laid its end out; not if the reader took over meanwhile.
+                try? await Task.sleep(for: .milliseconds(200))
+                guard following, !scrolling else { return }
+                proxy.scrollTo(question.reply, anchor: .top)
+            }
+        }
+    }
 
     var body: some View {
         let transcript = model.transcript
@@ -678,6 +713,7 @@ struct TranscriptList: View {
                     transcript.prependSettled()
                 }
                 .onScrollPhaseChange { _, phase in
+                    if phase == .interacting { following = false }
                     scrolling = phase.isScrolling
                     transcript.holding = phase.isScrolling
                 }
@@ -689,9 +725,22 @@ struct TranscriptList: View {
                 .scrollDismissesKeyboard(.interactively)
                 .accessibilityIdentifier("thread.transcript")
                 // A new item (not a reply growing): follow it if at the end.
-                .onChange(of: transcript.rows.last?.id) { _, _ in
+                .onChange(of: transcript.rows.last?.id) { old, _ in
                     model.refreshStopped()
-                    if atBottom && !scrolling { proxy.scrollTo(bottomId, anchor: .bottom) }
+                    newest(proxy, opening: old == nil)
+                }
+                // Opened with a question waiting: show its reply once the list is at its end.
+                .task {
+                    guard !opened else { return }
+                    opened = true
+                    try? await Task.sleep(for: .milliseconds(200))
+                    if !Task.isCancelled { newest(proxy, opening: true) }
+                }
+                // A call's questions come in after the call does.
+                .background {
+                    if let last = transcript.boxes.last {
+                        QuestionArrives(box: last) { newest(proxy) }
+                    }
                 }
                 .overlay(alignment: .bottomTrailing) {
                     if !atBottom {
@@ -780,6 +829,24 @@ private struct FollowLast: View {
             .frame(height: 0)
             .onChange(of: box.item) { _, _ in
                 if follow { scroll() }
+            }
+            .accessibilityHidden(true)
+    }
+}
+
+/// Calls `changed` when the last item turns into a question (its questions
+/// come in after the call does). Its own view, so the list doesn't redraw as
+/// the last item streams.
+private struct QuestionArrives: View {
+    let box: ItemBox
+    let changed: () -> Void
+
+    var body: some View {
+        let asks = if case .tool(let tool) = box.item.body { !tool.questions.isEmpty } else { false }
+        Color.clear
+            .frame(width: 0, height: 0)
+            .onChange(of: asks) { _, now in
+                if now { changed() }
             }
             .accessibilityHidden(true)
     }

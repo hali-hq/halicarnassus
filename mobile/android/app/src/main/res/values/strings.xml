@@ -237,6 +237,10 @@
         <item quantity="one">%d call</item>
         <item quantity="other">%d calls</item>
     </plurals>
+    <plurals name="tool_group_thoughts">
+        <item quantity="one">thought</item>
+        <item quantity="other">%d thoughts</item>
+    </plurals>
     <string name="tool_group_needs_approval">Needs approval</string>
     <string name="permission_ask">Allow %1$s?</string>
     <string name="permission_allow">Allow</string>

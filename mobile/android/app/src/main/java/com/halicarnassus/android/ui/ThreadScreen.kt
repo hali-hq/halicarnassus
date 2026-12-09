@@ -12,6 +12,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -31,6 +32,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.BasicTextField
@@ -126,6 +128,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
 
@@ -501,11 +504,16 @@ fun ThreadScreen(
     val view = LocalView.current
     val focusManager = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
+    // The question whose reply was scrolled into view, and whether to follow
+    // new items still (until the user scrolls): answering it goes on below.
+    var revealed by remember { mutableStateOf<Long?>(null) }
+    var following by remember { mutableStateOf(false) }
     // Dismiss the keyboard naturally when dragging the transcript to read.
     val dismissKeyboardOnDrag = remember(focusManager, keyboard) {
         object : NestedScrollConnection {
             override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
                 if (source == NestedScrollSource.UserInput && abs(available.y) > 4f) {
+                    following = false
                     focusManager.clearFocus()
                     keyboard?.hide()
                 }
@@ -517,10 +525,42 @@ fun ThreadScreen(
     val atBottom by remember { derivedStateOf { listState.firstVisibleItemIndex <= 1 } }
     // Follow new items while at the bottom. Read in a flow, not here, so a
     // streaming reply doesn't recompose the whole screen.
+    // A question card can be taller than the screen: when one comes in, show
+    // the top of the reply above it, which the question is about (#593). A
+    // call's questions come in after the call does, so that's a change too.
     LaunchedEffect(transcript) {
-        snapshotFlow { transcript.items.lastOrNull()?.id }.collect {
-            if (atBottom) listState.scrollToItem(0)
+        snapshotFlow {
+            transcript.items.lastOrNull()?.let { it.id to ((it.body as? ItemBody.Tool)?.tool?.questions?.isNotEmpty() == true) }
+        }.collect {
+            if (!atBottom && !following) return@collect
+            val items = transcript.items
+            val rows = transcriptRows(items, vm.foldedGroups)
+            val question = pendingQuestionReply(items, rows)
+            when (follow(atBottom, following, revealed, question)) {
+                Follow.Stay -> Unit
+                Follow.End -> {
+                    listState.scrollToItem(0)
+                    following = false
+                }
+                Follow.Reveal -> if (question != null) {
+                    listState.scrollToItem(0)
+                    revealed = question.question
+                    // Row r is list index rows.size - r: "working" is index 0.
+                    listState.revealTop(rows.size - question.replyRow)
+                    following = true
+                }
+            }
         }
+    }
+    // The list's bottom padding is the composer's height, measured after the list
+    // (again after a theme or text size change): while the reply above a question
+    // is held in view, keep its top there.
+    LaunchedEffect(composerHeight) {
+        if (!following || revealed == null) return@LaunchedEffect
+        val items = transcript.items
+        val rows = transcriptRows(items, vm.foldedGroups)
+        val question = pendingQuestionReply(items, rows) ?: return@LaunchedEffect
+        if (question.question == revealed) listState.revealTop(rows.size - question.replyRow)
     }
     val empty by remember { derivedStateOf { transcript.items.isEmpty() } }
 
@@ -888,6 +928,28 @@ fun ThreadScreen(
 }
 
 private const val MAX_PHOTOS = 6
+
+/** How many steps [revealTop] takes at most to bring a row into view. */
+private const val MAX_REVEAL_STEPS = 20
+
+/**
+ * Scroll up just enough that the top of the row at list [index] shows, or not at all when it
+ * does. The list is upside down, so scrolling forward goes up. A row taller than the screen
+ * shows its top.
+ */
+private suspend fun LazyListState.revealTop(index: Int) {
+    snapshotFlow { layoutInfo.totalItemsCount }.first { it > index }
+    repeat(MAX_REVEAL_STEPS) {
+        val info = layoutInfo.visibleItemsInfo.firstOrNull { it.index == index }
+        if (info == null) {
+            scrollBy(layoutInfo.viewportSize.height / 2f)
+            return@repeat
+        }
+        val above = info.offset + info.size - layoutInfo.viewportEndOffset
+        if (above > 0) scrollBy(above.toFloat())
+        return
+    }
+}
 
 @Composable
 private fun Working() {

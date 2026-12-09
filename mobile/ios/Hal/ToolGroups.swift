@@ -22,8 +22,10 @@ enum ToolCallStatus: Int, Comparable {
 /// What a transcript item is, as far as grouping goes.
 enum GroupItemKind: Equatable {
     case call(ToolCallStatus)
-    /// Thinking, or empty assistant text: part of a group it falls in.
+    /// Thinking with no text, or empty assistant text: part of a group it falls in.
     case quiet
+    /// Thinking with text: part of a group as `quiet` is, and counted in its header.
+    case thought
     /// Anything else (text, a user message, a question card, a turn end): ends a group.
     case other
 }
@@ -36,6 +38,8 @@ struct ToolGroup: Equatable {
     let lastCall: Int
     let count: Int
     let status: ToolCallStatus
+    /// How many of its items are thoughts with text, which a folded header mentions.
+    var thoughts = 0
 }
 
 /// One row of the transcript, oldest first, by item index.
@@ -54,8 +58,8 @@ func itemGroupKind(_ body: ItemBody) -> GroupItemKind {
         if case .pending = tool.permission { return .call(.pending) }
         if tool.permission == .denied || tool.output?.error == true { return .call(.failed) }
         return .call(tool.output != nil ? .ok : .running)
-    case .thinking:
-        return .quiet
+    case .thinking(let text, _):
+        return text.isBlank ? .quiet : .thought
     case .assistant(let blocks, _, let images):
         // A reply that's only a picture (`![](/tmp/a.png)`) still shows.
         return blocks.isEmpty && images.isEmpty ? .quiet : .other
@@ -76,8 +80,10 @@ func findToolGroups(_ kinds: [GroupItemKind]) -> [ToolGroup] {
         var end = at
         var lastCall = at
         var count = 0
+        var thoughts = 0
         var status = ToolCallStatus.ok
         while end < kinds.count && kinds[end] != .other {
+            if kinds[end] == .thought { thoughts += 1 }
             if case .call(let s) = kinds[end] {
                 count += 1
                 status = max(status, s)
@@ -86,7 +92,9 @@ func findToolGroups(_ kinds: [GroupItemKind]) -> [ToolGroup] {
             end += 1
         }
         if count >= minToolGroupCalls {
-            groups.append(ToolGroup(items: at...(end - 1), lastCall: lastCall, count: count, status: status))
+            groups.append(
+                ToolGroup(
+                    items: at...(end - 1), lastCall: lastCall, count: count, status: status, thoughts: thoughts))
         }
         at = end
     }
@@ -118,6 +126,66 @@ func buildTranscriptRows(
         at += 1
     }
     return rows
+}
+
+/// A question waiting for an answer as the newest row, and the row to show the top of with
+/// it: the agent's reply before it in the same turn, else its latest thought with text. A
+/// question card can be taller than the screen and would hide what it asks about (#593).
+struct QuestionReply: Equatable {
+    let question: Int64
+    let reply: TranscriptRow.ID
+}
+
+/// `QuestionReply` for `rows`, or nil when the newest row isn't such a question.
+@MainActor
+func pendingQuestionReply(_ rows: [TranscriptRow]) -> QuestionReply? {
+    func body(_ row: TranscriptRow) -> ItemBody? {
+        if case .item(let box, _) = row { box.item.body } else { nil }
+    }
+    // Thoughts (or empty text) after the card don't count: the card is still the newest thing.
+    guard
+        let last = rows.lastIndex(where: { row in
+            body(row).map { ![.quiet, .thought].contains(itemGroupKind($0)) } ?? true
+        }),
+        case .item(let card, _) = rows[last], case .tool(let tool) = card.item.body,
+        !tool.questions.isEmpty, tool.answers.isEmpty
+    else { return nil }
+    var thought: TranscriptRow.ID?
+    for row in rows[..<last].reversed() {
+        switch body(row) {
+        case .assistant(let blocks, _, let images) where !blocks.isEmpty || !images.isEmpty:
+            return QuestionReply(question: card.id, reply: row.id)
+        case .thinking(let text, _) where thought == nil && !text.isBlank:
+            thought = row.id
+        // The turn began, or an earlier one ended: no reply in this one.
+        case .user, .turnEnd:
+            return thought.map { QuestionReply(question: card.id, reply: $0) }
+        default:
+            break
+        }
+    }
+    return thought.map { QuestionReply(question: card.id, reply: $0) }
+}
+
+/// What the transcript does when its newest item changes.
+enum Follow: Equatable {
+    /// Nothing: the reader is elsewhere, or a reply above a question is in view.
+    case stay
+    /// Scroll to the end.
+    case end
+    /// Scroll to the end, then up to the top of the question's reply.
+    case reveal
+}
+
+/// `Follow` for the newest item: `atBottom`, or `following` on from a reveal,
+/// with the question whose reply was last shown (`revealed`), and the one
+/// waiting now. A quiet item after the card (an empty thought) keeps the
+/// reply in view; an answer, or anything else new, ends it.
+func followAction(atBottom: Bool, following: Bool, revealed: Int64?, question: QuestionReply?) -> Follow {
+    if !atBottom && !following { return .stay }
+    if following, let question, question.question == revealed { return .stay }
+    if let question, question.question != revealed { return .reveal }
+    return .end
 }
 
 // The thread's pictures, as the Mac's gallery has them

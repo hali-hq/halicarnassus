@@ -110,6 +110,10 @@ extension Strings {
     static func toolCalls(_ count: Int) -> String {
         count == 1 ? String(localized: "1 call") : String(localized: "\(count) calls")
     }
+    /// What a folded group's header says of the thoughts in it.
+    static func thoughts(_ count: Int) -> String {
+        count == 1 ? String(localized: "thought") : String(localized: "\(count) thoughts")
+    }
     static func turnWorkedFor(_ duration: String) -> String { String(localized: "Worked for \(duration)") }
     static func turnStoppedFor(_ duration: String) -> String { String(localized: "Interrupted after \(duration)") }
     static func turnFailed(_ why: String) -> String { String(localized: "Ended: \(why)") }

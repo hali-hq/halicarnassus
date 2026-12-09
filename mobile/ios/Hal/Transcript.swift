@@ -129,8 +129,17 @@ struct ToolGroupHeaderView: View {
                         .foregroundStyle(HalColors.textMuted)
                         .lineLimit(1)
                         .fixedSize()
+                    // The thoughts it hides: they're often what the agent planned (#593).
+                    if header.folded && header.group.thoughts > 0 {
+                        Text("·").font(.subheadline).foregroundStyle(HalColors.textFaint).accessibilityHidden(true)
+                        Text(Strings.thoughts(header.group.thoughts))
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(HalColors.textMuted)
+                            .lineLimit(1)
+                            .fixedSize()
+                    }
                     if header.folded, let tool = header.lastTool {
-                        Text("·").foregroundStyle(HalColors.textFaint)
+                        Text("·").font(.subheadline).foregroundStyle(HalColors.textFaint).accessibilityHidden(true)
                         ToolLabel(tool: tool, emphasized: false)
                         status
                         // Lines the status up with an open call's (left of its chevron).

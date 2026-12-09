@@ -125,6 +125,23 @@ final class DesignShotsUITests: XCTestCase {
         }
         app.buttons["thread.back"].tap()
 
+        // A question waiting under a reply: the reply's top shows above the card,
+        // and the folded calls before it say they hold a thought (#593).
+        let asking = app.buttons.matching(identifier: "hub.thread")
+            .matching(NSPredicate(format: "label CONTAINS %@", "Pick an auth method")).firstMatch
+        // The hub's rows are there under the thread too: wait until it has gone.
+        if app.buttons["thread.back"].waitForNonExistence(timeout: timeout), asking.waitForExistence(timeout: timeout) {
+            for _ in 0..<6 where !asking.isHittable { app.swipeDown() }
+            asking.tap()
+            XCTAssertTrue(app.buttons["thread.back"].waitForExistence(timeout: timeout))
+            Thread.sleep(forTimeInterval: 1.5)
+            shot("thread-question")
+            // Above the reply: the folded calls and their thought.
+            app.swipeDown()
+            shot("thread-question-above")
+            app.buttons["thread.back"].tap()
+        }
+
         // Settings, top and scrolled; Add Mac.
         app.buttons["hub.drawer"].tap()
         app.buttons["drawer.settings"].tap()

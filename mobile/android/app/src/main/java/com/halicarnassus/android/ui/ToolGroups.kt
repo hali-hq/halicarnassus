@@ -29,8 +29,11 @@ enum class ToolCallStatus {
 sealed interface GroupItemKind {
     data class Call(val status: ToolCallStatus) : GroupItemKind
 
-    /** Thinking, or empty assistant text: part of a group it falls in. */
+    /** Thinking with no text, or empty assistant text: part of a group it falls in. */
     data object Quiet : GroupItemKind
+
+    /** Thinking with text: part of a group as [Quiet] is, and counted in its header. */
+    data object Thought : GroupItemKind
 
     /** Anything else (text, a user message, a question card, turn end): ends a group. */
     data object Other : GroupItemKind
@@ -43,6 +46,8 @@ data class ToolGroup(
     val lastCall: Int,
     val count: Int,
     val status: ToolCallStatus,
+    /** How many of its items are thoughts with text, which a folded header mentions. */
+    val thoughts: Int = 0,
 )
 
 /** One row of the transcript list, in chronological order. */
@@ -79,7 +84,7 @@ fun itemGroupKind(item: ItemView): GroupItemKind = when (val body = item.body) {
             GroupItemKind.Call(status)
         }
     }
-    is ItemBody.Thinking -> GroupItemKind.Quiet
+    is ItemBody.Thinking -> if (body.text.isBlank()) GroupItemKind.Quiet else GroupItemKind.Thought
     // A reply that's only a picture (`![](/tmp/a.png)`) still shows.
     is ItemBody.Assistant ->
         if (body.blocks.isEmpty() && body.images.isEmpty()) GroupItemKind.Quiet else GroupItemKind.Other
@@ -98,9 +103,11 @@ fun findToolGroups(kinds: List<GroupItemKind>): List<ToolGroup> {
         var end = at
         var lastCall = at
         var count = 0
+        var thoughts = 0
         var status = ToolCallStatus.Ok
         while (end < kinds.size && kinds[end] != GroupItemKind.Other) {
             val kind = kinds[end]
+            if (kind == GroupItemKind.Thought) thoughts++
             if (kind is GroupItemKind.Call) {
                 count++
                 if (kind.status > status) status = kind.status
@@ -114,6 +121,7 @@ fun findToolGroups(kinds: List<GroupItemKind>): List<ToolGroup> {
                 lastCall = lastCall,
                 count = count,
                 status = status,
+                thoughts = thoughts,
             )
         }
         at = end
@@ -149,6 +157,64 @@ fun buildTranscriptRows(
         at++
     }
     return rows
+}
+
+/**
+ * A question waiting for an answer as the newest row, and the agent's reply before it in the
+ * same turn ([replyRow], an index in the rows), else its latest thought with text. The card
+ * can be taller than the screen, which would hide what it asks about, so the screen shows the
+ * reply's top (#593).
+ */
+data class QuestionReply(val question: Long, val replyRow: Int)
+
+/** [QuestionReply] for [rows] of [items], or null when the newest row isn't such a question. */
+fun pendingQuestionReply(items: List<ItemView>, rows: List<TranscriptRow>): QuestionReply? {
+    // Thoughts (or empty text) after the card don't count: the card is still the newest thing.
+    val last = rows.indexOfLast { row ->
+        row !is TranscriptRow.Item ||
+            itemGroupKind(items[row.index]).let { it is GroupItemKind.Call || it == GroupItemKind.Other }
+    }
+    val card = rows.getOrNull(last) as? TranscriptRow.Item ?: return null
+    val tool = (items[card.index].body as? ItemBody.Tool)?.tool ?: return null
+    if (tool.questions.isEmpty() || tool.answers.isNotEmpty()) return null
+    // Without a reply, the thought before it: the agent may have written its plan there.
+    var thought: Int? = null
+    for (r in last - 1 downTo 0) {
+        val row = rows[r] as? TranscriptRow.Item ?: continue
+        when (val body = items[row.index].body) {
+            is ItemBody.Assistant ->
+                if (body.blocks.isNotEmpty() || body.images.isNotEmpty()) return QuestionReply(items[card.index].id, r)
+            is ItemBody.Thinking -> if (thought == null && body.text.isNotBlank()) thought = r
+            // The turn began, or an earlier one ended: no reply in this one.
+            is ItemBody.User, is ItemBody.TurnEnd -> break
+            else -> Unit
+        }
+    }
+    return thought?.let { QuestionReply(items[card.index].id, it) }
+}
+
+/** What the transcript does when its newest item changes. */
+enum class Follow {
+    /** Nothing: the reader is elsewhere, or a reply above a question is in view. */
+    Stay,
+
+    /** Scroll to the end. */
+    End,
+
+    /** Scroll to the end, then up to the top of [QuestionReply]'s reply. */
+    Reveal,
+}
+
+/**
+ * [Follow] for the newest item: [atBottom], or [following] on from a reveal, with the question
+ * whose reply was last shown [revealed], and the one waiting now [question]. A quiet item after
+ * the card (an empty thought) keeps the reply in view; an answer, or anything else new, ends it.
+ */
+fun follow(atBottom: Boolean, following: Boolean, revealed: Long?, question: QuestionReply?): Follow = when {
+    !atBottom && !following -> Follow.Stay
+    following && question != null && question.question == revealed -> Follow.Stay
+    question != null && question.question != revealed -> Follow.Reveal
+    else -> Follow.End
 }
 
 /** Convenience entry point mapping [items] directly into display rows. */

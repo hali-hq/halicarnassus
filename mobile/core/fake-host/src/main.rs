@@ -978,6 +978,49 @@ impl World {
                 from_other: None,
             },
         );
+        // A thought folded in with the calls (the header says so), then a
+        // reply before the question: the phone shows it above the card (#593).
+        self.push(
+            thread,
+            ItemKind::Thinking {
+                text: "Sessions need an expiry, and the middleware should check it on every \
+                       request. Two open choices are left: the method and the first clients."
+                    .into(),
+                streaming: false,
+            },
+        );
+        self.push(
+            thread,
+            ItemKind::Tool(tool(
+                "Read",
+                "src/auth.rs",
+                r#"{"file_path":"src/auth.rs"}"#,
+                "pub fn check() {}",
+            )),
+        );
+        self.push(
+            thread,
+            ItemKind::Tool(tool(
+                "Bash",
+                "rg -n session src",
+                r#"{"command":"rg -n session src"}"#,
+                "src/auth.rs:1: // session",
+            )),
+        );
+        self.push(
+            thread,
+            ItemKind::Assistant {
+                text: "Here is the plan for sign-in:\n\n\
+                       1. Add a `sessions` table with an expiry column.\n\
+                       2. Issue a token at `POST /login` and check it in the middleware.\n\
+                       3. Rotate the token on every refresh.\n\
+                       4. Log each sign-in with the client's name.\n\n\
+                       Two choices are still open, so I ask about them below."
+                    .into(),
+                streaming: false,
+                images: vec![],
+            },
+        );
         let mut ask = tool("AskUserQuestion", "Auth method", "{}", "");
         ask.output = None;
         ask.questions = vec![

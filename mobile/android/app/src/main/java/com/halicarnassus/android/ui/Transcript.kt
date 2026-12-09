@@ -76,6 +76,7 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.buildAnnotatedString
@@ -211,8 +212,28 @@ private fun ToolGroupHeaderRow(
             color = colors.textMuted,
             maxLines = 1,
         )
+        // The thoughts it hides: they're often what the agent planned (#593).
+        if (folded && group.thoughts > 0) {
+            Text(
+                "·",
+                style = MaterialTheme.typography.labelLarge,
+                color = colors.textFaint,
+                modifier = Modifier.clearAndSetSemantics {},
+            )
+            Text(
+                pluralStringResource(R.plurals.tool_group_thoughts, group.thoughts, group.thoughts),
+                style = MaterialTheme.typography.labelLarge,
+                color = colors.textMuted,
+                maxLines = 1,
+            )
+        }
         if (folded && lastTool != null) {
-            Text("·", style = MaterialTheme.typography.labelLarge, color = colors.textFaint)
+            Text(
+                "·",
+                style = MaterialTheme.typography.labelLarge,
+                color = colors.textFaint,
+                modifier = Modifier.clearAndSetSemantics {},
+            )
             val labelStyle = MaterialTheme.typography.labelLarge
             val summaryStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = CodeFont, fontSize = 14.sp)
             val halCall = lastTool.halCall

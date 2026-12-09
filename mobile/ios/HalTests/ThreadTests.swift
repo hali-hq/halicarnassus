@@ -52,6 +52,16 @@ final class ThreadTests: XCTestCase {
         XCTAssertEqual(groups[0].lastCall, 4)
         XCTAssertEqual(groups[0].count, 2)
         XCTAssertEqual(groups[0].status, .failed)
+        // Both thoughts have text: the folded header says so.
+        XCTAssertEqual(groups[0].thoughts, 2)
+    }
+
+    func testOnlyThoughtsWithTextAreCounted() {
+        let empty = ItemBody.thinking(text: " ", streaming: false)
+        XCTAssertEqual(itemGroupKind(empty), .quiet)
+        XCTAssertEqual(itemGroupKind(thinking), .thought)
+        XCTAssertEqual(findToolGroups([empty, tool(), tool()].map(itemGroupKind))[0].thoughts, 0)
+        XCTAssertEqual(findToolGroups([tool(), thinking, tool()].map(itemGroupKind))[0].thoughts, 1)
     }
 
     func testAPendingApprovalOpensItsGroup() {
@@ -116,6 +126,57 @@ final class ThreadTests: XCTestCase {
         TranscriptPatch(
             thread: "t", reset: reset, earlier: earlier, len: len ?? earlier + Int64(items.count), items: items,
             loaded: true, loadingEarlier: false, error: nil)
+    }
+
+    private func question(answered: Bool = false) -> ItemBody {
+        .tool(
+            tool: ToolView(
+                name: "AskUserQuestion", summary: "Steps", input: "{}", output: nil, permission: nil,
+                questions: [
+                    QuestionView(
+                        question: "Are steps 1 to 4 correct?", header: "Steps",
+                        options: [QuestionOptionView(label: "Yes", description: "")], multiSelect: false)
+                ],
+                answers: answered ? [AnswerInfo(question: "Are steps 1 to 4 correct?", answer: "Yes")] : [],
+                images: [], imageCaptions: [], halCall: nil, preview: nil))
+    }
+
+    private func rows(_ bodies: [ItemBody]) -> [TranscriptRow] {
+        let state = TranscriptState(thread: "t")
+        state.apply(patch(bodies.enumerated().map { item(Int64($0.offset), $0.element) }, reset: true))
+        return state.rows
+    }
+
+    func testAPendingQuestionShowsTheReplyAboveIt() {
+        let empty = ItemBody.thinking(text: "", streaming: false)
+        // The reply, past the thought and calls between it and the card, and past an empty thought after it.
+        let found = pendingQuestionReply(rows([user, text, thinking, tool(), question(), empty]))
+        XCTAssertEqual(found, QuestionReply(question: 104, reply: .item(101)))
+        // No reply: the thought with text.
+        XCTAssertEqual(pendingQuestionReply(rows([user, empty, thinking, question()]))?.reply, .item(102))
+        // Nothing to show, an answered question, or one that isn't the newest row.
+        XCTAssertNil(pendingQuestionReply(rows([user, empty, question()])))
+        XCTAssertNil(pendingQuestionReply(rows([user, text, question(answered: true)])))
+        XCTAssertNil(pendingQuestionReply(rows([user, text, question(), text])))
+        // A reply from an earlier turn doesn't count.
+        XCTAssertNil(pendingQuestionReply(rows([text, turnEnd, user, question()])))
+    }
+
+    func testTheListShowsTheReplyOnceAndHoldsItUntilAnAnswer() {
+        let asking = QuestionReply(question: 7, reply: .item(1))
+        // Opened, or a question streamed in, at the end: show the reply.
+        XCTAssertEqual(followAction(atBottom: true, following: false, revealed: nil, question: asking), .reveal)
+        // An empty thought after the card: stay on the reply.
+        XCTAssertEqual(followAction(atBottom: false, following: true, revealed: 7, question: asking), .stay)
+        // Answered, then more came: follow to the end again.
+        XCTAssertEqual(followAction(atBottom: false, following: true, revealed: 7, question: nil), .end)
+        // The reader scrolled away: leave them there.
+        XCTAssertEqual(followAction(atBottom: false, following: false, revealed: 7, question: nil), .stay)
+        // Back at the end with the same question waiting: just follow.
+        XCTAssertEqual(followAction(atBottom: true, following: false, revealed: 7, question: asking), .end)
+        // A new question: show its reply too.
+        let next = QuestionReply(question: 9, reply: .item(3))
+        XCTAssertEqual(followAction(atBottom: true, following: false, revealed: 7, question: next), .reveal)
     }
 
     func testAStreamingReplyChangesItsBoxNotTheRows() {

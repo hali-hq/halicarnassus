@@ -25,6 +25,15 @@ class ToolGroupsTest {
     }
 
     @Test
+    fun aGroupCountsTheThoughtsWithTextInIt() {
+        val thought = GroupItemKind.Thought
+        val groups = findToolGroups(listOf(thought, ok, quiet, ok, thought, text, quiet, ok, ok))
+        assertEquals(listOf(2, 0), groups.map { it.thoughts })
+        // A thought groups as a quiet item does.
+        assertEquals(groups.map { it.items }, findToolGroups(listOf(quiet, ok, quiet, ok, quiet, text, quiet, ok, ok)).map { it.items })
+    }
+
+    @Test
     fun aLoneCallIsNoGroup() {
         assertTrue(findToolGroups(listOf(quiet, ok, quiet, text, quiet, ok, quiet)).isEmpty())
     }
