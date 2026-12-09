@@ -29,6 +29,48 @@ pub(crate) const SECTION_ID: &str = "section-computers";
 /// Node id for the "Add a computer" / "Pair again" link card.
 const ADD_CARD_ID: &str = "computer-add-card";
 
+/// Whether computer `id` is connected now: its Settings draw only then
+/// (offline, its last catalog still offers them).
+fn connected(id: &str) -> bool {
+    (host::remote_servers().iter())
+        .any(|s| s.id == id && s.state == host::RemoteServerState::Connected)
+}
+
+/// Computer `id`'s Settings, a window on this one, if it offers them (an
+/// older one doesn't): the reference to open.
+pub(crate) fn settings_pane(id: &str) -> Option<String> {
+    let place = format!("{}{id}", hal_sdk::remote::PREFIX);
+    let panels = host::computer_panels(&place, "").ok()?;
+    panels.into_iter().find(|p| p.plugin == "hal.settings").map(|p| p.panel)
+}
+
+/// A computer card's question before forgetting it.
+fn render_forget_confirm(computer: &RemoteComputer, name: &str) -> El {
+    let prompt = format!(
+        "Forget “{name}”? This disconnects it and deletes its key from this device. \
+         To remove this device from {name}, forget it there too."
+    );
+    div()
+        .flex_col()
+        .gap(8.)
+        .pt(6.)
+        .border_t(1.)
+        .border_color("border")
+        .child(text(prompt).text_xs().text_color("text-muted"))
+        .child(
+            div()
+                .flex_row()
+                .flex_wrap()
+                .gap(8.)
+                .child(
+                    danger_button("Forget")
+                        .on_click(action("c-forget-confirm", &computer.id))
+                        .tooltip("Enter"),
+                )
+                .child(ghost_button("Cancel").on_click("c-forget-cancel").tooltip("Esc")),
+        )
+}
+
 /// Why the "Add a computer" link form is open.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Adding {
@@ -339,6 +381,7 @@ impl Computers {
         paired: &[RemoteComputer],
         picked_computer: Option<&str>,
         highlighted: Option<&str>,
+        with_settings: &[String],
         now: u64,
     ) -> El {
         let intro = text(
@@ -365,7 +408,14 @@ impl Computers {
             None
         } else {
             Some(div().flex_col().gap(8.).children(paired.iter().zip(&names).map(|(c, name)| {
-                self.render_computer_card(c, name, picked_computer == Some(c.id.as_str()), now)
+                let settings = with_settings.contains(&c.id);
+                self.render_computer_card(
+                    c,
+                    name,
+                    picked_computer == Some(c.id.as_str()),
+                    settings,
+                    now,
+                )
             })))
         };
 
@@ -439,6 +489,7 @@ impl Computers {
         computer: &RemoteComputer,
         name: &str,
         picked: bool,
+        settings: bool,
         now: u64,
     ) -> El {
         let (dot_color, status_label) = status_display(computer);
@@ -483,7 +534,7 @@ impl Computers {
             .filter(|n| !n.is_empty())
             .map(|n| text(n.to_owned()).text_xs().text_color(note_color(computer)));
 
-        let footer = self.render_computer_footer(computer, name);
+        let footer = self.render_computer_footer(computer, name, settings);
 
         div()
             .id(card_id(&computer.id))
@@ -500,87 +551,58 @@ impl Computers {
             .child(footer)
     }
 
-    fn render_computer_footer(&self, computer: &RemoteComputer, name: &str) -> El {
+    /// A computer card's rename form: its name and initials.
+    fn render_rename_form(&self) -> El {
+        let label = |name| text(name).text_xs().text_color("text-muted");
+        let automatic =
+            hal_sdk::remote::name_initials(&self.rename_draft).unwrap_or_else(|| "?".to_owned());
+        div()
+            .flex_col()
+            .gap(6.)
+            .pt(4.)
+            .child(
+                div()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap(8.)
+                    .child(
+                        div().flex_1().min_w(140.).flex_col().gap(4.).child(label("Name")).child(
+                            field(text_input(RENAME_INPUT, "").max_lines(1).intercept(&["escape"])),
+                        ),
+                    )
+                    .child(
+                        div().flex_none().w(68.).flex_col().gap(4.).child(label("Initials")).child(
+                            field(
+                                text_input(INITIALS_INPUT, automatic)
+                                    .max_lines(1)
+                                    .intercept(&["escape"]),
+                            ),
+                        ),
+                    ),
+            )
+            .when_some(self.error.clone(), |d, err| {
+                d.child(text(err).text_xs().text_color("danger"))
+            })
+            .child(
+                div()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap(8.)
+                    .child(primary_button("Save").on_click("c-rename-save").tooltip("Enter"))
+                    .child(ghost_button("Cancel").on_click("c-rename-cancel").tooltip("Esc")),
+            )
+    }
+
+    /// `settings`: it offers its Settings here ([`settings_pane`]).
+    fn render_computer_footer(&self, computer: &RemoteComputer, name: &str, settings: bool) -> El {
         let is_renaming = self.renaming.as_ref().is_some_and(|r| r.id == computer.id);
         let is_confirming_forget = self.confirm_forget.as_deref() == Some(computer.id.as_str());
 
         if is_renaming {
-            let label = |name| text(name).text_xs().text_color("text-muted");
-            let automatic = hal_sdk::remote::name_initials(&self.rename_draft)
-                .unwrap_or_else(|| "?".to_owned());
-            return div()
-                .flex_col()
-                .gap(6.)
-                .pt(4.)
-                .child(
-                    div()
-                        .flex_row()
-                        .flex_wrap()
-                        .gap(8.)
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(140.)
-                                .flex_col()
-                                .gap(4.)
-                                .child(label("Name"))
-                                .child(field(
-                                    text_input(RENAME_INPUT, "")
-                                        .max_lines(1)
-                                        .intercept(&["escape"]),
-                                )),
-                        )
-                        .child(
-                            div()
-                                .flex_none()
-                                .w(68.)
-                                .flex_col()
-                                .gap(4.)
-                                .child(label("Initials"))
-                                .child(field(
-                                    text_input(INITIALS_INPUT, automatic)
-                                        .max_lines(1)
-                                        .intercept(&["escape"]),
-                                )),
-                        ),
-                )
-                .when_some(self.error.clone(), |d, err| {
-                    d.child(text(err).text_xs().text_color("danger"))
-                })
-                .child(
-                    div()
-                        .flex_row()
-                        .flex_wrap()
-                        .gap(8.)
-                        .child(primary_button("Save").on_click("c-rename-save").tooltip("Enter"))
-                        .child(ghost_button("Cancel").on_click("c-rename-cancel").tooltip("Esc")),
-                );
+            return self.render_rename_form();
         }
-
         if is_confirming_forget {
-            let prompt = format!(
-                "Forget “{name}”? This disconnects it and deletes its key from this device. \
-                 To remove this device from {name}, forget it there too."
-            );
-            return div()
-                .flex_col()
-                .gap(8.)
-                .pt(6.)
-                .border_t(1.)
-                .border_color("border")
-                .child(text(prompt).text_xs().text_color("text-muted"))
-                .child(
-                    div()
-                        .flex_row()
-                        .flex_wrap()
-                        .gap(8.)
-                        .child(
-                            danger_button("Forget")
-                                .on_click(action("c-forget-confirm", &computer.id))
-                                .tooltip("Enter"),
-                        )
-                        .child(ghost_button("Cancel").on_click("c-forget-cancel").tooltip("Esc")),
-                );
+            return render_forget_confirm(computer, name);
         }
 
         let show_repair = needs_repair(computer);
@@ -599,6 +621,13 @@ impl Computers {
             })
             .when(show_retry, |d| {
                 d.child(button("Retry").on_click(action("c-retry", &computer.id)).tooltip("R"))
+            })
+            .when(settings, |d| {
+                d.child(
+                    button("Settings")
+                        .on_click(action("c-settings", &computer.id))
+                        .tooltip(format!("Change {name}'s settings")),
+                )
             })
             .child(button("Rename").on_click(action("c-rename", &computer.id)).tooltip("E"))
             .child(
@@ -635,6 +664,29 @@ impl Computers {
             "c-forget" => self.ask_forget(arg.to_owned()),
             "c-forget-confirm" => self.confirm_forget_now(arg.to_owned()),
             "c-forget-cancel" => self.cancel_forget(),
+            "c-settings" => match settings_pane(arg).filter(|_| connected(arg)) {
+                // In the window this Mac's Settings were in, in their place.
+                Some(reference) => host::open(&reference, Placement::Auto),
+                // Offline, or it stopped offering them since the button
+                // was drawn: why, with Settings closed so the toast shows.
+                None => {
+                    host::close_modal();
+                    let spec = NotificationSpec {
+                        key: format!("remote-settings:{arg}"),
+                        kind: "info".into(),
+                        title: "Its Settings can't open here".into(),
+                        body: Some(
+                            "That computer doesn't offer them now: it's offline or runs an older \
+                             Halicarnassus."
+                                .into(),
+                        ),
+                        ..Default::default()
+                    };
+                    if let Err(err) = host::notify(&spec) {
+                        host::log(&format!("couldn't say why Settings didn't open: {err}"));
+                    }
+                }
+            },
             _ => {}
         }
     }
@@ -1106,13 +1158,27 @@ mod tests {
     }
 
     #[test]
+    fn settings_shows_only_for_a_computer_that_offers_them() {
+        let computer = computer("0123456789ab064e", RemoteComputerState::Connected);
+        let ui = Computers::default();
+        let card = |settings| {
+            let nodes = ui.render_computer_card(&computer, &computer.name, false, settings, 1000);
+            format!("{:?}", nodes.into_nodes())
+        };
+        assert!(card(true).contains("c-settings:0123456789ab064e"));
+        // An older computer offers none: no button.
+        assert!(!card(false).contains("c-settings"));
+    }
+
+    #[test]
     fn look_alike_computers_show_distinct_names_without_renaming_them() {
         let mut first = computer("0123456789ab064e", RemoteComputerState::Connected);
         let mut second = computer("fedcba98765409ab", RemoteComputerState::Unpaired);
         first.name = "Build box".into();
         second.name.clone_from(&first.name);
         let mut ui = Computers { confirm_forget: Some(first.id.clone()), ..Computers::default() };
-        let section = ui.render_section(&[], &[first.clone(), second.clone()], None, None, 1000);
+        let section =
+            ui.render_section(&[], &[first.clone(), second.clone()], None, None, &[], 1000);
         let nodes = section.into_nodes();
         let has_text = |label: &str| {
             nodes
@@ -1127,7 +1193,7 @@ mod tests {
         ui.start_rename(&first);
         assert_eq!(ui.rename_draft, first.name);
         ui.adding = Some(Adding::Repair(second.id.clone()));
-        let section = ui.render_section(&[], &[first, second], None, None, 1000);
+        let section = ui.render_section(&[], &[first, second], None, None, &[], 1000);
         assert!(section.into_nodes().iter().any(
             |node| matches!(&node.kind, NodeKind::Text(t) if t.content == "Pair “Build box (…09ab)” again")
         ));
@@ -1142,10 +1208,12 @@ mod tests {
         ui.error = Some(error.into());
         let is_error = |node: &Node| matches!(&node.kind, NodeKind::Text(t) if t.content == error);
 
-        let section = ui.render_section(&[], std::slice::from_ref(&computer), None, None, 1000);
+        let section =
+            ui.render_section(&[], std::slice::from_ref(&computer), None, None, &[], 1000);
         assert_eq!(section.into_nodes().iter().filter(|node| is_error(node)).count(), 1);
 
-        let card = ui.render_computer_card(&computer, &computer.name, false, 1000).into_nodes();
+        let card =
+            ui.render_computer_card(&computer, &computer.name, false, false, 1000).into_nodes();
         let message = card.iter().position(is_error).expect("inline validation");
         let save = card
             .iter()

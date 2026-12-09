@@ -113,6 +113,8 @@ struct RemoteView {
     /// A panel in a slot mounted before the plugins loaded (after a
     /// restart in place): checked, and drawn, once they have.
     pending: bool,
+    /// In a slot inside [`registry::COMPUTER_SETTINGS`] ([`slot_panel`]).
+    in_settings: bool,
     /// The epoch, plugin generation and size of its last render.
     rendered: Option<(u64, u64, (f32, f32))>,
     /// The tree the phone has, as the plugin rendered it, as converted
@@ -310,8 +312,14 @@ pub(super) fn set_catalog(catalog: proto::Catalog, computer: proto::Catalog, cx:
                 return true;
             }
             v.slot.is_none()
-                && slot_panel(&format!("{}/{}", v.plugin, v.surface), v.form_factor, project, cx)
-                    .is_err()
+                && slot_panel(
+                    &format!("{}/{}", v.plugin, v.surface),
+                    v.form_factor,
+                    project,
+                    false,
+                    cx,
+                )
+                .is_err()
         })
         .map(|(key, _)| *key)
         .collect();
@@ -548,7 +556,7 @@ fn resolve_root(m: &mut Mount, cx: &App) -> Result<Child, Refused> {
         // opened for the computer (`Event::Open`): the panel that shows that
         // kind here, if a computer may have it.
         let found = registry::resolve_reference(&m.show, cx).and_then(|panel| {
-            slot_panel(&panel, t::FormFactor::Desktop, m.project.as_deref(), cx)?;
+            slot_panel(&panel, t::FormFactor::Desktop, m.project.as_deref(), false, cx)?;
             Ok(panel)
         });
         let panel = match found {
@@ -566,6 +574,7 @@ fn resolve_root(m: &mut Mount, cx: &App) -> Result<Child, Refused> {
             surface: surface.to_owned(),
             form: t::FormFactor::Desktop,
             pending: false,
+            in_settings: false,
         });
     }
     if desktop {
@@ -579,7 +588,7 @@ fn resolve_root(m: &mut Mount, cx: &App) -> Result<Child, Refused> {
         };
         let (plugin, surface) = (offer.plugin.clone(), panel.to_owned());
         let form = t::FormFactor::Desktop;
-        return Ok(Child { plugin, surface, form, pending: false });
+        return Ok(Child { plugin, surface, form, pending: false, in_settings: false });
     }
     // By the catalog, not `resolve_reference`, which goes by the Mac's
     // active thread for scoped plugins: the phone says which project.
@@ -605,7 +614,7 @@ fn resolve_root(m: &mut Mount, cx: &App) -> Result<Child, Refused> {
         }
     };
     let form = form_factor(m.form_factor);
-    Ok(Child { plugin, surface, form, pending: false })
+    Ok(Child { plugin, surface, form, pending: false, in_settings: false })
 }
 
 pub(crate) const NO_PROJECT_PANELS: &str =
@@ -618,6 +627,8 @@ struct Child {
     surface: String,
     form: t::FormFactor,
     pending: bool,
+    /// In a slot inside [`registry::COMPUTER_SETTINGS`] ([`slot_panel`]).
+    in_settings: bool,
 }
 
 /// Whether `panel` ("<plugin-id>/<panel>") may show in a slot of a view
@@ -625,18 +636,20 @@ struct Child {
 /// (`on_phone`, `phone_layout`) that isn't a window. Others were written for
 /// the Mac's window, where taps and what they may do differ. On a computer
 /// (`Desktop`): a panel the Mac's window offers that isn't opted out
-/// ([`registry::PluginRegistry::computer_slot_panel`]).
+/// ([`registry::PluginRegistry::computer_slot_panel`]), a Settings section
+/// only `in_settings` (inside [`registry::COMPUTER_SETTINGS`]).
 fn slot_panel(
     panel: &str,
     form: t::FormFactor,
     project: Option<&str>,
+    in_settings: bool,
     cx: &App,
 ) -> Result<(), String> {
     let config = cx.global::<crate::plugins::config::UiConfig>();
     let project = project.map(std::path::Path::new);
     let registry = cx.global::<registry::PluginRegistry>();
     if form == t::FormFactor::Desktop {
-        return registry.computer_slot_panel(config, panel, project);
+        return registry.computer_slot_panel(config, panel, project, in_settings);
     }
     let Some(surface) = registry.panel_for_project(config, panel, project) else {
         return Err(format!("No panel “{panel}” here."));
@@ -669,10 +682,12 @@ fn mount_slot(conn: u64, m: &mut Mount, slot: &proto::SlotOf, cx: &App) -> Resul
         .ok_or_else(|| Refused::Error(format!("No panel “{panel}”.")))?;
     let mut around = Some(parent);
     let mut depth = 0;
+    let mut in_settings = false;
     while let Some(view) = around {
         if view.plugin == plugin && view.surface == surface {
             return Err(Refused::Error(format!("“{panel}” can't show inside itself.")));
         }
+        in_settings |= (view.plugin.as_str(), view.surface.as_str()) == registry::COMPUTER_SETTINGS;
         depth += 1;
         if depth > proto::MAX_SLOT_DEPTH {
             let deep = proto::MAX_SLOT_DEPTH;
@@ -683,7 +698,8 @@ fn mount_slot(conn: u64, m: &mut Mount, slot: &proto::SlotOf, cx: &App) -> Resul
     // By the parent's project, not the Mac's active thread, as the catalog
     // goes for the parent. Before the plugins have loaded (a restart in
     // place) it waits for them, drawing nothing yet.
-    let checked = slot_panel(&panel, parent.form_factor, parent.project.as_deref(), cx);
+    let checked =
+        slot_panel(&panel, parent.form_factor, parent.project.as_deref(), in_settings, cx);
     let pending = checked.is_err() && !registry::plugins_ready(cx);
     if !pending {
         checked.map_err(Refused::Error)?;
@@ -692,7 +708,7 @@ fn mount_slot(conn: u64, m: &mut Mount, slot: &proto::SlotOf, cx: &App) -> Resul
     m.thread.clone_from(&parent.thread);
     // As its parent is shown, whatever the phone says.
     let form = parent.form_factor;
-    Ok(Child { plugin: plugin.to_owned(), surface: surface.to_owned(), form, pending })
+    Ok(Child { plugin: plugin.to_owned(), surface: surface.to_owned(), form, pending, in_settings })
 }
 
 /// Mount `plugin`'s `surface` as the phone's view `handle`, render it and
@@ -705,7 +721,7 @@ fn insert(
     slot: Option<proto::SlotOf>,
     cx: &mut App,
 ) {
-    let Child { plugin, surface, form, pending } = child;
+    let Child { plugin, surface, form, pending, in_settings } = child;
     let Mount { show, props, size: (width, height), project, thread, .. } = m;
     let view_id = {
         let registry = cx.default_global::<registry::PluginRegistry>();
@@ -748,6 +764,7 @@ fn insert(
         thread,
         slot,
         pending,
+        in_settings,
         rendered: None,
         nodes: None,
         base: None,
@@ -1288,7 +1305,7 @@ fn render(view: &mut RemoteView, key: (u64, u64), cx: &mut App) -> Result<Vec<St
             return Ok(Vec::new());
         }
         let panel = format!("{}/{}", view.plugin, view.surface);
-        slot_panel(&panel, view.form_factor, view.project.as_deref(), cx)?;
+        slot_panel(&panel, view.form_factor, view.project.as_deref(), view.in_settings, cx)?;
         view.pending = false;
     }
     if registry::generation(&view.plugin, cx) == 0 {
@@ -2101,8 +2118,11 @@ pub fn phone_effects(
                 let live = |key| mount_live(key, cx);
                 file.set_remote_cursor(crate::textfiles::mount_key(remote), line, live);
             }
+            let mut keep = false;
             match on_desktop(&effect, origin.view, mount) {
                 OnDesktop::Phone => {}
+                // Pushed below, once this borrow of it has ended.
+                OnDesktop::Keep => keep = true,
                 OnDesktop::Drop => continue,
                 OnDesktop::Send(event) => {
                     send(*event, cx);
@@ -2120,6 +2140,25 @@ pub fn phone_effects(
                     send(toast(origin.view, plugin, name, spec), cx);
                     continue;
                 }
+                OnDesktop::Refuse(title, body) => {
+                    let spec = t::NotificationSpec {
+                        key: String::new(),
+                        kind: "remote.refused".into(),
+                        level: t::NotificationLevel::Warning,
+                        title: title.into(),
+                        body: Some(body.into()),
+                        open: None,
+                        actions: Vec::new(),
+                        sticky: false,
+                    };
+                    let name = plugin_name(plugin, cx);
+                    send(toast(origin.view, plugin, name, &spec), cx);
+                    continue;
+                }
+            }
+            if keep {
+                kept.push(effect);
+                continue;
             }
         }
         // The window's layout arranges this Mac's window (a launcher asking
@@ -2206,6 +2245,10 @@ enum OnDesktop<'e> {
     CopyImage(&'e [u8]),
     /// A notification to show there.
     Toast(&'e t::NotificationSpec),
+    /// Why it didn't happen, as a notification there.
+    Refuse(&'static str, &'static str),
+    /// Carried out here, as this Mac's own click would be.
+    Keep,
 }
 
 /// Where an effect of a computer's desktop view goes (the design's
@@ -2275,6 +2318,31 @@ fn on_desktop<'e>(effect: &'e Effect, view: u64, mount: &MountContext) -> OnDesk
         Effect::FocusView(_) | Effect::FocusViewItself(_) => OnDesktop::Drop,
         Effect::CopyImage(png) => OnDesktop::CopyImage(png),
         Effect::Notify(_, _, spec) => OnDesktop::Toast(spec),
+        // This Mac's Settings, opened at a section from one of its sections
+        // (`open_settings`): the window that shows them to the computer.
+        Effect::OpenModal(panel, props) if panel == registry::SETTINGS_WINDOW => {
+            let (plugin, pane) = registry::COMPUTER_SETTINGS;
+            OnDesktop::Send(Box::new(proto::Event::Open {
+                view,
+                reference: format!("panel:{plugin}/{pane}"),
+                tab: false,
+                props: props.clone(),
+            }))
+        }
+        // This Mac relaunching (on another data folder) or updating itself,
+        // from its About: as its own click would (a paired device's input is
+        // the user's). Resetting all its data asks first, in a dialog this
+        // Mac draws: done here only.
+        Effect::Relaunch | Effect::Update(_) => OnDesktop::Keep,
+        Effect::ConfirmProfileReset => OnDesktop::Refuse(
+            "Reset all data on that computer itself",
+            "Resetting asks first, on the computer whose data it deletes.",
+        ),
+        // A picker there would browse that computer's disk, not this one's.
+        Effect::PickFiles(..) | Effect::PickFolder(..) => OnDesktop::Refuse(
+            "Files are picked on the computer itself",
+            "A file or folder picker can't open from another computer.",
+        ),
         _ => OnDesktop::Phone,
     }
 }
@@ -2701,7 +2769,7 @@ fn computer_entries(cx: &App) -> Vec<proto::EntryOffer> {
                 return None;
             }
             let root = project.as_deref().map(std::path::Path::new);
-            registry.computer_slot_panel(config, &panel, root).ok()?;
+            registry.computer_slot_panel(config, &panel, root, false).ok()?;
             Some(proto::EntryOffer {
                 plugin,
                 reference: entry.reference,
@@ -2847,6 +2915,7 @@ pub fn test_mount(conn: u64, handle: u64, desktop: bool, cx: &mut App) {
         thread: None,
         slot: None,
         pending: false,
+        in_settings: false,
         rendered: None,
         nodes: None,
         base: None,

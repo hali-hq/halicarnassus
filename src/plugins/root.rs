@@ -158,6 +158,20 @@ pub fn approval_up(cx: &App) -> bool {
         || crate::computers::approvals::first(cx).is_some()
 }
 
+/// Whether the modal layer can show `panel`: a plugin's panel here, or a
+/// paired computer's Settings (`registry::computer_settings`), which that
+/// computer draws, or says why it can't.
+fn can_show(panel: &str, cx: &App) -> bool {
+    registry::has_surface(panel, cx) || registry::computer_settings(panel).is_some()
+}
+
+/// Which window `panel` is, for telling one window from another: a paired
+/// computer's Settings at another section is the same window.
+fn window_key(panel: &str) -> String {
+    registry::computer_settings(panel)
+        .map_or_else(|| panel.to_owned(), |r| format!("{}:{}", r.server, r.reference))
+}
+
 pub fn modal_open(cx: &App) -> bool {
     cx.try_global::<Modal>().is_some_and(|m| m.0.is_some())
 }
@@ -248,7 +262,7 @@ impl RootKey {
         RootKey {
             ready: registry.ready,
             layout: registry::current_layout(cx),
-            modal: cx.global::<Modal>().0.as_ref().map(|o| registry::has_surface(&o.panel, cx)),
+            modal: cx.global::<Modal>().0.as_ref().map(|o| can_show(&o.panel, cx)),
             toasts: cx
                 .global::<Notifications>()
                 .toast_panel()
@@ -393,11 +407,7 @@ impl Root {
                 Some((name, view))
             });
         }
-        let modal = cx
-            .global::<Modal>()
-            .0
-            .clone()
-            .filter(|opened| registry::has_surface(&opened.panel, cx));
+        let modal = cx.global::<Modal>().0.clone().filter(|opened| can_show(&opened.panel, cx));
         if self.modal.as_ref().map(|(opened, _)| opened) != modal.as_ref() {
             self.shown += 1;
             // One window replacing another doesn't fade the first out.
@@ -405,7 +415,8 @@ impl Root {
             let before = self.modal.take();
             // The same panel again (Settings opened at another section)
             // doesn't come in again.
-            let same = before.as_ref().map(|(o, _)| &o.panel) == modal.as_ref().map(|o| &o.panel);
+            let same = before.as_ref().map(|(o, _)| window_key(&o.panel))
+                == modal.as_ref().map(|o| window_key(&o.panel));
             if modal.is_none()
                 && let Some((opened, view)) = before
                 && motion::windows(cx)
@@ -416,6 +427,20 @@ impl Root {
             self.modal_motion =
                 if motion::windows(cx) && !same { Motion::In(self.shown) } else { Motion::Still };
             self.modal = modal.and_then(|opened| {
+                // A paired computer's Settings: a view it draws.
+                if let Some(remote) = registry::computer_settings(&opened.panel) {
+                    let view = cx.new(|cx| {
+                        let mut mount = Mount::top("modal", String::new());
+                        mount.reference.clone_from(&opened.panel);
+                        PluginView::new_remote(&remote, None, mount, cx)
+                    });
+                    // It has the keyboard, as a window here does: its
+                    // computer hears so, and what it focuses (its search)
+                    // gets it.
+                    let id = view.read(cx).id();
+                    cx.defer(move |cx| super::screen::focus(Some(id), cx));
+                    return Some((opened, view));
+                }
                 let (plugin, surface) = registry::split_qualified(&opened.panel)?;
                 let (plugin, surface, view_props) =
                     (plugin.to_owned(), surface.to_owned(), opened.props.clone());
@@ -936,6 +961,25 @@ pub(crate) fn top_approval(cx: &App) -> Option<(proto::Approval, Option<String>,
     Some((card, Some(name), answer))
 }
 
+/// Another computer's chip, as the sidebar shows it: a cpu and its name.
+fn computer_chip(name: String) -> gpui::Div {
+    div()
+        .flex()
+        .min_w_0()
+        .items_center()
+        .gap_1()
+        .text_xs()
+        .text_color(theme::text_faint())
+        .child(
+            gpui::svg()
+                .path(crate::ui::icons::Icon::Cpu.path())
+                .size(px(11.))
+                .flex_none()
+                .text_color(theme::text_faint()),
+        )
+        .child(div().min_w_0().truncate().child(name))
+}
+
 /// What answers an approval card: Allow (`true`) or Don't Allow.
 pub(crate) type Answer = Rc<dyn Fn(bool, &mut App)>;
 
@@ -972,23 +1016,7 @@ fn render_approval(
         .children(card.items.iter().map(item))
         .child(muted(card.outro.clone()));
     // Another computer's: its mark, as the sidebar shows it.
-    let chip = computer.map(|name| {
-        div()
-            .flex()
-            .min_w_0()
-            .items_center()
-            .gap_1()
-            .text_xs()
-            .text_color(theme::text_faint())
-            .child(
-                gpui::svg()
-                    .path(crate::ui::icons::Icon::Cpu.path())
-                    .size(px(11.))
-                    .flex_none()
-                    .text_color(theme::text_faint()),
-            )
-            .child(div().min_w_0().truncate().child(name))
-    });
+    let chip = computer.map(computer_chip);
     // The chip heads the title, closer to it than the card's parts are.
     let header = div()
         .flex()
@@ -1509,7 +1537,13 @@ fn modal_layer(
         .flex()
         .flex_col()
         .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation());
-    let (frame, top) = match surface.as_ref().and_then(|s| s.window) {
+    // A paired computer's Settings: framed as this Mac's, with its chip.
+    let computer = registry::computer_settings(&opened.panel);
+    let window = match &computer {
+        Some(_) => Some(t::WindowSize::Dialog),
+        None => surface.as_ref().and_then(|s| s.window),
+    };
+    let (frame, top) = match window {
         _ if opened.fullscreen => {
             (frame.w(viewport.width).h(viewport.height).child(view.clone()), px(0.))
         }
@@ -1523,7 +1557,14 @@ fn modal_layer(
         ),
         Some(t::WindowSize::Dialog) => {
             let height = (viewport.height * 0.8).min(px(620.));
-            let title = surface.map(|s| s.title).unwrap_or_default();
+            let (title, chip) = match &computer {
+                Some(remote) => {
+                    let panels = crate::computers::panels::computer_title(&opened.panel, cx);
+                    let name = crate::computers::panels::server_name(&remote.server, cx);
+                    (panels.unwrap_or_else(|| "Settings".to_owned()), Some(computer_chip(name)))
+                }
+                None => (surface.map(|s| s.title).unwrap_or_default(), None),
+            };
             let frame = card(frame.w((viewport.width * 0.9).min(px(860.))).h(height))
                 .child(
                     div()
@@ -1536,7 +1577,20 @@ fn modal_layer(
                         .border_b_1()
                         .border_color(theme::border())
                         .child(
-                            div().flex_1().text_sm().font_weight(FontWeight::SEMIBOLD).child(title),
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(title),
+                                )
+                                .children(chip),
                         )
                         .child(
                             div()

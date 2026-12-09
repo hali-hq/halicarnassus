@@ -63,6 +63,7 @@ fn view(plugin: &str) -> RemoteView {
         thread: None,
         slot: None,
         pending: false,
+        in_settings: false,
         rendered: None,
         nodes: None,
         base: None,
@@ -1001,6 +1002,34 @@ fn a_slot_mount_waits_for_its_parent() {
 }
 
 #[test]
+fn a_slot_inside_a_computers_settings_pane_may_show_settings_sections() {
+    let (app, _rx) = app();
+    app.update(|cx| {
+        // Before the plugins load, a slot mount waits instead of being
+        // refused: what it was told about where it is shows.
+        assert!(!registry::plugins_ready(cx));
+        let desktop = |v: RemoteView| RemoteView { form_factor: t::FormFactor::Desktop, ..v };
+        let (plugin, pane) = registry::COMPUTER_SETTINGS;
+        let section = [("section", "panel:hal.plugins/plugins", "")];
+        let card = [("card", "panel:a.card/card", "")];
+        let views = &mut cx.global_mut::<RemoteViews>().views;
+        views.insert((1, 1), desktop(slotted(plugin, pane, None, &section)));
+        views.insert(
+            (1, 2),
+            desktop(slotted("hal.plugins", "plugins", Some((1, "section")), &card)),
+        );
+        views.insert((1, 3), desktop(slotted("a.outer", "outer", None, &card)));
+        let mount = |handle, show: &str, parent, id: &str, cx: &mut App| {
+            super::mount(1, handle, into_slot(show, "", parent, id), cx).expect("waits");
+            cx.global::<RemoteViews>().views[&(1, handle)].in_settings
+        };
+        assert!(mount(10, "panel:hal.plugins/plugins", 1, "section", cx), "in the pane");
+        assert!(mount(11, "panel:a.card/card", 2, "card", cx), "two deep");
+        assert!(!mount(12, "panel:a.card/card", 3, "card", cx), "another panel's slot");
+    });
+}
+
+#[test]
 fn a_panel_cant_show_inside_itself() {
     let (app, _rx) = app();
     app.update(|cx| {
@@ -1616,6 +1645,54 @@ fn a_desktop_views_effects_land_on_its_computer_by_the_dispositions() {
         assert_eq!(images.copied_for(&image, 2).as_deref(), Some(png.as_slice()));
         assert!(images.copied_for(&image, 1).is_none(), "not another connection's");
     });
+}
+
+#[test]
+fn a_desktop_views_settings_and_pickers_land_on_its_computer() {
+    let (app, _rx) = app();
+    let section = r#"{"section":"hal.plugins/plugins"}"#;
+    let desk_rx = app.update(|cx| {
+        let (rx, _) = computer(2, true, cx);
+        cx.global_mut::<RemoteViews>().views.insert(
+            (2, 1),
+            RemoteView { view_id: 77, ..desktop_view("panel:hal.settings/computer", None) },
+        );
+        let origin = RemoteOrigin {
+            origin: PhoneOrigin { conn: 2, view: 1 },
+            mount: Some(MountContext { view_id: 77, ..MountContext::default() }),
+        };
+        let kept = phone_effects(
+            "hal.plugins",
+            &origin,
+            vec![
+                // `open_settings` in a section: this Mac's Settings, there.
+                Effect::OpenModal(registry::SETTINGS_WINDOW.into(), section.into()),
+                // Another window still isn't the computer's.
+                Effect::OpenModal("hal.about/card".into(), "{}".into()),
+                // A picker would browse this Mac's disk: refused, saying why.
+                Effect::PickFiles("icon".into(), true),
+                Effect::PickFolder("dir".into(), "Pick".into()),
+                // About: a relaunch (another data folder) and an update run
+                // here, as this Mac's own click would; a reset is refused.
+                Effect::Relaunch,
+                Effect::Update(crate::updater::Request::Check),
+                Effect::ConfirmProfileReset,
+            ],
+            cx,
+        );
+        let kept: Vec<String> = kept.iter().map(|e| format!("{e:?}")).collect();
+        assert_eq!(kept.len(), 2, "{kept:?}");
+        assert!(kept[0].starts_with("Relaunch") && kept[1].starts_with("Update"), "{kept:?}");
+        rx
+    });
+    let sent = sent(&desk_rx);
+    let events: Vec<&str> = sent.iter().filter_map(|m| m["event"].as_str()).collect();
+    assert_eq!(events, ["open", "toast", "toast", "toast"], "{sent:?}");
+    assert_eq!(sent[0]["reference"], "panel:hal.settings/computer");
+    assert_eq!(sent[0]["props"], section);
+    assert_eq!(sent[1]["level"], "warning");
+    assert_eq!(sent[1]["title"], "Files are picked on the computer itself");
+    assert_eq!(sent[3]["title"], "Reset all data on that computer itself");
 }
 
 #[test]

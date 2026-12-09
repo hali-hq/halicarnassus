@@ -27,6 +27,29 @@ use hal_sdk::{
 };
 
 const SEARCH_INPUT: &str = "settings-search";
+/// [`COMPUTER`]'s search box, and the action that opens one of its hits.
+const COMPUTER_SEARCH: &str = "settings-computer-search";
+const COMPUTER_HIT: &str = "computer-hit";
+/// This computer's Settings as a paired computer shows it, in a window there
+/// (`Settings::computer_frame`). A viewer of [`COMPUTER_KIND`], so this
+/// Mac's own pickers leave it out, while paired computers are offered it as
+/// an app-wide panel (`registry::computer_panels_of`).
+const COMPUTER: &str = "computer";
+const COMPUTER_KIND: &str = "hal.settings";
+/// The action that picks a section in [`COMPUTER`].
+const COMPUTER_SECTION: &str = "computer-section";
+/// Sections a paired computer's [`COMPUTER`] leaves out: they arrange the
+/// window you look at (its theme, keys, layout and sidebar), or pair this
+/// computer with others, which from another computer would only cut the
+/// connection it's shown over.
+const NOT_ON_COMPUTERS: &[&str] = &[
+    "hal.themes/themes",
+    "hal.settings/keybindings",
+    "hal.plugins/layout",
+    "hal.sidebar/settings",
+    "hal.key-helper/settings",
+    "hal.remote/settings",
+];
 const KEYBINDINGS: &str = "hal.settings/keybindings";
 /// Keys that move between a group's tabs (see `.key` in the manifest).
 const NEXT_TAB: &str = "next-tab";
@@ -112,8 +135,22 @@ struct Settings {
     kb: keys::Keybindings,
     /// Settings → Projects.
     projects_ui: projects::ProjectsUi,
+    /// The section [`COMPUTER`] shows, and its view that last took its
+    /// `section` prop.
+    computer_section: String,
+    computer_took: Option<u64>,
+    /// [`COMPUTER`]'s search box is still to take the keyboard: once its
+    /// view has it on the viewing computer, which a render says.
+    computer_focus: bool,
+    /// The setting [`COMPUTER`] was opened at, highlighted until another
+    /// section is picked.
+    computer_highlight: Option<String>,
+    /// Why [`COMPUTER`] doesn't show the section it was opened at.
+    computer_note: Option<String>,
+    /// What's typed in [`COMPUTER`]'s search box.
+    computer_query: String,
 }
-persist!(Settings { section });
+persist!(Settings { section, computer_section });
 
 impl Plugin for Settings {
     fn manifest(&self) -> Manifest {
@@ -161,6 +198,10 @@ impl Plugin for Settings {
             .settings("keybindings", "Keybindings", hal_sdk::util::command_icon())
             .setting("shortcuts", "Keyboard shortcuts", "keys hotkeys keybindings bind chord")
             .command("open", "Settings…", Some("cmd-,"))
+            .panel(COMPUTER, "Settings")
+            .panel_scope(COMPUTER, PanelScope::App)
+            .panel_icon(COMPUTER, "sliders")
+            .viewer(COMPUTER_KIND, COMPUTER)
             .key(NEXT_TAB, "Settings: Next tab in a group", &["ctrl-tab"])
             .key(PREVIOUS_TAB, "Settings: Previous tab in a group", &["ctrl-shift-tab"])
             .build()
@@ -206,6 +247,7 @@ impl Plugin for Settings {
             "projects" => self.projects_ui.render(view, highlighted_setting(view).as_deref()),
             // Shown only while no provider has joined it.
             "providers" => div().p(18.).child(note("No agent provider adds settings.")),
+            COMPUTER => self.computer_frame(view),
             _ => self.frame(view),
         }
     }
@@ -269,6 +311,24 @@ impl Plugin for Settings {
                 self.apply_typed_archive();
                 return;
             }
+            UiEvent::InputChanged(state) if state.id == COMPUTER_SEARCH => {
+                if state.text != self.computer_query {
+                    self.computer_query = state.text;
+                    self.selected = 0;
+                }
+                return;
+            }
+            UiEvent::InputKey((state, key)) if state.id == COMPUTER_SEARCH => {
+                match key.as_str() {
+                    "up" => self.selected = self.selected.saturating_sub(1),
+                    "down" => self.selected += 1,
+                    "enter" if !self.computer_query.trim().is_empty() => {
+                        self.pick_computer(self.selected);
+                    }
+                    _ => {}
+                }
+                return;
+            }
             UiEvent::InputChanged(state) if state.id == SEARCH_INPUT => {
                 if state.text != self.query {
                     self.query = state.text;
@@ -328,6 +388,21 @@ impl Plugin for Settings {
                 if !self.query.is_empty() {
                     self.query.clear();
                     host::set_input_text(SEARCH_INPUT, "");
+                }
+            }
+            COMPUTER_SECTION => {
+                self.projects_ui.flush_inputs();
+                arg.clone_into(&mut self.computer_section);
+                self.computer_highlight = None;
+                self.computer_note = None;
+                if !self.computer_query.is_empty() {
+                    self.computer_query.clear();
+                    host::set_input_text(COMPUTER_SEARCH, "");
+                }
+            }
+            COMPUTER_HIT => {
+                if let Ok(ix) = arg.parse() {
+                    self.pick_computer(ix);
                 }
             }
             "hit" => {
@@ -408,135 +483,87 @@ impl Settings {
             .chain(tab_keys.iter().map(String::as_str))
             .collect();
         let sections = Sections::load();
-        // The section shown, the entry on the left it's under, and its tabs.
-        let current = sections.shown(&self.section);
-        let top = current.map(|c| sections.top_of(c));
-        let tabs = top.map(|t| sections.tabs(t)).unwrap_or_default();
         let searching = !self.query.trim().is_empty();
-        let nav = sections.top().map(|s| {
-            let on = !searching && top.is_some_and(|t| t.panel == s.panel);
-            div()
-                .flex_row()
-                .items_center()
-                .gap(8.)
-                .px(10.)
-                .py(6.)
-                .rounded(6.)
-                .text_sm()
-                .when(on, |d| d.bg("surface-hover").text_color("text"))
-                .when(!on, |d| d.text_color("text-muted"))
-                .hover(|d| d.text_color("text"))
-                .on_click(action("section", &s.panel))
-                .child(icon(&s.icon).size(14.).text_color(if on { "accent" } else { "text-faint" }))
-                .child(text(s.title.clone()).truncate())
-        });
-        let (title, body) = if searching {
-            ("Search".to_owned(), self.results(&sections))
-        } else {
-            let body = match current {
-                Some(s) => {
-                    let props =
-                        props(&[("setting", self.highlight.as_deref().unwrap_or_default())]);
-                    mount(Ref::panel(s.panel.clone()).as_string(), "section", props)
+        let search = search_box(SEARCH_INPUT, &intercept);
+        if searching {
+            let nav = sections.top().map(|s| nav_entry(s, false, "section"));
+            let query = self.query.clone();
+            let results = self.results(&sections, &query, "hit");
+            return shell(search, nav, "Search".to_owned(), None, results);
+        }
+        let highlight = self.highlight.clone().unwrap_or_default();
+        let Shown { top, title, tabs, body } =
+            Shown::of(&sections, &self.section, &highlight, "section");
+        let nav = sections.top().map(|s| nav_entry(s, top.as_ref() == Some(&s.panel), "section"));
+        shell(search, nav, title, tabs, body)
+    }
+
+    /// This computer's Settings as a paired computer shows it in a window
+    /// ([`COMPUTER`]): its sections, less those about the window you look
+    /// at ([`NOT_ON_COMPUTERS`]). It keeps its own section and search,
+    /// so it and this Mac's Settings don't move each other.
+    fn computer_frame(&mut self, view: &ViewInfo) -> El {
+        if self.computer_took != Some(view.id) {
+            // Opened at a section (`open_settings` in one of its sections),
+            // with an empty search.
+            self.computer_took = Some(view.id);
+            self.computer_note = None;
+            self.computer_query.clear();
+            self.computer_focus = true;
+            if let Some(mut section) = prop(view, "section").filter(|s| !s.is_empty()) {
+                self.computer_highlight = highlighted_setting(view);
+                migrate_section(&mut section, &mut self.computer_highlight);
+                if NOT_ON_COMPUTERS.contains(&section.as_str()) {
+                    // Left out here: say so, over the section shown.
+                    let title = Sections::load().get(&section).map(|s| s.title.clone());
+                    let title = title.unwrap_or_else(|| "That section".to_owned());
+                    self.computer_note =
+                        Some(format!("“{title}” is changed on that computer itself."));
+                    self.computer_highlight = None;
+                } else {
+                    self.computer_section = section;
                 }
-                None => div()
-                    .p(18.)
-                    .child(text("No plugin adds settings.").text_sm().text_color("text-muted")),
-            };
-            (top.map(|s| s.title.clone()).unwrap_or_default(), body)
+            }
+            // Opened for a project (`open_project_settings`): that project.
+            if let Some(project) = prop(view, "project").filter(|p| !p.is_empty()) {
+                self.projects_ui.select(project);
+            }
+        }
+        // As `frame`'s does: the search box has the keyboard once it opens.
+        if self.computer_focus && host::focused_view() == Some(view.id) {
+            self.computer_focus = false;
+            host::focus_input(COMPUTER_SEARCH);
+        }
+        let sections = Sections::load().for_computers();
+        let search = search_box(COMPUTER_SEARCH, &["up", "down", "enter"]);
+        if !self.computer_query.trim().is_empty() {
+            let nav = sections.top().map(|s| nav_entry(s, false, COMPUTER_SECTION));
+            let query = self.computer_query.clone();
+            let results = self.results(&sections, &query, COMPUTER_HIT);
+            return shell(search, nav, "Search".to_owned(), None, results);
+        }
+        let setting = self.computer_highlight.as_deref().unwrap_or_default();
+        let Shown { top, title, tabs, body } =
+            Shown::of(&sections, &self.computer_section, setting, COMPUTER_SECTION);
+        let on = |s: &SettingsSection| top.as_ref() == Some(&s.panel);
+        let nav = sections.top().map(|s| nav_entry(s, on(s), COMPUTER_SECTION));
+        // Why it shows another section than asked, above its tabs.
+        let tabs = match self.computer_note.clone() {
+            Some(why) => Some(
+                div()
+                    .mt(8.)
+                    .child(text(why).text_sm().text_color("warning"))
+                    .when_some(tabs, El::child),
+            ),
+            None => tabs,
         };
-        // A group's subsections, as tabs under its title.
-        let tab_strip = (!searching && !tabs.is_empty()).then(|| {
-            div().flex_row().flex_wrap().gap(4.).mt(10.).children(tabs.iter().map(|t| {
-                let on = current.is_some_and(|c| c.panel == t.panel);
-                let general = top.is_some_and(|g| g.panel == t.panel);
-                div()
-                    .flex_row()
-                    .items_center()
-                    .gap(6.)
-                    .px(10.)
-                    .py(5.)
-                    .rounded(6.)
-                    .text_sm()
-                    .when(on, |d| d.bg("surface-hover").text_color("text"))
-                    .when(!on, |d| d.text_color("text-muted"))
-                    .hover(|d| d.text_color("text"))
-                    .on_click(action("section", &t.panel))
-                    .child(icon(&t.icon).size(13.).text_color(if on {
-                        "accent"
-                    } else {
-                        "text-faint"
-                    }))
-                    .child(text(if general { "General".to_owned() } else { t.title.clone() }))
-            }))
-        });
-        // The host draws the window around this (a dialog: card, title, ✕).
-        div()
-            .size_full()
-            .flex_row()
-            .child(
-                div()
-                    .w(180.)
-                    .flex_none()
-                    .h_full()
-                    .flex_col()
-                    .gap(2.)
-                    .p(10.)
-                    .border_r(1.)
-                    .border_color("border")
-                    .child(
-                        div()
-                            .flex_none()
-                            .mb(8.)
-                            .flex_row()
-                            .items_center()
-                            .gap(6.)
-                            .px(8.)
-                            .py(6.)
-                            .rounded(8.)
-                            .bg("surface")
-                            .border_1()
-                            .border_color("border-strong")
-                            .text_sm()
-                            // Up 2px: centred on the text's capitals, not its line box.
-                            .child(icon("search").size(13.).text_color("text-faint").mb(4.))
-                            .child(
-                                div().flex_1().min_w_0().child(
-                                    text_input(SEARCH_INPUT, "Search settings")
-                                        .intercept(&intercept)
-                                        .max_lines(1),
-                                ),
-                            ),
-                    )
-                    // The sections scroll under the search field once they
-                    // outgrow the window.
-                    .child(div().flex_1().min_h_0().scroll_y().flex_col().gap(2.).children(nav)),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .flex_col()
-                    .child(
-                        div()
-                            .flex_none()
-                            .px(18.)
-                            .pt(16.)
-                            .pb(12.)
-                            .child(text(title).text_base().semibold())
-                            .when_some(tab_strip, El::child),
-                    )
-                    .child(
-                        div().flex_1().min_h_0().border_t(1.).border_color("border").child(body),
-                    ),
-            )
+        shell(search, nav, title, tabs, body)
     }
 
     /// What matches the search: sections by name (and their plugin's), and
     /// the settings they declare by title and keywords. Best first.
-    fn hits(&self, sections: &Sections) -> Vec<Hit> {
-        let query = self.query.trim();
+    fn hits(sections: &Sections, query: &str) -> Vec<Hit> {
+        let query = query.trim();
         let mut hits: Vec<(i32, Hit)> = Vec::new();
         for s in &sections.all {
             // A subsection is found by its group's name too, and says where it is.
@@ -606,8 +633,9 @@ impl Settings {
         hits.into_iter().map(|(_, hit)| hit).take(MAX_HITS).collect()
     }
 
-    fn results(&mut self, sections: &Sections) -> El {
-        let hits = self.hits(sections);
+    /// The hits for `query`, each opened by action `open` with its index.
+    fn results(&mut self, sections: &Sections, query: &str, open: &str) -> El {
+        let hits = Self::hits(sections, query);
         self.selected = self.selected.min(hits.len().saturating_sub(1));
         if hits.is_empty() {
             return div().p(18.).child(text("Nothing matches.").text_sm().text_color("text-muted"));
@@ -624,7 +652,7 @@ impl Settings {
                     .rounded(8.)
                     .when(on, |d| d.bg("accent-soft"))
                     .hover(|d| d.bg("surface-hover"))
-                    .on_click(action("hit", ix))
+                    .on_click(action(open, ix))
                     .child(icon(&hit.icon).size(14.).text_color(if on {
                         "accent"
                     } else {
@@ -638,13 +666,30 @@ impl Settings {
 
     /// Open the section a hit belongs to, at its setting.
     fn pick(&mut self, ix: usize) {
-        let Some(hit) = self.hits(&Sections::load()).into_iter().nth(ix) else { return };
+        let Some(hit) = Self::hits(&Sections::load(), &self.query).into_iter().nth(ix) else {
+            return;
+        };
         self.kb.cancel();
         self.section = hit.panel;
         self.highlight = hit.setting;
         self.query.clear();
         self.selected = 0;
         host::set_input_text(SEARCH_INPUT, "");
+    }
+
+    /// [`Self::pick`] in [`COMPUTER`].
+    fn pick_computer(&mut self, ix: usize) {
+        let sections = Sections::load().for_computers();
+        let Some(hit) = Self::hits(&sections, &self.computer_query).into_iter().nth(ix) else {
+            return;
+        };
+        self.projects_ui.flush_inputs();
+        self.computer_section = hit.panel;
+        self.computer_highlight = hit.setting;
+        self.computer_note = None;
+        self.computer_query.clear();
+        self.selected = 0;
+        host::set_input_text(COMPUTER_SEARCH, "");
     }
 
     fn sessions_section(&self, hl: Option<&str>) -> El {
@@ -779,6 +824,156 @@ impl Settings {
     }
 }
 
+/// The section picked in a Settings view, as drawn: the entry on the left
+/// it's under, that entry's title, its group's tabs and the section itself.
+struct Shown {
+    /// The entry on the left's panel.
+    top: Option<String>,
+    title: String,
+    tabs: Option<El>,
+    body: El,
+}
+
+impl Shown {
+    /// What `sections` shows for `picked`, the section mounted with
+    /// `setting` highlighted; its tabs pick with `action`.
+    fn of(sections: &Sections, picked: &str, setting: &str, action_name: &str) -> Self {
+        let current = sections.shown(picked);
+        let top = current.map(|c| sections.top_of(c));
+        let tabs = top.map(|t| sections.tabs(t)).unwrap_or_default();
+        let body = match current {
+            Some(s) => {
+                let props = props(&[("setting", setting)]);
+                mount(Ref::panel(s.panel.clone()).as_string(), "section", props)
+            }
+            None => div()
+                .p(18.)
+                .child(text("No plugin adds settings.").text_sm().text_color("text-muted")),
+        };
+        // A group's subsections, as tabs under its title.
+        let tab_strip = (!tabs.is_empty()).then(|| {
+            div().flex_row().flex_wrap().gap(4.).mt(10.).children(tabs.iter().map(|t| {
+                let on = current.is_some_and(|c| c.panel == t.panel);
+                let general = top.is_some_and(|g| g.panel == t.panel);
+                div()
+                    .flex_row()
+                    .items_center()
+                    .gap(6.)
+                    .px(10.)
+                    .py(5.)
+                    .rounded(6.)
+                    .text_sm()
+                    .when(on, |d| d.bg("surface-hover").text_color("text"))
+                    .when(!on, |d| d.text_color("text-muted"))
+                    .hover(|d| d.text_color("text"))
+                    .on_click(action(action_name, &t.panel))
+                    .child(icon(&t.icon).size(13.).text_color(if on {
+                        "accent"
+                    } else {
+                        "text-faint"
+                    }))
+                    .child(text(if general { "General".to_owned() } else { t.title.clone() }))
+            }))
+        });
+        Self {
+            top: top.map(|t| t.panel.clone()),
+            title: top.map(|s| s.title.clone()).unwrap_or_default(),
+            tabs: tab_strip,
+            body,
+        }
+    }
+}
+
+/// An entry in the list on the left, picked with `action_name`.
+fn nav_entry(s: &SettingsSection, on: bool, action_name: &str) -> El {
+    div()
+        .flex_row()
+        .items_center()
+        .gap(8.)
+        .px(10.)
+        .py(6.)
+        .rounded(6.)
+        .text_sm()
+        .when(on, |d| d.bg("surface-hover").text_color("text"))
+        .when(!on, |d| d.text_color("text-muted"))
+        .hover(|d| d.text_color("text"))
+        .on_click(action(action_name, &s.panel))
+        .child(icon(&s.icon).size(14.).text_color(if on { "accent" } else { "text-faint" }))
+        .child(text(s.title.clone()).truncate())
+}
+
+/// The search field atop the section list: input `id`, which takes `intercept`.
+fn search_box(id: &str, intercept: &[&str]) -> El {
+    div()
+        .flex_none()
+        .mb(8.)
+        .flex_row()
+        .items_center()
+        .gap(6.)
+        .px(8.)
+        .py(6.)
+        .rounded(8.)
+        .bg("surface")
+        .border_1()
+        .border_color("border-strong")
+        .text_sm()
+        // Up 2px: centred on the text's capitals, not its line box.
+        .child(icon("search").size(13.).text_color("text-faint").mb(4.))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(text_input(id, "Search settings").intercept(intercept).max_lines(1)),
+        )
+}
+
+/// A Settings view: the list on the left (under `search`), and the title,
+/// tabs and body beside it.
+fn shell(
+    search: El,
+    nav: impl Iterator<Item = El>,
+    title: String,
+    tabs: Option<El>,
+    body: El,
+) -> El {
+    // The host draws the window around this (a dialog: card, title, ✕).
+    div()
+        .size_full()
+        .flex_row()
+        .child(
+            div()
+                .w(180.)
+                .flex_none()
+                .h_full()
+                .flex_col()
+                .gap(2.)
+                .p(10.)
+                .border_r(1.)
+                .border_color("border")
+                .child(search)
+                // The sections scroll under the search field once they
+                // outgrow the window.
+                .child(div().flex_1().min_h_0().scroll_y().flex_col().gap(2.).children(nav)),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .flex_col()
+                .child(
+                    div()
+                        .flex_none()
+                        .px(18.)
+                        .pt(16.)
+                        .pb(12.)
+                        .child(text(title).text_base().semibold())
+                        .when_some(tabs, El::child),
+                )
+                .child(div().flex_1().min_h_0().border_t(1.).border_color("border").child(body)),
+        )
+}
+
 /// Settings' sections, and which of them are tabs in a group.
 struct Sections {
     /// Every section, the known ones first. A subsection has the title and
@@ -826,6 +1021,18 @@ impl Sections {
             }
         }
         Self { all, subs: subs.into_iter().map(|(g, x)| (g, x.panel)).collect() }
+    }
+
+    /// Less the sections a paired computer isn't shown ([`NOT_ON_COMPUTERS`]).
+    fn for_computers(mut self) -> Self {
+        let kept = |panel: &str| !NOT_ON_COMPUTERS.contains(&panel);
+        // A tab of a group left out goes with it (Workspaces with Layout),
+        // rather than standing alone.
+        let gone: Vec<String> =
+            (self.subs.iter()).filter(|(g, _)| !kept(g)).map(|(_, s)| s.clone()).collect();
+        self.all.retain(|s| kept(&s.panel) && !gone.contains(&s.panel));
+        self.subs.retain(|(g, s)| kept(g) && kept(s));
+        self
     }
 
     fn get(&self, panel: &str) -> Option<&SettingsSection> {
@@ -1086,6 +1293,22 @@ mod tests {
         }
     }
 
+    /// A tab of a group a paired computer's Settings leave out goes with it.
+    #[test]
+    fn a_left_out_groups_tabs_leave_with_it() {
+        let sections = Sections {
+            all: vec![
+                section("hal.plugins/layout", 0),
+                section("hal.layouts/settings", 0),
+                section("hal.settings/providers", 0),
+            ],
+            subs: vec![("hal.plugins/layout".into(), "hal.layouts/settings".into())],
+        }
+        .for_computers();
+        assert_eq!(panels(sections.all.iter().collect()), ["hal.settings/providers"]);
+        assert!(sections.subs.is_empty());
+    }
+
     fn joined(group: &str, panel: &str, title: &str) -> (String, ExtensionRef) {
         let x = ExtensionRef {
             plugin: String::new(),
@@ -1121,6 +1344,26 @@ mod tests {
         assert_eq!(s.get("claude").unwrap().title, "Claude");
         assert!(s.tabs(s.get("theme").unwrap()).is_empty());
         assert_eq!(s.shown("gone").unwrap().panel, "claude");
+    }
+
+    #[test]
+    fn a_computers_settings_leave_out_the_windows_own_sections() {
+        let all = vec![
+            section("hal.themes/themes", 1),
+            section("hal.settings/providers", 0),
+            section("hal.codex/settings", 1),
+            section("hal.settings/keybindings", 1),
+            section("hal.remote/settings", 1),
+            section("hal.about/settings", 0),
+        ];
+        let joined = vec![joined("hal.settings/providers", "hal.codex/settings", "Codex")];
+        let s = Sections::group(all, joined).for_computers();
+        let top = panels(s.top().collect());
+        assert_eq!(top, ["hal.settings/providers", "hal.about/settings"]);
+        // Groups keep their tabs.
+        assert_eq!(s.shown("hal.settings/providers").unwrap().panel, "hal.codex/settings");
+        // A section left out shows the first one instead.
+        assert_eq!(s.shown("hal.themes/themes").unwrap().panel, "hal.codex/settings");
     }
 
     #[test]

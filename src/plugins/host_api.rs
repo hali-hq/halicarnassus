@@ -2817,17 +2817,10 @@ impl HostState {
     /// For calls that change how the app itself is set up (its plugins, its
     /// keys, its toolchain, its log), which no capability covers: only a
     /// built-in (or the user's copy of one) may make them, for the user
-    /// ([`Self::is_trusted_builtin`]). The reason goes to the log too, for
-    /// calls that can't return an error.
+    /// ([`Self::is_trusted_builtin`]). A paired device's input counts as
+    /// the user's (their Settings shown on another computer, #573). The
+    /// reason goes to the log too, for calls that can't return an error.
     fn builtin_only(&self, doing: &str) -> Result<(), String> {
-        // For a phone's or another computer's view of this one: these are
-        // this computer's user's calls (Settings, grants, who gets in), so
-        // only made here, as `grants::gate` declines capabilities then.
-        if registry::phone_origin().is_some() {
-            let err = format!("Only someone at the computer running this plugin can {doing}.");
-            plugin_log!(self.plugin_id, "[plugin {}] {err}", self.plugin_id);
-            return Err(err);
-        }
         if self.is_trusted_builtin() {
             return Ok(());
         }
@@ -3282,11 +3275,10 @@ mod tests {
     use super::*;
     use PermissionMode::*;
 
-    /// A built-in's user-only calls (`builtin_only`) are refused for a phone's
-    /// or another computer's view: they'd change this computer's Settings,
-    /// grants or who gets in from there.
+    /// A built-in's user-only calls (`builtin_only`) go through for a paired
+    /// computer's view too: its input is the user's (#573).
     #[test]
-    fn a_remote_view_cant_make_a_builtins_user_only_calls() {
+    fn a_remote_view_makes_a_builtins_user_only_calls_as_the_user() {
         use super::super::config::UiConfig;
         use super::super::registry::{MountContext, Origin, PhoneOrigin, RemoteOrigin, as_remote};
         let app = gpui::TestAppContext::single();
@@ -3301,14 +3293,9 @@ mod tests {
             let mount = MountContext { view_id: 1, ..MountContext::default() };
             let desktop =
                 RemoteOrigin { origin: PhoneOrigin { conn: 1, view: 2 }, mount: Some(mount) };
-            let err = as_remote(Some(desktop), || host.builtin_only("pair phones")).unwrap_err();
-            assert_eq!(err, "Only someone at the computer running this plugin can pair phones.");
+            assert!(as_remote(Some(desktop), || host.builtin_only("pair phones")).is_ok());
             let phone = RemoteOrigin { origin: PhoneOrigin { conn: 1, view: 3 }, mount: None };
-            let revoked = as_remote(Some(phone), || {
-                Host::remote(&mut host, h::RemoteAction::Revoke("d".into()))
-            });
-            assert!(revoked.is_err());
-            assert!(host.effects.is_empty(), "nothing on its way");
+            assert!(as_remote(Some(phone), || host.builtin_only("pair phones")).is_ok());
         });
     }
 

@@ -336,6 +336,19 @@ pub struct PhonePanel {
     pub icon: Option<String>,
 }
 
+/// This Mac's Settings as a paired computer shows it, in a window there
+/// (hal.settings' `computer` panel): Settings sections may show in its slots.
+pub const COMPUTER_SETTINGS: (&str, &str) = ("hal.settings", "computer");
+/// This Mac's own Settings window (`hal_sdk::open_settings`).
+pub const SETTINGS_WINDOW: &str = "hal.settings/settings";
+
+/// A paired computer's Settings ([`COMPUTER_SETTINGS`] there), if
+/// `reference` names them: they open in the modal layer as a window, as
+/// this Mac's Settings do.
+pub fn computer_settings(reference: &str) -> Option<crate::computers::panels::RemoteRef> {
+    crate::computers::panels::parse(reference).filter(|r| r.panel() == Some(COMPUTER_SETTINGS))
+}
+
 /// A panel a paired computer may be offered
 /// ([`PluginRegistry::computer_panels`]): one the Mac's pane picker lists,
 /// or an extension at one of its points.
@@ -443,6 +456,33 @@ fn computer_panels_of<'a>(entries: impl Iterator<Item = &'a PluginEntry>) -> Vec
     picker.sort_by(|a, b| a.title.cmp(&b.title).then_with(|| a.plugin.cmp(&b.plugin)));
     picker.extend(extensions);
     picker
+}
+
+/// [`PluginRegistry::computer_slot_panel`] for `panel`, found as `surface`,
+/// a Settings section if `section`.
+fn computer_slot_surface(
+    panel: &str,
+    surface: &t::SurfaceInfo,
+    section: bool,
+    in_settings: bool,
+) -> Result<(), String> {
+    if surface.window.is_some() {
+        return Err(format!("“{panel}” opens as a window, not in a pane."));
+    }
+    if !on_mac(false, surface) {
+        return Err(format!("“{panel}” is for the phone only."));
+    }
+    if !surface.computers {
+        return Err(format!("“{panel}” isn't offered to other computers."));
+    }
+    // A Settings section stays in this Mac's Settings, wherever it's
+    // mounted (a viewer is fine: resource references open through it),
+    // and in the pane that shows them to a paired computer
+    // ([`COMPUTER_SETTINGS`]: `in_settings`).
+    if section && !in_settings {
+        return Err(format!("“{panel}” is part of the remote computer's Settings."));
+    }
+    Ok(())
 }
 
 /// Whether panel `p` may be shown for a paired computer at all: not a
@@ -1068,7 +1108,7 @@ impl PluginRegistry {
                 let (plugin, _) = split_qualified(&panel)?;
                 let entry = self.active(plugin, config).filter(|e| e.running())?;
                 let project = entry.scoped().then(|| entry.project_root()).flatten();
-                self.computer_slot_panel(config, &panel, project).ok()?;
+                self.computer_slot_panel(config, &panel, project, false).ok()?;
                 let title = self.panel_for_project(config, &panel, project)?.title.clone();
                 Some(hal_remote_proto::ViewerOffer {
                     kind: kind.to_owned(),
@@ -1089,29 +1129,16 @@ impl PluginRegistry {
         config: &UiConfig,
         panel: &str,
         project: Option<&Path>,
+        in_settings: bool,
     ) -> Result<(), String> {
         let Some(surface) = self.panel_for_project(config, panel, project) else {
             return Err(format!("No panel “{panel}” here."));
         };
-        if surface.window.is_some() {
-            return Err(format!("“{panel}” opens as a window, not in a pane."));
-        }
-        if !on_mac(false, surface) {
-            return Err(format!("“{panel}” is for the phone only."));
-        }
-        if !surface.computers {
-            return Err(format!("“{panel}” isn't offered to other computers."));
-        }
-        // A Settings section stays in this Mac's Settings, wherever it's
-        // mounted (a viewer is fine: resource references open through it).
-        let settings = split_qualified(panel).is_some_and(|(plugin, name)| {
+        let section = split_qualified(panel).is_some_and(|(plugin, name)| {
             (self.active(plugin, config).and_then(|e| e.manifest.as_ref()))
                 .is_some_and(|m| m.settings.iter().any(|s| s.panel == name))
         });
-        if settings {
-            return Err(format!("“{panel}” is part of the remote computer's Settings."));
-        }
-        Ok(())
+        computer_slot_surface(panel, surface, section, in_settings)
     }
 
     /// Panels that show a kind of reference ("<plugin-id>/<panel>"): they
@@ -1664,8 +1691,12 @@ pub(crate) fn phone_only(qualified: &str, cx: &App) -> bool {
 }
 
 /// The window panel a reference names, if it is one: `panel:<id>` of a
-/// panel declared with `window`.
+/// panel declared with `window`, or a paired computer's Settings
+/// ([`computer_settings`]), which open as this Mac's do.
 fn window_panel(reference: &str, cx: &App) -> Option<String> {
+    if computer_settings(reference).is_some() {
+        return Some(reference.to_owned());
+    }
     let panel = reference.strip_prefix("panel:")?;
     window_of(panel, cx).map(|_| panel.to_owned())
 }
@@ -4027,6 +4058,25 @@ pub(crate) mod tests {
         app
     }
 
+    /// A paired computer's Settings open in the modal layer, as this Mac's
+    /// do; its other panels still go to the layout's panes.
+    #[test]
+    fn a_computers_settings_open_as_a_window() {
+        let app = bare_app();
+        app.update(|cx| {
+            let server = "remote:0123456789abcdef";
+            open(format!("{server}:panel:hal.git/changes"), t::Placement::Auto, "test", cx);
+            assert_eq!(super::super::root::modal_panel(cx), None);
+            let settings = format!("{server}:panel:hal.settings/computer");
+            open(settings.clone(), t::Placement::Auto, "test", cx);
+            assert_eq!(super::super::root::modal_panel(cx), Some(settings.clone()));
+            // Opened at a section: the same window, at that section.
+            let at = format!("{settings}#ctx={{\"props\":\"{{}}\"}}");
+            assert!(computer_settings(&at).is_some());
+            assert!(computer_settings("panel:hal.settings/computer").is_none());
+        });
+    }
+
     /// A remote view passing a plugin's lifecycle commands on (from its own
     /// event) runs them like this computer's window does: a paired device
     /// can do anything the user can.
@@ -4516,6 +4566,50 @@ pub(crate) mod tests {
             ]
         );
         assert!(offered.iter().all(|p| p.project.is_none()), "a built-in serves every project");
+    }
+
+    #[test]
+    fn settings_sections_show_for_a_computer_only_inside_its_settings_pane() {
+        let panel = |name: &str| t::SurfaceInfo {
+            name: name.into(),
+            title: name.into(),
+            description: String::new(),
+            window: None,
+            form_factors: Vec::new(),
+            phone_scope: t::PanelScope::Project,
+            icon: None,
+            desktop: true,
+            computers: true,
+            listed: true,
+        };
+        let mut settings = entry("settings", Origin::Builtin, "hal.settings");
+        let m = settings.manifest.as_mut().expect("a manifest");
+        m.panels = vec![
+            panel("providers"),
+            t::SurfaceInfo { phone_scope: t::PanelScope::App, ..panel("computer") },
+            t::SurfaceInfo { computers: false, ..panel("private") },
+        ];
+        m.viewers = vec![t::ViewerInfo { kind: "hal.settings".into(), panel: "computer".into() }];
+        m.settings = ["providers", "private"]
+            .map(|p| t::SettingsInfo {
+                panel: p.into(),
+                title: p.into(),
+                icon: String::new(),
+                items: Vec::new(),
+            })
+            .into();
+        // The pane is offered as an app-wide panel; its sections aren't.
+        let offered = computer_panels_of([&settings].into_iter());
+        let offered: Vec<_> = offered.iter().map(|p| (p.panel.as_str(), p.scope)).collect();
+        assert_eq!(offered, [("computer", t::PanelScope::App)]);
+        let providers = panel("providers");
+        let slot = |surface, in_settings| computer_slot_surface("s/p", surface, true, in_settings);
+        let err = slot(&providers, false).expect_err("not in another panel");
+        assert!(err.contains("part of the remote computer's Settings"), "{err}");
+        assert_eq!(slot(&providers, true), Ok(()));
+        // Opted out still means out, even there.
+        let private = t::SurfaceInfo { computers: false, ..panel("private") };
+        assert!(slot(&private, true).is_err());
     }
 
     #[test]

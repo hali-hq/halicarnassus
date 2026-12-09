@@ -17,7 +17,7 @@ use std::{
 };
 
 use anyhow::Context as _;
-use gpui::App;
+use gpui::{App, AppContext as _};
 
 use crate::locations::{self, DataChoice, OTHER_APP_NAME};
 
@@ -87,21 +87,90 @@ pub fn choose(choice: DataChoice) -> Result<bool, String> {
 }
 
 /// Quit, and open the app again once this process is gone: a helper waits
-/// for it, in a process group of its own so it outlives us.
+/// for it, in a process group of its own so it outlives us. A headless
+/// server comes back with its own arguments (`--headless`, a project). One
+/// run by systemd is restarted by systemd instead: quitting would stop the
+/// service (`Restart=on-failure` ignores a clean exit) and take the helper
+/// with it, its cgroup's. Its stop quits the way SIGTERM does, and its
+/// start runs the unit's `ExecStart` again. A restart in place can't do
+/// either: the live sessions belong to the folder they started in.
 pub fn relaunch(cx: &mut App) {
-    match spawn_relaunch(&[]) {
+    let headless = crate::headless();
+    if !headless {
+        relaunch_under(false, cx);
+        return;
+    }
+    // Which unit runs it (a file read), and asking systemd: off this thread.
+    cx.spawn(async move |cx| {
+        let restarting =
+            cx.background_spawn(async { systemd_unit().is_some_and(|u| restart_unit(&u)) }).await;
+        if !restarting {
+            cx.update(|cx| relaunch_under(true, cx));
+        }
+    })
+    .detach();
+}
+
+/// Ask systemd to restart `unit` (the user's manager's, or the system's):
+/// whether it took the request. `--no-block`: it queues the job and
+/// returns, so it isn't waited for.
+fn restart_unit((user, unit): &(bool, String)) -> bool {
+    let mut systemctl = std::process::Command::new("systemctl");
+    systemctl.args(user.then_some("--user")).args(["--no-block", "restart", unit]);
+    match systemctl.stdin(std::process::Stdio::null()).status() {
+        Ok(status) if status.success() => true,
+        Ok(status) => {
+            log!("[data-folder] systemctl restart {unit}: {status}");
+            false
+        }
+        Err(err) => {
+            log!("[data-folder] couldn't run systemctl for {unit}: {err}");
+            false
+        }
+    }
+}
+
+/// [`relaunch`] without systemd: a helper starts it again once it has quit.
+fn relaunch_under(headless: bool, cx: &mut App) {
+    match spawn_relaunch(&relaunch_args(headless, std::env::args_os().skip(1))) {
         Ok(()) => cx.quit(),
         Err(err) => log!("[data-folder] couldn't relaunch, so not quitting: {err}"),
     }
 }
 
+/// What a relaunch passes the new process: a headless server its own
+/// arguments, so it comes back headless (and on its project); a windowed
+/// app none, as when it's opened from the Dock.
+fn relaunch_args(
+    headless: bool,
+    args: impl Iterator<Item = std::ffi::OsString>,
+) -> Vec<std::ffi::OsString> {
+    if headless { args.collect() } else { Vec::new() }
+}
+
+/// The systemd unit running this process, if systemd started it
+/// (`INVOCATION_ID`), and whether it's the user's manager's
+/// (`/proc/self/cgroup`).
+fn systemd_unit() -> Option<(bool, String)> {
+    std::env::var_os("INVOCATION_ID")?;
+    unit_of_cgroup(&std::fs::read_to_string("/proc/self/cgroup").ok()?)
+}
+
+/// [`systemd_unit`] from `/proc/self/cgroup`'s text: the `.service` the
+/// (unified) cgroup path ends in, and whether it's under a user manager.
+fn unit_of_cgroup(cgroup: &str) -> Option<(bool, String)> {
+    let path = cgroup.lines().find_map(|l| l.strip_prefix("0::"))?;
+    let unit = path.rsplit('/').find(|s| s.ends_with(".service"))?;
+    Some((path.contains("/user@"), unit.to_owned()))
+}
+
 #[cfg(windows)]
-fn spawn_relaunch(_args: &[&str]) -> std::io::Result<()> {
+fn spawn_relaunch(_args: &[std::ffi::OsString]) -> std::io::Result<()> {
     Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "not supported on Windows yet"))
 }
 
 #[cfg(unix)]
-fn spawn_relaunch(args: &[&str]) -> std::io::Result<()> {
+fn spawn_relaunch(args: &[std::ffi::OsString]) -> std::io::Result<()> {
     use std::process::{Command, Stdio};
     let app = crate::instance::app_path();
     let pid = std::process::id().to_string();
@@ -182,7 +251,7 @@ fn prepare_reset(dir: &Path) -> anyhow::Result<()> {
     std::fs::File::create_new(&marker)
         .and_then(|mut file| file.write_all(id.as_bytes()))
         .with_context(|| format!("Writing {}", marker.display()))?;
-    if let Err(err) = spawn_relaunch(&[RESET_ARG, &token.to_string()]) {
+    if let Err(err) = spawn_relaunch(&[RESET_ARG.into(), token.to_string().into()]) {
         std::fs::remove_file(&marker).with_context(|| format!("Removing {}", marker.display()))?;
         return Err(err.into());
     }
@@ -368,6 +437,24 @@ fn replace_profile(dir: &Path, token: uuid::Uuid) -> anyhow::Result<std::fs::Fil
 mod tests {
     use super::*;
     use std::{fs, os::unix::fs::symlink};
+
+    #[test]
+    fn a_headless_relaunch_keeps_its_arguments() {
+        let args = || ["--headless", "/srv/app"].map(std::ffi::OsString::from).into_iter();
+        assert_eq!(relaunch_args(true, args()), ["--headless", "/srv/app"]);
+        assert!(relaunch_args(false, args()).is_empty(), "a window opens as from the Dock");
+    }
+
+    #[test]
+    fn the_systemd_unit_comes_from_the_unified_cgroup() {
+        let user =
+            "0::/user.slice/user-1000.slice/user@1000.service/app.slice/halicarnassus.service\n";
+        assert_eq!(unit_of_cgroup(user), Some((true, "halicarnassus.service".into())));
+        let system = "12:pids:/x\n0::/system.slice/hal.service\n";
+        assert_eq!(unit_of_cgroup(system), Some((false, "hal.service".into())));
+        // Run from a login shell, not a service: none.
+        assert_eq!(unit_of_cgroup("0::/user.slice/user-1000.slice/session-3.scope\n"), None);
+    }
 
     #[test]
     fn reset_replaces_only_the_confirmed_dedicated_profile() {

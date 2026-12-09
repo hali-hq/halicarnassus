@@ -362,11 +362,17 @@ impl Plugin for Remote {
             highlighted.as_deref(),
             now,
         );
+        // The computers that offer their Settings here (an older one doesn't).
+        let with_settings: Vec<String> = (paired.iter())
+            .filter(|c| computers::settings_pane(&c.id).is_some())
+            .map(|c| c.id.clone())
+            .collect();
         let part3 = self.computers.render_section(
             &pairings,
             &paired,
             picked_computer,
             highlighted.as_deref(),
+            &with_settings,
             now,
         );
 

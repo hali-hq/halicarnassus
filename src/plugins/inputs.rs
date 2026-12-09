@@ -437,8 +437,12 @@ pub fn intercept(key: &str, window: &mut gpui::Window, cx: &mut App) -> bool {
             if input.update(cx, |input, cx| input.intercept_key(key, cx)) {
                 return true;
             }
+            // In a pane, Esc leaves a computer's input for its view; in a
+            // window (a computer's Settings) it closes the window, as Esc
+            // in this Mac's own does.
             if key == "escape"
                 && crate::computers::ids::is_remote(&plugin)
+                && !super::root::modal_open(cx)
                 && let Some(view) = cx.try_global::<super::screen::Screen>().and_then(|s| s.focused)
             {
                 super::screen::focus_view_itself(view, window, cx);
