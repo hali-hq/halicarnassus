@@ -1,11 +1,11 @@
 //! The few runtime helpers the generated bindings call, vendored from
-//! `wit-bindgen` 0.63's `rt` module (Apache-2.0 WITH LLVM-exception OR
+//! `wit-bindgen` 0.64's `rt` module (Apache-2.0 WITH LLVM-exception OR
 //! Apache-2.0 OR MIT). Depending on the `wit-bindgen` crate itself would pull in
 //! a build script, and build scripts must be compiled and linked for the Mac —
 //! which needs Xcode. On `wasm32-wasip2` the standard library already exports
 //! `cabi_realloc`, so nothing else is needed.
 //!
-//! The SAFETY arguments below hold against how 0.63's generated code uses
+//! The SAFETY arguments below hold against how 0.64's generated code uses
 //! these. When `gen/` bumps `wit-bindgen`, compare this file with that
 //! version's `rt` module and its callers again.
 
@@ -17,25 +17,44 @@ use core::ptr::{self, NonNull};
 /// Called by the generated bindings; only needed on wasip1 (unsupported here).
 pub fn maybe_link_cabi_realloc() {}
 
-/// Run static constructors once, at the start of the first export call.
-#[cfg(target_arch = "wasm32")]
-pub fn run_ctors_once() {
-    static mut RUN: bool = false;
-    // SAFETY: a component instance runs on one thread and the host never
-    // re-enters an export while another is running, so nothing reads or
-    // writes `RUN` concurrently. `__wasm_call_ctors` is the linker's
-    // constructor entry point, which takes no arguments and is safe to call
-    // once; the flag keeps it to once.
-    unsafe {
-        if !RUN {
-            unsafe extern "C" {
-                fn __wasm_call_ctors();
-            }
-            __wasm_call_ctors();
-            RUN = true;
+/// Declares the host imports the generated bindings call. In wasm it's a plain
+/// import block. Elsewhere (a plugin's native `cargo test`) there's no host, so
+/// each import is a stub that panics, as 0.63's generated code had. (0.64's own
+/// version looks native imports up in a resolver registry instead; nothing here
+/// needs that.)
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __extern_wasm {
+    (
+        #[link(wasm_import_module = $module:literal)]
+        unsafe extern "C" {
+            $(
+                #[link_name = $name:literal]
+                $vis:vis fn $func_name:ident ( $($arg:ident : $ty:ty),* $(,)? ) $(-> $ret:ty)?;
+            )*
         }
-    }
+    ) => {
+        $(
+            #[cfg(not(target_family = "wasm"))]
+            #[allow(dead_code, unused_variables, reason = "mirrors the wasm imports; a test may use none")]
+            $vis unsafe fn $func_name($($arg: $ty),*) $(-> $ret)? {
+                unreachable!(concat!("host import `", $module, "#", $name, "` called outside wasm"))
+            }
+        )*
+
+        #[cfg(target_family = "wasm")]
+        #[link(wasm_import_module = $module)]
+        unsafe extern "C" {
+            $(
+                #[link_name = $name]
+                $vis fn $func_name($($arg: $ty),*) $(-> $ret)?;
+            )*
+        }
+    };
 }
+
+#[doc(hidden)]
+pub use crate::__extern_wasm as extern_wasm;
 
 /// Frees canonical-ABI scratch memory when dropped.
 pub struct Cleanup {

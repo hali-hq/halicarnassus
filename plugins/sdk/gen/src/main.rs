@@ -17,6 +17,9 @@ fn main() -> Result<()> {
         // Our vendored runtime (src/rt.rs) instead of the `wit-bindgen` crate.
         runtime_path: Some("crate::rt".into()),
         pub_export_macro: true,
+        // Rust 1.100 (our floor) gives WASI cdylibs an `_initialize` export that
+        // the component calls at instantiation, so static constructors already ran.
+        disable_run_ctors_once_workaround: true,
         export_macro_name: Some("__export_plugin_world".into()),
         default_bindings_module: Some("hal_sdk::bindings".into()),
         ..Default::default()
