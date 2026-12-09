@@ -36,6 +36,43 @@ pub const REMOTE_SETTINGS: &str = "hal.remote/settings";
 #[deprecated(note = "use REMOTE_SETTINGS")]
 pub const COMPUTERS_SETTINGS: &str = REMOTE_SETTINGS;
 
+/// The path another computer gives its "No project" group
+/// (`hal_remote_proto::PROJECTLESS_KEY`): a group, not a folder.
+pub const NO_PROJECT_PATH: &str = "hal:no-project";
+
+/// Whether `project` (a path there, or a qualified project id) is another
+/// computer's "No project" group ([`NO_PROJECT_PATH`]).
+pub fn is_no_project(project: &str) -> bool {
+    let path = project
+        .strip_prefix(PREFIX)
+        .and_then(|rest| rest.split_once(':'))
+        .map_or(project, |(_, path)| path);
+    path == NO_PROJECT_PATH
+}
+
+/// Qualified project ids of reachable (connected or connecting) paired
+/// computers, for "sole project" choices: offline and unpaired ones are left
+/// out so they don't hijack it, and so is each computer's "No project"
+/// group, which isn't a project to start in.
+pub fn usable_remote_projects() -> Vec<String> {
+    usable_projects(&host::remote_servers(), host::remote_threads)
+}
+
+/// [`usable_remote_projects`] over `servers`, each one's share from `share`.
+pub fn usable_projects(
+    servers: &[RemoteServer],
+    share: impl Fn(&str) -> Option<host::RemoteShare>,
+) -> Vec<String> {
+    servers
+        .iter()
+        .filter(|s| matches!(s.state, RemoteServerState::Connected | RemoteServerState::Connecting))
+        .filter_map(|s| share(&s.id))
+        .flat_map(|share| share.projects)
+        .filter(|p| !is_no_project(&p.path))
+        .map(|p| p.id)
+        .collect()
+}
+
 /// Whether `id` (a thread id, a project id or a folder) is another
 /// computer's.
 pub fn is_remote(id: &str) -> bool {
@@ -498,7 +535,11 @@ pub fn display_folder(thread: &str, cwd: &str) -> String {
 
 /// Short display name for a remote folder path: the last non-empty path
 /// segment (falls back to `path` itself when there are no segments).
+/// The "No project" group ([`NO_PROJECT_PATH`]) reads "No project".
 pub fn project_name(path: &str) -> &str {
+    if path == NO_PROJECT_PATH {
+        return "No project";
+    }
     path.trim_end_matches('/').rsplit('/').find(|s| !s.is_empty()).unwrap_or(path)
 }
 
@@ -715,6 +756,11 @@ mod tests {
         assert_eq!(project_name("/srv/work/api"), "api");
         assert_eq!(project_name("/srv/work/api/"), "api");
         assert_eq!(project_name("/"), "/");
+        assert_eq!(project_name(NO_PROJECT_PATH), "No project");
+        assert!(is_no_project(NO_PROJECT_PATH));
+        assert!(is_no_project("remote:0123456789abcdef:hal:no-project"));
+        assert!(!is_no_project("remote:0123456789abcdef:/srv/no-project"));
+        assert!(!is_no_project("/srv/hal:no-project"));
     }
 
     #[test]

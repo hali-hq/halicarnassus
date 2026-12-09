@@ -1122,13 +1122,24 @@ fn remote_project_entries(
             None => name.clone(),
         };
         for project in &share.projects {
+            // A computer's "No project" group, as this computer's command.
+            let no_project = hal_sdk::remote::is_no_project(&project.path);
+            let title = if no_project {
+                "New chat without a project".to_owned()
+            } else {
+                format!("New thread in {}", project.name)
+            };
             let mut entry = Entry::new(
                 Target::NewRemoteThread(project.id.clone()),
-                format!("New thread in {}", project.name),
+                title,
                 detail.clone(),
                 "plus",
             );
-            entry.keywords = format!("new thread {} {name} remote", project.name);
+            entry.keywords = if no_project {
+                format!("new chat no project projectless scratch {name} remote")
+            } else {
+                format!("new thread {} {name} remote", project.name)
+            };
             out.push(entry);
         }
     }

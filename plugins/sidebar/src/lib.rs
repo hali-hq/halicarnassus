@@ -456,9 +456,11 @@ impl Plugin for Sidebar {
             let header_id = header.node_id();
             entries.push((header, group_ix));
             let mut group = match project {
-                Group::NoProject(_) => {
-                    div().flex_col().gap(1.).child(no_project_header(header_id, header_on))
-                }
+                Group::NoProject(_) => div().flex_col().gap(1.).child(no_project_header(
+                    header_id,
+                    header_on,
+                    NoProjectActions::local(),
+                )),
                 // A project dropped on the group goes before or after it.
                 Group::Project(project) => div()
                     .flex_col()
@@ -584,7 +586,7 @@ impl Plugin for Sidebar {
                         .as_ref()
                         .map(|s| s.threads.iter().map(|t| (t.summary.id.as_str(), t)).collect())
                         .unwrap_or_default();
-                    let matched_projects: Vec<_> = share
+                    let mut matched_projects: Vec<_> = share
                         .as_ref()
                         .map(|s| {
                             s.projects
@@ -592,15 +594,21 @@ impl Plugin for Sidebar {
                                 .filter(|p| remote_scope.is_none_or(|scope| scope.project == p.id))
                                 .filter_map(|p| {
                                     let rows = remote::project_threads(name, p, &by_id, &words);
-                                    if searching && rows.is_empty() {
+                                    // "No project" only while it has some, as
+                                    // this computer's.
+                                    let no_project = hal_sdk::remote::is_no_project(&p.path);
+                                    if (searching || no_project) && rows.is_empty() {
                                         None
                                     } else {
                                         Some((p, rows))
                                     }
                                 })
-                                .collect()
+                                .collect::<Vec<_>>()
                         })
                         .unwrap_or_default();
+                    // "No project" first, as this computer's (the computer
+                    // sends it last).
+                    matched_projects.sort_by_key(|(p, _)| !hal_sdk::remote::is_no_project(&p.path));
                     let srv_collapse_key = remote::server_collapse_key(&server.id);
                     let srv_collapsed =
                         !searching && self.remote_collapsed.contains(&srv_collapse_key);
@@ -650,7 +658,18 @@ impl Plugin for Sidebar {
                                 let proj_on = on(&proj_entry);
                                 let proj_node_id = proj_entry.node_id();
                                 entries.push((proj_entry, group_ix));
-                                let mut group = div().flex_col().gap(1.).child(
+                                let no_project = hal_sdk::remote::is_no_project(&project.path);
+                                let header = if no_project {
+                                    no_project_header(
+                                        proj_node_id,
+                                        proj_on,
+                                        NoProjectActions::remote(
+                                            &project.id,
+                                            &proj_key,
+                                            !status.needs_settings,
+                                        ),
+                                    )
+                                } else {
                                     div()
                                         .id(proj_node_id)
                                         .flex_row()
@@ -701,8 +720,9 @@ impl Plugin for Sidebar {
                                             self.remote_project_menu.as_deref()
                                                 == Some(project.id.as_str()),
                                             |d| d.child(remote::project_menu(&project.id)),
-                                        ),
-                                );
+                                        )
+                                };
+                                let mut group = div().flex_col().gap(1.).child(header);
                                 if !proj_collapsed {
                                     let pinned_ids = host::remote_pinned(&project.id);
                                     let summaries: Vec<&ThreadSummary> =
@@ -740,7 +760,7 @@ impl Plugin for Sidebar {
                                         let place = Place {
                                             row,
                                             pinned: pinned_ids.contains(&thread.id),
-                                            projectless: false,
+                                            projectless: no_project,
                                             activity: activity.get(&thread.id),
                                         };
                                         if row.subthreads > 0 {
@@ -1847,7 +1867,7 @@ fn start_new_thread() {
         workspace::here(),
         host::active_thread,
         |t| workspace::Here::Thread(t.to_owned()).project(),
-        || sole_project_in(&host::projects(), &usable_remote_projects()),
+        || sole_project_in(&host::projects(), &hal_sdk::remote::usable_remote_projects()),
     ) {
         NewThreadTarget::Project(project) => host::new_thread(Some(&project)),
         NewThreadTarget::HostDefault => host::new_thread(None),
@@ -1895,23 +1915,6 @@ fn resolve_new_thread_target(
             .and_then(|t| project_of(&t))
             .map_or(NewThreadTarget::HostDefault, NewThreadTarget::Project),
     }
-}
-
-/// Qualified project ids of reachable (`Connected` or `Connecting`) paired
-/// computers. Offline and unpaired servers are excluded so they don't hijack
-/// "sole project" or force the folder chooser when one local project is open.
-fn usable_remote_projects() -> Vec<String> {
-    host::remote_servers()
-        .into_iter()
-        .filter(|s| {
-            matches!(
-                s.state,
-                host::RemoteServerState::Connected | host::RemoteServerState::Connecting
-            )
-        })
-        .filter_map(|s| host::remote_threads(&s.id))
-        .flat_map(|share| share.projects.into_iter().map(|p| p.id))
-        .collect()
 }
 
 /// If there is exactly one usable project across local projects and paired
@@ -3305,10 +3308,42 @@ fn project_menu(project: &Project, confirm: bool, threads: &[ThreadSummary]) -> 
     )
 }
 
+/// What a "No project" group's header does: this computer's, or a paired
+/// computer's (its qualified project id and collapse key, #576).
+struct NoProjectActions {
+    toggle: String,
+    drop: String,
+    /// Its "+": none while the computer needs Settings.
+    new: Option<String>,
+}
+
+impl NoProjectActions {
+    fn local() -> Self {
+        Self {
+            toggle: action("toggle-project", NO_PROJECT),
+            drop: action("thread-to-top", NO_PROJECT),
+            new: Some("new-projectless-thread".to_owned()),
+        }
+    }
+
+    /// A paired computer's group: `project` its qualified id, `key` its
+    /// collapse key; `usable`: the computer doesn't need Settings.
+    fn remote(project: &str, key: &str, usable: bool) -> Self {
+        Self {
+            toggle: action("toggle-remote-collapse", key),
+            drop: action("thread-to-top", project),
+            new: usable.then(|| action("new-in", project)),
+        }
+    }
+}
+
 /// The "No project" group's header: no folder, so no git, settings, icon or
 /// menu, and it can't be dragged among the projects. Its "+" starts a chat
-/// with no project; a thread of its own dropped here is pinned first.
-fn no_project_header(node_id: String, cursor: bool) -> El {
+/// with no project; a thread of its own dropped here is pinned first. A
+/// paired computer's group looks the same; its section header names the
+/// computer.
+fn no_project_header(node_id: String, cursor: bool, actions: NoProjectActions) -> El {
+    let NoProjectActions { toggle, drop, new } = actions;
     div()
         .id(node_id)
         .flex_row()
@@ -3322,9 +3357,9 @@ fn no_project_header(node_id: String, cursor: bool) -> El {
         .text_color("text-faint")
         .hover(|s| s.text_color("text-muted"))
         .when(cursor, |d| d.bg("selection").text_color("text"))
-        .on_click(action("toggle-project", NO_PROJECT))
+        .on_click(toggle)
         .tooltip("Chats with no project, each in a folder of its own")
-        .reference_drop_target(action("thread-to-top", NO_PROJECT))
+        .reference_drop_target(drop)
         .child(
             div()
                 .flex_none()
@@ -3332,12 +3367,11 @@ fn no_project_header(node_id: String, cursor: bool) -> El {
                 .child(vector(NO_PROJECT_ICON, &dashed_folder()).size_full()),
         )
         .child(div().flex_1().min_w_0().truncate().child(NO_PROJECT_NAME))
-        .child(
-            icon_button("plus")
-                .size(18.)
-                .tooltip("New chat without a project")
-                .on_click("new-projectless-thread"),
-        )
+        .when_some(new, |d, new| {
+            d.child(
+                icon_button("plus").size(18.).tooltip("New chat without a project").on_click(new),
+            )
+        })
 }
 
 /// A folder's outline in dashes, 16 px square: a folder that isn't there.

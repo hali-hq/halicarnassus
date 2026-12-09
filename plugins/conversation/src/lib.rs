@@ -4233,7 +4233,12 @@ fn place_line(thread: &str, width: f32) -> El {
         let computers = hal_sdk::remote::Computers::from_parts(host::remote_servers(), Vec::new());
         let server_name = computers.name(id).unwrap_or("another computer");
         let raw_name = computers.server(id).map(|(server, _)| server.name.as_str());
-        let project = project_name(&rt.path);
+        // A chat with no project there: its folder is one that computer made.
+        let project = if hal_sdk::remote::is_no_project(&rt.project) {
+            "No project".to_owned()
+        } else {
+            project_name(&rt.path)
+        };
         let tip = if rt.path.is_empty() {
             format!("On {server_name}\n{project}")
         } else {

@@ -168,7 +168,8 @@ fn remote_place(thread: &str) -> Option<String> {
         {
             server.push_str(" (offline)");
         }
-        if !project.is_empty() {
+        // A chat with no project there has no project to name.
+        if !project.is_empty() && !hal_sdk::remote::is_no_project(&draft.path) {
             return Some(format!("Message {project} on {server}…"));
         }
         return Some(format!("Message {server}…"));

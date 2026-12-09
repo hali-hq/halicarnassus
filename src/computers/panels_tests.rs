@@ -593,6 +593,24 @@ fn bare_computer_place_lists_only_app_panels_and_keeps_last_list_offline(
         apply(S, Drained::default(), cx);
         assert_eq!(computer_panels(&bare, "", cx).expect("still kept").len(), 2);
 
+        // That computer's "No project" group (and a chat in it, a draft's
+        // place among them): its own refusal, before anything is mounted.
+        let group = format!("remote:{S}:{}", proto::PROJECTLESS_KEY);
+        let refused = crate::remote::views::NO_PROJECT_PANELS;
+        assert_eq!(computer_panels(&group, "", cx).unwrap_err(), refused);
+        assert!(computer_panels(&group, "hal.conversation/drawer", cx).is_err());
+        // A chat in the group (its summary's project is the group's key),
+        // and a draft there, are refused the same way.
+        let key = proto::PROJECTLESS_KEY;
+        let mut chat = crate::computers::mirror::tests::summary("chat-1", key);
+        chat.cwd = "/scratch/chat-1".into();
+        let remotes = cx.global_mut::<super::super::Remotes>();
+        remotes.mirror.apply(S, crate::computers::mirror::tests::synced(Vec::new(), vec![chat]));
+        let draft = remotes.acting.sends.new_draft(S, key);
+        let chat = format!("remote:{S}:chat-1");
+        assert_eq!(computer_panels(&chat, "hal.conversation/drawer", cx).unwrap_err(), refused);
+        assert_eq!(computer_panels(&draft, "hal.conversation/drawer", cx).unwrap_err(), refused);
+
         // Older computer: returns an error (sidebar shows nothing).
         apply(S, Drained { access: Some(Access::Older), ..Drained::default() }, cx);
         assert!(computer_panels(&bare, "", cx).is_err());

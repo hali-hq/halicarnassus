@@ -467,9 +467,8 @@ fn link_maker(cx: &App) -> impl FnMut(LinkId) -> Box<dyn model::Link> + use<> {
 }
 
 /// How this app connects: as itself (the name the other computer's
-/// Settings shows), for everything, asking for every protocol feature but
-/// [`hal_remote_proto::Feature::Projectless`]: this app's remote views
-/// don't draw the "No project" group, so the other computer keeps it back.
+/// Settings shows), for everything, asking for every protocol feature
+/// (the "No project" group included: [`hal_remote_proto::Feature::Projectless`]).
 pub(crate) fn options() -> hal_remote_client::Options {
     hal_remote_client::Options {
         // Looked up off the main thread at launch (`init`, the worker);
@@ -478,10 +477,7 @@ pub(crate) fn options() -> hal_remote_client::Options {
             .unwrap_or_else(|| "Halicarnassus".to_owned()),
         mode: hal_remote_proto::Mode::Full,
         hosts: hosts(),
-        features: hal_remote_proto::Feature::ALL
-            .into_iter()
-            .filter(|f| *f != hal_remote_proto::Feature::Projectless)
-            .collect(),
+        features: hal_remote_proto::Feature::ALL.to_vec(),
     }
 }
 

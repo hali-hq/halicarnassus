@@ -712,6 +712,44 @@ fn sole_project_only_matches_a_single_usable_project() {
     assert_eq!(sole_project_in(&[], &["remote:srv1:/r1".into(), "remote:srv1:/r2".into()]), None);
 }
 
+/// A computer's "No project" group isn't a project to start in, so one
+/// shared folder there is still the sole project (#576); an offline
+/// computer's projects don't count.
+#[test]
+fn a_computers_no_project_group_isnt_a_usable_project() {
+    use crate::tiling::open::sole_project_in;
+    use hal_sdk::host::{RemoteProject, RemoteServer, RemoteServerState, RemoteShare};
+    let project = |path: &str| RemoteProject {
+        id: format!("remote:aaaaaaaaaaaaaaaa:{path}"),
+        path: path.into(),
+        name: "app".into(),
+        threads: vec!["remote:aaaaaaaaaaaaaaaa:t1".into()],
+        git: None,
+    };
+    let server = |id: &str, state| RemoteServer {
+        id: id.into(),
+        name: "Build server".into(),
+        initials: None,
+        state,
+        synced: true,
+    };
+    let share = |_: &str| {
+        Some(RemoteShare {
+            synced: true,
+            projects: vec![project("/srv/app"), project(hal_sdk::remote::NO_PROJECT_PATH)],
+            threads: Vec::new(),
+        })
+    };
+    let usable = hal_sdk::remote::usable_projects(
+        &[server("aaaaaaaaaaaaaaaa", RemoteServerState::Connected)],
+        share,
+    );
+    assert_eq!(usable, ["remote:aaaaaaaaaaaaaaaa:/srv/app"]);
+    assert_eq!(sole_project_in(&[], &usable), Some("remote:aaaaaaaaaaaaaaaa:/srv/app".into()));
+    let offline = [server("aaaaaaaaaaaaaaaa", RemoteServerState::Offline)];
+    assert!(hal_sdk::remote::usable_projects(&offline, share).is_empty());
+}
+
 #[test]
 fn another_computers_panels_are_told_from_its_threads_and_folders() {
     let r = "remote:0123456789abcdef:";

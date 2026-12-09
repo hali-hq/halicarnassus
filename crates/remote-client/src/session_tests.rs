@@ -1766,6 +1766,35 @@ fn a_new_thread_waits_for_this_connections_project_list() {
     assert!(matches!(done.try_recv().unwrap(), Some(Ok(Response::ThreadStarted { .. }))));
 }
 
+/// A chat with no project (#576) names no folder: it goes once the list
+/// has the "No project" group, and is refused by a list without it (an
+/// older computer, or one that didn't grant the feature).
+#[test]
+fn a_chat_with_no_project_needs_the_no_project_group() {
+    let projectless = |op: &str| {
+        Request::NewThread(proto::NewThread {
+            prompt: "hi".into(),
+            projectless: true,
+            op: Some(op.into()),
+            ..proto::NewThread::default()
+        })
+    };
+    let mut s = gated();
+    let mut mac = connected(&mut s);
+    mac.event(&mut s, listing(&["/Users/me/app"]));
+    s.take_effects();
+    let (tx, mut done) = futures_channel::oneshot::channel();
+    s.call(projectless("op-1"), Some(tx)).unwrap();
+    assert_eq!(done.try_recv().unwrap(), Some(Err(Error::ProjectGone)));
+    mac.event(&mut s, listing(&["/Users/me/app", proto::PROJECTLESS_KEY]));
+    s.take_effects();
+    let (tx, _done) = futures_channel::oneshot::channel();
+    s.call(projectless("op-2"), Some(tx)).unwrap();
+    let sent = mac.read(&s.take_effects());
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].1["projectless"], true);
+}
+
 /// Made while connected but before this connection's list came: held, then
 /// sent when the list has it. Other requests aren't held back.
 #[test]

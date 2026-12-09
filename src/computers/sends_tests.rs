@@ -909,6 +909,27 @@ fn a_draft_in_a_new_worktree_asks_for_one() {
     assert!(matches!(request, Request::NewThread(n) if !n.new_worktree));
 }
 
+/// A draft in the computer's "No project" group asks for a chat with no
+/// project: no folder and no worktree, whatever the draft said (#576).
+#[test]
+fn a_draft_with_no_project_asks_for_a_projectless_chat() {
+    let mut sends = Sends::default();
+    let draft = sends.new_draft(S, proto::PROJECTLESS_KEY);
+    let inner = draft.strip_prefix(&format!("remote:{S}:")).unwrap().to_owned();
+    sends.draft_mut(&draft).unwrap().new_worktree = true;
+    sends.add(S, &inner, "hello".into(), 0, false, NOW).unwrap();
+    let (_, _, request) = call(&pump(&mut sends, true));
+    let Request::NewThread(new) = request else { panic!("not a new thread") };
+    assert!(new.projectless && new.cwd.is_empty(), "{new:?}");
+    assert!(!new.new_worktree && new.worktree.is_none());
+    // A folder's draft is never projectless.
+    let draft = sends.new_draft(S, "/srv/project");
+    let inner = draft.strip_prefix(&format!("remote:{S}:")).unwrap().to_owned();
+    sends.add(S, &inner, "hi".into(), 0, false, NOW).unwrap();
+    let (_, _, request) = call(&pump(&mut sends, true));
+    assert!(matches!(request, Request::NewThread(n) if !n.projectless && n.cwd == "/srv/project"));
+}
+
 // ---- Drafts kept over a restart (#577) ----
 
 /// A draft set up as the user left it: another project, a model on an

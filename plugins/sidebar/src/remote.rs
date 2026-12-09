@@ -290,9 +290,6 @@ pub(crate) fn row_menu(
         .when(caps.archive, |d| d.child(item("Archive", "", action("archive", id))))
 }
 
-/// The "No project" group's path on another computer.
-const PROJECTLESS_KEY: &str = "hal:no-project";
-
 /// The other projects of remote thread `id`'s computer, to move it to:
 /// (qualified path, name, path there), in that computer's order. No folder
 /// picker: it would pick a folder on this computer.
@@ -304,7 +301,7 @@ pub(crate) fn move_targets(id: &str) -> Vec<(String, String, String)> {
         .into_iter()
         .filter(|p| !p.threads.iter().any(|t| t == id))
         // "No project" is a group there, not a folder.
-        .filter(|p| p.path != PROJECTLESS_KEY)
+        .filter(|p| !hal_sdk::remote::is_no_project(&p.path))
         .map(|p| (p.id, p.name, p.path))
         .collect()
 }

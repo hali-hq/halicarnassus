@@ -716,15 +716,19 @@ impl Sends {
             What::NewThread { draft, new_worktree } => {
                 let new_worktree = *new_worktree;
                 let draft = self.drafts.get(draft)?;
+                // The "No project" group isn't a folder: the computer makes
+                // one for the chat.
+                let projectless = draft.project == proto::PROJECTLESS_KEY;
                 Request::NewThread(proto::NewThread {
-                    cwd: draft.project.clone(),
+                    cwd: if projectless { String::new() } else { draft.project.clone() },
+                    projectless,
+                    new_worktree: new_worktree && !projectless,
                     prompt: send.text.clone(),
                     images: uploads,
                     model: draft.model.clone(),
                     account: draft.account.clone(),
                     effort: draft.effort.clone(),
                     mode: draft.mode,
-                    new_worktree,
                     op: Some(send.op.clone()),
                     ..proto::NewThread::default()
                 })

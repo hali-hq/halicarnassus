@@ -1386,7 +1386,11 @@ impl<E: Extension> Session<E> {
             return;
         }
         let offered = match &held.request {
-            Request::NewThread(new) if self.exact_new_threads => self.offers_project(&new.cwd),
+            // A chat with no project names no folder: the list must have
+            // the "No project" group.
+            Request::NewThread(new) if self.exact_new_threads => {
+                self.offers_project(if new.projectless { proto::PROJECTLESS_KEY } else { &new.cwd })
+            }
             _ => Some(true),
         };
         match offered {

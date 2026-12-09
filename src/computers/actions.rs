@@ -683,7 +683,9 @@ pub fn sends_of(thread: &str, cx: &App) -> Vec<h::RemoteSend> {
 /// draft, selected. Its first message starts it.
 pub fn new_draft(plugin: &str, folder: Remote, cx: &mut App) {
     let known = super::mirror(cx).and_then(|m| m.server(folder.server)).is_some();
-    if !known || !folder.id.starts_with('/') {
+    // A folder, or the computer's "No project" group (its first message
+    // asks for a chat with no project: [`sends::Sends`]).
+    if !known || !(folder.id.starts_with('/') || folder.id == proto::PROJECTLESS_KEY) {
         plugin_log!(plugin, "[remote] new-thread: no paired computer has {}", folder.qualified());
         return;
     }
@@ -751,7 +753,7 @@ fn draft_project<'a>(
     };
     let server = remotes.mirror.server(&draft.server).ok_or("That computer isn't paired.")?;
     let project = (server.projects.iter())
-        .find(|p| p.path == path && !p.projectless)
+        .find(|p| p.path == path)
         .ok_or_else(|| format!("{path} isn't a project there any more."))?;
     Ok((draft, project))
 }

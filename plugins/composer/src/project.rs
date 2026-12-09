@@ -27,10 +27,6 @@ pub(crate) enum Row<'a> {
     OpenFolder,
 }
 
-/// The path another computer gives its "No project" group
-/// (`hal_remote_proto::PROJECTLESS_KEY`): no folder to move to.
-const REMOTE_NO_PROJECT: &str = "hal:no-project";
-
 /// What [`Row::NoProject`] is called.
 const NO_PROJECT: &str = "No project";
 /// What typing finds [`Row::NoProject`] by.
@@ -38,13 +34,12 @@ const NO_PROJECT_KEYWORDS: &str = "No project projectless scratch chat";
 
 /// The projects thread `thread`'s menu offers: this computer's, or for a
 /// new thread on another computer, that computer's (by qualified id, the
-/// draft's own listing it).
+/// draft's own listing it). That computer's "No project" group is among
+/// them when it shares one (#576).
 pub(crate) fn menu_projects(thread: &str) -> Vec<Project> {
     let Some(draft) = host::remote_draft(thread) else { return host::projects() };
     let share = host::remote_threads(&draft.server);
     (share.map(|s| s.projects).unwrap_or_default().into_iter())
-        // "No project" there is a group, not a folder to move to (#576).
-        .filter(|p| p.path != REMOTE_NO_PROJECT)
         .map(|p| Project {
             threads: if p.id == draft.project { vec![thread.to_owned()] } else { Vec::new() },
             path: p.id,
@@ -77,7 +72,12 @@ pub(crate) fn rows<'a>(projects: &'a [Project], query: &str, remote: bool) -> Ve
         let mut scored: Vec<(i32, &Project)> = projects
             .iter()
             .filter_map(|p| {
-                let name = util::fuzzy_score(query, &p.name);
+                // Another computer's "No project" is found as this one's.
+                let name = if hal_sdk::remote::is_no_project(&p.path) {
+                    util::fuzzy_score(query, NO_PROJECT_KEYWORDS)
+                } else {
+                    util::fuzzy_score(query, &p.name)
+                };
                 // The name counts for more than the rest of the path.
                 let score = name.map(|s| s + 1000).or_else(|| util::fuzzy_score(query, &p.path))?;
                 Some((score, p))
@@ -204,6 +204,10 @@ impl Composer {
         let items = rows(&projects, self.project_menu.query(), remote).into_iter().enumerate().map(
             |(ix, row)| {
                 let (glyph, label, detail) = match row {
+                    // Another computer's "No project" group, as this one's.
+                    Row::Project(p) if hal_sdk::remote::is_no_project(&p.path) => {
+                        ("message", NO_PROJECT.to_owned(), String::new())
+                    }
                     Row::Project(p) => ("folder", p.name.clone(), shown_path(&p.path)),
                     Row::NoProject => ("message", NO_PROJECT.to_owned(), String::new()),
                     Row::OpenFolder => ("folder-open", "Open folder…".to_owned(), String::new()),

@@ -608,7 +608,8 @@ fn resolve_root(m: &mut Mount, cx: &App) -> Result<Child, Refused> {
     Ok(Child { plugin, surface, form, pending: false })
 }
 
-const NO_PROJECT_PANELS: &str = "Panels aren't offered for conversations with no project.";
+pub(crate) const NO_PROJECT_PANELS: &str =
+    "Panels aren't offered for conversations with no project.";
 
 /// What a mount shows: the plugin's surface, the form factor it's told,
 /// and whether it waits for the plugins to load.

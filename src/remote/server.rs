@@ -2002,11 +2002,6 @@ pub(super) fn grant(asked: &[Feature], computer: bool, paired_computer: bool) ->
     if !(computer && paired_computer) {
         features.retain(|f| *f != Feature::DesktopViews);
     }
-    // Chats with no project are a phone's: a computer's remote views don't
-    // draw the "No project" group.
-    if paired_computer {
-        features.retain(|f| *f != Feature::Projectless);
-    }
     // What needs a feature that went goes with it: a phone never gets
     // terminals.
     Feature::prune(&mut features);

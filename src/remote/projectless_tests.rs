@@ -308,23 +308,25 @@ fn no_terminal_opens_for_the_group_or_its_chats() {
 }
 
 #[test]
-fn only_phones_get_chats_with_no_project() {
+fn phones_and_computers_get_chats_with_no_project() {
     use proto::Feature;
-    // This app, as another computer's client, doesn't ask: its remote views
-    // don't draw the group.
+    // This app, as another computer's client, asks for the group (#576).
     let asked = crate::computers::options().features;
-    assert!(!asked.contains(&Feature::Projectless), "{asked:?}");
+    assert!(asked.contains(&Feature::Projectless), "{asked:?}");
     assert!(asked.contains(&Feature::DesktopViews) && asked.contains(&Feature::ThreadArchive));
-    // A device paired as a computer is refused it even when it asks, as a
-    // computer or not; a phone gets it, even one saying it's a computer.
+    // Whoever asks gets it: a computer, or a phone saying it's one.
     let everything = Feature::ALL.to_vec();
     for claims_computer in [true, false] {
         let computer = server::grant(&everything, claims_computer, true);
-        assert!(!computer.contains(&Feature::Projectless), "{computer:?}");
+        assert!(computer.contains(&Feature::Projectless), "{computer:?}");
         let phone = server::grant(&everything, claims_computer, false);
         assert!(phone.contains(&Feature::Projectless), "{phone:?}");
         assert!(!phone.contains(&Feature::DesktopViews));
     }
+    // An older computer that doesn't ask isn't sent it.
+    let older: Vec<Feature> =
+        asked.iter().copied().filter(|f| *f != Feature::Projectless).collect();
+    assert!(!server::grant(&older, true, true).contains(&Feature::Projectless));
     // The paired computer keeps the rest of what it gets.
     let computer = server::grant(&asked, true, true);
     assert!(

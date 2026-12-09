@@ -313,10 +313,18 @@ fn draft_project(draft: &RemoteNewThread, name: &str, movable: bool) -> El {
         .rounded(6.)
         .medium()
         .text_color("text")
-        .tooltip(if movable {
-            format!("{}\nStart this thread in another project", draft.path)
-        } else {
-            draft.path.clone()
+        .tooltip({
+            // The "No project" group isn't a folder: no path to show.
+            let place = if hal_sdk::remote::is_no_project(&draft.path) {
+                "A chat with no project, in a folder of its own"
+            } else {
+                draft.path.as_str()
+            };
+            if movable {
+                format!("{place}\nStart this thread in another project")
+            } else {
+                place.to_owned()
+            }
         })
         .child(div().min_w_0().truncate().child(name.to_owned()))
         .when(movable, |d| {
@@ -344,6 +352,7 @@ pub fn draft_greeting(
     let dot = server.map_or("text-faint", |s| hal_sdk::remote::state_dot(s, unknown));
     let state_tip = server.map_or("Offline", |s| hal_sdk::remote::state_label(s, unknown));
     let notice = draft_notice(&srv_name, server, unknown);
+    let no_project = hal_sdk::remote::is_no_project(&draft.path);
     div()
         .w_full()
         .min_w_0()
@@ -365,7 +374,8 @@ pub fn draft_greeting(
                 .gap(5.)
                 .text_sm()
                 .text_color("text-muted")
-                .child("Working in")
+                // As a local chat's greeting: "No project", not "Working in".
+                .when(!no_project, |d| d.child("Working in"))
                 .child(draft_project(draft, project_name, movable))
                 .child("on")
                 .child(
@@ -398,7 +408,7 @@ pub fn draft_greeting(
                     )
                 }),
         )
-        .when(!draft.path.is_empty(), |d| {
+        .when(!draft.path.is_empty() && !no_project, |d| {
             d.child(
                 div()
                     .w_full()

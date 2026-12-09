@@ -2360,6 +2360,11 @@ fn place_catalog<'a>(place: &'a str, cx: &App) -> Result<Place<'a>, String> {
         let project = super::mirror(cx).and_then(|m| m.summary(remote)).map(|s| s.project.clone());
         (Some(remote.id.to_owned()), project)
     };
+    // That computer refuses them (`views::mount`): say so before asking.
+    if remote.id == proto::PROJECTLESS_KEY || project.as_deref() == Some(proto::PROJECTLESS_KEY) {
+        // The other computer's own refusal, word for word.
+        return Err(crate::remote::views::NO_PROJECT_PANELS.to_owned());
+    }
     Ok(Place { server, catalog, thread, project, app_only: false })
 }
 

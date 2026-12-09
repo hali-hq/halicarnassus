@@ -346,7 +346,7 @@ impl Tiling {
                         .iter()
                         .any(|c: &String| c == t)
             },
-            || sole_project_in(projects(), &usable_remote_projects()),
+            || sole_project_in(projects(), &hal_sdk::remote::usable_remote_projects()),
         )
     }
 
@@ -935,23 +935,6 @@ pub(super) enum NewThreadTarget {
 
 pub(super) fn notify_remote_project_unknown() {
     hal_sdk::remote::devices::notify_unshared();
-}
-
-/// Qualified project ids of reachable (`Connected` or `Connecting`) paired
-/// computers. Offline and unpaired servers are excluded so they don't hijack
-/// "sole project" or force the folder chooser when one local project is open.
-fn usable_remote_projects() -> Vec<String> {
-    host::remote_servers()
-        .into_iter()
-        .filter(|s| {
-            matches!(
-                s.state,
-                host::RemoteServerState::Connected | host::RemoteServerState::Connecting
-            )
-        })
-        .filter_map(|s| host::remote_threads(&s.id))
-        .flat_map(|share| share.projects.into_iter().map(|p| p.id))
-        .collect()
 }
 
 /// If there is exactly one usable project across local projects and paired
