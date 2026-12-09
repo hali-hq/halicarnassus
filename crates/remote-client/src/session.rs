@@ -362,6 +362,9 @@ pub struct Changes {
     /// op order), when that list or whether one went out changed: see
     /// [`HeldOp`].
     pub held: Option<Vec<HeldOp>>,
+    /// What the host granted this connection ([`Session::granted`]), when
+    /// it connected: said with the [`Connection::Connected`] it brings.
+    pub granted: Option<Vec<Feature>>,
 }
 
 /// A message or new thread with an op ([`Session::call`]) not answered yet.
@@ -2017,6 +2020,7 @@ impl<E: Extension> Session<E> {
             plugins: dirty.plugins.then(|| self.plugins.clone()),
             details: self.details.take_updates(),
             held: self.held_changes(),
+            granted: (dirty.connection && self.ready()).then(|| self.granted.clone()),
         }
     }
 

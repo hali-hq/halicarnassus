@@ -62,6 +62,23 @@ pub fn is_handle(path: &str) -> bool {
     super::ids::is_remote(path)
 }
 
+/// Whether `path` is the handle of a picture in a thread on another
+/// computer ([`handle`]).
+pub fn is_picture(path: &str) -> bool {
+    parse(path).is_some()
+}
+
+/// Picture `path` (a [`handle`]) as held here, once it came: a message
+/// forked with its pictures sends them again from memory.
+pub fn held(path: &str, cx: &App) -> Option<Arc<gpui::Image>> {
+    let (server, _, image) = parse(path)?;
+    let key = (server.to_owned(), image.to_owned());
+    match cx.try_global::<Remotes>()?.pictures.held.get(&key)? {
+        Picture::Ready { image, .. } => Some(image.clone()),
+        Picture::Loading | Picture::Failed => None,
+    }
+}
+
 #[derive(Debug)]
 enum Picture {
     Loading,

@@ -298,4 +298,4 @@ impl Drop for Slot<'_> {
 
 #[cfg(test)]
 #[path = "archive_tests.rs"]
-mod tests;
+pub(super) mod tests;

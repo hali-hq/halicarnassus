@@ -95,9 +95,17 @@ pub struct Server {
     pub synced: bool,
     pub projects: Vec<proto::Project>,
     pub threads: HashMap<String, proto::ThreadSummary>,
+    /// What it granted when it last connected: kept while it's away, which
+    /// doesn't make it an older one.
+    pub features: Vec<proto::Feature>,
 }
 
 impl Server {
+    /// Whether it granted `feature` when it last connected.
+    pub fn grants(&self, feature: proto::Feature) -> bool {
+        self.features.contains(&feature)
+    }
+
     /// Whether its last lists have `thread`: in a project's list, or as a
     /// summary that came after them.
     fn lists(&self, thread: &str) -> bool {
@@ -429,7 +437,13 @@ impl Mirror {
                 }
                 None => {
                     changed = true;
-                    Server { info, synced: false, projects: Vec::new(), threads: HashMap::new() }
+                    Server {
+                        info,
+                        synced: false,
+                        projects: Vec::new(),
+                        threads: HashMap::new(),
+                        features: Vec::new(),
+                    }
                 }
             };
             self.servers.push(server);
@@ -459,6 +473,9 @@ impl Mirror {
             && !matches!(connection, Connection::Connected { .. })
         {
             server.synced = false;
+        }
+        if let Some(granted) = changes.granted {
+            server.features = granted;
         }
         if let Some(projects) = changes.projects {
             server.projects = projects;

@@ -86,6 +86,8 @@ pub struct Acting {
     pins: BTreeMap<String, Vec<String>>,
     /// The timer for the earliest send waiting here to run out, and when.
     timer: Option<(u64, gpui::Task<()>)>,
+    /// Each computer's archived threads, and a fork to go to once listed.
+    pub ops: super::thread_ops::Ops,
 }
 
 impl Acting {
@@ -134,7 +136,7 @@ fn now_ms() -> u64 {
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
-fn acting_of(cx: &mut App) -> Option<&mut Acting> {
+pub(super) fn acting_of(cx: &mut App) -> Option<&mut Acting> {
     if !cx.has_global::<Remotes>() {
         return None;
     }
@@ -166,7 +168,7 @@ fn touch(target: &str, cx: &mut App) {
 }
 
 /// Tell the user something about `server` went wrong (a toast).
-fn toast(server: &str, title: String, body: Option<String>, cx: &mut App) {
+pub(super) fn toast(server: &str, title: String, body: Option<String>, cx: &mut App) {
     let spec = t::NotificationSpec {
         key: String::new(),
         kind: "remote.failed".into(),
@@ -183,7 +185,7 @@ fn toast(server: &str, title: String, body: Option<String>, cx: &mut App) {
 
 /// `request` on `server`'s link; its answer (or why there's none) goes to
 /// `then` on the main thread.
-fn ask(
+pub(super) fn ask(
     server: &str,
     request: Request,
     made_ms: Option<u64>,
@@ -201,7 +203,7 @@ fn ask(
 
 /// `request` on `server`'s link, telling the user if it fails (`what`:
 /// "answer the prompt", …).
-fn tell(server: &str, request: Request, what: &'static str, cx: &mut App) {
+pub(super) fn tell(server: &str, request: Request, what: &'static str, cx: &mut App) {
     let server_id = server.to_owned();
     ask(
         server,
@@ -311,6 +313,14 @@ fn images_to_send(attachments: &[t::Attachment], cx: &App) -> Result<Vec<ToSend>
                     media_type: held.media_type.clone(),
                     name: held.name.clone(),
                 });
+            }
+            // A picture of a message on another computer (a fork's draft):
+            // sent again from memory.
+            if super::images::is_picture(&a.path) {
+                let gone = || format!("{} is no longer held: attach it again.", a.name);
+                let image = super::images::held(&a.path, cx).ok_or_else(gone)?;
+                let media_type = image.format.mime_type().to_owned();
+                return Ok(ToSend::Held { image, media_type, name: a.name.clone() });
             }
             let path = std::path::PathBuf::from(&a.path);
             let ours = path.parent() == Some(dir.as_path())
@@ -1167,6 +1177,8 @@ pub struct Extra {
     pub details: Vec<DetailUpdate>,
     /// The connection came back.
     pub connected: bool,
+    /// Its archive changed ([`proto::Event::ArchivedChanged`]).
+    pub archive_changed: bool,
 }
 
 /// Server `server`'s changes reached the mirror (`applied`); `extra` is
@@ -1184,6 +1196,10 @@ pub fn drained(server: &str, extra: Extra, applied: &Applied, cx: &mut App) {
         cx.global_mut::<Remotes>().pictures.reconnected(server);
         super::complete::reconnected(server, cx);
     }
+    if extra.connected || extra.archive_changed {
+        super::thread_ops::fetch_archive(server, cx);
+    }
+    super::thread_ops::listed(&applied.threads, cx);
     // Uploads that failed with the last connection go again on this one,
     // once it's there: connected, or its project list came (a reconnect
     // taken in one batch says so only with its list).
@@ -1300,6 +1316,7 @@ pub fn forgotten(server: &str, cx: &mut App) {
     };
     crate::plugins::recent::forget(names_it, cx);
     crate::secrets::mirror_cards(server, cx);
+    super::thread_ops::forget_server(server, cx);
     let Some(acting) = acting_of(cx) else { return };
     acting.sends.forget_server(server);
     acting.models.retain(|(s, _), _| s != server);

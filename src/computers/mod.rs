@@ -48,6 +48,7 @@ mod sends;
 pub mod term_close;
 pub mod term_worker;
 pub mod terminals;
+pub mod thread_ops;
 
 use std::sync::{Arc, mpsc as std_mpsc};
 
@@ -204,6 +205,7 @@ fn handle(msg: Msg, cx: &mut App) {
             notifications: std::mem::take(&mut changes.notifications),
             withdrawn: std::mem::take(&mut changes.withdrawn_notifications),
             details: std::mem::take(&mut changes.details),
+            archive_changed: changes.archive_changed,
             connected: matches!(
                 changes.connection,
                 Some(hal_remote_client::Connection::Connected { .. })

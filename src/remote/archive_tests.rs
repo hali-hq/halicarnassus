@@ -15,17 +15,18 @@ use super::super::{Conn, Remote, devices, flush, rich, server};
 use crate::app_state::{self, AppState};
 use crate::thread::{ItemKind, PermissionState, Thread, ToolCall, ToolOutput};
 
-/// Connection 1 and 3 asked for the archive, 2 didn't; all on paired devices.
-struct Setup {
-    app: TestAppContext,
-    state: Entity<AppState>,
+/// Connection 1 and 3 asked for the archive, 2 didn't; all on paired
+/// devices. 1 asked for thread actions too (`thread_op_tests`).
+pub(in crate::remote) struct Setup {
+    pub app: TestAppContext,
+    pub state: Entity<AppState>,
     project: TempProject,
     out: HashMap<u64, Receiver<server::Out>>,
     _pairing: TestPairing,
 }
 
 impl Setup {
-    fn new() -> Self {
+    pub fn new() -> Self {
         let app = TestAppContext::single();
         app.executor().allow_parking();
         let project = TempProject::new();
@@ -44,7 +45,7 @@ impl Setup {
             let (tx, _rx) = mpsc::unbounded();
             let mut remote = Remote::new(tx);
             for (conn, features) in [
-                (1, vec![proto::Feature::ThreadArchive]),
+                (1, vec![proto::Feature::ThreadArchive, proto::Feature::ThreadOps]),
                 (2, vec![]),
                 (3, vec![proto::Feature::ThreadArchive]),
             ] {
@@ -69,7 +70,7 @@ impl Setup {
     }
 
     /// A thread in the project with `notes` notices (none: untouched).
-    fn thread(&self, notes: usize) -> (String, Entity<Thread>) {
+    pub fn thread(&self, notes: usize) -> (String, Entity<Thread>) {
         let dir = self.project.0.clone();
         self.app.update(|cx| {
             let thread = self.state.update(cx, |s, cx| {
@@ -89,7 +90,7 @@ impl Setup {
         })
     }
 
-    fn ask(&self, conn: u64, request: Request) -> Result<Response, String> {
+    pub fn ask(&self, conn: u64, request: Request) -> Result<Response, String> {
         let (done, reply) = std::sync::mpsc::channel();
         self.app
             .spawn(move |mut cx| async move {

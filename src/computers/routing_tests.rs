@@ -1003,6 +1003,7 @@ fn a_reconnect_asks_again_for_models_and_accounts() {
             withdrawn: Vec::new(),
             details: Vec::new(),
             connected: true,
+            archive_changed: false,
         };
         actions::drained(A, extra, &Default::default(), cx);
         // Asked again (an account added meanwhile shows when the answer

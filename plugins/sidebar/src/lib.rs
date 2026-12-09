@@ -832,7 +832,9 @@ impl Plugin for Sidebar {
             !entries.iter().any(|(e, _)| matches!(e, Entry::RemotePanel(r) if r == reference))
         });
         self.moving.take_if(|moving| {
-            !entries.iter().any(|(e, _)| matches!(e, Entry::Thread(t) if *t == moving.thread))
+            !entries.iter().any(|(e, _)| {
+                matches!(e, Entry::Thread(t) | Entry::RemoteThread(t) if *t == moving.thread)
+            })
         });
         self.menu.take_if(|id| {
             !entries
@@ -1174,7 +1176,7 @@ impl Plugin for Sidebar {
             // From the row's menu or its key: choose where to.
             "move-menu" => {
                 self.menu = None;
-                if !hal_sdk::is_remote(arg) {
+                if !hal_sdk::is_remote(arg) || hal_sdk::remote::supports(arg, "move") {
                     self.moving = Some(Moving { thread: arg.to_owned(), cursor: 0 });
                 }
             }
@@ -1357,10 +1359,14 @@ impl Plugin for Sidebar {
             }
             "rename" => {
                 self.menu = None;
-                if hal_sdk::is_remote(arg) {
-                    return;
-                }
-                let title = host::threads().into_iter().find(|t| t.id == arg).and_then(|t| t.title);
+                let title = if hal_sdk::is_remote(arg) {
+                    if !hal_sdk::remote::supports(arg, "rename") {
+                        return;
+                    }
+                    host::remote_thread_info(arg).and_then(|t| t.summary.title)
+                } else {
+                    host::threads().into_iter().find(|t| t.id == arg).and_then(|t| t.title)
+                };
                 self.renaming = Some(Rename {
                     thread: arg.to_owned(),
                     text: title.unwrap_or_default(),
@@ -2416,6 +2422,7 @@ impl Sidebar {
     ) -> El {
         let thread = &rt.summary;
         let open = shown == Shown::Here;
+        let renaming = self.renaming.as_ref().is_some_and(|r| r.thread == thread.id);
         let title = thread.title.clone().unwrap_or_else(|| "New thread".into());
         let indent = INDENT * place.row.depth.min(MAX_DEPTH) as f32;
         let tip = if rt.path.is_empty() {
@@ -2496,11 +2503,21 @@ impl Sidebar {
             .on_click(action("select", &thread.id))
             .on_cmd_click(action("open-choosing", &thread.id))
             .on_right_click(action("row-menu", &thread.id))
-            .draggable_reference(Ref::thread(thread.id.clone()))
+            // Renaming: the editor takes the row, and a drag selects text.
+            .when(!renaming, |d| {
+                d.draggable_reference(Ref::thread(thread.id.clone())).tooltip(title.clone())
+            })
             .reference_drop_target(action("drop-on-thread", &thread.id))
-            .tooltip(title.clone())
-            .child(div().flex_1().min_w_0().truncate().tooltip(tip).child(title))
-            .when(place.row.hidden > 0, |d| {
+            .child(if renaming {
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .on_click_outside(action("rename-done", &thread.id))
+                    .child(text_input(RENAME, "Thread title").max_lines(1).intercept(&["escape"]))
+            } else {
+                div().flex_1().min_w_0().truncate().tooltip(tip).child(title)
+            })
+            .when(place.row.hidden > 0 && !renaming, |d| {
                 let hidden = place.row.hidden;
                 d.child(
                     div()
@@ -2519,10 +2536,10 @@ impl Sidebar {
                         .child(hidden.to_string()),
                 )
             })
-            .when_some(rt.branch.clone(), |d, branch| {
+            .when_some(rt.branch.clone().filter(|_| !renaming), |d, branch| {
                 d.child(branch_chip(branch, rt.worktree_status))
             })
-            .when(thread.background, |d| {
+            .when(thread.background && !renaming, |d| {
                 d.child(
                     div()
                         .flex_none()
@@ -2532,7 +2549,9 @@ impl Sidebar {
                         .child(icon("bell-off").size(11.).text_color("text-faint")),
                 )
             })
-            .child(if let Some(need) = place.need() {
+            .child(if renaming {
+                div()
+            } else if let Some(need) = place.need() {
                 thread_need_mark(need)
             } else if place.running() {
                 thread_working_mark()
@@ -2553,6 +2572,9 @@ impl Sidebar {
                     place.folded(),
                     caps,
                 ))
+            })
+            .when_some(self.moving.as_ref().filter(|m| m.thread == thread.id), |d, m| {
+                d.child(move_menu(m))
             })
     }
 }
@@ -3343,15 +3365,33 @@ fn project_initials_of<'a>(prefs: &'a [(String, ProjectSettings)], path: &str) -
 
 /// Where the "Move to project" chooser can move a thread to.
 enum MoveChoice {
-    /// Another project, to its folder.
-    Project { path: String, name: String, icon: Option<String>, initials: Option<String> },
+    /// Another project, to its folder (`detail`: where, as shown).
+    Project {
+        path: String,
+        name: String,
+        detail: String,
+        icon: Option<String>,
+        initials: Option<String>,
+    },
     /// A folder picker.
     Other,
 }
 
 /// The projects thread `id` isn't in, in the list's order, then "Other
-/// folder…".
+/// folder…". Another computer's thread: that computer's projects.
 fn move_choices(id: &str) -> Vec<MoveChoice> {
+    if hal_sdk::is_remote(id) {
+        return remote::move_targets(id)
+            .into_iter()
+            .map(|(path, name, detail)| MoveChoice::Project {
+                path,
+                name,
+                detail,
+                icon: None,
+                initials: None,
+            })
+            .collect();
+    }
     let prefs = host::all_project_settings();
     host::projects()
         .into_iter()
@@ -3359,7 +3399,13 @@ fn move_choices(id: &str) -> Vec<MoveChoice> {
         .map(|p| {
             let initials = project_initials_of(&prefs, &p.path).map(str::to_owned);
             let icon = project_icon_image(&p, initials.as_deref()).map(str::to_owned);
-            MoveChoice::Project { path: p.path, name: p.name, icon, initials }
+            MoveChoice::Project {
+                detail: p.path.clone(),
+                path: p.path,
+                name: p.name,
+                icon,
+                initials,
+            }
         })
         .chain(std::iter::once(MoveChoice::Other))
         .collect()
@@ -3387,9 +3433,46 @@ fn move_thread(id: &str, folder: &str) {
 
 /// Where an archived thread goes back to, for its row's tooltip: its
 /// project's folder, or "No project" for a chat with none (its `project` is
-/// empty).
-fn archived_place(project: &str) -> &str {
-    if project.is_empty() { NO_PROJECT_NAME } else { project }
+/// empty). Another computer's: the folder there (its chip names the
+/// computer).
+fn archived_place(project: &str) -> String {
+    if project.is_empty() {
+        return NO_PROJECT_NAME.to_owned();
+    }
+    if hal_sdk::remote::server_id(project).is_none() {
+        return project.to_owned();
+    }
+    let rest = project.strip_prefix(hal_sdk::remote::PREFIX).unwrap_or(project);
+    rest.split_once(':').map_or(rest, |(_, folder)| folder).to_owned()
+}
+
+/// A small mark naming the computer a thread is on: its icon and name, as
+/// the conversation's footer shows it.
+fn computer_chip(name: String) -> El {
+    div()
+        .flex_none()
+        .flex_row()
+        .items_center()
+        .gap(4.)
+        .text_xs()
+        .text_color("text-faint")
+        .child(icon("cpu").size(11.).flex_none())
+        .child(name)
+}
+
+/// Whether archived thread `a` (on computer `computer`, if another's)
+/// has every word of a search (lowercase): in its title, first message,
+/// project or computer.
+fn archived_matches(a: &ArchivedThread, computer: Option<&str>, words: &[String]) -> bool {
+    let haystack = format!(
+        "{} {} {} {}",
+        a.title.as_deref().unwrap_or_default(),
+        a.preview,
+        a.project_name,
+        computer.unwrap_or_default()
+    )
+    .to_lowercase();
+    words.iter().all(|w| haystack.contains(w.as_str()))
 }
 
 /// The chooser for moving a thread: the other projects, then a folder
@@ -3401,11 +3484,16 @@ fn move_menu(moving: &Moving) -> El {
         .mt(2.)
         .w(240.)
         .child(ui::menu_heading("Move to project"));
+    if choices.is_empty() {
+        menu = menu.child(
+            div().px(8.).py(4.).text_sm().text_color("text-faint").child("No other projects"),
+        );
+    }
     for (ix, choice) in choices.iter().enumerate() {
         let (label, detail, badge) = match choice {
-            MoveChoice::Project { path, name, icon, initials } => (
+            MoveChoice::Project { name, detail, icon, initials, .. } => (
                 name.clone(),
-                Some(path.clone()),
+                Some(detail.clone()),
                 project_icon_with_initials(name, initials.as_deref(), icon.as_deref(), 20.),
             ),
             MoveChoice::Other => (
@@ -3436,18 +3524,20 @@ impl Sidebar {
         let words: Vec<String> = archive.query.split_whitespace().map(str::to_lowercase).collect();
         let all = host::archived_threads();
         let total = all.len();
-        let matches: Vec<ArchivedThread> = all
+        // Read once: each of another computer's rows is named with it.
+        let servers = host::remote_servers();
+        let computer = |a: &ArchivedThread| -> Option<String> {
+            let server = hal_sdk::remote::server_id(&a.id)?;
+            let named = servers.iter().find(|s| s.id == server).map(|s| s.name.clone());
+            Some(named.unwrap_or_else(|| "Another computer".to_owned()))
+        };
+        let matches: Vec<(ArchivedThread, Option<String>)> = all
             .into_iter()
-            .filter(|a| {
-                let haystack = format!(
-                    "{} {} {}",
-                    a.title.as_deref().unwrap_or_default(),
-                    a.preview,
-                    a.project_name
-                )
-                .to_lowercase();
-                words.iter().all(|w| haystack.contains(w.as_str()))
+            .map(|a| {
+                let computer = computer(&a);
+                (a, computer)
             })
+            .filter(|(a, computer)| archived_matches(a, computer.as_deref(), &words))
             .collect();
 
         let mut list = div()
@@ -3468,8 +3558,8 @@ impl Sidebar {
             list =
                 list.child(div().px(8.).py(12.).text_sm().text_color("text-faint").child(message));
         }
-        for thread in &matches {
-            list = list.child(self.archived_row(thread, archive, now));
+        for (thread, computer) in &matches {
+            list = list.child(self.archived_row(thread, computer.clone(), archive, now));
         }
 
         div()
@@ -3528,7 +3618,14 @@ impl Sidebar {
             .child(list)
     }
 
-    fn archived_row(&self, thread: &ArchivedThread, archive: &Archive, now: u64) -> El {
+    /// `computer`: the name of the computer it's on, if it's another's.
+    fn archived_row(
+        &self,
+        thread: &ArchivedThread,
+        computer: Option<String>,
+        archive: &Archive,
+        now: u64,
+    ) -> El {
         let hovered = self.hovered.as_deref() == Some(&thread.id);
         let confirming = archive.confirm_delete.as_deref() == Some(&thread.id);
         let title = thread.title.clone().unwrap_or_else(|| "New thread".into());
@@ -3575,7 +3672,20 @@ impl Sidebar {
                         )
                     }),
             )
-            .child(div().truncate().text_xs().text_color("text-faint").child(meta));
+            .child(
+                div()
+                    .flex_row()
+                    .items_center()
+                    .gap(4.)
+                    .min_w_0()
+                    .when_some(computer, |d, name| {
+                        d.child(computer_chip(name))
+                            .child(div().flex_none().text_xs().text_color("text-faint").child("·"))
+                    })
+                    .child(
+                        div().min_w_0().truncate().text_xs().text_color("text-faint").child(meta),
+                    ),
+            );
         // Untitled threads are titled with their first message; don't repeat it.
         let preview: String = thread.preview.split_whitespace().collect::<Vec<_>>().join(" ");
         let stem = thread.title.as_deref().unwrap_or_default().trim_end_matches('…');
@@ -4056,9 +4166,31 @@ mod tests {
     }
 
     #[test]
+    fn searching_the_archive_finds_a_computers_threads_by_its_name() {
+        let a = ArchivedThread {
+            id: "remote:0123456789abcdef:t1".into(),
+            title: Some("Release plan".into()),
+            project: "remote:0123456789abcdef:/srv/app".into(),
+            project_name: "app".into(),
+            preview: String::new(),
+            parent: None,
+            updated_at: 1,
+            archived_at: 1,
+        };
+        let words = |q: &str| q.split_whitespace().map(str::to_lowercase).collect::<Vec<_>>();
+        assert!(archived_matches(&a, Some("Build box"), &words("build")));
+        assert!(archived_matches(&a, Some("Build box"), &words("box release")));
+        assert!(!archived_matches(&a, Some("Build box"), &words("studio")));
+        // This computer's: no computer to match.
+        assert!(!archived_matches(&a, None, &words("build")));
+    }
+
+    #[test]
     fn an_archived_chat_with_no_project_says_so() {
         assert_eq!(archived_place(""), "No project");
         assert_eq!(archived_place("/Users/me/app"), "/Users/me/app");
+        // Another computer's: its folder there, not the qualified id.
+        assert_eq!(archived_place("remote:0123456789abcdef:/srv/app"), "/srv/app");
     }
 
     #[test]

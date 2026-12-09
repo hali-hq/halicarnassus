@@ -100,6 +100,7 @@ fn a_reconnect_in_one_batch_waits_for_its_own_list_then_uploads() {
     app.update(actions::pump);
     assert_eq!(state(&app, &op), State::Uploading);
     let extra = |connected| actions::Extra {
+        archive_changed: false,
         held: None,
         notifications: Vec::new(),
         withdrawn: Vec::new(),

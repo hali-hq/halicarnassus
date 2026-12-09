@@ -18,13 +18,13 @@
 //! (drafts), answers, interrupts, settings, pins, details and seen.
 
 use gpui::App;
-use hal_remote_proto as proto;
+use hal_remote_proto::{self as proto, ThreadOp};
 
 use super::{
     Presence, Remotes, SERVERS_CHANNEL, ServerState,
     ids::{self, Remote, Target, qualify},
     mirror::{Applied, Server},
-    outgoing,
+    outgoing, thread_ops as ops,
 };
 use crate::{
     app_state,
@@ -198,6 +198,7 @@ const OPERATIONS: &[&str] = &[
     "archive",
     "fork",
     "stop-task",
+    "move",
     "mark-seen",
     "commands",
     "files",
@@ -224,9 +225,9 @@ pub fn support(id: &str, operation: &str, cx: &App) -> h::OperationSupport {
 
 fn remote_support(remote: Remote, operation: &str, cx: &App) -> h::OperationSupport {
     use h::OperationSupport as S;
-    if mirror(cx).and_then(|m| m.server(remote.server)).is_none() {
+    let Some(server) = mirror(cx).and_then(|m| m.server(remote.server)) else {
         return S::Unavailable;
-    }
+    };
     // The composer's lists, from that computer (a draft's from its folder).
     if matches!(operation, "commands" | "files") {
         return if super::complete::offered(remote.server, cx) {
@@ -248,6 +249,13 @@ fn remote_support(remote: Remote, operation: &str, cx: &App) -> h::OperationSupp
         "read" | "select" | "load-earlier" | "send" | "attach" | "interrupt" | "answer"
         | "settings" | "mark-seen" => S::Supported,
         "expand" | "organize" => S::PresentationOnly,
+        // What that computer runs itself, once it says it can (#570).
+        "archive" if server.grants(proto::Feature::ThreadArchive) => S::Supported,
+        "rename" | "background" | "fork" | "stop-task" | "send-queued" | "move"
+            if server.grants(proto::Feature::ThreadOps) =>
+        {
+            S::Supported
+        }
         _ => S::Unavailable,
     }
 }
@@ -568,8 +576,28 @@ pub fn meta(thread: Remote, item: u64, cx: &App) -> Vec<(String, String)> {
         Some(proto::ItemKind::Notice { divider: true, .. }) => {
             vec![(crate::thread::DIVIDER_META.to_owned(), String::new())]
         }
+        // Its folder is gone there: what that computer offers, for the
+        // notice's buttons (a move it runs, `thread_ops::move_to_folder`).
+        Some(proto::ItemKind::Notice { folder_gone: Some(gone), .. })
+            if support(&thread.qualified(), "move", cx) == h::OperationSupport::Supported =>
+        {
+            use crate::folder_gone::{CONTINUE_META, RECREATE_META};
+            let recreate =
+                gone.recreate.as_ref().map(|name| (RECREATE_META.to_owned(), name.clone()));
+            let elsewhere = (gone.continue_in.as_ref())
+                .map(|to| (CONTINUE_META.to_owned(), qualify(thread.server, to)));
+            recreate.into_iter().chain(elsewhere).collect()
+        }
         _ => Vec::new(),
     }
+}
+
+/// Whether remote thread `thread` can fork from item `item`, as its
+/// computer says.
+pub fn forkable(thread: Remote, item: u64, cx: &App) -> bool {
+    let held = mirror(cx).and_then(|m| m.transcript(thread));
+    let item = held.and_then(|h| h.item(item));
+    item.and_then(|i| i.meta.as_ref()).is_some_and(|m| m.forkable)
 }
 
 pub fn transcript_state(thread: Remote, cx: &App) -> Option<h::RemoteTranscriptState> {
@@ -812,10 +840,20 @@ pub fn route(effect: &Effect) -> Route {
             Err(err) => Route::Refused(err),
         };
     }
+    // A remote thread moved to a folder: that computer checks it's its own.
+    if let Effect::MoveThreadToFolder(id, _) = effect
+        && ids::is_remote(id)
+    {
+        return match ids::target(id) {
+            Ok(_) => Route::Remote,
+            Err(err) => Route::Refused(err),
+        };
+    }
     let target = effect_thread(effect).map(ids::target);
     // Pictures held in memory for sending go only to another computer.
     let to_remote = matches!(target, Some(Ok(Target::Remote(_))));
-    let refused = |p: &&str| ids::is_remote(p) && !(to_remote && outgoing::is_handle(p));
+    let held = |p: &str| outgoing::is_handle(p) || super::images::is_picture(p);
+    let refused = |p: &&str| ids::is_remote(p) && !(to_remote && held(p));
     if let Some(path) = effect_paths(effect).into_iter().find(refused) {
         return Route::Refused(ids::refuse_path(path).err().unwrap_or_default());
     }
@@ -890,15 +928,68 @@ pub fn apply(plugin: &str, effect: &Effect, cx: &mut App) {
         Effect::SetMode(_, mode) => actions::set(plugin, remote, Setting::Mode(*mode), cx),
         Effect::PinThread(_, to) => actions::pin(remote, *to, false, cx),
         Effect::UnpinThread(_) => actions::pin(remote, None, true, cx),
-        other => {
-            let what = effect_name(other);
-            plugin_log!(
-                plugin,
-                "[remote] {what} isn't available for threads on other computers: dropped \
-                 ({qualified})"
-            );
+        // That computer's own actions (#570), where it has them.
+        _ if support(&qualified, operation(effect), cx) != h::OperationSupport::Supported => {
+            unavailable(plugin, effect, remote, cx);
         }
+        Effect::RenameThread(_, title) => {
+            ops::thread_op(remote, ThreadOp::Rename { title: title.clone() }, cx);
+        }
+        Effect::SetThreadBackground(_, on) => {
+            ops::thread_op(remote, ThreadOp::Background { on: *on }, cx);
+        }
+        Effect::StopTask(_, task) => {
+            ops::thread_op(remote, ThreadOp::StopTask { task: task.clone() }, cx);
+        }
+        Effect::SendQueued(_, message) => {
+            ops::thread_op(remote, ThreadOp::SendQueued { message: *message }, cx);
+        }
+        Effect::ForkThread(_) => ops::thread_op(remote, ThreadOp::Fork { at: None, id: None }, cx),
+        Effect::ForkThreadAt { item, fork, .. } => {
+            let op = ThreadOp::Fork { at: Some(*item), id: Some(fork.clone()) };
+            ops::thread_op(remote, op, cx);
+        }
+        Effect::ArchiveThread(_) => ops::archive(remote, cx),
+        Effect::MoveThreadToFolder(_, folder) => {
+            ops::move_to_folder(remote, folder.to_str().unwrap_or_default(), cx);
+        }
+        Effect::UnarchiveThread(_) => ops::unarchive_or_delete(remote, false, cx),
+        Effect::DeleteThread(_) => ops::unarchive_or_delete(remote, true, cx),
+        other => unavailable(plugin, other, remote, cx),
     }
+}
+
+/// The [`support`] operation that `effect` needs on a remote thread
+/// (archived ones: their computer's archive).
+fn operation(effect: &Effect) -> &'static str {
+    match effect {
+        Effect::RenameThread(..) => "rename",
+        Effect::SetThreadBackground(..) => "background",
+        Effect::StopTask(..) => "stop-task",
+        Effect::SendQueued(..) => "send-queued",
+        Effect::ForkThread(_) | Effect::ForkThreadAt { .. } => "fork",
+        Effect::MoveThreadToFolder(..) => "move",
+        Effect::ArchiveThread(_) | Effect::UnarchiveThread(_) | Effect::DeleteThread(_) => {
+            "archive"
+        }
+        _ => "",
+    }
+}
+
+/// `effect` can't be done on remote thread `remote`: say so, in a toast
+/// and the plugin's log.
+fn unavailable(plugin: &str, effect: &Effect, remote: Remote, cx: &mut App) {
+    let what = effect_name(effect);
+    let qualified = remote.qualified();
+    plugin_log!(
+        plugin,
+        "[remote] {what} isn't available for threads on other computers: dropped ({qualified})"
+    );
+    let name = super::actions::server_name(remote.server, cx);
+    let body = Some(format!(
+        "{name} doesn't do that for this computer. Updating the app on {name} may help."
+    ));
+    super::actions::toast(remote.server, format!("That isn't available on {name}"), body, cx);
 }
 
 /// Read further back in remote thread `id`.

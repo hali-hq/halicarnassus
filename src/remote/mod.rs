@@ -59,6 +59,8 @@ mod projectless_tests;
 mod secret_tests;
 #[cfg(test)]
 mod terminals_bench;
+#[cfg(test)]
+mod thread_op_tests;
 mod view_nodes;
 mod view_pace;
 pub mod views;
@@ -3428,6 +3430,13 @@ async fn answer(
                 Ok(Response::Done)
             })
         }
+        Request::ThreadOp { thread, op } => cx.update(|cx| {
+            allowed(conn, &device, cx)?;
+            if !granted(conn, cx).thread_ops {
+                return Err("Update the app on this computer to do that.".into());
+            }
+            thread_op(conn, &thread, op, cx)
+        }),
         Request::AnswerPermission { thread, item, allow, remember } => {
             let entity = loaded(conn, &thread, cx).await?;
             cx.update(|cx| {
@@ -3523,6 +3532,51 @@ async fn answer(
                 Ok(Response::Uploaded { upload: proto::Upload(id) })
             })
         }
+    }
+}
+
+/// [`Request::ThreadOp`] `op` on `thread`, through the code the sidebar
+/// and the conversation run here. A fork stays out of this window.
+fn thread_op(
+    conn: u64,
+    thread: &str,
+    op: proto::ThreadOp,
+    cx: &mut App,
+) -> Result<Response, String> {
+    use proto::ThreadOp as Op;
+    let entity = find(conn, thread, cx)?;
+    let done = Ok(Response::Done);
+    match op {
+        // An empty title changes nothing, as on this computer.
+        Op::Rename { title } => {
+            entity.update(cx, |t, cx| t.rename(&title, cx));
+            done
+        }
+        Op::Background { on } => {
+            entity.update(cx, |t, cx| t.set_background(on, cx));
+            done
+        }
+        Op::StopTask { task } => entity.update(cx, |t, cx| t.stop_task(&task, cx)).and(done),
+        Op::SendQueued { message } => {
+            entity.update(cx, |t, cx| t.send_queued(message, cx));
+            done
+        }
+        Op::Fork { at, id } => {
+            let state = app_state::get(cx);
+            if let Some(id) = &id {
+                uuid::Uuid::parse_str(id).map_err(|err| format!("A fork's id is a UUID: {err}"))?;
+                // Sent again (its answer was lost): it forked already.
+                if state.read(cx).thread(id, cx).is_some() {
+                    return Ok(Response::ThreadStarted { thread: id.clone() });
+                }
+            }
+            let fork = state.update(cx, |s, cx| match at {
+                Some(item) => s.fork_thread_at(thread, item, id, false, cx),
+                None => s.fork_thread(thread, false, cx),
+            })?;
+            Ok(Response::ThreadStarted { thread: fork.read(cx).id.clone() })
+        }
+        Op::Unknown => Err("Update the app on this computer to do that.".into()),
     }
 }
 

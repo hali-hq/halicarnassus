@@ -452,6 +452,10 @@ impl Host for HostState {
     fn item_forkable(&mut self, thread: String, item: u64) -> bool {
         self.reads("item-forkable", &[Topic::ThreadItems], Read::Thread(&thread));
         let cx = self.app();
+        if let Some(remote) = ids::remote(&thread) {
+            return routing::support(&thread, "fork", cx) == h::OperationSupport::Supported
+                && routing::forkable(remote, item, cx);
+        }
         let Some(entity) = app_state::get(cx).read(cx).thread(&thread, cx) else { return false };
         let thread = entity.read(cx);
         thread.item(item).is_some_and(|item| item.fork_from.is_some())
@@ -760,6 +764,11 @@ impl Host for HostState {
     }
     fn move_thread_to_folder(&mut self, id: String, folder: String) -> Result<(), String> {
         self.drive_threads("move threads to another folder")?;
+        // A paired computer's thread: that computer checks the folder.
+        if ids::is_remote(&id) {
+            self.effects.push(Effect::MoveThreadToFolder(id, PathBuf::from(folder)));
+            return Ok(());
+        }
         // The plugin waits for the answer, so the path is resolved here, on
         // the main thread: a `..`, and whether it leads into the scratch
         // root. One realpath per move; plugins (the composer's project
@@ -775,7 +784,7 @@ impl Host for HostState {
         self.reads("archived-threads", &[Topic::Threads], Read::List);
         let cx = self.app();
         let state = app_state::get(cx);
-        state
+        let mut list = state
             .read(cx)
             .archived
             .iter()
@@ -793,7 +802,11 @@ impl Host for HostState {
                 updated_at: a.updated_at,
                 archived_at: a.archived_at,
             })
-            .collect()
+            .chain(crate::computers::thread_ops::archived(cx))
+            .collect::<Vec<_>>();
+        // Every computer's together, the latest archived first.
+        list.sort_by_key(|a| std::cmp::Reverse(a.archived_at));
+        list
     }
     fn open_folder(&mut self) {
         self.effects.push(Effect::OpenFolder);
@@ -926,8 +939,14 @@ impl Host for HostState {
             return Err("There's no forking from there.".into());
         }
         let fork = uuid::Uuid::new_v4().to_string();
-        self.effects.push(Effect::ForkThreadAt { thread, item, fork: fork.clone() });
-        Ok(fork)
+        // Made on that computer under this id: qualified, so a draft for
+        // it goes there.
+        let named = match ids::remote(&thread) {
+            Some(remote) => ids::qualify(remote.server, &fork),
+            None => fork.clone(),
+        };
+        self.effects.push(Effect::ForkThreadAt { thread, item, fork });
+        Ok(named)
     }
     fn interrupt(&mut self, thread: String) {
         self.effects.push(Effect::Interrupt(thread));

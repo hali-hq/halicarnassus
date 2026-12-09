@@ -734,8 +734,12 @@ fn tool_input(tool: &crate::thread::ToolCall) -> Value {
 /// `input_bytes` a tool's whole input size.
 fn item_meta(item: &Item, out: &proto::Item, input_bytes: usize, rev: u64) -> proto::ItemMeta {
     use proto::ItemStatus as S;
-    let mut meta =
-        proto::ItemMeta { rev, turn: item.turn_id.clone(), ..proto::ItemMeta::default() };
+    let mut meta = proto::ItemMeta {
+        rev,
+        turn: item.turn_id.clone(),
+        forkable: item.fork_from.is_some(),
+        ..proto::ItemMeta::default()
+    };
     let first_line =
         |text: &str| proto::preview(text.lines().find(|l| !l.trim().is_empty()).unwrap_or(""));
     match &item.kind {

@@ -109,6 +109,12 @@ pub enum Feature {
     /// ([`crate::Request::SearchFiles`]). Granted to any client that asks;
     /// an older host never grants it.
     Completion,
+    /// The thread actions a local thread has, on the host's threads
+    /// ([`crate::Request::ThreadOp`]: rename, background, fork, stopping a
+    /// background task, sending a queued message now), and
+    /// [`ItemMeta::forkable`] on items. Granted to any client that asks; an
+    /// older host never grants it, so a client offers none of them.
+    ThreadOps,
     /// One this peer doesn't know (from a newer one): never granted.
     #[serde(other)]
     Unknown,
@@ -116,7 +122,7 @@ pub enum Feature {
 
 impl Feature {
     /// Every feature this build knows, which a host grants when asked.
-    pub const ALL: [Feature; 15] = [
+    pub const ALL: [Feature; 16] = [
         Feature::RichItems,
         Feature::ItemDetail,
         Feature::SeenApart,
@@ -132,6 +138,7 @@ impl Feature {
         Feature::HalCommands,
         Feature::SecretRequests,
         Feature::Completion,
+        Feature::ThreadOps,
     ];
 
     /// The features of `asked` that `known` has too, once each, in
@@ -213,6 +220,10 @@ pub struct ItemMeta {
     pub tool: Option<ToolMeta>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_end: Option<TurnEndMeta>,
+    /// A new thread can fork from here ([`crate::ThreadOp::Fork`]'s `at`).
+    /// False from an older host.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub forkable: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

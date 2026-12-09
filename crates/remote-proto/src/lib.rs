@@ -210,6 +210,9 @@
 //! - [`Feature::Completion`]: the composer's `/` and `@` lists, as the host
 //!   makes them for its own composer ([`Request::Commands`],
 //!   [`Request::SearchFiles`]).
+//! - [`Feature::ThreadOps`]: [`Request::ThreadOp`] renames, forks, moves to
+//!   the background, stops a background task or sends a queued message
+//!   now, and items carry [`ItemMeta::forkable`].
 //!
 //! # Archived threads
 //!
@@ -522,6 +525,11 @@ pub enum Request {
     /// ([`FolderGone`]). Answered with [`Response::Done`], or an error
     /// saying why it can't move. An older Mac answers it with an error.
     MoveThreadToFolder { thread: String, folder: String },
+    /// Do `op` to thread `thread`, as the host's own sidebar and
+    /// conversation do (only with [`Feature::ThreadOps`]). Answered with
+    /// [`Response::ThreadStarted`] for a fork (the new thread's id), else
+    /// [`Response::Done`]; or an error saying why it didn't.
+    ThreadOp { thread: String, op: ThreadOp },
     /// Answer the permission prompt on a tool item ([`Tool::permission`]).
     /// `remember`: allow it from now on (the agent's suggested rule).
     AnswerPermission { thread: String, item: u64, allow: bool, remember: bool },
@@ -915,6 +923,34 @@ pub struct FromThread {
 
 fn is_false(value: &bool) -> bool {
     !value
+}
+
+/// What [`Request::ThreadOp`] does.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum ThreadOp {
+    Rename { title: String },
+    /// Run in the background (or not): no alerts, out of the way.
+    Background { on: bool },
+    /// A new thread from this one's conversation: all of it, or up to item
+    /// `at` ([`ItemMeta::forkable`]). `id` (a UUID, only with `at`): the
+    /// fork's id, which the client chooses so it can open the fork before
+    /// the answer comes; a fork with that id already there is answered with
+    /// it again, so a request sent twice forks once.
+    Fork {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+    },
+    /// Stop background task `task` of the thread.
+    StopTask { task: String },
+    /// Send queued message `message` ([`Outgoing::id`]) now: it steers the
+    /// turn running.
+    SendQueued { message: u64 },
+    /// One this host doesn't know yet (from a newer app): refused.
+    #[serde(other)]
+    Unknown,
 }
 
 /// What a connection is for.

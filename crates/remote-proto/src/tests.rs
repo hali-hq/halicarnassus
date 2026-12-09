@@ -1432,7 +1432,9 @@ fn another_computer_says_so_and_older_peers_take_it_for_a_phone() {
             "thread_archive",
             "projectless",
             "hal_commands",
-            "secret_requests"
+            "secret_requests",
+            "completion",
+            "thread_ops"
         ])
     );
     // An older host reads it as a feature it doesn't know, and grants it

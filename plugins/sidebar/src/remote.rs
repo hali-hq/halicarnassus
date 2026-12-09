@@ -193,11 +193,14 @@ pub(crate) fn prune_folded_keys(folded: &mut Vec<String>, live_servers: &[Remote
 
 /// Capabilities read from `host::thread_support` for a thread's context menu.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[expect(clippy::struct_excessive_bools, reason = "one menu item each, independent of the others")]
 pub(crate) struct MenuCaps {
     pub organize: bool,
     pub fork: bool,
     pub background: bool,
     pub archive: bool,
+    pub rename: bool,
+    pub move_to: bool,
 }
 
 impl MenuCaps {
@@ -207,14 +210,18 @@ impl MenuCaps {
             fork: hal_sdk::remote::supports(id, "fork"),
             background: hal_sdk::remote::supports(id, "background"),
             archive: hal_sdk::remote::supports(id, "archive"),
+            rename: hal_sdk::remote::supports(id, "rename"),
+            // Only with somewhere to go: there's no folder picker for another computer.
+            move_to: hal_sdk::remote::supports(id, "move") && !move_targets(id).is_empty(),
         }
     }
 
     pub(crate) fn any_extra(self, has_subthreads: bool, has_title: bool) -> bool {
         self.organize
             || has_subthreads
-            || (self.fork && has_title)
+            || ((self.fork || self.rename) && has_title)
             || self.background
+            || self.move_to
             || self.archive
     }
 }
@@ -255,6 +262,7 @@ pub(crate) fn row_menu(
             action("open-in-tab", id),
         ))
         .when(has_extra, |d| d.child(ui::menu_separator()))
+        .when(caps.rename && has_title, |d| d.child(item("Rename", "", action("rename", id))))
         .when(caps.fork && has_title, |d| d.child(item("Fork", "", action("fork", id))))
         .when(subthreads > 0, |d| {
             let (label, act) = if folded {
@@ -278,7 +286,27 @@ pub(crate) fn row_menu(
                 item("Move to background", "", action("background", id))
             })
         })
+        .when(caps.move_to, |d| d.child(item("Move to project…", "", action("move-menu", id))))
         .when(caps.archive, |d| d.child(item("Archive", "", action("archive", id))))
+}
+
+/// The "No project" group's path on another computer.
+const PROJECTLESS_KEY: &str = "hal:no-project";
+
+/// The other projects of remote thread `id`'s computer, to move it to:
+/// (qualified path, name, path there), in that computer's order. No folder
+/// picker: it would pick a folder on this computer.
+pub(crate) fn move_targets(id: &str) -> Vec<(String, String, String)> {
+    let Some(server) = hal_sdk::remote::server_id(id) else { return Vec::new() };
+    let Some(share) = host::remote_threads(server) else { return Vec::new() };
+    share
+        .projects
+        .into_iter()
+        .filter(|p| !p.threads.iter().any(|t| t == id))
+        // "No project" is a group there, not a folder.
+        .filter(|p| p.path != PROJECTLESS_KEY)
+        .map(|p| (p.id, p.name, p.path))
+        .collect()
 }
 
 /// Bare computer place (`remote:<server>`), for querying its app-wide panels

@@ -59,6 +59,9 @@ pub(super) struct Granted {
     pub secrets: bool,
     /// The composer's lists ([`Feature::Completion`]).
     pub completion: bool,
+    /// Thread actions ([`Feature::ThreadOps`]): [`proto::Request::ThreadOp`]
+    /// and [`proto::ItemMeta::forkable`].
+    pub thread_ops: bool,
 }
 
 impl Granted {
@@ -78,6 +81,7 @@ impl Granted {
             hal: features.contains(&Feature::HalCommands),
             secrets: features.contains(&Feature::SecretRequests),
             completion: features.contains(&Feature::Completion),
+            thread_ops: features.contains(&Feature::ThreadOps),
         }
     }
 
