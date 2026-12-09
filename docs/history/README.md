@@ -3,6 +3,9 @@
 One line per closed day, newest first. Open the day file for detail. How these files are
 kept is described in `AGENTS.md`.
 
+- [2026-12-08](2026-12-08.md): Windows desktop finished; secrets stages 1 and 2 (#512, #514);
+  unread divider (#559); native remote features for paired computers (#558, #570–#579, #588);
+  lint at zero on main (#562–#568).
 - [2026-12-07](2026-12-07.md): Claude accounts restarted simple (#438) after stages 1b/1c;
   remote trust after authentication (#473); overlay and annotated scrollbars (#495, #496);
   agents on remote threads (#330); Windows builds, VM rig, plugin paths (#501, #502, #505).
