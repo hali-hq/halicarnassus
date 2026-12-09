@@ -236,6 +236,7 @@ fn a_draft_starts_its_thread_with_the_first_message_and_survives_failures() {
     assert_eq!(new.prompt, "start");
     assert_eq!(new.model.as_deref(), Some("hal.claude:opus"));
     assert_eq!(new.op.as_deref(), Some(op.as_str()));
+    assert!(!new.new_worktree && new.worktree.is_none());
     // A failure leaves the draft as it was.
     let refused = Error::Host { reason: "No such project".into() };
     assert!(sends.answered(&op, attempt, Err(refused)).is_none());
@@ -886,4 +887,24 @@ fn a_draft_keeps_its_model_and_account_as_a_pair_until_it_goes() {
     let (op, attempt, _) = call(&pump(&mut sends, true));
     sends.answered(&op, attempt, Ok(Response::ThreadStarted { thread: "t9".into() }));
     assert!(sends.editable_draft(&draft).is_none());
+}
+
+/// The composer's "New worktree" on a draft goes with its first message.
+#[test]
+fn a_draft_in_a_new_worktree_asks_for_one() {
+    let mut sends = Sends::default();
+    let draft = sends.new_draft(S, "/srv/project");
+    let inner = draft.strip_prefix(&format!("remote:{S}:")).unwrap().to_owned();
+    sends.draft_mut(&draft).unwrap().new_worktree = true;
+    let op = sends.add(S, &inner, "start".into(), 0, false, NOW).unwrap();
+    let (_, attempt, request) = call(&pump(&mut sends, true));
+    assert!(matches!(request, Request::NewThread(n) if n.new_worktree && n.cwd == "/srv/project"));
+    // It failed and was dismissed; sent again on the main checkout (the
+    // composer chose nothing this time), no worktree.
+    let refused = Error::Host { reason: "not a git repository".into() };
+    sends.answered(&op, attempt, Err(refused));
+    sends.dismiss(&op).unwrap();
+    sends.add(S, &inner, "start".into(), 0, false, NOW).unwrap();
+    let (_, _, request) = call(&pump(&mut sends, true));
+    assert!(matches!(request, Request::NewThread(n) if !n.new_worktree));
 }

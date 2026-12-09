@@ -1,6 +1,7 @@
 //! The `host` interface plugins import: reads answer from live app state,
 //! actions are queued as [`Effect`]s and applied after the call returns.
 
+use crate::computers::actions::DraftChange;
 use std::path::{Path, PathBuf};
 
 use super::paths::PluginPath as _;
@@ -166,6 +167,9 @@ impl Host for HostState {
     fn thread_location(&mut self, id: String) -> Option<t::WorkLocation> {
         self.reads("thread-location", &[Topic::Threads], Read::Thread(&id));
         let cx = self.app();
+        if ids::is_remote(&id) {
+            return crate::computers::actions::draft_location(&id, cx);
+        }
         let thread = app_state::get(cx).read(cx).thread(&id, cx)?;
         Some(work_location(thread.read(cx), cx))
     }
@@ -764,6 +768,13 @@ impl Host for HostState {
     }
     fn move_thread_to_folder(&mut self, id: String, folder: String) -> Result<(), String> {
         self.drive_threads("move threads to another folder")?;
+        // A new thread on another computer: another of that computer's
+        // projects, before its first message.
+        if crate::computers::actions::is_draft(&id, self.app()) {
+            let path = crate::computers::actions::draft_folder(&id, &folder, self.app())?;
+            self.effects.push(Effect::RemoteDraft(id, DraftChange::Folder(path)));
+            return Ok(());
+        }
         // A paired computer's thread: that computer checks the folder.
         if ids::is_remote(&id) {
             self.effects.push(Effect::MoveThreadToFolder(id, PathBuf::from(folder)));
@@ -815,6 +826,14 @@ impl Host for HostState {
         // Makes a git worktree and branch, and names them with a model.
         self.drive_threads("move threads into new worktrees")?;
         let cx = self.app();
+        // A new thread on another computer: that computer makes the worktree
+        // when its first message starts it.
+        if crate::computers::actions::is_draft(&thread, cx) {
+            let place = crate::computers::actions::draft_location(&thread, cx)
+                .ok_or("Only a new thread in a git project there can start in a worktree.")?;
+            self.effects.push(Effect::RemoteDraft(thread, DraftChange::NewWorktree));
+            return Ok(place.dir);
+        }
         let entity = app_state::get(cx)
             .read(cx)
             .thread(&thread, cx)

@@ -47,18 +47,6 @@ fn a_failure_is_forgotten_and_asked_again() {
     lists.asked(&want);
     lists.answered(&want, Err(Error::NotConnected));
     assert!(lists.files.is_empty());
-    assert!(!lists.old.contains(A));
-}
-
-#[test]
-fn a_computer_without_the_feature_stops_being_asked_until_it_reconnects() {
-    let mut lists = Lists::default();
-    let want = commands_want(A);
-    lists.asked(&want);
-    lists.answered(&want, Err(Error::Host { reason: NOT_OFFERED.into() }));
-    assert!(lists.old.contains(A));
-    lists.reconnected(A);
-    assert!(!lists.old.contains(A));
 }
 
 #[test]

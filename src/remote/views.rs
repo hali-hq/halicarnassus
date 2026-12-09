@@ -2523,6 +2523,7 @@ fn on_phone(effect: &Effect) -> OnPhone<'_> {
         | Effect::Remote(_)
         | Effect::Computers(_)
         | Effect::RemoteComplete(_)
+        | Effect::RemoteDraft(..)
         | Effect::LoadEarlier(_)
         | Effect::MarkRead(..)
         | Effect::RemoteSend(..) => Keep,

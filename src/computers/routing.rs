@@ -230,7 +230,7 @@ fn remote_support(remote: Remote, operation: &str, cx: &App) -> h::OperationSupp
     };
     // The composer's lists, from that computer (a draft's from its folder).
     if matches!(operation, "commands" | "files") {
-        return if super::complete::offered(remote.server, cx) {
+        return if server.grants(proto::Feature::Completion) {
             S::Supported
         } else {
             S::Unavailable

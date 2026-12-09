@@ -1647,9 +1647,9 @@ impl Composer {
         // New worktree selected (in the main checkout): move into a new worktree
         // named after the thread's title first (the message waits until the
         // title is in and git is done). A thread moved to an existing worktree
-        // sends directly there without creating another one.
+        // sends directly there without creating another one. A new thread on
+        // another computer asks that computer to make it.
         if self.worktree.default_new
-            && !remote
             && let Some(info) = host::thread(thread)
             && can_start_new_worktree(&info)
             && let Err(err) = host::move_to_new_worktree(thread, &text)
@@ -2642,6 +2642,7 @@ impl Composer {
             .when_some(stop, |d, stop| d.child(stop));
 
         let room = if width > 0. { inner } else { f32::MAX };
+        let menu_w = if width > 0. { (width - 2. * side_padding(width)).min(360.) } else { 360. };
         let placeholder = remote::placeholder(thread, can_files, can_commands, room);
         let card_id = format!("composer-card-{thread}");
         let card = div()
@@ -2694,6 +2695,7 @@ impl Composer {
                     .when_some(st.completion.as_ref(), |d, c| {
                         d.child(completion_popup(thread, c, tight))
                     })
+                    // The project and worktree menus stay inside a narrow pane.
                     .when(project_ok && open == Some(Menu::Project), |d| {
                         d.child(
                             div().w_full().h(0.).flex_row().justify_center().child(
@@ -2702,7 +2704,7 @@ impl Composer {
                                     .max_w(360.)
                                     .h(0.)
                                     .relative()
-                                    .child(self.project_menu(thread)),
+                                    .child(self.project_menu(thread, menu_w)),
                             ),
                         )
                     })
@@ -2714,7 +2716,7 @@ impl Composer {
                                     .max_w(360.)
                                     .h(0.)
                                     .relative()
-                                    .child(self.worktree_menu(thread)),
+                                    .child(self.worktree_menu(thread, menu_w)),
                             ),
                         )
                     }),
@@ -3609,12 +3611,15 @@ fn pinned_effort(info: &ThreadInfo, models: &[ModelInfo]) -> Option<String> {
     levels.last().cloned()
 }
 
-/// A local thread that hasn't started: nothing sent, nothing waiting.
+/// A thread that hasn't started: nothing sent, nothing waiting. On another
+/// computer, a new thread's draft whose first message hasn't gone.
 fn is_fresh(info: &ThreadInfo) -> bool {
-    !hal_sdk::is_remote(&info.id)
-        && info.session_id.is_none()
-        && info.outbox.is_empty()
-        && host::thread_items(&info.id).is_empty()
+    if hal_sdk::is_remote(&info.id) {
+        return hal_sdk::remote::is_draft(&info.id)
+            && host::remote_draft(&info.id).is_some_and(|d| d.thread.is_none())
+            && host::remote_sends(&info.id).is_empty();
+    }
+    info.session_id.is_none() && info.outbox.is_empty() && host::thread_items(&info.id).is_empty()
 }
 
 /// Whether `info`'s thread can be moved to another local project before its

@@ -295,7 +295,11 @@ impl Composer {
         self.close_menus();
         self.worktree.menu.open(filter_id(thread), initial);
         self.menu = Some((thread.to_owned(), Menu::Worktree));
-        self.refresh_worktrees(thread, &info.cwd, &loc);
+        // Another computer's repository isn't here to list: its new thread
+        // starts in a new worktree or its main checkout.
+        if !hal_sdk::is_remote(thread) {
+            self.refresh_worktrees(thread, &info.cwd, &loc);
+        }
     }
 
     /// Spawn `git worktree list --porcelain` in the background to refresh the
@@ -417,8 +421,9 @@ impl Composer {
         self.close_worktree_menu(thread);
     }
 
-    /// The menu itself, anchored above the composer card when open.
-    pub(crate) fn worktree_menu(&self, thread: &str) -> El {
+    /// The menu itself, anchored above the composer card when open, `width`
+    /// wide (the card's room, up to 360).
+    pub(crate) fn worktree_menu(&self, thread: &str, width: f32) -> El {
         let Some(loc) = host::thread_location(thread) else { return div() };
         let worktrees = self.worktrees_for(thread, &loc);
         let main_path = worktrees.iter().find(|w| w.main).map(|w| w.path.as_str());
@@ -436,6 +441,11 @@ impl Composer {
                     "Create on send".to_owned(),
                     "Create a new git worktree on send, named after the thread's title".to_owned(),
                 ),
+                // Another computer's: its branch isn't known here.
+                Row::MainCheckout { .. } if hal_sdk::is_remote(thread) => {
+                    let path = host::remote_draft(thread).map(|d| d.path).unwrap_or_default();
+                    ("folder", "Main checkout".to_owned(), String::new(), path)
+                }
                 Row::MainCheckout { path, branch } => {
                     let b = branch.as_deref().unwrap_or("detached");
                     ("folder", "Main checkout".to_owned(), b.to_owned(), format!("{b}\n{path}"))
@@ -463,7 +473,7 @@ impl Composer {
             .worktree
             .menu
             .view_ref(OverlayAnchor::AboveLeft, "close-menu", "Find a worktree…")
-            .width(360.)
+            .width(width)
             .max_height(360.)
             .empty("No matching worktrees")
             .rows(items);

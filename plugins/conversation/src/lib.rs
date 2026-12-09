@@ -369,6 +369,10 @@ impl Plugin for Conversation {
                     let unknown =
                         server.as_ref().is_some_and(|s| hal_sdk::remote::is_unknown(&s.id));
                     let project = hal_sdk::remote::project_name(&draft.path);
+                    // In a git project there: start in a new worktree or not.
+                    let worktree = host::thread_location(t)
+                        .filter(|l| l.checkout.is_some())
+                        .map(|l| worktree_chip(t, &l, self.worktree_new()));
                     return div()
                         .id("remote-draft-scroll")
                         .size_full()
@@ -390,6 +394,7 @@ impl Plugin for Conversation {
                                     server.as_ref(),
                                     unknown,
                                     project,
+                                    worktree,
                                 )))
                                 .child(div().w_full().max_w(760.).child(composer)),
                         );

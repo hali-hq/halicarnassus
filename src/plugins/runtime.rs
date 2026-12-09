@@ -413,6 +413,8 @@ pub enum Effect {
     Remote(crate::remote::Action),
     /// `remote-computers-act` (Settings → Remote's client actions).
     Computers(crate::computers::Action),
+    /// Change a new thread on another computer before its first message.
+    RemoteDraft(String, crate::computers::actions::DraftChange),
     /// Ask another computer for the composer's lists.
     RemoteComplete(crate::computers::complete::Want),
 }

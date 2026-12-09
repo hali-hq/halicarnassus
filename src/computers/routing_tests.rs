@@ -413,15 +413,17 @@ fn presence_and_support_say_what_works() {
             assert_eq!(host.thread_support(SHARED_ID.into(), op.into()), S::Supported, "{op}");
         }
         assert_eq!(host.thread_support(SHARED_ID.into(), "teleport".into()), S::Unavailable);
-        // The composer's lists come from that computer, until it turns out
-        // not to offer them (an older app), and again once it reconnects.
+        // The composer's lists come from that computer once it grants them
+        // (an older app doesn't).
+        for op in ["commands", "files"] {
+            assert_eq!(host.thread_support(remote_id(), op.into()), S::Unavailable, "{op}");
+        }
+        let granted =
+            Changes { granted: Some(vec![proto::Feature::Completion]), ..Changes::default() };
+        cx.global_mut::<Remotes>().mirror.apply(A, granted);
         for op in ["commands", "files"] {
             assert_eq!(host.thread_support(remote_id(), op.into()), S::Supported, "{op}");
         }
-        crate::computers::complete::not_offered_for_test(A, cx);
-        assert_eq!(host.thread_support(remote_id(), "files".into()), S::Unavailable);
-        crate::computers::complete::reconnected(A, cx);
-        assert_eq!(host.thread_support(remote_id(), "commands".into()), S::Supported);
 
         let servers = host.remote_servers();
         assert_eq!(servers.len(), 1);
@@ -1206,5 +1208,57 @@ fn the_composer_lists_ask_the_threads_computer() {
         assert!(host.search_files(remote_path(), "ma".into(), 10).is_empty());
         let want = Want::Files { server: A.into(), cwd: SHARED_PATH.into(), query: "ma".into() };
         assert_eq!(asked(&mut host), want);
+    });
+}
+
+/// A new remote thread, before its first message, moves to another of its
+/// computer's projects and picks a new worktree in a git one; what can't
+/// apply is refused with the reason.
+#[test]
+fn a_new_remote_thread_changes_project_and_worktree_before_it_starts() {
+    let app = colliding_app();
+    app.update(|cx| {
+        let notes = proto::Project { git: Some(false), ..project("/srv/notes", &[]) };
+        let listed = synced(vec![project(SHARED_PATH, &[SHARED_ID]), notes], Vec::new());
+        cx.global_mut::<Remotes>().mirror.apply(A, listed);
+        let draft = cx.global_mut::<Remotes>().acting.sends.new_draft(A, SHARED_PATH);
+        let mut host = host(cx);
+        let draft_of = |cx: &App| cx.global::<Remotes>().acting.sends.draft(&draft).cloned();
+        let apply = |host: &mut HostState, cx: &mut App| {
+            registry::apply_effects("hal.composer", std::mem::take(&mut host.effects), cx);
+        };
+
+        // In a git project: its folder is the checkout, and a new worktree
+        // goes with the first message.
+        let place = host.thread_location(draft.clone()).unwrap();
+        assert_eq!(place.checkout, Some(remote_path()));
+        assert!(!place.worktree);
+        host.move_to_new_worktree(draft.clone(), "hi".into()).unwrap();
+        apply(&mut host, cx);
+        assert!(draft_of(cx).unwrap().new_worktree);
+
+        // Another project there: the worktree choice starts over.
+        host.move_thread_to_folder(draft.clone(), qualify(A, "/srv/notes")).unwrap();
+        apply(&mut host, cx);
+        let moved = draft_of(cx).unwrap();
+        assert_eq!((moved.project.as_str(), moved.new_worktree), ("/srv/notes", false));
+        // Not a git repository: no worktree.
+        assert!(host.thread_location(draft.clone()).is_none());
+        assert!(host.move_to_new_worktree(draft.clone(), "hi".into()).is_err());
+
+        // Another computer, or a folder that isn't one of its projects.
+        let err = host.move_thread_to_folder(draft.clone(), qualify(B, "/srv/notes")).unwrap_err();
+        assert!(err.contains("own computer"), "{err}");
+        let err = host.move_thread_to_folder(draft.clone(), qualify(A, "/srv/gone")).unwrap_err();
+        assert!(err.contains("isn't a project"), "{err}");
+        assert!(host.move_thread_to_folder(draft.clone(), "/Users/me/app".into()).is_err());
+
+        // Once its thread started, it stays.
+        cx.global_mut::<Remotes>().acting.sends.draft_mut(&draft).unwrap().thread =
+            Some("t9".into());
+        let err = host.move_thread_to_folder(draft.clone(), remote_path()).unwrap_err();
+        assert!(err.contains("has started"), "{err}");
+        assert!(host.thread_location(draft.clone()).is_none());
+        assert!(host.effects.is_empty());
     });
 }

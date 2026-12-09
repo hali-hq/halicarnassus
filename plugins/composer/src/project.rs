@@ -27,15 +27,49 @@ pub(crate) enum Row<'a> {
     OpenFolder,
 }
 
+/// The path another computer gives its "No project" group
+/// (`hal_remote_proto::PROJECTLESS_KEY`): no folder to move to.
+const REMOTE_NO_PROJECT: &str = "hal:no-project";
+
 /// What [`Row::NoProject`] is called.
 const NO_PROJECT: &str = "No project";
 /// What typing finds [`Row::NoProject`] by.
 const NO_PROJECT_KEYWORDS: &str = "No project projectless scratch chat";
 
+/// The projects thread `thread`'s menu offers: this computer's, or for a
+/// new thread on another computer, that computer's (by qualified id, the
+/// draft's own listing it).
+pub(crate) fn menu_projects(thread: &str) -> Vec<Project> {
+    let Some(draft) = host::remote_draft(thread) else { return host::projects() };
+    let share = host::remote_threads(&draft.server);
+    (share.map(|s| s.projects).unwrap_or_default().into_iter())
+        // "No project" there is a group, not a folder to move to (#576).
+        .filter(|p| p.path != REMOTE_NO_PROJECT)
+        .map(|p| Project {
+            threads: if p.id == draft.project { vec![thread.to_owned()] } else { Vec::new() },
+            path: p.id,
+            name: p.name,
+            pinned: Vec::new(),
+            icon: None,
+            icon_picked: false,
+        })
+        .collect()
+}
+
+/// A project's folder as the menu shows it: another computer's path there,
+/// or this one's with the home folder as `~`.
+fn shown_path(path: &str) -> String {
+    match path.strip_prefix("remote:").and_then(|rest| rest.split_once(':')) {
+        Some((_, there)) => there.to_owned(),
+        None => tilde(path),
+    }
+}
+
 /// What the menu lists: the projects matching `query` (best first; all of
 /// them in the sidebar's order when nothing's typed), then "No project"
-/// (when it matches too), then "Open folder…".
-pub(crate) fn rows<'a>(projects: &'a [Project], query: &str) -> Vec<Row<'a>> {
+/// (when it matches too), then "Open folder…". Another computer's new
+/// thread gets its projects only.
+pub(crate) fn rows<'a>(projects: &'a [Project], query: &str, remote: bool) -> Vec<Row<'a>> {
     let query = query.trim();
     let mut out: Vec<Row> = if query.is_empty() {
         projects.iter().map(Row::Project).collect()
@@ -53,6 +87,9 @@ pub(crate) fn rows<'a>(projects: &'a [Project], query: &str) -> Vec<Row<'a>> {
         scored.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
         scored.into_iter().map(|(_, p)| Row::Project(p)).collect()
     };
+    if remote {
+        return out;
+    }
     if query.is_empty() || util::fuzzy_score(query, NO_PROJECT_KEYWORDS).is_some() {
         out.push(Row::NoProject);
     }
@@ -87,11 +124,14 @@ impl Composer {
         if !host::thread(thread).is_some_and(|info| can_change_project(&info)) {
             return;
         }
-        let projects = host::projects();
+        let projects = menu_projects(thread);
         let here = current(&projects, thread);
         let projectless = is_projectless(thread);
-        let initial =
-            rows(&projects, "").iter().position(|r| is_current(*r, here, projectless)).unwrap_or(0);
+        let remote = hal_sdk::is_remote(thread);
+        let initial = rows(&projects, "", remote)
+            .iter()
+            .position(|r| is_current(*r, here, projectless))
+            .unwrap_or(0);
         self.close_menus();
         self.project_menu.open(filter_id(thread), initial);
         self.menu = Some((thread.to_owned(), Menu::Project));
@@ -105,8 +145,8 @@ impl Composer {
 
     /// A key in the menu's filter: ↑/↓ move, Enter picks, Escape closes.
     pub(crate) fn project_key(&mut self, state: &InputState, thread: &str, key: &str) {
-        let projects = host::projects();
-        let rows = rows(&projects, self.project_menu.query());
+        let projects = menu_projects(thread);
+        let rows = rows(&projects, self.project_menu.query(), hal_sdk::is_remote(thread));
         match self.project_menu.on_key(state, key, rows.len()) {
             FilterAction::Submit(ix) => {
                 if let Some(row) = rows.get(ix).copied() {
@@ -126,8 +166,9 @@ impl Composer {
     pub(crate) fn project_clicked(&mut self, arg: &str) {
         let Some((ix, thread)) = arg.split_once(':') else { return };
         let Ok(ix) = ix.parse::<usize>() else { return };
-        let projects = host::projects();
-        if let Some(row) = rows(&projects, self.project_menu.query()).get(ix).copied() {
+        let projects = menu_projects(thread);
+        let remote = hal_sdk::is_remote(thread);
+        if let Some(row) = rows(&projects, self.project_menu.query(), remote).get(ix).copied() {
             self.pick_project(thread, row);
         }
     }
@@ -136,7 +177,7 @@ impl Composer {
         match row {
             Row::Project(p) => {
                 // Already there: nothing to move.
-                if current(&host::projects(), thread).is_none_or(|c| c.path != p.path) {
+                if current(&menu_projects(thread), thread).is_none_or(|c| c.path != p.path) {
                     move_to(thread, &p.path);
                 }
             }
@@ -152,16 +193,18 @@ impl Composer {
         self.close_project_menu(thread);
     }
 
-    /// The menu itself, anchored above the composer card when open.
-    pub(crate) fn project_menu(&self, thread: &str) -> El {
-        let projects = host::projects();
+    /// The menu itself, anchored above the composer card when open, `width`
+    /// wide (the card's room, up to 360).
+    pub(crate) fn project_menu(&self, thread: &str, width: f32) -> El {
+        let projects = menu_projects(thread);
         let here = current(&projects, thread);
         let projectless = is_projectless(thread);
         let picked = self.project_menu.picked();
-        let items =
-            rows(&projects, self.project_menu.query()).into_iter().enumerate().map(|(ix, row)| {
+        let remote = hal_sdk::is_remote(thread);
+        let items = rows(&projects, self.project_menu.query(), remote).into_iter().enumerate().map(
+            |(ix, row)| {
                 let (glyph, label, detail) = match row {
-                    Row::Project(p) => ("folder", p.name.clone(), tilde(&p.path)),
+                    Row::Project(p) => ("folder", p.name.clone(), shown_path(&p.path)),
                     Row::NoProject => ("message", NO_PROJECT.to_owned(), String::new()),
                     Row::OpenFolder => ("folder-open", "Open folder…".to_owned(), String::new()),
                 };
@@ -171,11 +214,12 @@ impl Composer {
                     .selected(is_current(row, here, projectless))
                     .highlighted(ix == picked)
                     .on_click(format!("project:{ix}:{thread}"))
-            });
+            },
+        );
 
         self.project_menu
             .view_ref(OverlayAnchor::AboveLeft, "close-menu", "Find a project…")
-            .width(360.)
+            .width(width)
             .max_height(360.)
             .rows(items)
             .into_el()
@@ -245,8 +289,22 @@ mod tests {
     #[test]
     fn lists_every_project_then_open_folder() {
         let projects = [project("/a/alpha", "alpha", &["t1"]), project("/b/beta", "beta", &[])];
-        assert_eq!(names(&rows(&projects, "")), ["alpha", "beta", "none", "…"]);
-        assert_eq!(names(&rows(&[], "")), ["none", "…"]);
+        assert_eq!(names(&rows(&projects, "", false)), ["alpha", "beta", "none", "…"]);
+        assert_eq!(names(&rows(&[], "", false)), ["none", "…"]);
+    }
+
+    #[test]
+    fn another_computers_new_thread_lists_only_its_projects() {
+        let projects = [project(
+            "remote:aaaaaaaaaaaaaaaa:/srv/app",
+            "app",
+            &["remote:aaaaaaaaaaaaaaaa:new-1"],
+        )];
+        assert_eq!(names(&rows(&projects, "", true)), ["app"]);
+        assert!(rows(&projects, "zzz", true).is_empty());
+        assert_eq!(shown_path("remote:aaaaaaaaaaaaaaaa:/srv/app"), "/srv/app");
+        let here = current(&projects, "remote:aaaaaaaaaaaaaaaa:new-1");
+        assert!(is_current(Row::Project(&projects[0]), here, false));
     }
 
     #[test]
@@ -257,12 +315,12 @@ mod tests {
             project("/code/gamma", "gamma", &[]),
         ];
         // "beta" names one project and is in the other's path: the name wins.
-        assert_eq!(names(&rows(&projects, "beta")), ["beta", "tools", "…"]);
+        assert_eq!(names(&rows(&projects, "beta", false)), ["beta", "tools", "…"]);
         // Nothing matches: only Open folder… is left.
-        assert_eq!(names(&rows(&projects, "zzz")), ["…"]);
+        assert_eq!(names(&rows(&projects, "zzz", false)), ["…"]);
         // "No project" is found by what it's called.
         for query in ["no project", "projectless", "scratch"] {
-            assert_eq!(names(&rows(&projects, query)), ["none", "…"]);
+            assert_eq!(names(&rows(&projects, query, false)), ["none", "…"]);
         }
     }
 

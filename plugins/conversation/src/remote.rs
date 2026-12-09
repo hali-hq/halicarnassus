@@ -300,14 +300,45 @@ pub fn computer_name_label(display: &str, raw: Option<&str>) -> El {
         })
 }
 
+/// The draft greeting's project name: before the first message, it opens
+/// the composer's menu of that computer's projects.
+fn draft_project(draft: &RemoteNewThread, name: &str, movable: bool) -> El {
+    div()
+        .min_w_0()
+        .flex_row()
+        .items_center()
+        .gap(4.)
+        .px(4.)
+        .py(2.)
+        .rounded(6.)
+        .medium()
+        .text_color("text")
+        .tooltip(if movable {
+            format!("{}\nStart this thread in another project", draft.path)
+        } else {
+            draft.path.clone()
+        })
+        .child(div().min_w_0().truncate().child(name.to_owned()))
+        .when(movable, |d| {
+            d.hover(|s| s.bg("surface-hover"))
+                .on_click(format!("project-menu:{}", draft.id))
+                .child(icon("chevron-down").size(12.).text_color("text-faint"))
+        })
+}
+
 /// Centered greeting for a new remote thread draft, showing which computer and
-/// project it will start on.
+/// project it will start on. Before its first message the project opens the
+/// composer's menu of that computer's projects, and `worktree` (a git
+/// project's chip) its worktree menu.
 pub fn draft_greeting(
     draft: &RemoteNewThread,
     server: Option<&RemoteServer>,
     unknown: bool,
     project_name: &str,
+    worktree: Option<El>,
 ) -> El {
+    // As the composer's menus: until its first message goes.
+    let movable = draft.thread.is_none() && host::remote_sends(&draft.id).is_empty();
     let srv_name = (server.and_then(|s| hal_sdk::remote::display_name(&s.id)))
         .unwrap_or_else(|| "another computer".to_owned());
     let dot = server.map_or("text-faint", |s| hal_sdk::remote::state_dot(s, unknown));
@@ -335,15 +366,7 @@ pub fn draft_greeting(
                 .text_sm()
                 .text_color("text-muted")
                 .child("Working in")
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .medium()
-                        .text_color("text")
-                        .tooltip(draft.path.clone())
-                        .child(project_name.to_owned()),
-                )
+                .child(draft_project(draft, project_name, movable))
                 .child("on")
                 .child(
                     div()
@@ -363,7 +386,17 @@ pub fn draft_greeting(
                         .child(icon("cpu").size(12.).flex_none().text_color("text-faint"))
                         .child(computer_name_label(&srv_name, server.map(|s| s.name.as_str())))
                         .child(div().flex_none().size(6.).rounded_full().bg(dot)),
-                ),
+                )
+                // The dot wraps with the chip, never alone.
+                .when_some(worktree.filter(|_| movable), |d, chip| {
+                    d.child(
+                        div()
+                            .flex_row()
+                            .items_center()
+                            .child(div().px(2.).text_color("text-faint").child("·"))
+                            .child(chip),
+                    )
+                }),
         )
         .when(!draft.path.is_empty(), |d| {
             d.child(

@@ -2911,6 +2911,8 @@ fn reach(effect: &Effect) -> Reach {
         | Effect::Computers(_)
         // Nothing draws what it brings: the composer asks again.
         | Effect::RemoteComplete(_)
+        // Its handler redraws the views showing the draft.
+        | Effect::RemoteDraft(..)
         // What it loads comes back with `thread-items-changed`.
         | Effect::LoadEarlier(_)
         // Its handler tells those who show the thread (`thread-read`).
@@ -3777,6 +3779,9 @@ fn apply_effects_for(plugin_id: &str, effects: Vec<Effect>, thread: Option<&str>
                 }
             }
             Effect::RemoteComplete(want) => crate::computers::complete::fetch(want, cx),
+            Effect::RemoteDraft(id, change) => {
+                crate::computers::actions::change_draft(&id, change, cx);
+            }
             Effect::Computers(action) => {
                 // It changed since the host call checked it (rare): say so
                 // in the plugin's log.

@@ -432,7 +432,7 @@ fn gone_where<T>(result: &Result<T, Error>, op: &str, cx: &App) -> Option<String
     let Err(Error::ProjectGone) = result else { return None };
     let send = cx.try_global::<Remotes>().map(|r| &r.acting).and_then(|a| {
         let send = a.sends.get(op)?;
-        let sends::What::NewThread { draft } = &send.what else { return None };
+        let sends::What::NewThread { draft, .. } = &send.what else { return None };
         Some((send.server.clone(), a.sends.draft(draft)?.project.clone()))
     });
     Some(match send {
@@ -701,6 +701,78 @@ pub fn draft(id: &str, cx: &App) -> Option<h::RemoteNewThread> {
 /// Whether `id` names a draft that's there.
 pub fn is_draft(id: &str, cx: &App) -> bool {
     cx.try_global::<Remotes>().is_some_and(|r| r.acting.sends.draft(id).is_some())
+}
+
+/// A change to a new remote thread before its first message (its first
+/// message takes the worktree choice with it: [`sends::What::NewThread`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DraftChange {
+    /// Start in another of its computer's projects (the path there).
+    Folder(String),
+    /// Start in a new git worktree of its project.
+    NewWorktree,
+}
+
+/// The project of draft `id`'s computer, as listed, that `folder` (qualified)
+/// names: where the draft may start instead. `Ok`: its path there.
+pub fn draft_folder(id: &str, folder: &str, cx: &App) -> Result<String, String> {
+    let (draft, project) = draft_project(id, Some(folder), cx)?;
+    if draft.thread.is_some() {
+        return Err("The new thread has started: it can't move to another project.".into());
+    }
+    Ok(project.path.clone())
+}
+
+/// Draft `id`, and its computer's project that `folder` (qualified, or none:
+/// the draft's own) names.
+fn draft_project<'a>(
+    id: &str,
+    folder: Option<&str>,
+    cx: &'a App,
+) -> Result<(&'a sends::Draft, &'a proto::Project), String> {
+    let remotes = cx.try_global::<Remotes>().ok_or("Other computers aren't loaded yet.")?;
+    let draft = remotes.acting.sends.draft(id).ok_or("That new thread is gone.")?;
+    let path = match folder.map(ids::remote) {
+        None => draft.project.as_str(),
+        Some(Some(f)) if f.server == draft.server => f.id,
+        Some(_) => return Err("A new thread stays on its own computer.".into()),
+    };
+    let server = remotes.mirror.server(&draft.server).ok_or("That computer isn't paired.")?;
+    let project = (server.projects.iter())
+        .find(|p| p.path == path && !p.projectless)
+        .ok_or_else(|| format!("{path} isn't a project there any more."))?;
+    Ok((draft, project))
+}
+
+/// New remote thread `id`'s place, for the worktree choice: its project's
+/// folder as a main checkout, when its computer says it's a git repository.
+pub fn draft_location(id: &str, cx: &App) -> Option<t::WorkLocation> {
+    let (draft, project) = draft_project(id, None, cx).ok()?;
+    let folder = qualify(&draft.server, &project.path);
+    (project.git == Some(true) && draft.thread.is_none()).then(|| t::WorkLocation {
+        dir: folder.clone(),
+        checkout: Some(folder),
+        branch: None,
+        commit: None,
+        worktree: false,
+        worktree_status: None,
+    })
+}
+
+/// Make `change` to draft `id`, if what it starts with can still change.
+pub fn change_draft(id: &str, change: DraftChange, cx: &mut App) {
+    // Its first message went meanwhile: it starts as it was.
+    let Some(draft) = acting_of(cx).and_then(|a| a.sends.editable_draft(id)) else { return };
+    match change {
+        DraftChange::Folder(path) => {
+            draft.project = path;
+            draft.new_worktree = false;
+            let (server, path) = (draft.server.clone(), draft.project.clone());
+            want_models(&server, &path, false, cx);
+        }
+        DraftChange::NewWorktree => draft.new_worktree = true,
+    }
+    touch(id, cx);
 }
 
 /// Whether a draft just started remote thread `thread` and the server's

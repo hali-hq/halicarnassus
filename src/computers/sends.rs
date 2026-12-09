@@ -92,8 +92,10 @@ pub enum What {
     /// A message to thread `thread` (the server's id). `queue`: held until
     /// the running turn ends.
     Message { thread: String, queue: bool },
-    /// A draft's first message, which starts its thread.
-    NewThread { draft: String },
+    /// A draft's first message, which starts its thread; `new_worktree`:
+    /// in a new git worktree (the draft's choice, taken when it was sent,
+    /// so a later send makes its own).
+    NewThread { draft: String, new_worktree: bool },
 }
 
 #[derive(Debug)]
@@ -184,7 +186,7 @@ impl Send {
     pub fn target(&self) -> String {
         match &self.what {
             What::Message { thread, .. } => qualify(&self.server, thread),
-            What::NewThread { draft } => draft.clone(),
+            What::NewThread { draft, .. } => draft.clone(),
         }
     }
 
@@ -205,6 +207,9 @@ pub struct Draft {
     pub account: Option<String>,
     pub effort: Option<String>,
     pub mode: Option<proto::PermissionMode>,
+    /// Start in a new git worktree of the project there, named after the
+    /// thread's title (the composer's "New worktree").
+    pub new_worktree: bool,
     /// The thread its first message started (the server's id), once the
     /// server said.
     pub thread: Option<String>,
@@ -448,7 +453,11 @@ impl Sends {
                     }
                     None => {}
                 }
-                What::NewThread { draft: qualified }
+                let new_worktree = self
+                    .drafts
+                    .get_mut(&qualified)
+                    .is_some_and(|d| std::mem::take(&mut d.new_worktree));
+                What::NewThread { draft: qualified, new_worktree }
             }
             None if is_draft(target_id) => {
                 return Err("That new thread is gone: start another.".into());
@@ -577,7 +586,7 @@ impl Sends {
                 }
                 State::Waiting => {
                     let ok = match &send.what {
-                        What::NewThread { draft } => self.drafts.contains_key(draft),
+                        What::NewThread { draft, .. } => self.drafts.contains_key(draft),
                         What::Message { .. } => true,
                     };
                     if ok {
@@ -597,7 +606,7 @@ impl Sends {
     /// if `send` is one and its draft is there.
     fn new_thread_project(&self, send: &Send) -> Option<&str> {
         match &send.what {
-            What::NewThread { draft } => self.drafts.get(draft).map(|d| d.project.as_str()),
+            What::NewThread { draft, .. } => self.drafts.get(draft).map(|d| d.project.as_str()),
             What::Message { .. } => None,
         }
     }
@@ -613,7 +622,8 @@ impl Sends {
                 queue: *queue,
                 op: Some(send.op.clone()),
             },
-            What::NewThread { draft } => {
+            What::NewThread { draft, new_worktree } => {
+                let new_worktree = *new_worktree;
                 let draft = self.drafts.get(draft)?;
                 Request::NewThread(proto::NewThread {
                     cwd: draft.project.clone(),
@@ -623,6 +633,7 @@ impl Sends {
                     account: draft.account.clone(),
                     effort: draft.effort.clone(),
                     mode: draft.mode,
+                    new_worktree,
                     op: Some(send.op.clone()),
                     ..proto::NewThread::default()
                 })
@@ -745,7 +756,7 @@ impl Sends {
         let error = match result {
             Ok(response) => {
                 let send = self.sends.remove(i);
-                let (What::NewThread { draft }, Response::ThreadStarted { thread }) =
+                let (What::NewThread { draft, .. }, Response::ThreadStarted { thread }) =
                     (send.what, response)
                 else {
                     return None;

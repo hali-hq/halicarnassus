@@ -64,6 +64,8 @@ mod thread_op_tests;
 mod view_nodes;
 mod view_pace;
 pub mod views;
+#[cfg(test)]
+mod worktree_tests;
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},

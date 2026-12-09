@@ -9,7 +9,7 @@
 //! is asked again on the composer's own retries, as a local one loading.
 
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, VecDeque},
     time::{Duration, Instant},
 };
 
@@ -21,8 +21,6 @@ use hal_remote_proto::{self as proto, Feature, Request, Response};
 use super::{ids, panels::Session, sends};
 use crate::plugins::runtime::t;
 
-/// What a computer without [`Feature::Completion`] answers here.
-const NOT_OFFERED: &str = "\u{0}no completion";
 /// How long a list that came is used before it's asked for again (it's
 /// still shown meanwhile).
 const FRESH: Duration = Duration::from_secs(30);
@@ -73,8 +71,6 @@ impl<U> Entry<Vec<U>> {
 pub struct Lists {
     commands: HashMap<Want, Entry<Vec<proto::Command>>>,
     files: VecDeque<(Want, Entry<Vec<String>>)>,
-    /// Computers that don't offer the lists, on this connection.
-    old: HashSet<String>,
 }
 
 impl Global for Lists {}
@@ -100,9 +96,6 @@ impl Lists {
     /// `want`'s answer came: kept, or on a failure forgotten (asked again
     /// next time). Whether files came for a search still kept.
     fn answered(&mut self, want: &Want, result: Result<Response, Error>) -> bool {
-        let server = match want {
-            Want::Commands { server, .. } | Want::Files { server, .. } => server,
-        };
         let at = Instant::now();
         match (want, result) {
             (Want::Commands { .. }, Ok(Response::Commands { commands })) => {
@@ -114,10 +107,7 @@ impl Lists {
                     return true;
                 }
             }
-            (_, result) => {
-                if matches!(&result, Err(Error::Host { reason }) if reason == NOT_OFFERED) {
-                    self.old.insert(server.clone());
-                }
+            _ => {
                 self.commands.remove(want);
                 self.files.retain(|(w, _)| w != want);
             }
@@ -156,13 +146,7 @@ impl Lists {
         let other = |w: &Want| !matches!(w, Want::Commands { server: s, .. } | Want::Files { server: s, .. } if s == server);
         self.commands.retain(|w, _| other(w));
         self.files.retain(|(w, _)| other(w));
-        self.old.remove(server);
     }
-}
-
-/// Whether `server` offers the lists, as far as this connection knows.
-pub fn offered(server: &str, cx: &App) -> bool {
-    cx.try_global::<Lists>().is_none_or(|l| !l.old.contains(server))
 }
 
 /// The `/` menu's commands (or skills) remote thread (or draft) `thread`
@@ -218,16 +202,15 @@ pub fn fetch(want: Want, cx: &mut App) {
             (server.clone(), request)
         }
     };
-    if lists.old.contains(&server) {
-        return;
-    }
     lists.asked(&want);
     let (tx, rx) = oneshot::channel();
     let sent = super::actions::link(
         &server,
         Box::new(move |s: &mut Session| {
+            // Offered only once it granted them (`remote_support`); a
+            // reconnect to an older app may have taken that back.
             if s.ready() && !s.granted(Feature::Completion) {
-                let _ = tx.send(Err(Error::Host { reason: NOT_OFFERED.to_owned() }));
+                let _ = tx.send(Err(Error::Unexpected));
                 return;
             }
             s.request(request, tx, None);
@@ -257,12 +240,6 @@ pub fn reconnected(server: &str, cx: &mut App) {
     if cx.has_global::<Lists>() {
         cx.global_mut::<Lists>().reconnected(server);
     }
-}
-
-/// `server` turned out not to offer the lists (tests).
-#[cfg(test)]
-pub fn not_offered_for_test(server: &str, cx: &mut App) {
-    cx.default_global::<Lists>().old.insert(server.to_owned());
 }
 
 #[cfg(test)]
