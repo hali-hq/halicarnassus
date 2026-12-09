@@ -2116,7 +2116,7 @@ impl Antigravity {
     /// Tell the host what we offer now, and remember it for Settings.
     fn report(&mut self, status: Status, models: Vec<agent::Model>) {
         let note = match &status {
-            Status::Off => format!("Off: turn it on in Settings › Providers › {NAME}."),
+            Status::Off => format!("Off: {}.", agent::turn_on_hint(NAME, ID)),
             Status::Looking => format!("Looking for {NAME}…"),
             Status::Ready(_) => String::new(),
             Status::Unavailable(why) => why.clone(),
@@ -3335,9 +3335,7 @@ impl Plugin for Antigravity {
             // `hal call antigravity refresh`: look for it and its models again.
             None if method == "refresh" => {
                 if !self.enabled {
-                    return Err(format!(
-                        "{NAME} is off: turn it on in Settings › Providers › {NAME}."
-                    ));
+                    return Err(format!("{NAME} is off: {}.", agent::turn_on_hint(NAME, ID)));
                 }
                 self.look();
             }

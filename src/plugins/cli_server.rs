@@ -3,7 +3,7 @@
 //! Settings to turn remote access on, pair a phone or open a project.
 //!
 //! Letting phones in stays the user's call: the commands that do (`on`,
-//! `pair`, `forget`) work only on a headless instance (a windowed one has
+//! `pair`, `forget`, `lan`, `serve`) work only on a headless instance (a windowed one has
 //! Settings for it), and not for one of the app's own threads using `hal`
 //! (`HAL_THREAD`). That keeps agents from doing it in passing; it isn't a
 //! wall against a shell running as the user, which can do what they can
@@ -63,6 +63,8 @@ pub async fn remote(args: &[String], caller: Option<&str>, cx: &mut AsyncApp) ->
             })
         }
         ("forget", Some(device), None) => cx.update(|cx| forget(device, cx)),
+        ("lan", Some(state @ ("on" | "off")), None) => lan(state == "on", cx).await,
+        ("serve", None, _) => serve(cx).await,
         ("pair", None, _) => fail(
             "`hal remote pair` asks you to compare digits: run it in a terminal on this \
              computer.",
@@ -77,6 +79,106 @@ pub async fn remote(args: &[String], caller: Option<&str>, cx: &mut AsyncApp) ->
             super::cli::usage(super::cli::HELP, "hal remote").unwrap_or_default()
         )),
     }
+}
+
+/// How long `hal remote lan on` and `hal remote serve` wait for the path
+/// to come up (or fail) before saying where it got to.
+const SETTLE: Duration = Duration::from_secs(30);
+
+/// `hal remote lan on|off`: Settings' "local network" switch.
+async fn lan(on: bool, cx: &mut AsyncApp) -> Reply {
+    if !on {
+        cx.update(|cx| remote::act(Action::EnableLan(false), cx));
+        return ok("local network: off");
+    }
+    if !cx.update(|cx| remote::info(cx).enabled) {
+        return fail(REMOTE_OFF);
+    }
+    cx.update(|cx| remote::act(Action::EnableLan(true), cx));
+    settle(cx, |info, _| lan_settled(&info.lan)).await
+}
+
+/// `hal remote serve`: Settings' "Set up tailscale serve" button.
+async fn serve(cx: &mut AsyncApp) -> Reply {
+    let info = cx.update(|cx| remote::info(cx));
+    if !info.enabled {
+        return fail(REMOTE_OFF);
+    }
+    if !remote::uses_tailscale() {
+        return fail(format!("tailscale: not used{}", note(info.tailscale.note.as_deref())));
+    }
+    let since = Instant::now();
+    cx.update(|cx| remote::act(Action::SetupServe, cx));
+    settle(cx, |info, cx| serve_settled(&info.tailscale, remote::tailscale_settled(since, cx)))
+        .await
+}
+
+const REMOTE_OFF: &str = "Remote access is off: `hal remote on` turns it on first.";
+
+/// Wait until `done` has an answer from what `hal remote` shows, or
+/// [`SETTLE`] runs out.
+async fn settle(
+    cx: &mut AsyncApp,
+    done: impl Fn(&Info, &App) -> Option<Result<String, String>>,
+) -> Reply {
+    let deadline = Instant::now() + SETTLE;
+    loop {
+        let (info, changed, answer) = cx.update(|cx| {
+            let info = remote::info(cx);
+            let answer = done(&info, cx);
+            (info, remote::changed(cx), answer)
+        });
+        match answer {
+            Some(Ok(text)) => return ok(text),
+            Some(Err(err)) => return fail(err),
+            None => {}
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return ok(format!(
+                "{}\n(still setting up: `hal remote` shows how it ends)",
+                describe(&info)
+            ));
+        }
+        let timer = cx.background_executor().timer(left);
+        future::select(changed, Box::pin(timer)).await;
+    }
+}
+
+/// The local-network path's outcome: listening at an address, or why not.
+fn lan_settled(lan: &remote::LanInfo) -> Option<Result<String, String>> {
+    match (&lan.address, lan.ready, &lan.error) {
+        (Some(address), true, _) => Some(Ok(format!("local network: ready at {address}"))),
+        (_, _, Some(error)) => Some(Err(format!("local network: not ready ({error})"))),
+        _ => None,
+    }
+}
+
+/// Tailscale's outcome once it `settled` after the action
+/// ([`remote::tailscale_settled`]): ready at an address, or why not.
+fn serve_settled(ts: &remote::TailscaleInfo, settled: bool) -> Option<Result<String, String>> {
+    match &ts.address {
+        Some(address) if ts.ready => Some(Ok(format!("tailscale: ready at {address}"))),
+        _ if !settled => None,
+        _ => Some(Err(format!("tailscale: not ready{}", note(ts.note.as_deref())))),
+    }
+}
+
+/// The `hal call` method that turns a provider on or off, as its Settings
+/// switch does.
+const PROVIDER_SET_ENABLED: &str = "provider.set-enabled";
+
+/// Whether `hal call <plugin> <method>` may run for `caller` (the app thread
+/// that ran `hal`, if any): turning a provider on or off is the user's,
+/// from a terminal on this computer (windowed or headless), never a
+/// thread's. The user decided this on 2026-12-08 (#575).
+pub(super) fn may_call(method: &str, caller: Option<&str>) -> Result<(), String> {
+    if method == PROVIDER_SET_ENABLED && caller.is_some() {
+        return Err("Only the user turns providers on or off: run it in a terminal on this \
+                    computer, not from a thread."
+            .into());
+    }
+    Ok(())
 }
 
 /// Whether `hal` may change who gets in here: on a `headless` instance, not
@@ -548,10 +650,75 @@ mod tests {
     }
 
     #[test]
+    fn a_provider_goes_on_or_off_from_a_terminal_only() {
+        // A terminal, windowed or headless: `may_call` doesn't look at which.
+        assert!(may_call(PROVIDER_SET_ENABLED, None).is_ok());
+        let refused = may_call(PROVIDER_SET_ENABLED, Some("t1")).unwrap_err();
+        assert!(refused.contains("terminal"), "{refused}");
+        // Other methods stay open to threads.
+        assert!(may_call("refresh", Some("t1")).is_ok());
+        assert!(may_call("provider.detect", Some("t1")).is_ok());
+    }
+
+    #[test]
     fn letting_in_takes_a_headless_instance_and_no_thread() {
         assert!(may_let_in(true, None).is_ok());
         assert!(may_let_in(true, Some("t1")).is_err());
         assert!(may_let_in(false, None).is_err());
+    }
+
+    fn lan(ready: bool, address: Option<&str>, error: Option<&str>) -> remote::LanInfo {
+        remote::LanInfo {
+            on: true,
+            ready,
+            address: address.map(str::to_owned),
+            error: error.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn lan_on_waits_for_an_address_or_an_error() {
+        assert_eq!(lan_settled(&lan(false, None, None)), None);
+        // Listening, but its address is still being looked for.
+        assert_eq!(lan_settled(&lan(true, None, None)), None);
+        assert_eq!(
+            lan_settled(&lan(true, Some("192.168.1.5:47612"), None)),
+            Some(Ok("local network: ready at 192.168.1.5:47612".into()))
+        );
+        // Without Bonjour the address still works.
+        assert!(matches!(
+            lan_settled(&lan(true, Some("192.168.1.5:47612"), Some("no Bonjour"))),
+            Some(Ok(_))
+        ));
+        assert_eq!(
+            lan_settled(&lan(false, None, Some("port 47612 is taken"))),
+            Some(Err("local network: not ready (port 47612 is taken)".into()))
+        );
+    }
+
+    fn tailscale(ready: bool, busy: bool, note: Option<&str>) -> remote::TailscaleInfo {
+        remote::TailscaleInfo {
+            ready,
+            address: ready.then(|| "mac.example.ts.net:8443".to_owned()),
+            busy,
+            note: note.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn serve_waits_for_the_look_it_asked_for() {
+        let missing = Some("Tailscale isn't installed");
+        // The note from before the action isn't the answer yet, nor is
+        // "not busy" once `serve` is set up but not yet checked.
+        assert_eq!(serve_settled(&tailscale(false, false, missing), false), None);
+        assert_eq!(
+            serve_settled(&tailscale(false, false, missing), true),
+            Some(Err("tailscale: not ready (Tailscale isn't installed)".into()))
+        );
+        assert_eq!(
+            serve_settled(&tailscale(true, false, None), false),
+            Some(Ok("tailscale: ready at mac.example.ts.net:8443".into()))
+        );
     }
 
     fn offered(expires_at: u64) -> PairingInfo {
@@ -647,7 +814,15 @@ mod tests {
 
     #[test]
     fn help_covers_every_command() {
-        for command in ["hal remote", "hal remote pair", "hal project add", "hal project remove"] {
+        for command in [
+            "hal remote",
+            "hal remote pair",
+            "hal remote lan",
+            "hal remote serve",
+            "hal grant",
+            "hal project add",
+            "hal project remove",
+        ] {
             assert!(
                 super::super::cli::usage(super::super::cli::HELP, command).is_some(),
                 "{command}"

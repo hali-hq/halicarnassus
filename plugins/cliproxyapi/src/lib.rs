@@ -59,7 +59,8 @@ const ORIGIN: &str = "cliproxyapi";
 const PROVIDER: &str = "claude";
 /// The source published while there's nothing to read yet (no key).
 const SETUP_SOURCE: &str = "cliproxyapi:setup";
-const SETUP_MESSAGE: &str = "Set up CLIProxyAPI in Settings › Providers";
+const SETUP_MESSAGE: &str =
+    "Set up CLIProxyAPI in Settings › Providers (a headless server can't set it up yet)";
 /// Reads in flight at most (the host allows 8 requests; a reset needs room).
 const MAX_READS: usize = 4;
 /// A view opening refreshes a reading older than this.
@@ -1776,7 +1777,10 @@ impl Plugin for Cpa {
         match Request::parse(method, &args) {
             Some(Ok(Request::Refresh { source })) => {
                 if !self.enabled {
-                    return Err(format!("{NAME} is off: turn it on in Settings › Providers."));
+                    return Err(format!(
+                        "{NAME} is off: turn it on in Settings › Providers (a headless server \
+                         can't turn it on yet)."
+                    ));
                 }
                 self.refresh(source.as_deref());
                 return Ok(String::new());

@@ -422,7 +422,7 @@ impl Onboarding {
                     } else if p.installed == Some(false) {
                         let hint =
                             install_url(&id).unwrap_or("the provider's install instructions");
-                        self.remember(&id, Some(format!("Install and configure {} ({hint}), then detect it again and enable it with hal call {id} provider.set-enabled on.", p.name)));
+                        self.remember(&id, Some(format!("Install and configure {} ({hint}), then detect it again with hal call {id} provider.detect, and ask the user to turn it on (Settings › Providers, or hal call {id} provider.set-enabled on in a terminal).", p.name)));
                         self.error =
                             Some(format!("{} needs setup. Added it to the setup draft.", p.name));
                     } else {

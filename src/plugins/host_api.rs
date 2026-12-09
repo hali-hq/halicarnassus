@@ -1870,7 +1870,7 @@ impl Host for HostState {
         let who = super::drive::who_asks();
         super::drive::refused(
             id,
-            format!("{who} can't make {id} {doing}: only the user can, in the window."),
+            format!("{who} can't make {id} {doing}: {}", super::drive::only_the_user()),
         );
         true
     }

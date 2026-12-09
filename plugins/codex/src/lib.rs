@@ -1562,7 +1562,7 @@ impl Codex {
     /// Tell the host what we offer now, and remember it for Settings.
     fn report(&mut self, status: Status, models: Vec<agent::Model>) {
         let note = match &status {
-            Status::Off => "Off: turn it on in Settings › Providers › Codex.".to_owned(),
+            Status::Off => format!("Off: {}.", agent::turn_on_hint("Codex", ID)),
             Status::Looking => "Looking for Codex…".to_owned(),
             Status::Ready(_) => String::new(),
             Status::Unavailable(why) => why.clone(),
@@ -2390,7 +2390,7 @@ impl Plugin for Codex {
             // `hal call codex refresh`: look for Codex and its models again.
             None if method == "refresh" => {
                 if !self.enabled {
-                    return Err("Codex is off: turn it on in Settings › Providers › Codex.".into());
+                    return Err(format!("Codex is off: {}.", agent::turn_on_hint("Codex", ID)));
                 }
                 self.look();
             }

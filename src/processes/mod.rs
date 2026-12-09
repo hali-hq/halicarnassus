@@ -330,16 +330,22 @@ fn is_agent_provider(host: &HostState) -> bool {
 /// Why a plugin's process write was [refused](refuse_driven).
 const WRITE_REFUSAL: &str = "Input from `hal` can't make plugins write to their processes: \
      a shell would run it as a command, whatever the thread's Bash rules say. Only the user's \
-     own input can, in the window.";
+     own input can";
 
 /// Why a plugin's spawn was [refused](refuse_driven).
 const SPAWN_REFUSAL: &str = "Input from `hal` can't make plugins start programs: they would \
-     run whatever the thread's Bash rules say. Only the user's own input can, in the window.";
+     run whatever the thread's Bash rules say. Only the user's own input can";
 
 /// Why a terminal didn't take what `hal` typed, pasted or clicked into it.
 const TERMINAL_REFUSAL: &str = "Input from `hal` doesn't reach terminals: the shell would run \
      it as a command, whatever the thread's Bash rules say. Only the user can type into a \
-     terminal, in the window.";
+     terminal";
+
+/// Why a plugin's work was refused (`why`, one of the `*_REFUSAL`s),
+/// ending with where the user does it.
+fn refusal(why: &str) -> String {
+    format!("{why}{}", crate::plugins::drive::in_the_window())
+}
 
 /// Refuse a write to a process while `hal` input is handled
 /// ([`grants::driven_by_hal`]): `hal keys` typing `git push{enter}` into a
@@ -348,7 +354,7 @@ const TERMINAL_REFUSAL: &str = "Input from `hal` doesn't reach terminals: the sh
 /// fails with it, as a keystroke handler can't return it.
 fn refuse_driven(plugin: &str, why: &str) -> Result<(), String> {
     if grants::driven_by_hal() {
-        return Err(crate::plugins::drive::refused(plugin, why.to_owned()));
+        return Err(crate::plugins::drive::refused(plugin, refusal(why)));
     }
     Ok(())
 }

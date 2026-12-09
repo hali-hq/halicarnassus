@@ -300,6 +300,9 @@ hal: drive the running Halicarnassus app.
   hal remote pair                   pair a phone: shows a QR code to scan, then asks you to
                                     compare the digits the phone shows (a terminal only)
   hal remote forget <device>        unpair a device (its id or name, as `hal remote` lists them)
+  hal remote lan on|off             let clients on the local network connect too, or stop (needs
+                                    remote access on; `hal remote` shows the address)
+  hal remote serve                  set up `tailscale serve` for remote access again
   hal computers                     computers this one is a client of (Settings → Remote):
                                     their state and how many projects and threads they share
   hal project [--on <computer>]     the projects: name, folder and how many threads (--on: a
@@ -391,6 +394,7 @@ hal: drive the running Halicarnassus app.
   hal grant <id> [capability]       allow a plugin a capability (default: process;
                                     also read-files, write-files, threads, web,
                                     local-network)
+  hal grant <folder> project-plugins  trust the plugins a project's folder brings
   hal revoke <id> [capability]      decline it (stops the plugin's processes)
 
 `hal <command> --help` (or `-h`) shows one command's usage. Options start with `--`; put `--`
@@ -563,6 +567,9 @@ async fn run(
             let Some(method) = arg(2) else {
                 return fail(format!("Usage: hal call {plugin} <method> [args…]"));
             };
+            if let Err(err) = super::cli_server::may_call(method, thread.as_deref()) {
+                return fail(err);
+            }
             let caller = super::runtime::t::Caller { plugin: None,
                 thread,
                 cwd: super::paths::PluginPath::plugin_path(cwd),
@@ -754,9 +761,10 @@ async fn run(
                     return Err(format!("There's no command {command}. `hal commands` lists them."));
                 }
                 registry::run_command(command, cx);
-                Ok(format!("Ran {command}."))
+                // Said below, unless something it set off was refused.
+                Ok(String::new())
             });
-            settled(reply, cx).await
+            settled(reply.map(|_| format!("Ran {command}.")), cx).await
         }
         (Some("ui"), _) => {
             let with_text = args.iter().any(|a| a == "--text");
@@ -1379,7 +1387,12 @@ fn status(id: Option<&str>, cx: &mut App) -> Reply {
                 write!(line, "\n    error: {}", err.lines().next().unwrap_or_default()).ok();
             }
             if p.update.is_some() {
-                line.push_str("\n    update pending: a newer built-in needs merging (Plugins panel → Merge with agent)");
+                write!(
+                    line,
+                    "\n    update pending: a newer built-in needs merging (`hal merge {}`)",
+                    p.id
+                )
+                .ok();
             }
             out.push(line);
         }

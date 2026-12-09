@@ -158,6 +158,12 @@ struct Config {
     tailnet_off: bool,
 }
 
+/// Whether remote access uses Tailscale here: not on a test instance
+/// (`HAL_REMOTE_TCP`, `HAL_REMOTE_NO_TAILSCALE`).
+pub fn uses_tailscale() -> bool {
+    Config::current().tailscale
+}
+
 /// A test instance's listener port: `HAL_REMOTE_TCP` itself, nothing else
 /// (settings or the other dev hooks never make one). The pairing link and
 /// the welcome offer it as the local-network path as well as the Tailscale
@@ -853,9 +859,9 @@ pub fn changed(cx: &mut App) -> futures::channel::oneshot::Receiver<()> {
     rx
 }
 
-/// Something Settings shows changed. Also keeps what a Welcome says about
-/// the paths ([`server::Paths`]) up to date.
-fn settings_changed(cx: &mut App) {
+/// Wake those waiting on [`changed`] only: for work they wait to see end
+/// (a look at Tailscale, a probe) that changed nothing Settings shows.
+fn wake_waiters(cx: &mut App) {
     if let Some(waiters) = cx.try_global::<Waiters>()
         && !waiters.0.is_empty()
     {
@@ -863,6 +869,30 @@ fn settings_changed(cx: &mut App) {
             let _ = waiter.send(());
         }
     }
+}
+
+/// Whether the Tailscale path has settled since `since`: a look at it
+/// finished after then, and nothing is under way (no look, `serve` setup,
+/// listener start or probe, nor a look queued). `hal remote serve` waits
+/// for this before it answers.
+pub fn tailscale_settled(since: Instant, cx: &App) -> bool {
+    cx.try_global::<Remote>().is_none_or(|remote| settled_since(remote, since))
+}
+
+fn settled_since(remote: &Remote, since: Instant) -> bool {
+    let ts = &remote.tailscale;
+    !ts.checking
+        && !ts.busy
+        && ts.again.is_none()
+        && !remote.starting
+        && remote.probing.is_none()
+        && ts.checked.is_some_and(|at| at > since)
+}
+
+/// Something Settings shows changed. Also keeps what a Welcome says about
+/// the paths ([`server::Paths`]) up to date.
+fn settings_changed(cx: &mut App) {
+    wake_waiters(cx);
     if let Some(remote) = cx.try_global::<Remote>() {
         let tailnet = tailnet_address(remote);
         let lan_port = remote.lan.as_ref().map(|lan| lan.port).or_else(test_port);
@@ -1536,6 +1566,9 @@ fn check_tailscale(repair: bool, cx: &mut App) {
             // did.
             if shown_of_tailscale(cx.global::<Remote>()) != before {
                 settings_changed(cx);
+            } else {
+                // `hal remote serve` waits for the look to end.
+                wake_waiters(cx);
             }
             if let Some(repair) = cx.global_mut::<Remote>().tailscale.again.take() {
                 check_tailscale(repair, cx);
@@ -1677,6 +1710,8 @@ fn probe_tailnet(cx: &mut App) {
                     }
                 }
             }
+            // `hal remote serve` waits for the probe to end.
+            wake_waiters(cx);
         });
     })
     .detach();
@@ -4614,6 +4649,31 @@ mod tests {
         assert!(!unseen(&app));
         drop(state);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `hal remote serve`'s wait: `serve` set up (not busy) but the look
+    /// that checks it still to come isn't settled; nor is a look that
+    /// ended before the action.
+    #[test]
+    fn tailscale_settles_only_after_a_later_look_with_nothing_under_way() {
+        let (tx, _rx) = mpsc::unbounded();
+        let mut remote = Remote::new(tx);
+        let before = Instant::now();
+        remote.tailscale.checked = Some(before);
+        let since = before + Duration::from_millis(1);
+        assert!(!settled_since(&remote, since), "a look from before the action");
+        // `set_serve_up` done: its look at the result is under way.
+        remote.tailscale.checking = true;
+        remote.tailscale.checked = Some(since + Duration::from_millis(1));
+        assert!(!settled_since(&remote, since));
+        remote.tailscale.checking = false;
+        remote.tailscale.again = Some(true);
+        assert!(!settled_since(&remote, since), "a look queued");
+        remote.tailscale.again = None;
+        remote.probing = Some(1);
+        assert!(!settled_since(&remote, since), "a probe under way");
+        remote.probing = None;
+        assert!(settled_since(&remote, since));
     }
 
     #[test]

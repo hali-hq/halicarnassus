@@ -542,7 +542,7 @@ impl Local {
         };
         // Off, it offers nothing.
         let (ids, note) = if off {
-            (Vec::new(), "Off: turn it on in Settings › Providers › Local models.".to_owned())
+            (Vec::new(), format!("Off: {}.", agent::turn_on_hint(NAME, ID)))
         } else {
             (ids, note)
         };

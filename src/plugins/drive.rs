@@ -143,10 +143,23 @@ pub fn synthetic() -> bool {
 /// now: it's `hal` input or another plugin ([`for_plugin`]), not the user,
 /// that asks.
 pub fn refusal(doing: &str) -> String {
-    format!(
-        "{} can't make the app's own plugins {doing}: only the user can, in the window.",
-        who_asks()
-    )
+    format!("{} can't make the app's own plugins {doing}: {}", who_asks(), only_the_user())
+}
+
+/// Where the user does what `hal` input may not: the window, which a
+/// headless server doesn't have.
+pub fn only_the_user() -> String {
+    format!("only the user can{}", in_the_window())
+}
+
+/// Ends "Only the user can …": in the window, or that a headless server
+/// has none.
+pub fn in_the_window() -> &'static str {
+    if crate::headless() {
+        ", and this headless server has no window for it."
+    } else {
+        ", in the window."
+    }
 }
 
 /// Note that `err` refused something `hal` input set off where the error
@@ -172,8 +185,16 @@ pub fn input(
 ) -> Result<String, String> {
     REFUSED.take();
     let reply = update(cx, f);
-    match (REFUSED.take(), reply) {
+    with_refusal(reply, REFUSED.take())
+}
+
+/// `reply`, failed with `refused` if something it set off was.
+fn with_refusal(reply: Result<String, String>, refused: Option<String>) -> Result<String, String> {
+    match (refused, reply) {
         (None, reply) => reply,
+        // Nothing to say above why (`hal run`: its "Ran …" would claim
+        // what was refused).
+        (Some(err), Ok(done)) if done.is_empty() => Err(err),
         (Some(err), Ok(done) | Err(done)) => Err(format!("{done}\n{err}")),
     }
 }
@@ -676,6 +697,20 @@ mod tests {
     use gpui::AppContext as _;
 
     use super::*;
+
+    #[test]
+    fn a_refused_command_with_nothing_to_say_says_only_why() {
+        let refused = || Some("Input from `hal` can't …".to_owned());
+        assert_eq!(
+            with_refusal(Ok(String::new()), refused()),
+            Err("Input from `hal` can't …".into())
+        );
+        assert_eq!(
+            with_refusal(Ok("Sent 2 keystrokes.".into()), refused()),
+            Err("Sent 2 keystrokes.\nInput from `hal` can't …".into())
+        );
+        assert_eq!(with_refusal(Ok(String::new()), None), Ok(String::new()));
+    }
 
     #[test]
     fn synthetic_only_while_dispatching() {

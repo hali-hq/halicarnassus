@@ -154,6 +154,18 @@ pub const DETECT: &str = "provider.detect";
 /// ([`others_on`]).
 pub const SET_ENABLED: &str = "provider.set-enabled";
 
+/// How to turn provider `id` (shown as `tab` in Settings › Providers) on:
+/// "turn it on in Settings › Providers › Codex, or with `hal call codex
+/// provider.set-enabled on` in a terminal on that computer". The second way
+/// works from a terminal (a headless server's too), not from a thread.
+pub fn turn_on_hint(tab: &str, id: &str) -> String {
+    let id = id.strip_prefix("hal.").unwrap_or(id);
+    format!(
+        "turn it on in Settings › Providers › {tab}, or with `hal call {id} {SET_ENABLED} on` in \
+         a terminal on that computer"
+    )
+}
+
 /// Whether a provider other than `me` is on: the last one on can't go off.
 pub fn others_on(me: &str) -> bool {
     host::providers().iter().any(|p| p.id != me && p.enabled)

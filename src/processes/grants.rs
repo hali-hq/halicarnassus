@@ -337,16 +337,18 @@ pub fn gate(host: &mut HostState, capability: &str, doing: &str, ask: bool) -> R
         // A computer's view: the plugin runs on this computer, which may
         // not be a Mac (a Linux server). A phone's words stay as they were.
         let computer = crate::plugins::registry::mount_context().is_some();
+        let name = name_for_hal(host, grantee);
         if ask {
-            let reason = if computer {
-                format!(
-                    "The plugin needs to be allowed to {doing}: allow it on that computer first."
-                )
+            let there = if computer { "that" } else { "the" };
+            // A headless server has no window to allow it in: its terminal does.
+            let how = if crate::headless() {
+                format!(" with `hal grant {name} {capability}` in its terminal")
             } else {
-                format!(
-                    "The plugin needs to be allowed to {doing}: allow it on the computer first."
-                )
+                String::new()
             };
+            let reason = format!(
+                "The plugin needs to be allowed to {doing}: allow it on {there} computer{how} first."
+            );
             crate::remote::views::capability_refused(
                 origin,
                 &host.plugin_id,
@@ -355,7 +357,6 @@ pub fn gate(host: &mut HostState, capability: &str, doing: &str, ask: bool) -> R
                 host.app(),
             );
         }
-        let name = name_for_hal(host, grantee);
         return Err(if computer {
             format!(
                 "The user declined to let this plugin {doing} from another computer: it must \
