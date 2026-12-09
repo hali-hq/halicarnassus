@@ -327,7 +327,7 @@ scripts/windows-vm/stop
 - **Settings** (environment variables, defaults in brackets): `HAL_WINVM_DIR`
   [`~/.local/share/hal-windows-vm`], `HAL_WINVM_SSH_PORT` [2222, on 127.0.0.1], `HAL_WINVM_VNC`
   [5, the VNC display number, so port 5905 on 127.0.0.1; empty turns VNC off],
-  `HAL_WINVM_CPUS` [6], `HAL_WINVM_MEM` [12G], `HAL_WINVM_DISK` [80G, read by `create`],
+  `HAL_WINVM_CPUS` [6], `HAL_WINVM_MEM` [8G], `HAL_WINVM_DISK` [80G, read by `create`],
   `HAL_WINVM_INSTALL_TIMEOUT` [7200 s], `HAL_WINVM_BOOT_TIMEOUT` [300 s],
   `HAL_WINVM_STOP_TIMEOUT` [120 s], `HAL_WINVM_EDK2` [Homebrew QEMU's `edk2-aarch64-code.fd`].
 - **`run-gui`** goes through a scheduled task in the logged-on user's session: a program started

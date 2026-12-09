@@ -15,7 +15,7 @@ VM_SSH_PORT=${HAL_WINVM_SSH_PORT:-2222}
 # VNC display number, on 127.0.0.1 only (5900 + n). Empty turns VNC off.
 VM_VNC=${HAL_WINVM_VNC-5}
 VM_CPUS=${HAL_WINVM_CPUS:-6}
-VM_MEM=${HAL_WINVM_MEM:-12G}
+VM_MEM=${HAL_WINVM_MEM:-8G}
 VM_DISK_SIZE=${HAL_WINVM_DISK:-80G}
 VM_USER=hal
 # The folder `deploy` copies into, inside the VM.
