@@ -13,7 +13,7 @@ use std::{
 use anyhow::{Context as _, Result, bail, ensure};
 use futures::executor::block_on;
 use serde_json::Value;
-use turso::{Builder, Connection, Database};
+use turso::{Builder, Connection, Database, transaction::TransactionBehavior};
 
 use super::{Index, ThreadSnapshot, ThreadWrite};
 
@@ -102,8 +102,29 @@ pub(super) fn database() -> Result<&'static Database> {
     DATABASE.get().context("conversation store is not open")
 }
 
+/// How long a write waits for another one to finish before it fails.
+const WRITE_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Held around every write in this process. SQLite (and Turso) let one
+/// transaction write at a time; a save that met the pricing backfill at
+/// startup failed with "database is locked". Turso's own wait for the lock
+/// spins a core, so writers here queue on this mutex instead.
+static WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Wait for this process's other writes to finish. Take it before
+/// [`writer`]'s transactions, outside the async block.
+pub(super) fn write_lock() -> std::sync::MutexGuard<'static, ()> {
+    WRITE.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// A connection for writing. A write transaction takes the database's lock
+/// when it begins (a deferred one that read first can't wait its turn). If
+/// something outside [`write_lock`] holds it, the transaction waits up to
+/// [`WRITE_LOCK_WAIT`] (spinning) rather than failing at once.
 async fn writer(db: &Database) -> Result<Connection> {
-    let c = db.connect()?;
+    let mut c = db.connect()?;
+    c.set_transaction_behavior(TransactionBehavior::Immediate);
+    c.busy_timeout(WRITE_LOCK_WAIT)?;
     c.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; PRAGMA fullfsync=ON;")
         .await?;
     Ok(c)
@@ -114,6 +135,7 @@ async fn writer(db: &Database) -> Result<Connection> {
 /// protects, so reopening the store or restoring a database backup keeps it.
 #[expect(dead_code, reason = "this build reads stores marked so; nothing marks one yet")]
 pub fn require_accounts() -> Result<()> {
+    let _write = write_lock();
     block_on(record_requirement(database()?, REQUIRES_ACCOUNTS))
 }
 
@@ -971,6 +993,7 @@ fn parse_items(
 pub fn backfill_pricing() -> Result<usize> {
     let db = database()?;
     let fp = crate::pricing::fingerprint();
+    let _write = write_lock();
     block_on(backfill_pricing_in(db, &fp))
 }
 
@@ -1163,6 +1186,51 @@ pub(super) async fn commit(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// Two writes at once: the second waits for the first to commit, instead
+    /// of failing with "database is locked", and keeps what it read.
+    #[test]
+    fn a_write_waits_for_another_to_finish() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let (db, _, _) = block_on(open(&dir)).unwrap();
+        let mut first = block_on(writer(&db)).unwrap();
+        let tx = block_on(first.transaction()).unwrap();
+        block_on(tx.execute("INSERT INTO settings VALUES ('first','1')", ())).unwrap();
+        let second = std::thread::spawn({
+            move || {
+                block_on(async {
+                    let mut c = writer(&db).await?;
+                    let tx = c.transaction().await?;
+                    // A read first: a deferred transaction would now hold a
+                    // snapshot from before the other write commits.
+                    let mut rows = tx.query("SELECT count(*) FROM settings", ()).await?;
+                    let before: i64 = rows.next().await?.context("no count")?.get(0)?;
+                    drop(rows);
+                    tx.execute("INSERT INTO settings VALUES ('second','1')", ()).await?;
+                    tx.commit().await?;
+                    anyhow::Ok((before, std::time::Instant::now()))
+                })
+            }
+        });
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        // Before the commit: the second write can't finish before it starts.
+        let first_commit = std::time::Instant::now();
+        block_on(tx.commit()).unwrap();
+        let (before, second_done) = second.join().unwrap().unwrap();
+        assert!(second_done >= first_commit, "the second write waited for the first");
+        let mut rows = block_on(
+            first.query("SELECT count(*) FROM settings WHERE key IN ('first','second')", ()),
+        )
+        .unwrap();
+        let both: i64 = block_on(rows.next()).unwrap().unwrap().get(0).unwrap();
+        assert_eq!(both, 2);
+        // It began after the first write committed, so it saw that row.
+        let mut rows = block_on(first.query("SELECT count(*) FROM settings", ())).unwrap();
+        let after: i64 = block_on(rows.next()).unwrap().unwrap().get(0).unwrap();
+        assert_eq!(before, after - 1);
+        drop(rows);
+        fs::remove_dir_all(&dir).ok();
+    }
 
     /// A thread saved before the read cursor, restored with its history
     /// deferred, is all read once the history comes in; one saved with a

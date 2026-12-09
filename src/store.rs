@@ -601,8 +601,7 @@ impl SaveBatch {
             if let Some(error) = self.encoding_error.take() {
                 return Err(error);
             }
-            static WRITE: Mutex<()> = Mutex::new(());
-            let _writer = WRITE.lock().unwrap_or_else(PoisonError::into_inner);
+            let _writer = database::write_lock();
             let db = db?;
             let key = |id: &str| dir.join("threads").join(format!("{id}.json"));
             let index_key = dir.join("index.json");

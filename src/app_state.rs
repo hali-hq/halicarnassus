@@ -2754,7 +2754,8 @@ impl AppState {
 
     /// Save everything now, synchronously, before a restart in place. Empty
     /// threads in `keep` (on screen, or active) are saved too, so the new
-    /// build has them, under the same ids, for the drafts it hands back.
+    /// build has them, under the same ids, for the drafts it hands back. It
+    /// waits for a write already under way (the startup pricing backfill).
     pub fn save_now(&mut self, keep: &[String], cx: &mut Context<Self>) -> anyhow::Result<()> {
         let batch = self.collect_save(true, keep, cx);
         let seq = batch.seq();
