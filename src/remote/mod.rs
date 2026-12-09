@@ -16,7 +16,7 @@
 
 mod archive;
 pub(crate) mod closing;
-mod convert;
+pub(crate) mod convert;
 mod devices;
 mod hal;
 mod lan;

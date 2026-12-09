@@ -4,12 +4,16 @@
 //! card has the set's title, the pictures with their captions, and reopens
 //! the set as the agent showed it, at the picture clicked.
 //!
-//! A remote thread's calls keep the tool row: their paths are on the other
-//! computer. A call that runs or failed keeps it too.
+//! A remote thread's card draws the pictures its computer sent with the
+//! call (`item-meta`'s [`PICTURE_META`] handles), from memory; a file it
+//! didn't send (a PDF) shows its name. A call that runs or failed keeps
+//! the tool row.
 
 use std::collections::HashMap;
 
-use hal_sdk::hal_call::{PREVIEW, PreviewFile, PreviewShow, is_preview, preview_show};
+use hal_sdk::hal_call::{
+    PICTURE_META, PREVIEW, PreviewFile, PreviewShow, is_preview, preview_show,
+};
 use hal_sdk::*;
 
 use super::{hal_call, images::is_image, parse_input};
@@ -25,25 +29,55 @@ const CAPTION_MAX: usize = 300;
 /// Characters a tooltip shows, as the preview's own tooltips.
 const TOOLTIP_MAX: usize = 90;
 
+/// A card: the set the agent showed, and for another computer's call each
+/// file's picture handle (`None` for one it didn't send).
+pub(super) struct Card {
+    show: PreviewShow,
+    remote: Option<Vec<Option<String>>>,
+}
+
+impl Card {
+    /// Whether a click on file `ix` (`None`: the header) opens anything:
+    /// another computer's set opens only the pictures it sent.
+    fn opens(&self, ix: Option<usize>) -> bool {
+        match (&self.remote, ix) {
+            (None, _) => true,
+            (Some(pictures), None) => pictures.iter().any(Option::is_some),
+            (Some(_), Some(ix)) => self.picture(ix).is_some(),
+        }
+    }
+
+    /// What draws file `ix`'s thumbnail, if it's a picture this app draws.
+    fn picture(&self, ix: usize) -> Option<&str> {
+        match &self.remote {
+            Some(pictures) => pictures.get(ix)?.as_deref(),
+            None => self.show.files.get(ix).map(|f| f.path.as_str()).filter(|p| is_image(p)),
+        }
+    }
+}
+
 /// The cards in the transcripts, by "<thread>|<item>". Kept up to date with
 /// the items as the transcript notes them (`Conversation::item_info`), so a
 /// call's words are read once per change, not on every draw.
 #[derive(Default)]
 pub(super) struct Cards {
-    cards: HashMap<String, PreviewShow>,
+    cards: HashMap<String, Card>,
 }
 
 impl Cards {
     /// Read the item at `slot` again; whether it's a card.
     pub(super) fn note(&mut self, slot: &str, item: Option<&Item>) -> bool {
+        let (thread, id) = slot.rsplit_once('|').unwrap_or((slot, ""));
         let shown = match item {
-            Some(Item::Tool(tool)) if !hal_sdk::is_remote(slot) => {
-                let thread = slot.rsplit_once('|').map_or(slot, |(thread, _)| thread);
-                shown(tool).map(|show| {
-                    let cwd = host::thread(thread).map(|t| t.cwd).unwrap_or_default();
-                    resolved(show, &cwd)
-                })
-            }
+            Some(Item::Tool(tool)) if hal_sdk::is_remote(slot) => shown(tool).map(|show| {
+                let meta = id.parse().map(|id| host::item_meta(thread, id)).unwrap_or_default();
+                let remote = Some(remote_pictures(show.files.len(), &meta));
+                Card { show, remote }
+            }),
+            Some(Item::Tool(tool)) => shown(tool).map(|show| {
+                let cwd = host::thread(thread).map(|t| t.cwd).unwrap_or_default();
+                Card { show: resolved(show, &cwd), remote: None }
+            }),
             _ => None,
         };
         match shown {
@@ -59,17 +93,65 @@ impl Cards {
     }
 
     /// The card at `slot`, if the item there is one.
-    pub(super) fn get(&self, slot: &str) -> Option<&PreviewShow> {
+    pub(super) fn get(&self, slot: &str) -> Option<&Card> {
         self.cards.get(slot)
     }
 
     /// Show the set at `slot` again, at picture `at` (`None`: where the
     /// agent started it).
     pub(super) fn open(&self, slot: &str, at: Option<usize>) {
-        if let Some(show) = self.cards.get(slot) {
-            host::call_plugin(PREVIEW, "show-at", &reopen_args(show, at.unwrap_or(show.start)));
-        }
+        let Some(card) = self.cards.get(slot) else { return };
+        let args = match &card.remote {
+            None => reopen_args(&card.show, at.unwrap_or(card.show.start)),
+            Some(pictures) => {
+                let Some(args) = remote_reopen_args(&card.show, pictures, at) else { return };
+                args
+            }
+        };
+        host::call_plugin(PREVIEW, "show-at", &args);
     }
+}
+
+/// Each of a remote call's `files` files' picture handle, from its
+/// `item-meta`.
+fn remote_pictures(files: usize, meta: &[(String, String)]) -> Vec<Option<String>> {
+    (0..files)
+        .map(|ix| {
+            let key = format!("{PICTURE_META}{ix}");
+            meta.iter().find(|(k, _)| *k == key).map(|(_, handle)| handle.clone())
+        })
+        .collect()
+}
+
+/// [`reopen_args`] for another computer's set: its pictures only (the
+/// files it sent), at file `at`'s picture (`None`: the agent's start, or
+/// the first picture if that file has none). `None` when file `at` has no
+/// picture (a PDF opens nothing, not another file) or it sent none.
+fn remote_reopen_args(
+    show: &PreviewShow,
+    pictures: &[Option<String>],
+    at: Option<usize>,
+) -> Option<Vec<String>> {
+    let sent: Vec<(usize, &str)> =
+        pictures.iter().enumerate().filter_map(|(ix, p)| Some((ix, p.as_deref()?))).collect();
+    let start = match at {
+        Some(at) => sent.iter().position(|(ix, _)| *ix == at)?,
+        None => sent.iter().position(|(ix, _)| *ix == show.start).unwrap_or(0),
+    };
+    if sent.is_empty() {
+        return None;
+    }
+    let mut args = vec![start.to_string()];
+    if let Some(title) = &show.title {
+        args.extend(["--title".to_owned(), title.clone()]);
+    }
+    for (ix, handle) in sent {
+        if let Some(caption) = show.files.get(ix).and_then(|f| f.caption.as_ref()) {
+            args.extend(["--caption".to_owned(), caption.clone()]);
+        }
+        args.push(handle.to_owned());
+    }
+    Some(args)
 }
 
 /// What a finished, successful `hal call preview show|show-at` showed, with
@@ -133,7 +215,8 @@ fn heading(show: &PreviewShow) -> String {
 }
 
 /// The card for the call at `slot` ("<thread>|<item>").
-pub(super) fn card(slot: &str, show: &PreviewShow) -> El {
+pub(super) fn card(slot: &str, card: &Card) -> El {
+    let show = &card.show;
     let header = div()
         .id(format!("preview-card-{slot}"))
         .flex_row()
@@ -143,15 +226,21 @@ pub(super) fn card(slot: &str, show: &PreviewShow) -> El {
         .py(4.)
         .rounded(6.)
         .text_sm()
-        .cursor_pointer()
-        .hover(|s| s.bg("surface"))
-        .tooltip(header_tip(show))
-        .on_click(format!("preview-card:{slot}"))
+        .when(card.opens(None), |d| {
+            d.cursor_pointer()
+                .hover(|s| s.bg("surface"))
+                .tooltip(header_tip(show))
+                .on_click(format!("preview-card:{slot}"))
+        })
+        .when(!card.opens(None), |d| {
+            d.when_some(show.title.as_deref(), |d, t| d.tooltip(short(t, TOOLTIP_MAX)))
+        })
         .child(icon("image").size(14.).text_color("text-faint"))
         .child(div().flex_none().medium().text_color("text-muted").child("Preview"))
         .child(div().flex_none().text_color("text-faint").child("·"))
         .child(div().flex_1().min_w_0().truncate().text_color("text").child(heading(show)));
-    let tiles = show.files.iter().enumerate().map(|(ix, file)| tile(slot, ix, file));
+    let tiles = (show.files.iter().enumerate())
+        .map(|(ix, file)| tile(slot, ix, file, card.picture(ix), card.opens(Some(ix))));
     div()
         .flex_col()
         .gap(6.)
@@ -170,9 +259,10 @@ fn header_tip(show: &PreviewShow) -> String {
     }
 }
 
-/// One file: its thumbnail (an icon and its name when it isn't a picture)
-/// with its caption under it.
-fn tile(slot: &str, ix: usize, file: &PreviewFile) -> El {
+/// One file: its thumbnail (`picture`; an icon and its name when it isn't
+/// a picture this app draws) with its caption under it.
+/// `opens`: whether a click on it opens anything (it's drawn as clickable).
+fn tile(slot: &str, ix: usize, file: &PreviewFile, picture: Option<&str>, opens: bool) -> El {
     let name = file_name(&file.path);
     let frame = div()
         .w(THUMB_W)
@@ -182,9 +272,10 @@ fn tile(slot: &str, ix: usize, file: &PreviewFile) -> El {
         .border_1()
         .border_color("border")
         .bg("code-bg")
-        .hover(|s| s.border_color("border-strong"));
-    let frame = if is_image(&file.path) {
-        frame.child(thumbnail(&file.path).size_full().object_cover())
+        .when(opens, |d| d.hover(|s| s.border_color("border-strong")));
+    let remote = hal_sdk::is_remote(picture.unwrap_or_default());
+    let frame = if let Some(picture) = picture.filter(|_| !remote) {
+        frame.child(thumbnail(picture).size_full().object_cover())
     } else {
         frame
             .flex_col()
@@ -196,15 +287,27 @@ fn tile(slot: &str, ix: usize, file: &PreviewFile) -> El {
             .child(icon(file_icon(&file.path)).size(24.))
             .child(div().w_full().truncate().text_center().text_xs().child(name.to_owned()))
     };
+    // Another computer's picture covers its name once it's here: until
+    // then, or if it can't be fetched, the name shows.
+    let frame = match picture.filter(|_| remote) {
+        Some(picture) => frame.relative().child(
+            div()
+                .absolute()
+                .top(0.)
+                .left(0.)
+                .size_full()
+                .child(thumbnail(picture).size_full().object_cover()),
+        ),
+        None => frame,
+    };
     // The caption is part of what's clicked, not just the picture.
     div()
         .id(format!("preview-card-{slot}-{ix}"))
         .flex_col()
         .gap(4.)
         .w(THUMB_W)
-        .cursor_pointer()
         .tooltip(short(file.caption.as_deref().unwrap_or(name), TOOLTIP_MAX))
-        .on_click(format!("preview-card:{slot}|{ix}"))
+        .when(opens, |d| d.cursor_pointer().on_click(format!("preview-card:{slot}|{ix}")))
         .child(frame)
         .when_some(file.caption.as_deref(), |d, text| d.child(caption(text)))
 }
@@ -339,6 +442,64 @@ mod tests {
         // What it sends reads back as the same set.
         let again = preview_show("show-at", &reopen_args(&show, 2)).unwrap();
         assert_eq!(again, PreviewShow { start: 2, ..show });
+    }
+
+    #[test]
+    fn a_remote_card_draws_only_the_pictures_its_computer_sent() {
+        // a.png and c.png came; b.pdf (not a picture) didn't.
+        let words = words_of(
+            r#"{"args": ["call", "preview", "show", "--title", "Report", "a.png",
+                "--caption", "The PDF", "b.pdf", "--caption", "Light", "c.png"]}"#,
+        );
+        let show = preview_call(&words).unwrap();
+        let meta = [
+            (format!("{PICTURE_META}2"), "remote:0123456789abcdef:image/t1/f:c".to_owned()),
+            (format!("{PICTURE_META}0"), "remote:0123456789abcdef:image/t1/f:a".to_owned()),
+            ("hal.divider".to_owned(), String::new()),
+        ];
+        let pictures = remote_pictures(show.files.len(), &meta);
+        let card = Card { show: show.clone(), remote: Some(pictures.clone()) };
+        assert_eq!(card.picture(0), Some("remote:0123456789abcdef:image/t1/f:a"));
+        assert_eq!(card.picture(1), None, "the PDF shows its name");
+        assert_eq!(card.picture(2), Some("remote:0123456789abcdef:image/t1/f:c"));
+        // Only what opens something is drawn as clickable.
+        assert!(card.opens(None) && card.opens(Some(0)) && card.opens(Some(2)));
+        assert!(!card.opens(Some(1)));
+        // Its paths are the other computer's: never drawn from here.
+        assert_eq!(heading(&card.show), "Report");
+        // Reopened with the handles only, at the picture clicked.
+        assert_eq!(
+            remote_reopen_args(&show, &pictures, Some(2)).unwrap(),
+            [
+                "1",
+                "--title",
+                "Report",
+                "remote:0123456789abcdef:image/t1/f:a",
+                "--caption",
+                "Light",
+                "remote:0123456789abcdef:image/t1/f:c"
+            ]
+        );
+        assert_eq!(remote_reopen_args(&show, &pictures, Some(0)).unwrap()[0], "0");
+        assert_eq!(remote_reopen_args(&show, &pictures, None).unwrap()[0], "0");
+        // A click on the PDF opens nothing, not another file.
+        assert!(remote_reopen_args(&show, &pictures, Some(1)).is_none());
+        assert!(remote_reopen_args(&show, &pictures, Some(9)).is_none());
+    }
+
+    #[test]
+    fn a_remote_card_without_pictures_shows_names_and_opens_nothing() {
+        // An older computer, or a set of PDFs: nothing sent.
+        let show = preview_call(&words_of(r#"{"args": ["call", "preview", "show", "/s/a.png"]}"#))
+            .unwrap();
+        let pictures = remote_pictures(show.files.len(), &[]);
+        let card = Card { show: show.clone(), remote: Some(pictures.clone()) };
+        assert_eq!(card.picture(0), None);
+        assert!(!card.opens(None) && !card.opens(Some(0)));
+        assert!(remote_reopen_args(&show, &pictures, None).is_none());
+        // A local card draws its own pictures by path.
+        let local = Card { show, remote: None };
+        assert_eq!(local.picture(0), Some("/s/a.png"));
     }
 
     #[test]

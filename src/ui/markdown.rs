@@ -21,6 +21,7 @@ use gpui::{
 };
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Tag, TagEnd};
 
+use crate::computers::links::Origin;
 use crate::ui::{
     Tooltip, fonts,
     icons::Icon,
@@ -751,7 +752,7 @@ struct Ctx<'a> {
     on_link: Option<LinkHandler>,
     image_source: Option<SharedString>,
     /// See [`Navigation::remote`].
-    remote: bool,
+    remote: Option<Rc<Origin>>,
     fences: Option<FenceHandler<'a>>,
     /// For measuring text (a table's columns).
     window: &'a Window,
@@ -799,10 +800,11 @@ pub struct Navigation {
     pub on_link: Option<LinkHandler>,
     pub image_source: Option<SharedString>,
     pub scroll: Option<gpui::ScrollHandle>,
-    /// The text is from a thread on another computer: its file links and
-    /// app references name things there, so only web links and that
+    /// The text is from another computer (a thread there, or a panel it
+    /// draws): its file links name files there and open in a pane that
+    /// computer draws; of its other links only web pages and that
     /// computer's own threads (qualified) open.
-    pub remote: bool,
+    pub remote: Option<Rc<Origin>>,
 }
 
 /// Draw parsed markdown. `id` must be unique among siblings (e.g. the item
@@ -970,22 +972,29 @@ pub fn opens_itself(url: &str) -> bool {
 /// links another plugin claims), anything else with `on_link`, or outside
 /// the app without one.
 pub fn follow_link(url: &str, on_link: Option<&LinkHandler>, window: &mut Window, cx: &mut App) {
-    follow_link_from(url, on_link, None, false, window, cx)
+    follow_link_from(url, on_link, None, None, window, cx)
 }
 
 fn follow_link_from(
     url: &str,
     on_link: Option<&LinkHandler>,
     image_source: Option<(&str, usize)>,
-    remote: bool,
+    remote: Option<&Origin>,
     window: &mut Window,
     cx: &mut App,
 ) {
     let plain = !(crate::plugins::keys::secondary(window.modifiers()) || window.modifiers().alt);
-    if remote && !remote_link_opens(url) {
+    if let Some(origin) = remote {
         // A file or app link in another computer's thread names something
         // there: never this computer's file or thread of the same name.
-        return;
+        if let Some(path) = remote_file_link(url) {
+            let source = image_source.map(|(source, _)| source);
+            crate::computers::links::open_file(origin, &path, url, source, cx);
+            return;
+        }
+        if !remote_link_opens(url) {
+            return;
+        }
     }
     if let Some(path) = local_file_link(url) {
         crate::plugins::registry::open_file_link(path.into_owned(), image_source, cx);
@@ -1011,8 +1020,16 @@ fn follow_link_from(
     }
 }
 
-/// What a link in another computer's thread may open here: a web page, or
-/// another of that computer's threads (qualified, `thread:remote:…`).
+/// The file on another computer a link in its text names: an absolute
+/// path or `file:` URL, as [`local_file_link`] reads one here, or a
+/// `file:/…` reference (an `@file` mention).
+fn remote_file_link(url: &str) -> Option<Cow<'_, str>> {
+    local_file_link(url)
+        .or_else(|| app_reference(url).and_then(|r| r.strip_prefix("file:")).map(Cow::Borrowed))
+}
+
+/// What else a link in another computer's thread may open here: a web
+/// page, or another of that computer's threads (qualified, `thread:remote:…`).
 fn remote_link_opens(url: &str) -> bool {
     is_web(url)
         || url.strip_prefix("thread:").is_some_and(|id| crate::computers::ids::remote(id).is_some())
@@ -1152,16 +1169,16 @@ fn picture(
     };
     let link = link.map(str::to_owned);
     let anchors = ctx.anchors.clone();
-    let remote = ctx.remote;
+    let remote = ctx.remote.clone();
     el.id(ctx.next_id())
         .cursor_pointer()
         .child(image)
         .on_click(move |_, window, cx| {
             if let Some(link) = &link {
                 if !anchors.as_ref().is_some_and(|a| a.follow(link, window, cx)) {
-                    follow_link_from(link, None, None, remote, window, cx);
+                    follow_link_from(link, None, None, remote.as_deref(), window, cx);
                 }
-            } else if !remote {
+            } else if remote.is_none() {
                 let (paths, index) = on_disk(&gallery, index);
                 if !paths.is_empty() {
                     crate::plugins::registry::open_image_gallery(&paths, index, cx);
@@ -1279,7 +1296,7 @@ fn render_runs(inline: &Inline, ctx: &mut Ctx<'_>, color: Hsla, runs: Vec<TextRu
         .collect();
     let on_link = ctx.on_link.clone();
     let image_source = ctx.image_source.clone();
-    let remote = ctx.remote;
+    let remote = ctx.remote.clone();
     let anchors = ctx.anchors.clone();
     let mut interactive =
         InteractiveText::new(ctx.next_id(), text).on_click(ranges, move |ix, window, cx| {
@@ -1291,7 +1308,7 @@ fn render_runs(inline: &Inline, ctx: &mut Ctx<'_>, color: Hsla, runs: Vec<TextRu
                     url,
                     on_link.as_ref(),
                     image_source.as_deref().map(|id| (id, *offset)),
-                    remote,
+                    remote.as_deref(),
                     window,
                     cx,
                 );
@@ -1651,6 +1668,21 @@ mod tests {
         }
         assert!(remote_link_opens("https://example.com"));
         assert!(remote_link_opens("thread:remote:0123456789abcdef:t2"));
+    }
+
+    #[test]
+    fn file_links_in_another_computers_text_name_its_files() {
+        let file = |url| remote_file_link(url).map(Cow::into_owned);
+        assert_eq!(file("/srv/app/a.rs:12").as_deref(), Some("/srv/app/a.rs:12"));
+        assert_eq!(file("file:///srv/app/b%20c.rs").as_deref(), Some("/srv/app/b c.rs"));
+        assert_eq!(file("file:///srv/app/notes.md#L4").as_deref(), Some("/srv/app/notes.md:4"));
+        // An `@file` mention's reference.
+        assert_eq!(file("file:/srv/app/a.rs").as_deref(), Some("/srv/app/a.rs"));
+        for other in
+            ["https://example.com/a.rs", "thread:t1", "src/a.rs", "//host/a", "mailto:a@b.c"]
+        {
+            assert_eq!(file(other), None, "{other}");
+        }
     }
 
     #[test]

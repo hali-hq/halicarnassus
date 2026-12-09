@@ -501,8 +501,8 @@ impl Plugin for Conversation {
                 thinking(thread, id, text, streaming, expanded)
             }
             Item::Tool(tool) if tool.name == "AskUserQuestion" => self.question(thread, id, &tool),
-            Item::Tool(_) if let Some(show) = self.cards.get(&format!("{thread}|{id}")) => {
-                preview_card::card(&format!("{thread}|{id}"), show)
+            Item::Tool(_) if let Some(card) = self.cards.get(&format!("{thread}|{id}")) => {
+                preview_card::card(&format!("{thread}|{id}"), card)
             }
             Item::Tool(tool) => {
                 let running =
@@ -2698,15 +2698,22 @@ fn resolve_mention(kind: MentionKind<'_>, cwd: &str, sent: &[SentThread]) -> Opt
 
 /// A mention in a message of a thread on another computer (whose folder,
 /// `cwd`, is `remote:<server>:<path>`): a thread sent along with it, as
-/// that computer's (qualified with its server). Files there, and threads
-/// found by title (which would be this computer's), stay text.
+/// that computer's (qualified with its server), or a file in its folder
+/// there (the host opens it on that computer). Threads found by title
+/// (which would be this computer's) stay text.
 fn resolve_remote_mention(
     kind: MentionKind<'_>,
     cwd: &str,
     sent: &[SentThread],
 ) -> Option<Resolved> {
-    let MentionKind::Thread(token) = kind else { return None };
-    let server = cwd.strip_prefix(hal_sdk::remote::PREFIX)?.split_once(':')?.0;
+    let (server, folder) = cwd.strip_prefix(hal_sdk::remote::PREFIX)?.split_once(':')?;
+    let token = match kind {
+        MentionKind::Thread(token) => token,
+        MentionKind::File(path) if looks_like_path(path) && hal_sdk::path::is_absolute(folder) => {
+            return Some(Resolved::new(Ref::file(hal_sdk::path::join(folder, path))));
+        }
+        MentionKind::File(_) => return None,
+    };
     let t = sent.iter().find(|t| t.id.is_some() && slug(&t.title) == token)?;
     let id = format!("{}{server}:{}", hal_sdk::remote::PREFIX, t.id.as_deref()?);
     let title = t.title.trim();
@@ -4587,6 +4594,20 @@ mod tests {
         assert!(!foldable("one line"));
         assert!(foldable(&"line\n".repeat(FOLDED_MESSAGE_LINES + 1)));
         assert!(foldable(&"x".repeat(FOLDED_MESSAGE_CHARS + 1)));
+    }
+
+    #[test]
+    fn file_mentions_in_another_computers_thread_name_its_files() {
+        let cwd = "remote:0123456789abcdef:/srv/app";
+        let url = |kind| resolve_mention(kind, cwd, &[]).map(|r| r.url);
+        assert_eq!(url(MentionKind::File("src/a.rs")).as_deref(), Some("file:/srv/app/src/a.rs"));
+        assert_eq!(url(MentionKind::File("/etc/hosts")).as_deref(), Some("file:/etc/hosts"));
+        // Someone, not a file; a thread found by title would be this computer's.
+        assert_eq!(url(MentionKind::File("alice")), None);
+        assert_eq!(url(MentionKind::Thread("fix-it")), None);
+        // A folder there that isn't a path: nothing to join it to.
+        let odd = resolve_mention(MentionKind::File("a.rs"), "remote:0123456789abcdef:new-1", &[]);
+        assert!(odd.is_none());
     }
 
     #[test]

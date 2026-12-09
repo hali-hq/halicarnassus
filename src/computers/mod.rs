@@ -36,6 +36,7 @@ mod driver;
 pub mod forward;
 pub mod ids;
 pub mod images;
+pub mod links;
 pub(crate) mod mirror;
 mod model;
 mod network;

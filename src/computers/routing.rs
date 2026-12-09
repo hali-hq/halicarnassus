@@ -588,6 +588,14 @@ pub fn meta(thread: Remote, item: u64, cx: &App) -> Vec<(String, String)> {
                 .map(|to| (CONTINUE_META.to_owned(), qualify(thread.server, to)));
             recreate.into_iter().chain(elsewhere).collect()
         }
+        // A `hal call preview show`'s pictures, for its card.
+        Some(proto::ItemKind::Tool(tool)) if !tool.images.is_empty() => {
+            let cwd = mirror(cx).and_then(|m| m.summary(thread)).map(|s| s.cwd.as_str());
+            super::links::preview_pictures(thread, tool, cwd.unwrap_or_default())
+                .into_iter()
+                .map(|(ix, handle)| (format!("{}{ix}", super::links::PICTURE_META), handle))
+                .collect()
+        }
         _ => Vec::new(),
     }
 }

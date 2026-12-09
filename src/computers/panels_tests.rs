@@ -1094,6 +1094,9 @@ fn an_unknown_computers_terminal_is_still_a_terminal(cx: &mut gpui::TestAppConte
         let new = format!("remote:{S}:terminal:new");
         assert_eq!(computer_title(&new, cx).as_deref(), Some("New terminal"));
         assert_eq!(computer_title(&format!("remote:{S}:panel:hal.git/history"), cx), None);
+        // A file a link opened is called by its name, as a local one is.
+        let file = format!("remote:{S}:file:/srv/app/notes.md:61");
+        assert_eq!(computer_title(&file, cx).as_deref(), Some("notes.md:61"));
     });
 }
 

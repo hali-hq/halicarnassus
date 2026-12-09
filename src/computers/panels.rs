@@ -2230,9 +2230,19 @@ pub fn computer_title(reference: &str, cx: &App) -> Option<String> {
     let known = cx.try_global::<Panels>().zip(catalog(&remote.server, cx));
     let Some((panels, catalog)) = known else {
         // Its catalog not in yet (the computer offline since this app
-        // started): a terminal is still a terminal, as a local one is called.
-        return terminal_title(&remote.reference).map(str::to_owned);
+        // started): a terminal is still a terminal and a file its name, as
+        // a local one is called.
+        return terminal_title(&remote.reference)
+            .map(str::to_owned)
+            .or_else(|| file_title(&remote));
     };
+    // A file the catalog doesn't list (one a link opened, with its line):
+    // its name, as a local file's pane is called, not the viewer's.
+    if remote.reference.starts_with("file:")
+        && !catalog.entries.iter().any(|e| e.reference == remote.reference)
+    {
+        return file_title(&remote);
+    }
     let project = remote.context.project.as_deref().or_else(|| {
         let thread = remote.context.thread.as_deref()?;
         super::mirror(cx)?.server(&remote.server)?.threads.get(thread).map(|t| t.project.as_str())
@@ -2241,6 +2251,13 @@ pub fn computer_title(reference: &str, cx: &App) -> Option<String> {
     catalog_title(&remote, project, &catalog, names)
         .or_else(|| terminal_title(&remote.reference))
         .map(str::to_owned)
+}
+
+/// A file's title when its computer's catalog doesn't name it, as a local
+/// one is called: the last part of its path (`notes.md:61`).
+fn file_title(remote: &RemoteRef) -> Option<String> {
+    let path = remote.reference.strip_prefix("file:")?;
+    path.rsplit('/').find(|s| !s.is_empty()).map(str::to_owned)
 }
 
 /// A terminal's title when its computer's catalog doesn't name it, as a

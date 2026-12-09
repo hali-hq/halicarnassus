@@ -1957,7 +1957,7 @@ pub fn phone_origin() -> Option<PhoneOrigin> {
 }
 
 /// The host asking a plugin's `call` export, not a `hal call` from a thread.
-fn host_caller() -> t::Caller {
+pub(crate) fn host_caller() -> t::Caller {
     t::Caller { plugin: None, thread: None, cwd: String::new() }
 }
 

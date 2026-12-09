@@ -20,6 +20,11 @@ pub const TOOL: &str = "mcp__hal__hal";
 /// What every call's title starts with.
 pub const APP: &str = "Halicarnassus";
 
+/// The `item-meta` key, followed by a file's place among the call's files
+/// ([`preview_show`]'s), whose value is the handle of the picture another
+/// computer sent with its `preview show` call: what the call's card draws.
+pub const PICTURE_META: &str = "hal.remote-picture:";
+
 /// How a call reads in its row.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HalCall {

@@ -660,6 +660,10 @@ fn modifier_names(m: gpui::Modifiers) -> Vec<String> {
         .collect()
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent flags of one view (fit, passive, frozen, history, gliding, sized), not one state"
+)]
 pub struct PluginView {
     pub plugin: String,
     pub surface: String,
@@ -686,9 +690,10 @@ pub struct PluginView {
     /// A mounted conversation waits for its shared background transcript read.
     history_ready: bool,
     /// It shows a thread on another computer (its reference or its `thread`
-    /// prop is `remote:…`): links in its markdown never open this
-    /// computer's files or threads.
-    remote_thread: bool,
+    /// prop is `remote:…`), or it's a panel another computer draws: links
+    /// in its markdown never open this computer's files or threads, and
+    /// file links open on that computer.
+    remote_links: Option<Rc<crate::computers::links::Origin>>,
     /// Where its gliding nodes were (`glide-nodes`), the id prefixes that
     /// glide, and whether they may glide now: as of this render.
     glides: glide::Tracks,
@@ -974,16 +979,22 @@ fn nesting_refused(
 /// Whether a view mounted with `reference` and `props` shows a thread on
 /// another computer.
 pub(crate) fn shows_remote_thread(reference: &str, props: &str) -> bool {
+    remote_thread_of(reference, props).is_some()
+}
+
+/// The thread on another computer (qualified) a view mounted with
+/// `reference` and `props` shows, if it shows one.
+fn remote_thread_of(reference: &str, props: &str) -> Option<String> {
     use crate::computers::ids::is_remote;
-    if reference.strip_prefix("thread:").is_some_and(is_remote) {
-        return true;
+    if let Some(id) = reference.strip_prefix("thread:").filter(|id| is_remote(id)) {
+        return Some(id.to_owned());
     }
     // Cheap first: most props never mention one.
-    props.contains(crate::computers::ids::PREFIX)
-        && serde_json::from_str::<serde_json::Value>(props)
-            .ok()
-            .and_then(|v| v.get("thread")?.as_str().map(is_remote))
-            .unwrap_or(false)
+    if !props.contains(crate::computers::ids::PREFIX) {
+        return None;
+    }
+    let props = serde_json::from_str::<serde_json::Value>(props).ok()?;
+    props.get("thread")?.as_str().filter(|id| is_remote(id)).map(str::to_owned)
 }
 
 impl PluginView {
@@ -1008,7 +1019,10 @@ impl PluginView {
             parent: mount.parent,
             slot: mount.slot.into(),
         };
-        let remote_thread = shows_remote_thread(&record.reference, &record.props);
+        // A malformed id still isn't this computer's: its links go nowhere.
+        let remote_links = remote_thread_of(&record.reference, &record.props).map(|thread| {
+            Rc::new(crate::computers::links::Origin::thread(&thread).unwrap_or_default())
+        });
         let history = mount
             .reference
             .strip_prefix("thread:")
@@ -1038,7 +1052,7 @@ impl PluginView {
             passive: false,
             frozen: false,
             history_ready,
-            remote_thread,
+            remote_links,
             glides: glide::Tracks::default(),
             glide_prefixes: Vec::new(),
             gliding: false,
@@ -1099,8 +1113,12 @@ impl PluginView {
         let drag_owner = remote_drag_owner(&remote.server, &plugin);
         let key = panels::scope_key(&remote.server, handle);
         let mut view = Self::new(key, surface, mount, cx);
-        // Links in what it draws never open this computer's files or threads.
-        view.remote_thread = true;
+        // Links in what it draws never open this computer's files or
+        // threads: its file links open there.
+        view.remote_links = Some(Rc::new(crate::computers::links::Origin {
+            server: remote.server.clone(),
+            context: remote.context.clone(),
+        }));
         view.remote = Some(RemoteView {
             server: remote.server.clone(),
             mount: handle,
@@ -1581,7 +1599,7 @@ impl PluginView {
                     }
                     _ => None,
                 };
-                let remote = self.remote_thread;
+                let remote = self.remote_links.clone();
                 let mut fences = |lang: &str, source: &SharedString| self.fence(lang, source, cx);
                 let md = markdown::render(
                     "md",
@@ -1647,7 +1665,17 @@ impl PluginView {
                         .unwrap_or(path);
                     let image = if crate::computers::images::is_handle(remote) {
                         // Another computer's picture: from memory, never a file.
-                        crate::computers::images::element(remote, cx)
+                        let image = crate::computers::images::element(remote, cx);
+                        // A thumbnail, once it's here, is drawn on a tile's surface,
+                        // as a local one is: what a card shows under it until then
+                        // (the file's name) doesn't show through a transparent one.
+                        let here = path.starts_with("thumbnail:")
+                            && crate::computers::images::held(remote, cx).is_some();
+                        if here {
+                            image.bg(resolve_color(&t::Color::Token("code-bg".into())))
+                        } else {
+                            image
+                        }
                     } else if let Some(file) = path.strip_prefix("thumbnail:") {
                         crate::ui::thumbnail::thumbnail(file)
                     } else if let Some(file) = path.strip_prefix("scoped-image:") {
