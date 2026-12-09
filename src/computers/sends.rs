@@ -27,12 +27,15 @@
 //!   a model and mode, until the first submit sends `NewThread` (which
 //!   creates and sends in one go). The draft is bound to the thread the
 //!   server started; until then a failed send leaves it as it was.
-//! - **Memory only:** nothing here is written anywhere.
+//! - **Saved:** only the drafts whose thread hasn't started, as the user
+//!   set them up ([`SavedDraft`], in Settings), so a pane or composer that
+//!   names one finds it again after a restart. Sends stay in memory.
 
 use std::{collections::BTreeMap, sync::Arc};
 
 use hal_remote_client::{Error, HOLD_MS, HeldOp, for_computer};
 use hal_remote_proto::{self as proto, Request, Response};
+use serde::{Deserialize, Serialize};
 
 use super::ids::qualify;
 
@@ -47,6 +50,8 @@ pub const MAX_ROUNDS: u32 = 3;
 const MAX_FINISHED: usize = 50;
 /// The most drafts kept (the oldest that started their thread go first).
 const MAX_DRAFTS: usize = 64;
+/// The most drafts saved over a restart (the newest).
+const MAX_SAVED_DRAFTS: usize = 16;
 /// What every draft's id (after the server) starts with. Server thread ids
 /// are UUIDs, so none looks like one.
 const DRAFT: &str = "new-";
@@ -234,6 +239,39 @@ impl Draft {
     }
 }
 
+/// A draft whose thread hasn't started, as Settings keeps it: where it
+/// starts and with what, all the user's own choices.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedDraft {
+    /// Qualified (`remote:<server>:new-…`).
+    pub id: String,
+    pub server: String,
+    pub project: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<proto::PermissionMode>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub new_worktree: bool,
+}
+
+/// Settings' saved drafts: one this build can't read is left out, not the
+/// whole file.
+pub fn lenient_drafts<'de, D>(deserializer: D) -> Result<Vec<SavedDraft>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    // Read whole first, as `store::lenient` does: a value of the wrong
+    // shape is consumed, so the rest of the file still reads.
+    let value = serde_json::Value::deserialize(deserializer)?;
+    let entries: Vec<serde_json::Value> = serde_json::from_value(value).unwrap_or_default();
+    Ok(entries.into_iter().filter_map(|v| serde_json::from_value(v).ok()).collect())
+}
+
 /// Whether a new thread's first message may go to its computer now: the
 /// app's side of the gate the link keeps too
 /// ([`hal_remote_client::Session::offers_project`]).
@@ -342,6 +380,59 @@ impl Sends {
 
     pub fn draft(&self, id: &str) -> Option<&Draft> {
         self.drafts.get(id)
+    }
+
+    /// The drafts to keep over a restart: those whose thread hasn't
+    /// started, oldest first.
+    pub fn saved_drafts(&self) -> Vec<SavedDraft> {
+        let mut open: Vec<(&String, &Draft)> =
+            self.drafts.iter().filter(|(_, d)| d.thread.is_none()).collect();
+        open.sort_by_key(|(_, d)| d.made);
+        let newest = open.len().saturating_sub(MAX_SAVED_DRAFTS);
+        open.into_iter()
+            .skip(newest)
+            .map(|(id, d)| SavedDraft {
+                id: id.clone(),
+                server: d.server.clone(),
+                project: d.project.clone(),
+                model: d.model.clone(),
+                account: d.account.clone(),
+                effort: d.effort.clone(),
+                mode: d.mode,
+                new_worktree: d.new_worktree,
+            })
+            .collect()
+    }
+
+    /// Drafts kept from before ([`Sends::saved_drafts`]), oldest first. One
+    /// whose computer isn't `paired` any more (forgotten meanwhile), or
+    /// whose id isn't a draft of its computer, is left out.
+    pub fn restore_drafts(&mut self, saved: Vec<SavedDraft>, paired: impl Fn(&str) -> bool) {
+        for s in saved {
+            let valid = super::ids::remote(&s.id)
+                .is_some_and(|r| r.server == s.server && is_draft(r.id) && paired(r.server));
+            let std::collections::btree_map::Entry::Vacant(slot) = self.drafts.entry(s.id) else {
+                continue;
+            };
+            if !valid {
+                continue;
+            }
+            self.next_draft += 1;
+            slot.insert(Draft {
+                server: s.server,
+                project: s.project,
+                model: s.model,
+                account: s.account,
+                effort: s.effort,
+                mode: s.mode,
+                new_worktree: s.new_worktree,
+                made: self.next_draft,
+                ..Draft::default()
+            });
+        }
+        for _ in MAX_DRAFTS..self.drafts.len() {
+            self.drop_oldest_draft();
+        }
     }
 
     #[cfg(test)]

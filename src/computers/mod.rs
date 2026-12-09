@@ -44,7 +44,7 @@ mod panel_nodes;
 pub mod panels;
 pub mod routing;
 pub(crate) mod secrets;
-mod sends;
+pub(crate) mod sends;
 pub mod term_close;
 pub mod term_worker;
 pub mod terminals;
@@ -161,9 +161,10 @@ pub fn init(cx: &mut App) {
     })
     .detach();
     let saved = crate::settings::get(|s| s.computers.clone());
+    let (pins, drafts) = crate::settings::get(|s| (s.remote_pins.clone(), s.remote_drafts.clone()));
+    let acting = actions::Acting::load(pins, drafts, |id| saved.iter().any(|c| c.id == id));
     let model = Computers::load(saved);
-    let pins = crate::settings::get(|s| s.remote_pins.clone());
-    cx.set_global(Remotes { acting: actions::Acting::load(pins), ..Remotes::default() });
+    cx.set_global(Remotes { acting, ..Remotes::default() });
     cx.set_global(Global_ {
         model,
         tx,

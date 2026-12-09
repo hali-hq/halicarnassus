@@ -41,7 +41,9 @@ keeps pictures attached to remote threads in memory only (`src/computers/outgoin
 - **Offline:** the section keeps what it last had, greyed and marked offline, and a loaded
   thread stays readable. **Sending while offline is held and goes on reconnect**, as on the
   phone: a held message (or new thread) shows as waiting, can be cancelled, and says whether
-  it was sent, is waiting, or failed. Memory only: nothing remote is written to disk.
+  it was sent, is waiting, or failed. What a computer sends stays in memory: nothing of it is
+  written to disk. The user's own drafts, half-written answers and a new thread's settings
+  (project, model, worktree choice) are saved like a local thread's (#577).
 - **Network:** Tailscale, plus the direct local-network path found over Bonjour/mDNS. **Linux
   servers advertise over mDNS too** (today the Linux side is a no-op), so the phone and the
   desktop find a Linux server on the LAN after its address changes.
@@ -194,9 +196,10 @@ watches, process starts, or unintended context in the outgoing message.
 - Earlier pages: loading and end states, and the scroll anchor kept on prepend.
 - After reconnect, reconcile deletes missed offline against the project lists (the first
   sync is projects, then separate thread events).
-- Memory only: remote content stays out of session saves and the composer's saved drafts and
-  attachments; notification, history and layout caches are audited, including forgetting a
-  server while it's offline.
+- Memory only for remote content (what a computer sends): it stays out of session saves, and
+  pictures held for another computer aren't saved; notification, history and layout caches
+  are audited, including forgetting a server while it's offline. The user's own drafts,
+  half-written answers and a new thread's settings are saved (#577).
 
 ### Pins, unseen and notifications (stage 4)
 

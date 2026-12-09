@@ -908,3 +908,153 @@ fn a_draft_in_a_new_worktree_asks_for_one() {
     let (_, _, request) = call(&pump(&mut sends, true));
     assert!(matches!(request, Request::NewThread(n) if !n.new_worktree));
 }
+
+// ---- Drafts kept over a restart (#577) ----
+
+/// A draft set up as the user left it: another project, a model on an
+/// account, an effort, a mode and a new worktree.
+fn set_up_draft(sends: &mut Sends) -> (String, String) {
+    let draft = sends.new_draft(S, "/srv/first");
+    let inner = draft.strip_prefix(&format!("remote:{S}:")).unwrap().to_owned();
+    let d = sends.draft_mut(&draft).unwrap();
+    d.project = APP.into();
+    d.model = Some("hal.claude:opus".into());
+    d.account = Some("work".into());
+    d.effort = Some("high".into());
+    d.mode = Some(proto::PermissionMode::Plan);
+    d.new_worktree = true;
+    (draft, inner)
+}
+
+/// Saved as Settings writes it, and read back into a new app's sends.
+fn restarted(sends: &Sends) -> Sends {
+    let json = serde_json::to_string(&sends.saved_drafts()).unwrap();
+    let saved: Vec<SavedDraft> = serde_json::from_str(&json).unwrap();
+    let mut after = Sends::default();
+    after.restore_drafts(saved, |server| server == S);
+    after
+}
+
+#[test]
+fn a_draft_comes_back_after_a_restart_with_where_and_how_it_starts() {
+    let mut sends = Sends::default();
+    let (draft, _) = set_up_draft(&mut sends);
+    // One that started its thread isn't kept: its pane moved to the thread.
+    let started = sends.new_draft(S, APP);
+    let inner = started.strip_prefix(&format!("remote:{S}:")).unwrap().to_owned();
+    let op = sends.add(S, &inner, "go".into(), 0, false, NOW).unwrap();
+    let (_, attempt, _) = call(&pump(&mut sends, true));
+    sends.answered(&op, attempt, Ok(Response::ThreadStarted { thread: "t9".into() }));
+
+    let after = restarted(&sends);
+    assert!(after.draft(&started).is_none());
+    let d = after.draft(&draft).unwrap();
+    assert_eq!((d.server.as_str(), d.project.as_str()), (S, APP));
+    assert_eq!(d.model.as_deref(), Some("hal.claude:opus"));
+    assert_eq!(d.account.as_deref(), Some("work"));
+    assert_eq!(d.effort.as_deref(), Some("high"));
+    assert_eq!(d.mode, Some(proto::PermissionMode::Plan));
+    assert!(d.new_worktree && d.thread.is_none());
+    assert_eq!(after.draft_folders(S), vec![APP.to_owned()]);
+}
+
+#[test]
+fn a_restored_draft_starts_its_thread_once_in_its_project() {
+    let mut sends = Sends::default();
+    let (draft, inner) = set_up_draft(&mut sends);
+    let mut after = restarted(&sends);
+    let op = after.add(S, &inner, "start".into(), 0, false, NOW).unwrap();
+    // Its first message is on its way: no second one, no second thread.
+    assert!(after.add(S, &inner, "again".into(), 0, false, NOW).is_err());
+    let (called, attempt, request) = call(&pump(&mut after, true));
+    assert_eq!(called, op);
+    let Request::NewThread(new) = request else { panic!("not a new thread") };
+    assert_eq!(new.cwd, APP);
+    assert!(new.new_worktree);
+    assert_eq!(new.model.as_deref(), Some("hal.claude:opus"));
+    assert_eq!(new.account.as_deref(), Some("work"));
+    assert_eq!(new.effort.as_deref(), Some("high"));
+    assert_eq!(new.mode, Some(proto::PermissionMode::Plan));
+    assert!(pump(&mut after, true).is_empty());
+    let bound = after.answered(&op, attempt, Ok(Response::ThreadStarted { thread: "t9".into() }));
+    assert_eq!(bound, Some(Bound { draft, thread: qualify(S, "t9") }));
+    // Started: nothing of it is kept any more.
+    assert!(after.saved_drafts().is_empty());
+}
+
+#[test]
+fn a_restored_draft_whose_project_is_gone_stops_unsent_and_stays() {
+    let mut sends = Sends::default();
+    let (draft, inner) = set_up_draft(&mut sends);
+    let mut after = restarted(&sends);
+    let op = after.add(S, &inner, "start".into(), 0, false, NOW).unwrap();
+    assert!(after.pump(|_| true, gone).is_empty());
+    let send = after.get(&op).unwrap();
+    assert_eq!(send.state, State::Failed);
+    assert!(send.error.as_deref().unwrap().contains("isn't on Ada's MacBook Pro any more"));
+    assert_eq!(send.text, "start");
+    assert_eq!(after.draft(&draft).unwrap().project, APP);
+}
+
+#[test]
+fn a_forgotten_computers_drafts_and_bad_ids_dont_come_back() {
+    let mut sends = Sends::default();
+    let (draft, _) = set_up_draft(&mut sends);
+    let mut saved = sends.saved_drafts();
+    let other = SavedDraft { id: qualify("fedcba9876543210", "new-1"), ..saved[0].clone() };
+    let not_a_draft = SavedDraft { id: qualify(S, "t1"), ..saved[0].clone() };
+    let elsewhere = SavedDraft {
+        id: qualify("fedcba9876543210", "new-2"),
+        server: S.into(),
+        ..saved[0].clone()
+    };
+    saved.extend([other.clone(), not_a_draft.clone(), elsewhere.clone()]);
+    let mut after = Sends::default();
+    after.restore_drafts(saved.clone(), |server| server == S);
+    assert!(after.draft(&draft).is_some());
+    assert!(after.draft(&not_a_draft.id).is_none());
+    assert!(after.draft(&elsewhere.id).is_none());
+    assert!(after.draft(&other.id).is_none());
+    // Forgotten: none of its drafts at all.
+    let mut forgotten = Sends::default();
+    forgotten.restore_drafts(saved, |_| false);
+    assert!(forgotten.saved_drafts().is_empty());
+}
+
+#[test]
+fn settings_from_before_drafts_were_kept_still_load() {
+    let old: crate::settings::Settings =
+        serde_json::from_str(r#"{"remote_pins":{"remote:s:/p":["remote:s:t1"]}}"#).unwrap();
+    assert!(old.remote_drafts.is_empty());
+    // The fewest fields a saved draft has.
+    let json = format!(r#"[{{"id":"remote:{S}:new-1","server":"{S}","project":"/srv/app"}}]"#);
+    let saved: Vec<SavedDraft> = serde_json::from_str(&json).unwrap();
+    let mut sends = Sends::default();
+    sends.restore_drafts(saved, |_| true);
+    let d = sends.draft(&qualify(S, "new-1")).unwrap();
+    assert!(d.model.is_none() && d.mode.is_none() && !d.new_worktree);
+    // An entry this build can't read goes; the rest stays.
+    let mixed = format!(
+        r#"{{"remote_pins":{{"remote:s:/p":["remote:s:t1"]}},"remote_drafts":[
+            {{"id":"remote:{S}:new-1","server":"{S}","project":7}},
+            {{"id":"remote:{S}:new-2","server":"{S}","project":"/srv/app"}},
+            "not a draft"]}}"#
+    );
+    let read: crate::settings::Settings = serde_json::from_str(&mixed).unwrap();
+    let ids: Vec<&str> = read.remote_drafts.iter().map(|d| d.id.as_str()).collect();
+    assert_eq!(ids, [qualify(S, "new-2")]);
+    assert_eq!(read.remote_pins.len(), 1);
+    // Not a list at all: no drafts, and the rest of the file still reads.
+    let wrong = r#"{"remote_drafts":{"x":1},"remote_pins":{"remote:s:/p":["remote:s:t1"]}}"#;
+    let read: crate::settings::Settings = serde_json::from_str(wrong).unwrap();
+    assert!(read.remote_drafts.is_empty());
+    assert_eq!(read.remote_pins.len(), 1);
+}
+
+#[test]
+fn only_the_newest_drafts_are_saved() {
+    let mut sends = Sends::default();
+    let made: Vec<String> = (0..20).map(|_| sends.new_draft(S, APP)).collect();
+    let saved: Vec<String> = sends.saved_drafts().into_iter().map(|d| d.id).collect();
+    assert_eq!(saved, made[4..]);
+}

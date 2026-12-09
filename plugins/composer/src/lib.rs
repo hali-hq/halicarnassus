@@ -33,6 +33,9 @@ const ID: &str = "hal.composer";
 const COMPOSER_PANEL: &str = "composer";
 /// Session-state key holding the persisted part of [`Composer`].
 const SESSION_KEY: &str = "composer";
+/// What the host names a picture held in memory for another computer
+/// (`src/computers/outgoing.rs`).
+const REMOTE_ATTACHMENT: &str = "remote:~:attachment/";
 /// `host::kv_*`: the models left out of the picker, a JSON array of their
 /// exact ids (`claude-haiku-5-5`, `hal.codex:gpt-6.2-sol`). A model that's
 /// new isn't in it, so it shows (and [`KNOWN_MODELS_KEY`] announces it).
@@ -1571,22 +1574,35 @@ impl Composer {
         }
     }
 
-    /// Saved: never another computer's threads' drafts (Welcome doesn't
-    /// make those, but nothing of them is kept on disk either way).
+    /// Saved: Welcome's setup drafts, which are only ever local threads'
+    /// (another computer's threads' drafts are kept in [`Self::saved`]).
     fn save_setup_drafts(&self) {
         let mut kept = self.setup_drafts.clone();
         kept.retain(|thread, _| !hal_sdk::is_remote(thread));
         host::kv_set("setup-drafts", util::save(&kept).as_deref());
     }
 
-    /// What's kept of it (over a reload, and in the session store): nothing
-    /// of another computer's threads, whose drafts stay in memory only.
+    /// What's kept of it (over a reload, and in the session store): every
+    /// thread's draft, another computer's (by qualified id) too. Not a
+    /// picture for another computer (`remote:~:attachment/…`): it's held in
+    /// the host's memory, so a restart would leave a handle that can't send.
     fn saved(&self) -> String {
+        use hal_sdk::json::Value;
         let mut saved = hal_sdk::json::Persist::to_json(self);
-        if let hal_sdk::json::Value::Object(map) = &mut saved
-            && let Some(hal_sdk::json::Value::Object(threads)) = map.get_mut("threads")
+        if let Value::Object(map) = &mut saved
+            && let Some(Value::Object(threads)) = map.get_mut("threads")
         {
-            threads.retain(|thread, _| !hal_sdk::is_remote(thread));
+            for thread in threads.values_mut() {
+                if let Value::Object(st) = thread
+                    && let Some(Value::Array(atts)) = st.get_mut("attachments")
+                {
+                    atts.retain(|a| {
+                        !a.get("path")
+                            .and_then(Value::as_str)
+                            .is_some_and(|p| p.starts_with(REMOTE_ATTACHMENT))
+                    });
+                }
+            }
         }
         saved.to_string()
     }
@@ -3880,6 +3896,47 @@ mod tests {
         let composer = Composer { next_import: 6, ..Composer::default() };
         let back = Composer::from_json(&composer.to_json()).expect("a composer");
         assert_eq!(back.next_import, 6);
+    }
+
+    /// Another computer's drafts (a started thread's and a new thread's) are
+    /// kept like a local one's, by qualified id.
+    #[test]
+    fn remote_drafts_are_saved_like_local_ones() {
+        let mut composer = Composer::default();
+        for (id, text) in [
+            ("5d2c-local", "local text"),
+            ("remote:0123456789abcdef:t1", "half a message"),
+            ("remote:0123456789abcdef:new-7", "a new thread's first message"),
+        ] {
+            composer.threads.entry(id.into()).or_default().text = text.into();
+        }
+        let back = util::restore::<Composer>(Some(composer.saved())).expect("a composer");
+        assert_eq!(back.threads["remote:0123456789abcdef:t1"].text, "half a message");
+        assert_eq!(
+            back.threads["remote:0123456789abcdef:new-7"].text,
+            "a new thread's first message"
+        );
+        assert_eq!(back.threads["5d2c-local"].text, "local text");
+    }
+
+    /// A picture held in the host's memory for another computer isn't kept:
+    /// after a restart its handle would refuse to send. A file is.
+    #[test]
+    fn pictures_held_for_another_computer_arent_saved() {
+        let mut composer = Composer::default();
+        let st = composer.threads.entry("remote:0123456789abcdef:new-7".into()).or_default();
+        st.text = "look".into();
+        let att = |path: &str| Att {
+            path: path.into(),
+            media_type: "image/png".into(),
+            name: "a".into(),
+        };
+        st.attachments = vec![att("remote:~:attachment/9.png"), att("/Users/me/a.png")];
+        let back = util::restore::<Composer>(Some(composer.saved())).expect("a composer");
+        let st = &back.threads["remote:0123456789abcdef:new-7"];
+        assert_eq!(st.text, "look");
+        let paths: Vec<&str> = st.attachments.iter().map(|a| a.path.as_str()).collect();
+        assert_eq!(paths, ["/Users/me/a.png"]);
     }
 
     #[test]

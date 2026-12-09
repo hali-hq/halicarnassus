@@ -75,6 +75,7 @@ impl ProjectSettings {
 }
 
 #[derive(Serialize, Deserialize)]
+#[expect(clippy::struct_excessive_bools, reason = "independent user settings, one toggle each")]
 pub struct Settings {
     /// The Claude config folder (see `claude::config_dir`). `None`: the default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -178,6 +179,15 @@ pub struct Settings {
     /// id, in order (qualified thread ids only: nothing of their content).
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub remote_pins: std::collections::BTreeMap<String, Vec<String>>,
+    /// New threads on other computers before their first message, oldest
+    /// first: where each starts and with what, so a restart keeps them.
+    /// An entry this build can't read is dropped, not the whole file.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::computers::sends::lenient_drafts"
+    )]
+    pub remote_drafts: Vec<crate::computers::sends::SavedDraft>,
 }
 
 /// The app's icons: the same rendered temple in several settings and styles.
@@ -291,6 +301,7 @@ impl Default for Settings {
             remote_lan_port: None,
             computers: Vec::new(),
             remote_pins: std::collections::BTreeMap::new(),
+            remote_drafts: Vec::new(),
         }
     }
 }

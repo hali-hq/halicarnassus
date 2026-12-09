@@ -210,7 +210,7 @@ fn subscriptions_are_counted() {
     mirror.set_servers(vec![info(A, ServerState::Connected)]);
     let open = Sub::Open { server: A.into(), thread: "t1".into() };
     let close = Sub::Close { server: A.into(), thread: "t1".into() };
-    assert_eq!(mirror.set_consumers(&shown(&[(A, "t1", 1)])), [open.clone()]);
+    assert_eq!(mirror.set_consumers(&shown(&[(A, "t1", 1)])), std::slice::from_ref(&open));
     mirror.apply(
         A,
         Changes {

@@ -15,8 +15,9 @@
 //! - **Seen** is the computer's: a visit here tells it.
 //! - **Alerts** come from the computer's own notifications ([`Alerts`]).
 //! - **Pictures** come when drawn, into memory (`images.rs`).
-//! - **Pins** are this computer's own, by qualified id: the only thing here
-//!   that's saved (opaque ids, in Settings).
+//! - **Pins** are this computer's own, by qualified id, saved in Settings.
+//! - **Drafts** whose thread hasn't started are saved in Settings too, as
+//!   the user set them up ([`sends::SavedDraft`]).
 //!
 //! Nothing a computer sends is written to this one's disk.
 
@@ -88,12 +89,21 @@ pub struct Acting {
     timer: Option<(u64, gpui::Task<()>)>,
     /// Each computer's archived threads, and a fork to go to once listed.
     pub ops: super::thread_ops::Ops,
+    /// The drafts last given to Settings (none: not since launch).
+    saved_drafts: Option<Vec<sends::SavedDraft>>,
 }
 
 impl Acting {
-    /// What Settings kept: the pins.
-    pub fn load(pins: BTreeMap<String, Vec<String>>) -> Self {
-        Acting { pins, ..Acting::default() }
+    /// What Settings kept: the pins, and the drafts of the computers still
+    /// `paired`.
+    pub fn load(
+        pins: BTreeMap<String, Vec<String>>,
+        drafts: Vec<sends::SavedDraft>,
+        paired: impl Fn(&str) -> bool,
+    ) -> Self {
+        let mut acting = Acting { pins, ..Acting::default() };
+        acting.sends.restore_drafts(drafts, paired);
+        acting
     }
 
     /// Server `server` connected again: the folders to ask again, those
@@ -568,6 +578,7 @@ fn bind(bound: &sends::Bound, cx: &mut App) {
     }
     touch(&bound.draft, cx);
     touch(&bound.thread, cx);
+    save_drafts(cx);
 }
 
 /// Keep one timer for the earliest send waiting here to run out.
@@ -678,6 +689,7 @@ pub fn new_draft(plugin: &str, folder: Remote, cx: &mut App) {
     }
     let Some(acting) = acting_of(cx) else { return };
     let id = acting.sends.new_draft(folder.server, folder.id);
+    save_drafts(cx);
     // Asked again: the default follows the thread the computer used last.
     want_models(folder.server, folder.id, true, cx);
     app_state::get(cx).update(cx, |s, cx| s.select_remote(id, cx));
@@ -772,6 +784,7 @@ pub fn change_draft(id: &str, change: DraftChange, cx: &mut App) {
         }
         DraftChange::NewWorktree => draft.new_worktree = true,
     }
+    save_drafts(cx);
     touch(id, cx);
 }
 
@@ -920,6 +933,7 @@ pub fn set(plugin: &str, thread: Remote, setting: Setting, cx: &mut App) {
             Setting::Effort(effort) => draft.effort = effort,
             Setting::Mode(mode) => draft.mode = Some(to_mode(mode)),
         }
+        save_drafts(cx);
         touch(&qualified, cx);
         return;
     }
@@ -1404,6 +1418,7 @@ pub fn forgotten(server: &str, cx: &mut App) {
     if pins_changed {
         save_pins(cx);
     }
+    save_drafts(cx);
     arm(cx);
 }
 
@@ -1457,6 +1472,30 @@ fn save_pins(cx: &mut App) {
         });
         if let Err(err) = saved {
             log!("[computers] couldn't save the pins of remote threads: {err}");
+        }
+    })
+    .detach();
+}
+
+/// Save the drafts whose thread hasn't started, off the main thread, when
+/// they changed. The newest save wins, as for [`save_pins`].
+fn save_drafts(cx: &mut App) {
+    static LATEST: AtomicU64 = AtomicU64::new(0);
+    let Some(acting) = acting_of(cx) else { return };
+    let drafts = acting.sends.saved_drafts();
+    if acting.saved_drafts.as_ref() == Some(&drafts) {
+        return;
+    }
+    acting.saved_drafts = Some(drafts.clone());
+    let seq = LATEST.fetch_add(1, Ordering::SeqCst) + 1;
+    cx.background_spawn(async move {
+        let saved = crate::settings::update(|s| {
+            if LATEST.load(Ordering::SeqCst) == seq {
+                s.remote_drafts = drafts;
+            }
+        });
+        if let Err(err) = saved {
+            log!("[computers] couldn't save the new threads drafted for other computers: {err}");
         }
     })
     .detach();

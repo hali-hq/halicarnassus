@@ -233,8 +233,10 @@ impl Plugin for Conversation {
         if let Some(saved) = util::restore::<Conversation>(previous) {
             *self = saved;
         }
-        // Answered, skipped or deleted while this wasn't running.
-        self.drafts.retain(|slot, _| question_pending(slot));
+        // Answered, skipped or deleted while this wasn't running. Another
+        // computer's card may not be here yet (its transcript comes once
+        // shown): kept until it says the question is settled.
+        self.drafts.retain(|slot, _| keep_on_load(slot));
         // A file or terminal tab can have focus while the last conversation
         // is still the active thread. Its shortcuts belong to its views.
         host::scope_commands(&["interrupt", "drawer", "fork", "fork-last-turn"].map(str::to_owned));
@@ -1051,21 +1053,26 @@ fn group_key(
 }
 
 /// What's kept of the conversation's state (over a reload, and in the
-/// session store): no half-written answers to another computer's questions,
-/// which stay in memory only.
+/// session store): half-written answers included, another computer's too.
 fn saved(conversation: &Conversation) -> String {
-    let mut saved = hal_sdk::json::Persist::to_json(conversation);
-    if let hal_sdk::json::Value::Object(map) = &mut saved
-        && let Some(hal_sdk::json::Value::Object(drafts)) = map.get_mut("drafts")
-    {
-        drafts.retain(|slot, _| !slot_thread(slot).is_some_and(hal_sdk::is_remote));
-    }
-    saved.to_string()
+    hal_sdk::json::Persist::to_json(conversation).to_string()
 }
 
 /// The thread of a "<thread>|<item>" slot.
 fn slot_thread(slot: &str) -> Option<&str> {
     slot.rsplit_once('|').map(|(thread, _)| thread)
+}
+
+/// Whether a half-written answer in `slot` is kept at load: its question
+/// still waits, or it's another computer's and its item isn't known yet.
+fn keep_on_load(slot: &str) -> bool {
+    match slot.rsplit_once('|') {
+        Some((thread, item)) if hal_sdk::is_remote(thread) => {
+            let known = item.parse().ok().and_then(|item| host::thread_item(thread, item));
+            known.is_none() || question_pending(slot)
+        }
+        _ => question_pending(slot),
+    }
 }
 
 /// Whether the question card at "<thread>|<item>" still waits for an answer:
@@ -4527,14 +4534,15 @@ mod tests {
     }
 
     #[test]
-    fn answers_to_other_computers_questions_are_never_saved() {
+    fn answers_to_other_computers_questions_are_saved_like_local_ones() {
         let mut conversation = Conversation::default();
         let draft = || Draft { other: vec!["my half-written answer".into()], ..Draft::default() };
         conversation.drafts.insert("remote:s1:t1|7".into(), draft());
         conversation.drafts.insert("5d2c-local|7".into(), draft());
         let saved = saved(&conversation);
-        assert!(saved.contains("5d2c-local|7"), "{saved}");
-        assert!(!saved.contains("remote:s1:t1"), "{saved}");
+        let back = util::restore::<Conversation>(Some(saved)).unwrap();
+        assert_eq!(back.drafts.len(), 2);
+        assert_eq!(back.drafts["remote:s1:t1|7"].other, vec!["my half-written answer"]);
     }
 
     #[test]

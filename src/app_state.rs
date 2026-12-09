@@ -4714,7 +4714,7 @@ mod scratch_tests {
         });
         app.update(|cx| {
             let (movers, folder) = state.read(cx).check_move(&id, &gone, cx).unwrap();
-            assert_eq!(movers, [thread.clone()]);
+            assert_eq!(movers, std::slice::from_ref(&thread));
             assert_eq!(folder, gone);
             state.update(cx, |s, cx| s.move_thread_to_folder(&id, &gone, cx)).unwrap();
             let t = thread.read(cx);

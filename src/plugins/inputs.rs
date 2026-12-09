@@ -83,9 +83,10 @@ pub fn export(cx: &App) -> Vec<InputHandoff> {
     inputs
         .map
         .iter()
-        // An input for another computer's thread (`composer:remote:…`)
-        // isn't handed over: the handoff is written to disk.
-        .filter(|(_, id, _)| !id.contains(crate::computers::ids::PREFIX))
+        // A local plugin's input for another computer's thread
+        // (`composer:remote:…`) is the user's draft and is handed over like
+        // a local one; an input in another computer's own view isn't.
+        .filter(|(plugin, _, _)| !crate::computers::ids::is_remote(plugin))
         .filter_map(|(plugin, id, entry)| {
             let input = entry.entity.read(cx);
             (!input.text().is_empty()).then(|| InputHandoff {
@@ -566,6 +567,36 @@ pub fn set_chips(plugin: &str, id: &str, chips: Vec<t::InputChip>, cx: &mut App)
 
 #[cfg(test)]
 mod tests {
+    /// A restart hands over a local plugin's input for another computer's
+    /// thread (the user's draft), never an input in that computer's view.
+    #[gpui::test]
+    fn the_handoff_keeps_drafts_for_other_computers_not_their_views(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let server = "0123456789abcdef";
+            let mount = crate::computers::panels::scope_key(server, 3);
+            for (plugin, id) in [
+                ("hal.composer", format!("composer:remote:{server}:t1")),
+                ("hal.composer", "composer:5d2c-local".to_owned()),
+                (mount.as_str(), "search".to_owned()),
+            ] {
+                let entity = cx.new(|cx| {
+                    let mut input = TextInput::new("", cx);
+                    input.restore(format!("typed in {id}"), 0);
+                    input
+                });
+                let entry = InputEntry {
+                    entity,
+                    view: None,
+                    _subscription: gpui::Subscription::new(|| {}),
+                };
+                cx.default_global::<Inputs>().map.insert(plugin, id, entry);
+            }
+            let mut ids: Vec<String> = export(cx).into_iter().map(|h| h.id).collect();
+            ids.sort();
+            assert_eq!(ids, ["composer:5d2c-local", &format!("composer:remote:{server}:t1")]);
+        });
+    }
+
     #[gpui::test]
     fn a_queued_focus_its_mount_lost_meanwhile_isnt_given(cx: &mut gpui::TestAppContext) {
         use std::cell::Cell;
