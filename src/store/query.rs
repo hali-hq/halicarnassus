@@ -104,10 +104,52 @@ pub async fn run(args: &[String]) -> Result<String> {
         _ => bail!("Usage: hal query [--format json|csv] '<SELECT ...>'"),
     };
     ensure!(matches!(format, "json" | "csv"), "Choose --format json or csv");
-    execute(super::database::database()?, sql, format).await
+    execute(&*shared_reader(&QUERY).await?, sql, format).await
 }
 
-async fn execute(db: &Database, sql: &str, format: &str) -> Result<String> {
+/// A read-only connection to `db` with the `thread_stats` and `turn_usage`
+/// views. Turso takes the write lock to create a view, even a temporary one:
+/// made while a save writes, they wait for it (up to `WRITE_LOCK_WAIT`), so
+/// the store's reads share one connection that makes them once
+/// (`shared_reader`).
+pub(super) async fn reader(db: &Database) -> Result<Connection> {
+    let c = db.connect()?;
+    c.busy_timeout(super::database::WRITE_LOCK_WAIT)?;
+    c.execute(THREAD_STATS_VIEW, ()).await?;
+    c.execute(TURN_USAGE_VIEW, ()).await?;
+    c.execute("PRAGMA query_only=1", ()).await?;
+    c.set_query_timeout(Duration::from_secs(10))?;
+    Ok(c)
+}
+
+/// A kept read connection: `shared_reader` makes it on first use.
+pub(super) type Reader = futures::lock::Mutex<Option<Connection>>;
+
+/// `hal query`'s read connection.
+static QUERY: Reader = futures::lock::Mutex::new(None);
+/// The usage pane's read connection, so it never waits on a `hal query`.
+pub(super) static USAGE: Reader = futures::lock::Mutex::new(None);
+
+/// The store's read connection in `slot` (`reader`), made on first use:
+/// reads on it never take the write lock, so they run while a save writes.
+/// One read at a time on each. A failure to make it is tried again on the
+/// next, and one left in a transaction (a failed `COMMIT` or a panic) is
+/// replaced: dropping it rolls back, so it doesn't hold an old snapshot.
+#[expect(clippy::expect_used, reason = "the slot is filled just above, under the same lock")]
+pub(super) async fn shared_reader(
+    slot: &'static Reader,
+) -> Result<futures::lock::MappedMutexGuard<'static, Option<Connection>, Connection>> {
+    let mut slot = slot.lock().await;
+    if slot.as_ref().is_some_and(|c| !c.is_autocommit().unwrap_or(false)) {
+        *slot = None;
+    }
+    if slot.is_none() {
+        *slot = Some(reader(super::database::database()?).await?);
+    }
+    Ok(futures::lock::MutexGuard::map(slot, |c| c.as_mut().expect("made above")))
+}
+
+async fn execute(c: &Connection, sql: &str, format: &str) -> Result<String> {
     ensure!(sql.len() <= 64 * 1024, "SQL exceeds 64 KiB");
     let mut parser = Parser::new(sql.as_bytes());
     ensure!(
@@ -115,12 +157,7 @@ async fn execute(db: &Database, sql: &str, format: &str) -> Result<String> {
             && parser.next_cmd()?.is_none(),
         "hal query accepts one read-only SELECT (including WITH)"
     );
-    let c = db.connect()?;
-    c.execute(THREAD_STATS_VIEW, ()).await?;
-    c.execute(TURN_USAGE_VIEW, ()).await?;
-    c.execute("PRAGMA query_only=1", ()).await?;
-    c.set_query_timeout(Duration::from_secs(10))?;
-    check_plan(&c, sql).await?;
+    check_plan(c, sql).await?;
     let mut rows = c.query(sql, ()).await?;
     let columns = rows.column_names();
     let mut output = if format == "csv" {
@@ -276,6 +313,53 @@ mod tests {
     use super::*;
     use crate::store::{ThreadWrite, database};
 
+    /// A save holding the write lock: a query on a reader made before it reads
+    /// what was committed; a reader made during it waits for the save.
+    /// (Making the views takes the write lock: per query, that failed with
+    /// "database is locked".)
+    #[test]
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "the database stays open for its connections to the end"
+    )]
+    fn queries_run_while_a_save_writes() {
+        futures::executor::block_on(async {
+            let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+            std::fs::create_dir_all(&dir).unwrap();
+            let db = turso::Builder::new_local(dir.join("q.db").to_str().unwrap())
+                .build()
+                .await
+                .unwrap();
+            let w = db.connect().unwrap();
+            w.execute_batch(
+                "CREATE TABLE threads(id TEXT PRIMARY KEY,metadata TEXT);
+                 CREATE TABLE settings(key TEXT PRIMARY KEY,value TEXT);
+                 PRAGMA journal_mode=WAL;",
+            )
+            .await
+            .unwrap();
+            w.execute_batch(database::TURNS_SCHEMA).await.unwrap();
+            w.execute("INSERT INTO threads VALUES ('a','{}')", ()).await.unwrap();
+            let c = reader(&db).await.unwrap();
+            w.execute("BEGIN IMMEDIATE", ()).await.unwrap();
+            w.execute("INSERT INTO threads VALUES ('b','{}')", ()).await.unwrap();
+            let rows = execute(&c, "SELECT count(*) FROM thread_stats", "json").await.unwrap();
+            assert_eq!(rows, r#"{"columns":["count(*)"],"rows":[[1]]}"#);
+            let save = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                futures::executor::block_on(w.execute("COMMIT", ())).unwrap();
+            });
+            let late = reader(&db).await.unwrap();
+            save.join().unwrap();
+            for c in [&late, &c] {
+                let rows = execute(c, "SELECT count(*) FROM thread_stats", "json").await.unwrap();
+                assert_eq!(rows, r#"{"columns":["count(*)"],"rows":[[2]]}"#, "sees the commit");
+            }
+            drop((c, late));
+            std::fs::remove_dir_all(dir).unwrap();
+        });
+    }
+
     #[test]
     fn reads_saved_threads_and_rejects_changes() {
         futures::executor::block_on(async {
@@ -292,7 +376,8 @@ mod tests {
             writer.execute_batch(r#"INSERT INTO settings VALUES ('index','{"projects":[{"path":"/p","threads":["a"]}],"projectless":{"threads":["d"]},"archived":[{"id":"b","project":"/q"}]}');
                 INSERT INTO threads VALUES ('a','{"created_at":1609459200}'),('b','{"provider":"hal.codex"}'),('c','{}'),('d','{}');"#).await.unwrap();
             drop(writer);
-            let query = |sql| execute(&db, sql, "json");
+            let c = reader(&db).await.unwrap();
+            let query = |sql| execute(&c, sql, "json");
             let stats = query("WITH all_threads AS (SELECT * FROM thread_stats) SELECT id,project,archived,provider FROM all_threads ORDER BY id").await.unwrap();
             assert_eq!(
                 serde_json::from_str::<Value>(&stats).unwrap()["rows"],
@@ -309,7 +394,7 @@ mod tests {
                 3
             );
             assert_eq!(
-                execute(&db, "SELECT 'a,b' AS title, 'x\"y' AS note, NULL AS empty", "csv")
+                execute(&c, "SELECT 'a,b' AS title, 'x\"y' AS note, NULL AS empty", "csv")
                     .await
                     .unwrap(),
                 "title,note,empty\n\"a,b\",\"x\"\"y\",\n"
@@ -581,8 +666,10 @@ mod tests {
                     sum(cost_usd), sum(main_cost_usd), sum(sub_cost_usd), sum(saved_usd)
                  FROM turn_usage WHERE thread_id='{id}'"
             );
-            let res: Value =
-                serde_json::from_str(&execute(db, &sql, "json").await.unwrap()).unwrap();
+            let res: Value = serde_json::from_str(
+                &execute(&reader(db).await.unwrap(), &sql, "json").await.unwrap(),
+            )
+            .unwrap();
             let row = res["rows"][0].as_array().unwrap();
             assert_eq!(row[0].as_u64().unwrap(), u64::try_from(panel.turns.len()).unwrap(), "{id}");
             assert_eq!(row[1].as_u64().unwrap(), panel_tokens.input, "{id}");
@@ -661,8 +748,10 @@ mod tests {
               WHERE activity_at IS NOT NULL
               GROUP BY date(activity_at,'unixepoch','localtime'), provider
               ORDER BY provider";
-            let daily: Value =
-                serde_json::from_str(&execute(&db, daily_sql, "json").await.unwrap()).unwrap();
+            let daily: Value = serde_json::from_str(
+                &execute(&reader(&db).await.unwrap(), daily_sql, "json").await.unwrap(),
+            )
+            .unwrap();
             assert_eq!(
                 daily["rows"],
                 json!([
@@ -687,8 +776,10 @@ mod tests {
               FROM turn_usage
               WHERE turn_id IN ('turn-c1', 'turn-l1', 'turn-l2', 'turn-x1')
               ORDER BY turn_id";
-            let timing: Value =
-                serde_json::from_str(&execute(&db, timing_sql, "json").await.unwrap()).unwrap();
+            let timing: Value = serde_json::from_str(
+                &execute(&reader(&db).await.unwrap(), timing_sql, "json").await.unwrap(),
+            )
+            .unwrap();
             assert_eq!(
                 timing["rows"],
                 json!([

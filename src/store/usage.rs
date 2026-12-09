@@ -1,20 +1,15 @@
 //! Cross-thread usage overview queries over the saved `turns` table.
 //!
-//! Runs read-only SQLite queries inside a single read transaction on a
-//! dedicated connection off the main thread (see [`crate::plugins::usage_cache`]),
-//! reusing the exact `thread_stats` and `turn_usage` temp views that power
-//! `hal query`.
-
-use std::time::Duration;
+//! Runs read-only SQLite queries inside a single read transaction off the
+//! main thread (see [`crate::plugins::usage_cache`]), on the store's read
+//! connection with the `thread_stats` and `turn_usage` views that power
+//! `hal query` (`query::shared_reader`).
 
 use anyhow::{Context as _, Result};
 use futures::executor::block_on;
-use turso::{Connection, Database, Row, Value};
+use turso::{Connection, Row, Value};
 
-use super::{
-    database,
-    query::{THREAD_STATS_VIEW, TURN_USAGE_VIEW},
-};
+use super::database;
 
 const MAX_MODELS: usize = 50;
 const MAX_PROJECTS: usize = 30;
@@ -139,12 +134,13 @@ pub struct Overview {
 /// Run the overview queries against the open conversation store. Call off the
 /// main thread.
 pub fn overview(query: &Query) -> Result<Overview> {
-    let db = database::database()?;
     // Capture revision before reading: if a write commits concurrently after
     // this read starts, `turns_revision()` will be greater and the cache will
     // schedule one follow-up refresh.
     let revision = database::turns_revision();
-    block_on(query_in(db, query, revision))
+    block_on(async {
+        query_in(&*super::query::shared_reader(&super::query::USAGE).await?, query, revision).await
+    })
 }
 
 const FILTER_WHERE: &str = "(?1 IS NULL OR activity_at >= ?1)
@@ -173,24 +169,20 @@ fn filter_params(query: &Query) -> Result<Vec<Value>> {
     ])
 }
 
-pub(crate) async fn query_in(db: &Database, query: &Query, revision: u64) -> Result<Overview> {
+/// The overview, read on `c` (a `query::reader`).
+pub(crate) async fn query_in(c: &Connection, query: &Query, revision: u64) -> Result<Overview> {
     let base_params = filter_params(query)?;
-    let c = db.connect()?;
-    c.execute(THREAD_STATS_VIEW, ()).await?;
-    c.execute(TURN_USAGE_VIEW, ()).await?;
-    c.execute("PRAGMA query_only=1", ()).await?;
-    c.set_query_timeout(Duration::from_secs(10))?;
 
     // Run all six aggregate reads inside one read transaction so concurrent
     // commits cannot produce a torn snapshot across totals, buckets and lists.
     c.execute("BEGIN", ()).await?;
     let result = async {
-        let totals = query_totals(&c, &base_params).await?;
-        let buckets = query_buckets(&c, query, &base_params).await?;
-        let models = query_models(&c, &base_params).await?;
-        let projects = query_projects(&c, &base_params).await?;
-        let threads_by_cost = query_threads(&c, &base_params, ThreadOrder::Cost).await?;
-        let threads_by_tokens = query_threads(&c, &base_params, ThreadOrder::Tokens).await?;
+        let totals = query_totals(c, &base_params).await?;
+        let buckets = query_buckets(c, query, &base_params).await?;
+        let models = query_models(c, &base_params).await?;
+        let projects = query_projects(c, &base_params).await?;
+        let threads_by_cost = query_threads(c, &base_params, ThreadOrder::Cost).await?;
+        let threads_by_tokens = query_threads(c, &base_params, ThreadOrder::Tokens).await?;
         Ok(Overview {
             revision,
             totals,
@@ -463,6 +455,7 @@ mod tests {
     use super::*;
     use crate::store::{ThreadWrite, database};
     use serde_json::json;
+    use turso::Database;
 
     // Anchor at 2026-11-27 00:00:00 UTC-6 = 1795759200.
     const BASE_S: u64 = 1_795_759_200;
@@ -640,7 +633,8 @@ mod tests {
                 project: None,
                 provider: None,
             };
-            let ov = query_in(&db, &q, 7).await.unwrap();
+            let ov =
+                query_in(&crate::store::query::reader(&db).await.unwrap(), &q, 7).await.unwrap();
             assert_eq!(ov.revision, 7);
             assert_eq!(ov.totals.turns, 5);
             assert_eq!(ov.totals.threads, 4);
@@ -699,7 +693,9 @@ mod tests {
                 project: Some(String::new()),
                 provider: None,
             };
-            let ov = query_in(&db, &q_no_proj, 1).await.unwrap();
+            let ov = query_in(&crate::store::query::reader(&db).await.unwrap(), &q_no_proj, 1)
+                .await
+                .unwrap();
             assert_eq!(ov.totals.turns, 1);
             assert_eq!(ov.threads_by_cost[0].thread_id, "t5");
             assert_eq!(ov.buckets.len(), 1);
@@ -717,7 +713,9 @@ mod tests {
                 project: None,
                 provider: Some("hal.antigravity".into()),
             };
-            let ov_prov = query_in(&db, &q_prov, 2).await.unwrap();
+            let ov_prov = query_in(&crate::store::query::reader(&db).await.unwrap(), &q_prov, 2)
+                .await
+                .unwrap();
             assert_eq!(ov_prov.totals.turns, 1);
             assert_eq!(ov_prov.threads_by_cost[0].thread_id, "t2");
 
@@ -730,7 +728,9 @@ mod tests {
                 project: None,
                 provider: None,
             };
-            let ov_empty = query_in(&db, &q_empty, 3).await.unwrap();
+            let ov_empty = query_in(&crate::store::query::reader(&db).await.unwrap(), &q_empty, 3)
+                .await
+                .unwrap();
             assert_eq!(ov_empty.totals.turns, 0);
             assert!(ov_empty.buckets.is_empty());
             assert!(ov_empty.models.is_empty());
@@ -746,7 +746,11 @@ mod tests {
                 project: None,
                 provider: None,
             };
-            assert!(query_in(&db, &q_bad, 4).await.is_err());
+            assert!(
+                query_in(&crate::store::query::reader(&db).await.unwrap(), &q_bad, 4)
+                    .await
+                    .is_err()
+            );
         });
     }
 }

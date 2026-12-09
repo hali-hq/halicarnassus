@@ -103,7 +103,7 @@ pub(super) fn database() -> Result<&'static Database> {
 }
 
 /// How long a write waits for another one to finish before it fails.
-const WRITE_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+pub(super) const WRITE_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Held around every write in this process. SQLite (and Turso) let one
 /// transaction write at a time; a save that met the pricing backfill at
