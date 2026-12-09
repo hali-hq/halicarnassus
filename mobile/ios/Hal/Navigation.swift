@@ -229,6 +229,9 @@ struct PairedNav: View {
     @State private var appPanel: OpenAppPanel?
 
     @State private var showProjects = false
+    /// A notice opened the drawer only because this computer's projects hadn't
+    /// come yet: it closes once `ensureProject` opens one of that computer's.
+    @State private var closeDrawerWhenFilledFor: String?
     @State private var projectsPull = ProjectsPull()
     /// A swipe on the hub is under way: resets on its own when the system
     /// cancels it, which `onEnded` never hears about.
@@ -345,6 +348,24 @@ struct PairedNav: View {
                 sheet = nil
                 let project = resolveProjectForThread(machine.threads[threadId], machine.projects)
                 showThread(hostId: hostId, threadId: threadId, project: project)
+            case .computer(let hostId):
+                guard hub.machine(hostId) != nil else { return }
+                restore()
+                sheet = nil
+                appPanel = nil
+                // Its last project (else its first) in place of what was open (#591).
+                foreground = nil
+                pane.reset()
+                hub.select(hostId)
+                if let path = defaultProject(hostId) {
+                    setProject(OpenProject(hostId: hostId, path: path))
+                    showProjects = false
+                } else {
+                    // Its projects haven't come yet: `ensureProject` opens one and closes this.
+                    openProject = nil
+                    showProjects = true
+                    closeDrawerWhenFilledFor = hostId
+                }
             case .link(let hostId, let link, let url):
                 openLink(hostId: hostId, link: link, url: url)
             }
@@ -371,7 +392,8 @@ struct PairedNav: View {
             let paired = Set(ids)
             if let open = openProject, !paired.contains(open.hostId) {
                 openProject = nil
-                showProjects = true
+                ensureProject()
+                if openProject == nil { showProjects = true }
             }
             if let foreground, !paired.contains(foreground.hostId) {
                 self.foreground = nil
@@ -385,6 +407,9 @@ struct PairedNav: View {
             // A Mac paired again may keep drafts again; an unpaired one's go.
             if !paired.isEmpty { DraftStore.shared.retainHosts(paired) }
         }
+        // There's always a project open (#591): the projects come after a
+        // start, or a computer is chosen with none open yet.
+        .onChange(of: projectFillKey) { _, _ in ensureProject() }
         // What a Mac says that belongs to no screen, over whichever shows.
         .overlay(alignment: .top) { MachineNotices(hub: hub) }
     }
@@ -395,7 +420,34 @@ struct PairedNav: View {
         return OpenThreadKey(hostId: hostId, threadId: threadId)
     }
 
-    /// The project last opened on the chosen Mac, else the drawer, open.
+    /// The project a computer opens on: its last one while it's still listed
+    /// (or before the list has come), else its first.
+    private func defaultProject(_ hostId: String) -> String? {
+        Hal.defaultProject(
+            last: tabPrefs.lastProject(hostId: hostId), paths: hub.machine(hostId)?.projects.map(\.path) ?? [])
+    }
+
+    /// What `ensureProject` follows: the chosen Mac, its projects and the open one.
+    private var projectFillKey: [String] {
+        let paths = hub.active.flatMap { hub.machine($0) }?.projects.map(\.path) ?? []
+        return [hub.active ?? "", openProject?.hostId ?? "", openProject?.path ?? ""] + paths
+    }
+
+    /// With no project open (or its Mac gone), the chosen Mac's opens under
+    /// what shows. Only a Mac with no projects at all leaves the hub empty.
+    private func ensureProject() {
+        guard started else { return }
+        // Another computer picked since the notice: its drawer stays.
+        if closeDrawerWhenFilledFor != hub.active { closeDrawerWhenFilledFor = nil }
+        if let open = openProject, hub.machine(open.hostId) != nil { return }
+        guard let host = hub.active, let path = defaultProject(host) else { return }
+        let close = closeDrawerWhenFilledFor == host
+        setProject(OpenProject(hostId: host, path: path))
+        if close { showProjects = false }
+    }
+
+    /// The project last opened on the chosen Mac, else the drawer, open (with
+    /// `ensureProject`'s under it once the projects come).
     private func restore() {
         guard !started else { return }
         started = true
@@ -403,6 +455,7 @@ struct PairedNav: View {
             openProject = OpenProject(hostId: host, path: path)
         } else {
             showProjects = true
+            ensureProject()
         }
     }
 
@@ -431,7 +484,9 @@ struct PairedNav: View {
                 onProjectGone: {
                     tabPrefs.setLastProject(hostId: open.hostId, project: nil)
                     openProject = nil
-                    if foreground == nil { showProjects = true }
+                    // The next project (#591); the drawer only with none left.
+                    ensureProject()
+                    if openProject == nil && foreground == nil { showProjects = true }
                 },
                 onOpenDraft: { id in
                     guard !projectsPull.swallowsTap, let draftId = UUID(uuidString: id) else { return }
@@ -550,6 +605,7 @@ struct PairedNav: View {
     }
 
     private func setProject(_ project: OpenProject) {
+        closeDrawerWhenFilledFor = nil
         openProject = project
         tabPrefs.setLastProject(hostId: project.hostId, project: project.path)
     }

@@ -293,10 +293,18 @@ fun connectionLine(state: ConnectionState): String = when (state) {
 
 /**
  * What's wrong with the connection, and what to do about it, under the top
- * bar. Nothing while connected.
+ * bar. Nothing while connected. Callers draw it over the top of their content
+ * (a Box), so it takes no room: coming and going it never moves a row under a
+ * finger about to tap (#592).
  */
 @Composable
 fun ConnectionBanner(machine: Machine, modifier: Modifier = Modifier) {
+    // One column: callers draw it in a Box over the top of their content.
+    Column(modifier.fillMaxWidth()) { ConnectionBannerRows(machine) }
+}
+
+@Composable
+private fun ConnectionBannerRows(machine: Machine, modifier: Modifier = Modifier) {
     val colors = HalTheme.colors
     val state by machine.connection.collectAsStateWithLifecycle()
     val tailscaleOn by machine.tailscaleOn.collectAsStateWithLifecycle()
@@ -404,7 +412,6 @@ fun ConnectionBanner(machine: Machine, modifier: Modifier = Modifier) {
 }
 
 private const val TAILSCALE_PACKAGE = "com.tailscale.ipn"
-
 /**
  * Static dotted circle matching desktop's `circle-dashed` icon for active turns.
  */

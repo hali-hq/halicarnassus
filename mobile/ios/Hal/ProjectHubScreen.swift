@@ -52,7 +52,6 @@ struct ProjectHubScreen: View {
         let commands = panelView?.commands ?? []
         NavigationStack {
             VStack(spacing: 0) {
-                ConnectionBanner(machine: machine)
                 ZStack(alignment: .bottom) {
                     if let selectedPanel {
                         ProjectPanelView(
@@ -113,6 +112,8 @@ struct ProjectHubScreen: View {
                 }
                 .frame(maxHeight: .infinity)
             }
+            // Over the top, taking no room: it never moves what's under a finger (#592).
+            .overlay(alignment: .top) { ConnectionBanner(machine: machine) }
             .background(HalCanvas())
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

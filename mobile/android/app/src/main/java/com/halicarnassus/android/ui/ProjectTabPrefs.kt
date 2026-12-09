@@ -16,6 +16,13 @@ const val PROJECTS_TAB = "projects"
 /** How many slots the Project Hub's bottom bar has, `More` included when it shows. */
 const val TAB_BAR_SLOTS = 4
 
+/**
+ * The project a computer opens on (#591): [last] (the one opened last) while it's
+ * listed in [paths], or before the list has come; else the first listed.
+ */
+fun defaultProject(last: String?, paths: List<String>): String? =
+    last?.takeIf { paths.isEmpty() || it in paths } ?: paths.firstOrNull()
+
 /** The order the Project Hub's Threads tab lists a project's threads in. */
 enum class ThreadSort(val key: String) {
     /** The Mac's order, children under their parents. */

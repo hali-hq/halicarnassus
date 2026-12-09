@@ -152,7 +152,10 @@ class Hub(
     private val _serviceStatus = MutableStateFlow<ServiceStatus>(ServiceStatus.Idle)
     val serviceStatus: StateFlow<ServiceStatus> = _serviceStatus.asStateFlow()
 
-    /** Thread requested by tapping one of our own notifications (`hostId` to `threadId`). */
+    /**
+     * Thread requested by tapping one of our own notifications (`hostId` to `threadId`).
+     * A blank `threadId`: the notice named no thread, so that computer's projects open.
+     */
     private val _pendingOpenThread = MutableStateFlow<Pair<String, String>?>(null)
     val pendingOpenThread: StateFlow<Pair<String, String>?> = _pendingOpenThread.asStateFlow()
 

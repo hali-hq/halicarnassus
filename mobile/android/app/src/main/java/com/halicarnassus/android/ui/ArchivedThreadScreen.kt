@@ -228,95 +228,96 @@ fun ArchivedThreadScreen(
             snackbarHost = { HalSnackbarHost(snackbar) },
             contentWindowInsets = WindowInsets(0),
         ) { padding ->
-            Column(Modifier.fillMaxSize().padding(padding)) {
-                ConnectionBanner(machine)
-                when {
-                    preview.error != null && empty -> Column(
-                        Modifier.fillMaxSize().padding(32.dp),
-                        verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterVertically),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                    ) {
-                        Text(
-                            stringResource(R.string.archived_preview_cant_open),
-                            style = MaterialTheme.typography.titleMedium,
-                            color = colors.textMuted,
-                        )
-                        Text(
-                            preview.error.orEmpty().ifBlank { stringResource(R.string.archived_preview_gone) },
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = colors.textFaint,
-                        )
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            OutlinedButton(onClick = onBack, shape = HalTheme.shapes.control) {
-                                Text(goBack, color = colors.text)
-                            }
-                            Button(onClick = preview::open, shape = HalTheme.shapes.control) {
-                                Text(stringResource(R.string.action_retry))
-                            }
-                        }
-                    }
-                    !preview.loaded -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                        PulsingDot(size = 10.dp)
-                    }
-                    empty -> EmptyState(stringResource(R.string.thread_empty))
-                    else -> {
-                        val rows by remember(preview, vm) {
-                            derivedStateOf { transcriptRows(preview.items, vm.foldedGroups) }
-                        }
-                        GalleryViewer(vm.gallery)
-                        FenceVectorViewer(vm.fences)
-                        CompositionLocalProvider(
-                            LocalGallery provides vm.gallery,
-                            LocalFenceHost provides vm.fences,
+            Box(Modifier.fillMaxSize().padding(padding)) {
+                Column(Modifier.fillMaxSize()) {
+                    when {
+                        preview.error != null && empty -> Column(
+                            Modifier.fillMaxSize().padding(32.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterVertically),
+                            horizontalAlignment = Alignment.CenterHorizontally,
                         ) {
-                            // Upside down, as a live conversation: it opens at its end.
-                            LazyColumn(
-                                state = listState,
-                                reverseLayout = true,
-                                contentPadding = PaddingValues(vertical = 8.dp),
-                                modifier = Modifier.fillMaxSize(),
+                            Text(
+                                stringResource(R.string.archived_preview_cant_open),
+                                style = MaterialTheme.typography.titleMedium,
+                                color = colors.textMuted,
+                            )
+                            Text(
+                                preview.error.orEmpty().ifBlank { stringResource(R.string.archived_preview_gone) },
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = colors.textFaint,
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedButton(onClick = onBack, shape = HalTheme.shapes.control) {
+                                    Text(goBack, color = colors.text)
+                                }
+                                Button(onClick = preview::open, shape = HalTheme.shapes.control) {
+                                    Text(stringResource(R.string.action_retry))
+                                }
+                            }
+                        }
+                        !preview.loaded -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                            PulsingDot(size = 10.dp)
+                        }
+                        empty -> EmptyState(stringResource(R.string.thread_empty))
+                        else -> {
+                            val rows by remember(preview, vm) {
+                                derivedStateOf { transcriptRows(preview.items, vm.foldedGroups) }
+                            }
+                            GalleryViewer(vm.gallery)
+                            FenceVectorViewer(vm.fences)
+                            CompositionLocalProvider(
+                                LocalGallery provides vm.gallery,
+                                LocalFenceHost provides vm.fences,
                             ) {
-                                items(
-                                    count = rows.size,
-                                    key = { offset ->
+                                // Upside down, as a live conversation: it opens at its end.
+                                LazyColumn(
+                                    state = listState,
+                                    reverseLayout = true,
+                                    contentPadding = PaddingValues(vertical = 8.dp),
+                                    modifier = Modifier.fillMaxSize(),
+                                ) {
+                                    items(
+                                        count = rows.size,
+                                        key = { offset ->
+                                            when (val row = rows[rows.size - 1 - offset]) {
+                                                is TranscriptRow.Item -> items[row.index].id
+                                                is TranscriptRow.Header -> "group:${items[row.group.items.first].id}"
+                                            }
+                                        },
+                                        contentType = { offset ->
+                                            when (val row = rows[rows.size - 1 - offset]) {
+                                                is TranscriptRow.Item -> contentType(items[row.index])
+                                                is TranscriptRow.Header -> CONTENT_TYPE_GROUP_HEADER
+                                            }
+                                        },
+                                    ) { offset ->
                                         when (val row = rows[rows.size - 1 - offset]) {
-                                            is TranscriptRow.Item -> items[row.index].id
-                                            is TranscriptRow.Header -> "group:${items[row.group.items.first].id}"
-                                        }
-                                    },
-                                    contentType = { offset ->
-                                        when (val row = rows[rows.size - 1 - offset]) {
-                                            is TranscriptRow.Item -> contentType(items[row.index])
-                                            is TranscriptRow.Header -> CONTENT_TYPE_GROUP_HEADER
-                                        }
-                                    },
-                                ) { offset ->
-                                    when (val row = rows[rows.size - 1 - offset]) {
-                                        is TranscriptRow.Item -> TranscriptItem(
-                                            item = items[row.index],
-                                            actions = vm,
-                                            inRunningTurn = false,
-                                        )
-                                        is TranscriptRow.Header -> {
-                                            val firstId = items[row.group.items.first].id
-                                            val lastTool = (items[row.group.lastCall].body as? ItemBody.Tool)?.tool
-                                            ToolGroupHeader(
-                                                group = row.group,
-                                                lastTool = lastTool,
-                                                folded = row.folded,
+                                            is TranscriptRow.Item -> TranscriptItem(
+                                                item = items[row.index],
+                                                actions = vm,
                                                 inRunningTurn = false,
-                                                onToggle = { vm.foldedGroups[firstId] = !row.folded },
-                                                images = row.images,
                                             )
+                                            is TranscriptRow.Header -> {
+                                                val firstId = items[row.group.items.first].id
+                                                val lastTool = (items[row.group.lastCall].body as? ItemBody.Tool)?.tool
+                                                ToolGroupHeader(
+                                                    group = row.group,
+                                                    lastTool = lastTool,
+                                                    folded = row.folded,
+                                                    inRunningTurn = false,
+                                                    onToggle = { vm.foldedGroups[firstId] = !row.folded },
+                                                    images = row.images,
+                                                )
+                                            }
                                         }
                                     }
-                                }
-                                if (preview.earlier > 0) {
-                                    item(key = "earlier", contentType = "earlier") {
-                                        // Shown means scrolled up to it: read further back.
-                                        LaunchedEffect(preview.earlier) { preview.loadEarlier() }
-                                        Box(Modifier.fillMaxWidth().padding(16.dp), contentAlignment = Alignment.Center) {
-                                            PulsingDot(size = 8.dp)
+                                    if (preview.earlier > 0) {
+                                        item(key = "earlier", contentType = "earlier") {
+                                            // Shown means scrolled up to it: read further back.
+                                            LaunchedEffect(preview.earlier) { preview.loadEarlier() }
+                                            Box(Modifier.fillMaxWidth().padding(16.dp), contentAlignment = Alignment.Center) {
+                                                PulsingDot(size = 8.dp)
+                                            }
                                         }
                                     }
                                 }
@@ -324,6 +325,8 @@ fun ArchivedThreadScreen(
                         }
                     }
                 }
+                // Over the top, taking no room: it never moves what's under a finger (#592).
+                ConnectionBanner(machine)
             }
         }
     }

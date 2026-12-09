@@ -720,93 +720,96 @@ fun ThreadScreen(
             Box(Modifier.fillMaxSize().padding(padding)) {
                 // The composer floats over the transcript, which scrolls behind it.
                 val clearComposer = Modifier.padding(bottom = composerHeight)
-                Column(Modifier.fillMaxSize()) {
-                    ConnectionBanner(machine)
-                    when {
-                        transcript.error != null && empty ->
-                            EmptyState(
-                                stringResource(R.string.thread_cant_open),
-                                modifier = clearComposer,
-                                body = transcript.error,
-                            )
-                        !transcript.loaded -> Box(Modifier.fillMaxSize().then(clearComposer), contentAlignment = Alignment.Center) {
-                            PulsingDot(size = 10.dp)
-                        }
-                        empty -> EmptyState(stringResource(R.string.thread_empty), modifier = clearComposer)
-                        else -> {
-                            val lastTurnEnd by remember(transcript) {
-                                derivedStateOf { transcript.items.indexOfLast { it.body is ItemBody.TurnEnd } }
+                Box(Modifier.fillMaxSize()) {
+                    Column(Modifier.fillMaxSize()) {
+                        when {
+                            transcript.error != null && empty ->
+                                EmptyState(
+                                    stringResource(R.string.thread_cant_open),
+                                    modifier = clearComposer,
+                                    body = transcript.error,
+                                )
+                            !transcript.loaded -> Box(Modifier.fillMaxSize().then(clearComposer), contentAlignment = Alignment.Center) {
+                                PulsingDot(size = 10.dp)
                             }
-                            val rows by remember(transcript, vm) {
-                                derivedStateOf { transcriptRows(transcript.items, vm.foldedGroups) }
-                            }
-                            // Every thumbnail and image link opens the viewer among all the
-                            // thread's pictures, as on the Mac.
-                            GalleryViewer(vm.gallery)
-                            FenceVectorViewer(vm.fences)
-                            CompositionLocalProvider(
-                                LocalGallery provides vm.gallery,
-                                LocalFenceHost provides vm.fences,
-                            ) {
-                                LazyColumn(
-                                    state = listState,
-                                    reverseLayout = true,
-                                    contentPadding = PaddingValues(top = 8.dp, bottom = composerHeight + 8.dp),
-                                    modifier = Modifier
-                                        .fillMaxSize()
-                                        .nestedScroll(dismissKeyboardOnDrag),
+                            empty -> EmptyState(stringResource(R.string.thread_empty), modifier = clearComposer)
+                            else -> {
+                                val lastTurnEnd by remember(transcript) {
+                                    derivedStateOf { transcript.items.indexOfLast { it.body is ItemBody.TurnEnd } }
+                                }
+                                val rows by remember(transcript, vm) {
+                                    derivedStateOf { transcriptRows(transcript.items, vm.foldedGroups) }
+                                }
+                                // Every thumbnail and image link opens the viewer among all the
+                                // thread's pictures, as on the Mac.
+                                GalleryViewer(vm.gallery)
+                                FenceVectorViewer(vm.fences)
+                                CompositionLocalProvider(
+                                    LocalGallery provides vm.gallery,
+                                    LocalFenceHost provides vm.fences,
                                 ) {
-                                    item(key = "working", contentType = "working") {
-                                        if (running) Working()
-                                    }
-                                    items(
-                                        count = rows.size,
-                                        key = { offset ->
+                                    LazyColumn(
+                                        state = listState,
+                                        reverseLayout = true,
+                                        contentPadding = PaddingValues(top = 8.dp, bottom = composerHeight + 8.dp),
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .nestedScroll(dismissKeyboardOnDrag),
+                                    ) {
+                                        item(key = "working", contentType = "working") {
+                                            if (running) Working()
+                                        }
+                                        items(
+                                            count = rows.size,
+                                            key = { offset ->
+                                                when (val row = rows[rows.size - 1 - offset]) {
+                                                    is TranscriptRow.Item -> items[row.index].id
+                                                    is TranscriptRow.Header -> "group:${items[row.group.items.first].id}"
+                                                }
+                                            },
+                                            contentType = { offset ->
+                                                when (val row = rows[rows.size - 1 - offset]) {
+                                                    is TranscriptRow.Item -> contentType(items[row.index])
+                                                    is TranscriptRow.Header -> CONTENT_TYPE_GROUP_HEADER
+                                                }
+                                            },
+                                        ) { offset ->
                                             when (val row = rows[rows.size - 1 - offset]) {
-                                                is TranscriptRow.Item -> items[row.index].id
-                                                is TranscriptRow.Header -> "group:${items[row.group.items.first].id}"
-                                            }
-                                        },
-                                        contentType = { offset ->
-                                            when (val row = rows[rows.size - 1 - offset]) {
-                                                is TranscriptRow.Item -> contentType(items[row.index])
-                                                is TranscriptRow.Header -> CONTENT_TYPE_GROUP_HEADER
-                                            }
-                                        },
-                                    ) { offset ->
-                                        when (val row = rows[rows.size - 1 - offset]) {
-                                            is TranscriptRow.Item -> TranscriptItem(
-                                                item = items[row.index],
-                                                actions = vm,
-                                                inRunningTurn = running && row.index > lastTurnEnd,
-                                            )
-                                            is TranscriptRow.Header -> {
-                                                val firstId = items[row.group.items.first].id
-                                                val lastTool = (items[row.group.lastCall].body as? ItemBody.Tool)?.tool
-                                                ToolGroupHeader(
-                                                    group = row.group,
-                                                    lastTool = lastTool,
-                                                    folded = row.folded,
-                                                    inRunningTurn = running && row.group.items.first > lastTurnEnd,
-                                                    onToggle = { vm.toggleGroup(firstId, row.folded) },
-                                                    images = row.images,
+                                                is TranscriptRow.Item -> TranscriptItem(
+                                                    item = items[row.index],
+                                                    actions = vm,
+                                                    inRunningTurn = running && row.index > lastTurnEnd,
                                                 )
+                                                is TranscriptRow.Header -> {
+                                                    val firstId = items[row.group.items.first].id
+                                                    val lastTool = (items[row.group.lastCall].body as? ItemBody.Tool)?.tool
+                                                    ToolGroupHeader(
+                                                        group = row.group,
+                                                        lastTool = lastTool,
+                                                        folded = row.folded,
+                                                        inRunningTurn = running && row.group.items.first > lastTurnEnd,
+                                                        onToggle = { vm.toggleGroup(firstId, row.folded) },
+                                                        images = row.images,
+                                                    )
+                                                }
                                             }
                                         }
-                                    }
-                                    if (transcript.earlier > 0) {
-                                        item(key = "earlier", contentType = "earlier") {
-                                            // Shown means scrolled up to it: read further back.
-                                            LaunchedEffect(transcript.earlier) { vm.loadEarlier() }
-                                            Box(Modifier.fillMaxWidth().padding(16.dp), contentAlignment = Alignment.Center) {
-                                                PulsingDot(size = 8.dp)
+                                        if (transcript.earlier > 0) {
+                                            item(key = "earlier", contentType = "earlier") {
+                                                // Shown means scrolled up to it: read further back.
+                                                LaunchedEffect(transcript.earlier) { vm.loadEarlier() }
+                                                Box(Modifier.fillMaxWidth().padding(16.dp), contentAlignment = Alignment.Center) {
+                                                    PulsingDot(size = 8.dp)
+                                                }
                                             }
                                         }
-                                    }
-                            }
+                                }
+                                }
                             }
                         }
                     }
+                    // Over the top, taking no room: it never moves what's under a finger (#592).
+                    ConnectionBanner(machine)
                 }
                 // Lines peeking out under the composer fade out at the screen's edge.
                 BottomFade(Modifier.align(Alignment.BottomCenter))

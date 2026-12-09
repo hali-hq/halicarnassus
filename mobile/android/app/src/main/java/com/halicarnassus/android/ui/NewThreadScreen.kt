@@ -476,54 +476,57 @@ fun NewThreadScreen(
             },
             contentWindowInsets = WindowInsets(0),
         ) { padding ->
-            Column(
+            Box(
                 Modifier
                     .fillMaxSize()
                     .padding(padding),
             ) {
-                ConnectionBanner(machine)
-                // The greeting, centred in what the composer leaves (scrolling when the
-                // keyboard leaves little).
-                BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
-                    val room = maxHeight
-                    Column(
-                        Modifier
-                            .fillMaxWidth()
-                            .verticalScroll(rememberScrollState())
-                            .heightIn(min = room)
-                            .padding(horizontal = 24.dp, vertical = 16.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterVertically),
-                    ) {
-                        if (projectless) NoProjectIcon(size = 64.dp) else project?.let { ProjectAvatar(it, size = 64.dp) }
-                        Text(
-                            stringResource(R.string.new_thread_greeting),
-                            style = MaterialTheme.typography.headlineSmall,
-                            fontWeight = FontWeight.SemiBold,
-                            color = colors.text,
-                        )
-                        // No folder to name: the group, as the Mac's greeting says it.
-                        val workingIn = if (projectless) {
-                            stringResource(R.string.new_thread_no_project, projectName)
-                        } else {
-                            stringResource(R.string.new_thread_working_in, projectName)
+                Column(Modifier.fillMaxSize()) {
+                    // The greeting, centred in what the composer leaves (scrolling when the
+                    // keyboard leaves little).
+                    BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
+                        val room = maxHeight
+                        Column(
+                            Modifier
+                                .fillMaxWidth()
+                                .verticalScroll(rememberScrollState())
+                                .heightIn(min = room)
+                                .padding(horizontal = 24.dp, vertical = 16.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterVertically),
+                        ) {
+                            if (projectless) NoProjectIcon(size = 64.dp) else project?.let { ProjectAvatar(it, size = 64.dp) }
+                            Text(
+                                stringResource(R.string.new_thread_greeting),
+                                style = MaterialTheme.typography.headlineSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = colors.text,
+                            )
+                            // No folder to name: the group, as the Mac's greeting says it.
+                            val workingIn = if (projectless) {
+                                stringResource(R.string.new_thread_no_project, projectName)
+                            } else {
+                                stringResource(R.string.new_thread_working_in, projectName)
+                            }
+                            val at = workingIn.lastIndexOf(projectName)
+                            Text(
+                                buildAnnotatedString {
+                                    append(workingIn)
+                                    if (at >= 0) {
+                                        addStyle(SpanStyle(color = colors.text, fontWeight = FontWeight.Medium), at, at + projectName.length)
+                                    }
+                                },
+                                style = MaterialTheme.typography.bodyLarge,
+                                color = colors.textMuted,
+                                textAlign = TextAlign.Center,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
                         }
-                        val at = workingIn.lastIndexOf(projectName)
-                        Text(
-                            buildAnnotatedString {
-                                append(workingIn)
-                                if (at >= 0) {
-                                    addStyle(SpanStyle(color = colors.text, fontWeight = FontWeight.Medium), at, at + projectName.length)
-                                }
-                            },
-                            style = MaterialTheme.typography.bodyLarge,
-                            color = colors.textMuted,
-                            textAlign = TextAlign.Center,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                        )
                     }
                 }
+                // Over the top, taking no room: it never moves what's under a finger (#592).
+                ConnectionBanner(machine)
             }
         }
     }

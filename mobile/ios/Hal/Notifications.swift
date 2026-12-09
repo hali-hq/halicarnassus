@@ -308,7 +308,8 @@ extension HalNotifications: UNUserNotificationCenterDelegate {
         let threadId = info[Keys.threadId] as? String ?? ""
         let handle = {
             MainActor.assumeIsolated {
-                if opened, !hostId.isEmpty, !threadId.isEmpty { self.onOpen(hostId, threadId) }
+                // No thread (an approval waiting on the computer): its projects open.
+                if opened, !hostId.isEmpty { self.onOpen(hostId, threadId) }
                 completionHandler()
             }
         }

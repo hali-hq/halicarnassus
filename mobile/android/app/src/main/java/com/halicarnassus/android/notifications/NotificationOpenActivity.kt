@@ -17,8 +17,9 @@ class NotificationOpenActivity : Activity() {
         if (intent?.action == HalNotifications.ACTION_OPEN_THREAD) {
             val hostId = intent.getStringExtra(HalNotifications.EXTRA_HOST_ID)
             val threadId = intent.getStringExtra(HalNotifications.EXTRA_THREAD_ID)
-            if (!hostId.isNullOrBlank() && !threadId.isNullOrBlank()) {
-                (application as HalApp).hub.requestOpenThread(hostId, threadId)
+            // A blank thread (an approval waiting on the computer) opens its projects.
+            if (!hostId.isNullOrBlank()) {
+                (application as HalApp).hub.requestOpenThread(hostId, threadId.orEmpty())
             }
         }
         startActivity(

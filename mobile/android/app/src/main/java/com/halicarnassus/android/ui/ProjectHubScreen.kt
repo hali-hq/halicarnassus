@@ -419,119 +419,122 @@ fun ProjectHubScreen(
             },
             contentWindowInsets = WindowInsets(0),
         ) { padding ->
-            Column(Modifier.fillMaxSize().padding(padding)) {
-                ConnectionBanner(machine)
-                Box(Modifier.weight(1f).fillMaxWidth()) {
-                    if (selectedPanel == null) {
-                        if (projectInfo == null) {
-                            if (projects.isEmpty() && connection !is ConnectionState.Connected) {
-                                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { PulsingDot(size = 10.dp) }
+            Box(Modifier.fillMaxSize().padding(padding)) {
+                Column(Modifier.fillMaxSize()) {
+                    Box(Modifier.weight(1f).fillMaxWidth()) {
+                        if (selectedPanel == null) {
+                            if (projectInfo == null) {
+                                if (projects.isEmpty() && connection !is ConnectionState.Connected) {
+                                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { PulsingDot(size = 10.dp) }
+                                } else {
+                                    EmptyState(stringResource(R.string.threads_empty))
+                                }
                             } else {
-                                EmptyState(stringResource(R.string.threads_empty))
+                                ThreadsTab(
+                                    project = projectInfo,
+                                    threads = threads,
+                                    sort = sort,
+                                    expandedThreads = expandedThreads,
+                                    onToggleExpand = { id, expand ->
+                                        tabPrefs.setThreadExpanded(machine.hostId, id, expand, threads)
+                                    },
+                                    listState = listState,
+                                    bottomRoom = if (barVisible) ThreadsBottomRoomWithBar else ThreadsBottomRoom,
+                                    onOpenSort = {
+                                        HalHaptics.click(view)
+                                        showSort = true
+                                    },
+                                    onOpenThread = onOpenThread,
+                                    activeThreadId = activeThreadId,
+                                    threadDrafts = threadDrafts,
+                                    newThreadDrafts = newThreadDrafts,
+                                    onOpenDraft = onOpenDraft,
+                                    onDiscardDraft = discardDraft,
+                                    archive = archiveView,
+                                )
                             }
                         } else {
-                            ThreadsTab(
-                                project = projectInfo,
-                                threads = threads,
-                                sort = sort,
-                                expandedThreads = expandedThreads,
-                                onToggleExpand = { id, expand ->
-                                    tabPrefs.setThreadExpanded(machine.hostId, id, expand, threads)
-                                },
-                                listState = listState,
-                                bottomRoom = if (barVisible) ThreadsBottomRoomWithBar else ThreadsBottomRoom,
-                                onOpenSort = {
-                                    HalHaptics.click(view)
-                                    showSort = true
-                                },
-                                onOpenThread = onOpenThread,
-                                activeThreadId = activeThreadId,
-                                threadDrafts = threadDrafts,
-                                newThreadDrafts = newThreadDrafts,
-                                onOpenDraft = onOpenDraft,
-                                onDiscardDraft = discardDraft,
-                                archive = archiveView,
-                            )
-                        }
-                    } else {
-                        Box(
-                            Modifier
-                                .fillMaxSize()
-                                .onSizeChanged { sz ->
-                                    if (sz.width > 0 && sz.height > 0) {
-                                        val w = (sz.width / density.density).roundToInt().toFloat()
-                                        val h = (sz.height / density.density).roundToInt().toFloat()
-                                        if (w != widthDp) widthDp = w
-                                        if (h != heightDp) heightDp = h
+                            Box(
+                                Modifier
+                                    .fillMaxSize()
+                                    .onSizeChanged { sz ->
+                                        if (sz.width > 0 && sz.height > 0) {
+                                            val w = (sz.width / density.density).roundToInt().toFloat()
+                                            val h = (sz.height / density.density).roundToInt().toFloat()
+                                            if (w != widthDp) widthDp = w
+                                            if (h != heightDp) heightDp = h
+                                        }
                                     }
+                                    .windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.ime)),
+                            ) {
+                                CompositionLocalProvider(LocalPanelVisible provides visible) {
+                                    MountedPanelView(
+                                        show = selectedPanel.show,
+                                        scope = PanelScope.PROJECT,
+                                        threadId = null,
+                                        title = selectedPanel.title,
+                                        widthDp = widthDp,
+                                        heightDp = heightDp,
+                                        machine = machine,
+                                        host = host,
+                                        connection = connection,
+                                        bottomContentPadding = if (barVisible && !imeVisible) FloatingBarPanelRoom else 0.dp,
+                                        handleBack = visible,
+                                    )
                                 }
-                                .windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.ime)),
-                        ) {
-                            CompositionLocalProvider(LocalPanelVisible provides visible) {
-                                MountedPanelView(
-                                    show = selectedPanel.show,
-                                    scope = PanelScope.PROJECT,
-                                    threadId = null,
-                                    title = selectedPanel.title,
-                                    widthDp = widthDp,
-                                    heightDp = heightDp,
-                                    machine = machine,
-                                    host = host,
-                                    connection = connection,
-                                    bottomContentPadding = if (barVisible && !imeVisible) FloatingBarPanelRoom else 0.dp,
-                                    handleBack = visible,
-                                )
                             }
                         }
-                    }
 
-                    // Lines peeking out under the floating controls fade out at the screen's edge.
-                    if (!imeVisible || selectedPanel == null) {
-                        BottomFade(Modifier.align(Alignment.BottomCenter))
-                    }
-                    // Floating controls over the content.
-                    Column(
-                        Modifier
-                            .align(Alignment.BottomCenter)
-                            .fillMaxWidth()
-                            .navigationBarsPadding()
-                            .padding(bottom = if (barVisible) FloatingBarGap else 16.dp),
-                        horizontalAlignment = Alignment.End,
-                    ) {
-                        HalSnackbarHost(snackbar, Modifier.fillMaxWidth())
-                        // The Archived view starts nothing: no New thread over it.
-                        if (selectedPanel == null && projectInfo != null && !showArchived) {
-                            NewThreadButton(
-                                onClick = {
-                                    HalHaptics.click(view)
-                                    onNewThread()
-                                },
-                                modifier = Modifier.padding(end = 16.dp, bottom = if (barVisible) 12.dp else 0.dp),
-                            )
+                        // Lines peeking out under the floating controls fade out at the screen's edge.
+                        if (!imeVisible || selectedPanel == null) {
+                            BottomFade(Modifier.align(Alignment.BottomCenter))
                         }
-                        if (barVisible && (!imeVisible || selectedPanel == null)) {
-                            Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-                                FloatingTabBar(
-                                    tabs = barTabs,
-                                    hasMore = split.overflow.isNotEmpty(),
-                                    selectedKey = selectedTab,
-                                    moreSelected = selectedTab in split.overflow,
-                                    tabsLabel = stringResource(R.string.hub_tabs),
-                                    onSelect = selectTab,
-                                    onMore = {
+                        // Floating controls over the content.
+                        Column(
+                            Modifier
+                                .align(Alignment.BottomCenter)
+                                .fillMaxWidth()
+                                .navigationBarsPadding()
+                                .padding(bottom = if (barVisible) FloatingBarGap else 16.dp),
+                            horizontalAlignment = Alignment.End,
+                        ) {
+                            HalSnackbarHost(snackbar, Modifier.fillMaxWidth())
+                            // The Archived view starts nothing: no New thread over it.
+                            if (selectedPanel == null && projectInfo != null && !showArchived) {
+                                NewThreadButton(
+                                    onClick = {
                                         HalHaptics.click(view)
-                                        showMore = true
+                                        onNewThread()
                                     },
-                                    onCustomize = {
-                                        view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
-                                        showCustomize = true
-                                    },
-                                    horizontalPadding = if (docked) 10.dp else 16.dp,
+                                    modifier = Modifier.padding(end = 16.dp, bottom = if (barVisible) 12.dp else 0.dp),
                                 )
+                            }
+                            if (barVisible && (!imeVisible || selectedPanel == null)) {
+                                Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                                    FloatingTabBar(
+                                        tabs = barTabs,
+                                        hasMore = split.overflow.isNotEmpty(),
+                                        selectedKey = selectedTab,
+                                        moreSelected = selectedTab in split.overflow,
+                                        tabsLabel = stringResource(R.string.hub_tabs),
+                                        onSelect = selectTab,
+                                        onMore = {
+                                            HalHaptics.click(view)
+                                            showMore = true
+                                        },
+                                        onCustomize = {
+                                            view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                                            showCustomize = true
+                                        },
+                                        horizontalPadding = if (docked) 10.dp else 16.dp,
+                                    )
+                                }
                             }
                         }
                     }
                 }
+                // Over the top, taking no room: it never moves what's under a finger (#592).
+                ConnectionBanner(machine)
             }
         }
     }

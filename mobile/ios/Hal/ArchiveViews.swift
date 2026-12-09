@@ -462,7 +462,6 @@ private struct ArchivedThreadContent: View {
         @Bindable var gallery = gallery
         NavigationStack {
             VStack(spacing: 0) {
-                ConnectionBanner(machine: machine)
                 TranscriptList(model: model, running: false, onRetry: retryOpen)
                     .safeAreaInset(edge: .bottom, spacing: 0) {
                         VStack(spacing: 8) {
@@ -486,6 +485,8 @@ private struct ArchivedThreadContent: View {
                         }
                     }
             }
+            // Over the top, taking no room: it never moves what's under a finger (#592).
+            .overlay(alignment: .top) { ConnectionBanner(machine: machine) }
             .background(HalCanvas())
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

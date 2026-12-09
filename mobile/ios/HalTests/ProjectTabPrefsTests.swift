@@ -15,6 +15,17 @@ final class ProjectTabPrefsTests: XCTestCase {
         ProjectTabPrefs(values: backing) { [unowned self] key, value in backing[key] = value }
     }
 
+    /// A computer opens on its last project while it's listed, else its first (#591).
+    func testDefaultProject() {
+        let paths = ["/w/alpha", "/w/beta"]
+        XCTAssertEqual(defaultProject(last: "/w/beta", paths: paths), "/w/beta")
+        XCTAssertEqual(defaultProject(last: "/w/gone", paths: paths), "/w/alpha")
+        XCTAssertEqual(defaultProject(last: nil, paths: paths), "/w/alpha")
+        // The list hasn't come yet: the last one, else none.
+        XCTAssertEqual(defaultProject(last: "/w/beta", paths: []), "/w/beta")
+        XCTAssertNil(defaultProject(last: nil, paths: []))
+    }
+
     func testTabOrder() {
         let available = [threadsTab, tasks, notes]
         XCTAssertEqual(resolveTabOrder(saved: [], available: available), available)

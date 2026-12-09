@@ -258,7 +258,6 @@ private struct NewThreadContent: View {
         let isGit = info?.git != false && !projectless
         NavigationStack {
             VStack(spacing: 0) {
-                ConnectionBanner(machine: machine)
                 // At least the room the composer leaves, so the greeting is
                 // centred, and taller when it needs it: it scrolls rather than
                 // squashing (large text with the keyboard up).
@@ -289,6 +288,8 @@ private struct NewThreadContent: View {
                     .accessibilityIdentifier("newThread.greeting")
                 }
             }
+            // Over the top, taking no room: it never moves what's under a finger (#592).
+            .overlay(alignment: .top) { ConnectionBanner(machine: machine) }
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 VStack(spacing: 8) {
                     if let toast = model.toast { ToastView(toast: toast) { model.toast = nil } }

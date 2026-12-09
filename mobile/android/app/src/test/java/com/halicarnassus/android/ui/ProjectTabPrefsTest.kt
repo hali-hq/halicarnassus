@@ -19,6 +19,19 @@ class ProjectTabPrefsTest {
     private val git = "panel:fake.site/git"
 
     @Test
+    fun aComputerOpensOnItsLastProjectElseItsFirst() {
+        val paths = listOf("/w/alpha", "/w/beta")
+        assertEquals("/w/beta", defaultProject("/w/beta", paths))
+        // The last one went (removed or archived): the first listed.
+        assertEquals("/w/alpha", defaultProject("/w/gone", paths))
+        // Nothing remembered: the first listed.
+        assertEquals("/w/alpha", defaultProject(null, paths))
+        // The list hasn't come yet: the last one, else none.
+        assertEquals("/w/beta", defaultProject("/w/beta", emptyList()))
+        assertNull(defaultProject(null, emptyList()))
+    }
+
+    @Test
     fun withNothingSavedTheCatalogOrderIsKept() {
         val available = listOf(THREADS_TAB, tasks, notes)
         assertEquals(available, resolveTabOrder(emptyList(), available))

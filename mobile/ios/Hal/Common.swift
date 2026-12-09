@@ -47,7 +47,9 @@ struct HalDivider: View {
 }
 
 /// What's wrong with the connection, and what to do about it, under a top
-/// bar. Nothing while connected.
+/// bar. Nothing while connected. Callers lay it over the top of their content
+/// (`.overlay(alignment: .top)`), so it takes no room: coming and going it
+/// never moves a row under a finger about to tap (#592).
 struct ConnectionBanner: View {
     let machine: Machine
     @State private var confirmUnpair = false
@@ -63,7 +65,7 @@ struct ConnectionBanner: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 16)
                     .padding(.vertical, 8)
-                    .background(HalColors.surfaceOpaque)
+                    .background(HalColors.surfaceOpaque, ignoresSafeAreaEdges: [])
                 HalDivider()
             }
             if case .connecting(0) = state {
@@ -81,6 +83,7 @@ struct ConnectionBanner: View {
                     }
                 let tone = severe ? HalColors.danger : HalColors.warning
                 VStack(spacing: 0) {
+                    Rectangle().fill(tone.opacity(0.35)).frame(height: 1)
                     HStack(spacing: 12) {
                         Image(systemName: "icloud.slash")
                             .foregroundStyle(tone)
@@ -128,9 +131,12 @@ struct ConnectionBanner: View {
                     .padding(.vertical, 6)
                     Rectangle().fill(tone.opacity(0.35)).frame(height: 1)
                 }
-                .background(severe ? HalColors.dangerCardBg : HalColors.warningCardBg)
+                // Not under the top bar: a strip below it, as on Android.
+                .background(severe ? HalColors.dangerCardBg : HalColors.warningCardBg, ignoresSafeAreaEdges: [])
                 .accessibilityElement(children: .contain)
                 .accessibilityIdentifier("banner")
+                // Over the content now, so first for VoiceOver, as it was on top before.
+                .accessibilitySortPriority(1)
             }
         }
         .animation(.default, value: problem(state))

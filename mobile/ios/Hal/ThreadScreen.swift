@@ -426,7 +426,6 @@ private struct ThreadContent: View {
         let machine = model.machine
         NavigationStack {
             VStack(spacing: 0) {
-                ConnectionBanner(machine: machine)
                 TranscriptPane(model: model)
                     .safeAreaInset(edge: .bottom, spacing: 0) {
                         VStack(spacing: 8) {
@@ -456,6 +455,8 @@ private struct ThreadContent: View {
                     // own height doesn't feed back into it.
                     .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { paneHeight = $0 }
             }
+            // Over the top, taking no room: it never moves what's under a finger (#592).
+            .overlay(alignment: .top) { ConnectionBanner(machine: machine) }
             .background(HalCanvas())
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

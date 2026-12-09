@@ -167,8 +167,8 @@ fn phone_notices(
         .collect()
 }
 
-/// The thread a phone's approval notice names: none. Android ignores a
-/// tap on it with an empty thread; iOS opens a thread view with no thread.
+/// The thread a phone's approval notice names: none. A tap on it opens
+/// this computer's projects on the phone.
 const PHONE_THREAD: &str = "";
 
 /// [`Request::AnswerApproval`] and [`Request::NotificationAction`], from

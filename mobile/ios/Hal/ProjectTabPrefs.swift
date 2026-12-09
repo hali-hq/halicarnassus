@@ -7,6 +7,13 @@ let threadsTab = "threads"
 /// How many slots the Project Hub's tab bar has, `More` included when it shows.
 let tabBarSlots = 4
 
+/// The project a computer opens on (#591): `last` (the one opened last) while
+/// it's listed in `paths`, or before the list has come; else the first listed.
+func defaultProject(last: String?, paths: [String]) -> String? {
+    if let last, paths.isEmpty || paths.contains(last) { return last }
+    return paths.first
+}
+
 /// The tabs to show, in the user's order: the saved ones that still exist,
 /// in their saved order, then any new ones in `available`'s (the catalog's).
 func resolveTabOrder(saved: [String], available: [String]) -> [String] {

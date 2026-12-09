@@ -284,38 +284,41 @@ fun MachinesDrawer(
                                     },
                                 )
                             } else {
-                                Column(Modifier.fillMaxSize()) {
-                                    ConnectionBanner(machine)
-                                    Box(
-                                        Modifier
-                                            .weight(1f)
-                                            .fillMaxWidth()
-                                            .onSizeChanged { sz ->
-                                                if (sz.width > 0 && sz.height > 0) {
-                                                    val w = (sz.width / density.density).roundToInt().toFloat()
-                                                    val h = (sz.height / density.density).roundToInt().toFloat()
-                                                    if (w != widthDp) widthDp = w
-                                                    if (h != heightDp) heightDp = h
+                                Box(Modifier.fillMaxSize()) {
+                                    Column(Modifier.fillMaxSize()) {
+                                        Box(
+                                            Modifier
+                                                .weight(1f)
+                                                .fillMaxWidth()
+                                                .onSizeChanged { sz ->
+                                                    if (sz.width > 0 && sz.height > 0) {
+                                                        val w = (sz.width / density.density).roundToInt().toFloat()
+                                                        val h = (sz.height / density.density).roundToInt().toFloat()
+                                                        if (w != widthDp) widthDp = w
+                                                        if (h != heightDp) heightDp = h
+                                                    }
                                                 }
+                                                .windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.ime)),
+                                        ) {
+                                            CompositionLocalProvider(LocalPanelVisible provides showNotices) {
+                                                MountedPanelView(
+                                                    show = selectedPanel.show,
+                                                    scope = PanelScope.APP,
+                                                    threadId = null,
+                                                    title = selectedPanel.title,
+                                                    widthDp = widthDp,
+                                                    heightDp = heightDp,
+                                                    machine = machine,
+                                                    host = panelsHost,
+                                                    connection = connection,
+                                                    bottomContentPadding = if (barVisible && !imeVisible) FloatingBarPanelRoom else 0.dp,
+                                                    handleBack = showNotices,
+                                                )
                                             }
-                                            .windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.ime)),
-                                    ) {
-                                        CompositionLocalProvider(LocalPanelVisible provides showNotices) {
-                                            MountedPanelView(
-                                                show = selectedPanel.show,
-                                                scope = PanelScope.APP,
-                                                threadId = null,
-                                                title = selectedPanel.title,
-                                                widthDp = widthDp,
-                                                heightDp = heightDp,
-                                                machine = machine,
-                                                host = panelsHost,
-                                                connection = connection,
-                                                bottomContentPadding = if (barVisible && !imeVisible) FloatingBarPanelRoom else 0.dp,
-                                                handleBack = showNotices,
-                                            )
                                         }
                                     }
+                                    // Over the top, taking no room: it never moves what's under a finger (#592).
+                                    ConnectionBanner(machine)
                                 }
                             }
                         }
@@ -786,73 +789,76 @@ private fun MachineProjectsBody(
     val rows = remember(projects, threads) { projects.associate { it.path to threadRows(it, threads) } }
     val waiting = remember(projects, threads) { needsInputThreads(projects, threads) }
     val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
-    Column(Modifier.fillMaxSize()) {
-        ConnectionBanner(machine)
-        if (pending.isNotEmpty()) {
-            Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
-                Text(
-                    stringResource(R.string.pending_heading),
-                    style = MaterialTheme.typography.labelLarge,
-                    color = colors.accent,
-                )
-                pending.forEach { item ->
-                    // A photo sent on its own has no text.
-                    val said = item.text.ifEmpty { "\uD83D\uDCF7" }
-                    val text = if (item.thread == null) {
-                        stringResource(R.string.pending_new_thread, said)
-                    } else {
-                        val title = threads[item.thread]?.title ?: stringResource(R.string.untitled_thread)
-                        stringResource(R.string.pending_in_thread, title, said)
-                    }
-                    val cancellable = com.halicarnassus.android.data.isHeldUnsent(heldOps, item.op)
-                    PendingRow(
-                        text,
-                        onCancel = if (cancellable) ({ machine.cancel(item) }) else null,
-                        subtitle = stringResource(
-                            if (cancellable) R.string.pending_waiting else R.string.pending_sending,
-                        ),
-                        icon = if (cancellable) Icons.Outlined.Schedule else Icons.Rounded.ArrowUpward,
+    Box(Modifier.fillMaxSize()) {
+        Column(Modifier.fillMaxSize()) {
+            if (pending.isNotEmpty()) {
+                Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+                    Text(
+                        stringResource(R.string.pending_heading),
+                        style = MaterialTheme.typography.labelLarge,
+                        color = colors.accent,
                     )
-                }
-            }
-            HorizontalDivider(color = colors.border)
-        }
-        when {
-            projects.isEmpty() && connection !is ConnectionState.Connected -> Box(
-                Modifier.fillMaxSize(),
-                contentAlignment = Alignment.Center,
-            ) { PulsingDot(size = 10.dp) }
-            projects.isEmpty() -> EmptyState(stringResource(R.string.projects_empty))
-            else -> LazyColumn(
-                Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(bottom = navBottom + bottomRoom),
-            ) {
-                // Gone entirely (no heading, divider or padding) once nothing waits.
-                if (waiting.isNotEmpty()) {
-                    item(key = "waiting-heading", contentType = "heading") {
-                        DrawerHeading(
-                            "${stringResource(R.string.drawer_needs_input).uppercase()} · ${waiting.size}",
-                            color = colors.warning,
+                    pending.forEach { item ->
+                        // A photo sent on its own has no text.
+                        val said = item.text.ifEmpty { "\uD83D\uDCF7" }
+                        val text = if (item.thread == null) {
+                            stringResource(R.string.pending_new_thread, said)
+                        } else {
+                            val title = threads[item.thread]?.title ?: stringResource(R.string.untitled_thread)
+                            stringResource(R.string.pending_in_thread, title, said)
+                        }
+                        val cancellable = com.halicarnassus.android.data.isHeldUnsent(heldOps, item.op)
+                        PendingRow(
+                            text,
+                            onCancel = if (cancellable) ({ machine.cancel(item) }) else null,
+                            subtitle = stringResource(
+                                if (cancellable) R.string.pending_waiting else R.string.pending_sending,
+                            ),
+                            icon = if (cancellable) Icons.Outlined.Schedule else Icons.Rounded.ArrowUpward,
                         )
                     }
-                    items(waiting, key = { "w:${it.first.id}" }, contentType = { "waiting" }) { (thread, project) ->
-                        NeedsInputRow(thread, project) { onOpenThread(thread.id, project.path) }
+                }
+                HorizontalDivider(color = colors.border)
+            }
+            when {
+                projects.isEmpty() && connection !is ConnectionState.Connected -> Box(
+                    Modifier.fillMaxSize(),
+                    contentAlignment = Alignment.Center,
+                ) { PulsingDot(size = 10.dp) }
+                projects.isEmpty() -> EmptyState(stringResource(R.string.projects_empty))
+                else -> LazyColumn(
+                    Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(bottom = navBottom + bottomRoom),
+                ) {
+                    // Gone entirely (no heading, divider or padding) once nothing waits.
+                    if (waiting.isNotEmpty()) {
+                        item(key = "waiting-heading", contentType = "heading") {
+                            DrawerHeading(
+                                "${stringResource(R.string.drawer_needs_input).uppercase()} · ${waiting.size}",
+                                color = colors.warning,
+                            )
+                        }
+                        items(waiting, key = { "w:${it.first.id}" }, contentType = { "waiting" }) { (thread, project) ->
+                            NeedsInputRow(thread, project) { onOpenThread(thread.id, project.path) }
+                        }
+                        item(key = "waiting-divider", contentType = "divider") { DrawerDivider() }
                     }
-                    item(key = "waiting-divider", contentType = "divider") { DrawerDivider() }
-                }
-                item(key = "heading", contentType = "heading") {
-                    DrawerHeading(stringResource(R.string.drawer_projects).uppercase())
-                }
-                items(projects, key = { "p:${it.path}" }, contentType = { "project" }) { project ->
-                    DrawerProjectRow(
-                        project = project,
-                        rows = rows[project.path].orEmpty(),
-                        selected = project.path == currentProject,
-                        onClick = { onOpenProject(project.path) },
-                    )
+                    item(key = "heading", contentType = "heading") {
+                        DrawerHeading(stringResource(R.string.drawer_projects).uppercase())
+                    }
+                    items(projects, key = { "p:${it.path}" }, contentType = { "project" }) { project ->
+                        DrawerProjectRow(
+                            project = project,
+                            rows = rows[project.path].orEmpty(),
+                            selected = project.path == currentProject,
+                            onClick = { onOpenProject(project.path) },
+                        )
+                    }
                 }
             }
         }
+        // Over the top, taking no room: it never moves what's under a finger (#592).
+        ConnectionBanner(machine)
     }
 }
 

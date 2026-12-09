@@ -36,8 +36,18 @@ final class Hub: MachineOwner {
 
     enum OpenRequest: Equatable {
         case thread(hostId: String, threadId: String)
+        /// A computer's projects, in the drawer: a notice about no thread
+        /// (an approval waiting on that computer).
+        case computer(hostId: String)
         /// A web page with a phone panel: the navigation picks its project.
         case link(hostId: String, panel: LinkPanel, url: String)
+
+        /// What a tapped notification opens: its thread, or its computer's
+        /// projects when it names none.
+        static func notification(hostId: String, threadId: String) -> OpenRequest {
+            threadId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? .computer(hostId: hostId) : .thread(hostId: hostId, threadId: threadId)
+        }
     }
 
     @ObservationIgnored private var registry = MachineRegistry<Machine> { $0.hostId }
@@ -237,18 +247,20 @@ final class Hub: MachineOwner {
     /// after `.active` can set `openRequest` first.
     @ObservationIgnored private var clearOnScreenTask: Task<Void, Never>?
 
-    /// A notification was tapped: its thread opens (once the Macs are loaded,
-    /// when it launched the app).
+    /// A notification was tapped: its thread opens, or its computer's
+    /// projects when it names no thread (once the Macs are loaded, when it
+    /// launched the app).
     func requestOpenThread(hostId: String, threadId: String) {
         clearOnScreenTask?.cancel()
         clearOnScreenTask = nil
         notifications.cancelThread(hostId: hostId, threadId: threadId)
-        openRequest = .thread(hostId: hostId, threadId: threadId)
+        openRequest = .notification(hostId: hostId, threadId: threadId)
     }
 
     func openThread(_ machine: Machine, threadId: String) {
         guard registry[machine.hostId] === machine else { return }
-        openRequest = .thread(hostId: machine.hostId, threadId: threadId)
+        // No thread: its projects, as a notice with none opens them.
+        openRequest = .notification(hostId: machine.hostId, threadId: threadId)
     }
 
     func openUrl(_ machine: Machine, _ open: OpenUrl) {

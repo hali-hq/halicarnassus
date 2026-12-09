@@ -411,10 +411,10 @@ private fun PairedNav(
     // A Mac unpaired: its hub, panels, threads, drafts and screens go with it.
     LaunchedEffect(machines) {
         val ids = machines.map { it.hostId }.toSet()
+        // Its project goes; the filler below opens another computer's.
         if (openHost != null && openHost !in ids) {
             openHost = null
             openProject = null
-            showProjects = true
         }
         if (panelHost != null && panelHost !in ids) closePanel()
         if (foreground != null && foreground.hostId !in ids) setForeground(null)
@@ -432,20 +432,66 @@ private fun PairedNav(
         if (hubProjects.isNotEmpty() && hubProjects.none { it.path == path }) {
             openHost?.let { tabPrefs.setLastProject(it, null) }
             openProject = null
-            if (foreground == null || (!pane.sideBySide && pane.drawerOpen)) {
-                setForeground(null)
-                showProjects = true
-            }
+            // The filler below opens the next project in its place.
+            if (foreground == null || (!pane.sideBySide && pane.drawerOpen)) setForeground(null)
         }
     }
-    // Tapping a notification opens its Mac and thread directly.
+    // The project a computer opens on: its last one while it's still listed
+    // (or before the list has come), else its first.
+    val projectToOpen: (Machine) -> String? = { m ->
+        defaultProject(tabPrefs.lastProject(m.hostId), m.projects.value.map { it.path })
+    }
+    // There's always a project open (#591): with none (a cold start, the
+    // project removed, its computer forgotten), the chosen computer's opens.
+    // Only a computer with no projects at all leaves the Projects screen empty.
+    // A notice's computer whose projects hadn't come yet: its Projects screen
+    // shows until the filler opens one of that computer's, then the hub.
+    var leaveProjectsFor by remember { mutableStateOf<String?>(null) }
+    val chosenMachine = machines.firstOrNull { it.hostId == active }
+    val chosenProjects = chosenMachine?.projects?.collectAsStateWithLifecycle()?.value
+    LaunchedEffect(chosenMachine, chosenProjects, openHost, openProject) {
+        val m = chosenMachine ?: return@LaunchedEffect
+        // Another computer picked since the notice: its Projects screen stays.
+        if (leaveProjectsFor != m.hostId) leaveProjectsFor = null
+        if (openProject != null && machines.any { it.hostId == openHost }) {
+            leaveProjectsFor = null // a project picked meanwhile
+            return@LaunchedEffect
+        }
+        projectToOpen(m)?.let {
+            setProject(OpenProject(m.hostId, it))
+            if (leaveProjectsFor == m.hostId) showProjects = false
+            leaveProjectsFor = null
+        }
+    }
+    // Tapping a notification opens its Mac and thread directly, or with no
+    // thread (an approval waiting on that computer), that computer's project.
     val pendingOpen by hub.pendingOpenThread.collectAsStateWithLifecycle()
     LaunchedEffect(pendingOpen, machines) {
         val (hostId, threadId) = pendingOpen ?: return@LaunchedEffect
         val machine = machines.firstOrNull { it.hostId == hostId }
         if (machine != null) {
-            val project = resolveProjectForThread(machine.threads.value[threadId], machine.projects.value)
-            showThread(OpenThread(hostId, threadId), project)
+            if (threadId.isBlank()) {
+                hub.select(hostId)
+                closePanel()
+                // Over Settings or pairing too, as a thread opens.
+                while (backStack.size > 1) backStack.removeAt(backStack.lastIndex)
+                // Its last project (else its first) in place of what was open (#591).
+                setForeground(null)
+                val project = projectToOpen(machine)
+                if (project != null) {
+                    setProject(OpenProject(hostId, project))
+                    showProjects = false
+                } else {
+                    // Its projects haven't come yet: the filler opens one and leaves Projects.
+                    openHost = null
+                    openProject = null
+                    showProjects = true
+                    leaveProjectsFor = hostId
+                }
+            } else {
+                val project = resolveProjectForThread(machine.threads.value[threadId], machine.projects.value)
+                showThread(OpenThread(hostId, threadId), project)
+            }
             hub.notifications.cancelThread(hostId, threadId)
             hub.consumeOpenThread()
         } else if (machines.isNotEmpty()) {

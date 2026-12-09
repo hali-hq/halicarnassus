@@ -224,7 +224,6 @@ private struct MachineProjectsBody: View {
         let connected = machine.connection.isConnected
         let appPanels = machine.appPanels()
         VStack(spacing: 0) {
-            ConnectionBanner(machine: machine)
             if projects.isEmpty && appPanels.isEmpty && machine.pending.isEmpty {
                 if connected {
                     EmptyState(title: Strings.projectsEmpty)
@@ -278,6 +277,8 @@ private struct MachineProjectsBody: View {
                 }
             }
         }
+        // Over the top, taking no room: it never moves what's under a finger (#592).
+        .overlay(alignment: .top) { ConnectionBanner(machine: machine) }
     }
 }
 
