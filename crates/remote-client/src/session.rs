@@ -323,6 +323,10 @@ struct Dirty {
     connection: bool,
     projects: bool,
     plugins: bool,
+    /// Report the granted features again (`report_all`), connection or not.
+    granted: bool,
+    approvals: bool,
+    app_notifications: bool,
     threads: BTreeSet<String>,
     removed: BTreeSet<String>,
     archive: bool,
@@ -605,10 +609,10 @@ pub struct Session<E = ()> {
     open: HashMap<String, Transcript>,
     notifications: Vec<proto::Notification>,
     withdrawn_notifications: Vec<String>,
-    /// The latest [`Changes::approvals`] and [`Changes::app_notifications`]
-    /// not taken yet.
-    approvals: Option<Vec<proto::Approval>>,
-    app_notifications: Option<Vec<proto::AppNotification>>,
+    /// The host's last [`Changes::approvals`] and
+    /// [`Changes::app_notifications`], kept so `report_all` can say them again.
+    approvals: Vec<proto::Approval>,
+    app_notifications: Vec<proto::AppNotification>,
     /// The Mac's plugins' names, from its last Welcome, for `hal call` rows.
     plugins: Arc<[proto::PluginName]>,
     /// Item details asked for.
@@ -681,8 +685,8 @@ impl<E: Extension> Session<E> {
             open: HashMap::new(),
             notifications: Vec::new(),
             withdrawn_notifications: Vec::new(),
-            approvals: None,
-            app_notifications: None,
+            approvals: Vec::new(),
+            app_notifications: Vec::new(),
             plugins: Arc::default(),
             dirty: Dirty { connection: true, ..Dirty::default() },
             reported_held: Some(Vec::new()),
@@ -1259,8 +1263,10 @@ impl<E: Extension> Session<E> {
         self.ext.clear();
         self.notifications.clear();
         self.withdrawn_notifications.clear();
-        self.approvals = Some(Vec::new());
-        self.app_notifications = Some(Vec::new());
+        self.approvals.clear();
+        self.app_notifications.clear();
+        self.dirty.approvals = true;
+        self.dirty.app_notifications = true;
         self.projects.clear();
         self.dirty.projects = true;
         self.thread_bytes = 0;
@@ -1965,9 +1971,13 @@ impl<E: Extension> Session<E> {
                 self.ext_done(out);
             }
             Event::ArchivedChanged => self.dirty.archive = true,
-            Event::Approvals { approvals } => self.approvals = Some(approvals),
+            Event::Approvals { approvals } => {
+                self.approvals = approvals;
+                self.dirty.approvals = true;
+            }
             Event::AppNotifications { notifications } => {
-                self.app_notifications = Some(notifications);
+                self.app_notifications = notifications;
+                self.dirty.app_notifications = true;
             }
             Event::Unknown => return,
             // Plugin views and what their taps set off: the extension's.
@@ -2038,9 +2048,10 @@ impl<E: Extension> Session<E> {
             plugins: dirty.plugins.then(|| self.plugins.clone()),
             details: self.details.take_updates(),
             held: self.held_changes(),
-            granted: (dirty.connection && self.ready()).then(|| self.granted.clone()),
-            approvals: self.approvals.take(),
-            app_notifications: self.app_notifications.take(),
+            granted: ((dirty.connection || dirty.granted) && self.ready())
+                .then(|| self.granted.clone()),
+            approvals: dirty.approvals.then(|| self.approvals.clone()),
+            app_notifications: dirty.app_notifications.then(|| self.app_notifications.clone()),
         }
     }
 
@@ -2064,11 +2075,16 @@ impl<E: Extension> Session<E> {
     }
 
     /// Report everything held again with the next changes: the projects,
-    /// every thread, and each open transcript whole. For a caller that
-    /// dropped what came before (it took a pairing's changes as not yet its
-    /// own, say).
+    /// every thread, the plugins, the granted features, the approval cards
+    /// and app notifications, and each open transcript whole. For a caller
+    /// that dropped what came before (it took a pairing's changes as not yet
+    /// its own, say).
     pub fn report_all(&mut self) {
         self.dirty.projects = true;
+        self.dirty.plugins = true;
+        self.dirty.granted = true;
+        self.dirty.approvals = true;
+        self.dirty.app_notifications = true;
         self.dirty.threads.extend(self.threads.keys().cloned());
         self.reported_held = None;
         for transcript in self.open.values_mut() {

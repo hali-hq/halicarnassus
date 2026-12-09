@@ -1578,6 +1578,55 @@ fn everything_held_can_be_reported_again() {
 }
 
 #[test]
+fn a_fresh_pairing_reports_its_granted_features_again() {
+    // The desktop drops a pairing's changes until its key is saved, then
+    // asks for everything again (#588): the features come with it.
+    let archive = vec![proto::Feature::ThreadArchive];
+    let mut s = Session::new(Options { features: archive.clone(), ..options() }, ());
+    s.set_server(paths(), pairing_code());
+    s.take_effects();
+    let mut mac = Mac::accept(&mut s, 1, CODE);
+    let hello = mac.read(&s.take_effects());
+    s.confirm_pairing(true);
+    let Response::Welcome(w) = welcome(Some("secret")) else { unreachable!() };
+    mac.reply(&mut s, hello[0].0, Response::Welcome(Welcome { features: archive.clone(), ..w }));
+    let first = s.take_changes();
+    assert_eq!(first.granted.as_ref(), Some(&archive));
+    assert!(s.take_changes().granted.is_none(), "taken already");
+    s.report_all();
+    let again = s.take_changes();
+    assert_eq!(again.granted, first.granted);
+    assert!(again.plugins.is_some());
+    assert!(again.connection.is_none(), "the connection didn't change");
+}
+
+#[test]
+fn a_card_waiting_at_pairing_is_reported_again() {
+    // A card the host sends right after the welcome lands in changes the
+    // desktop drops while the pairing is saved: report_all says it again.
+    let mut s = session();
+    s.set_server(paths(), pairing_code());
+    s.take_effects();
+    let mut mac = Mac::accept(&mut s, 1, CODE);
+    let hello = mac.read(&s.take_effects());
+    s.confirm_pairing(true);
+    mac.reply(&mut s, hello[0].0, welcome(Some("secret")));
+    let card = proto::Approval { id: 7, title: "Card".into(), ..Default::default() };
+    let note = proto::AppNotification { id: 3, title: "Note".into(), ..Default::default() };
+    mac.event(&mut s, Event::Approvals { approvals: vec![card.clone()] });
+    mac.event(&mut s, Event::AppNotifications { notifications: vec![note.clone()] });
+    let first = s.take_changes();
+    assert_eq!(first.approvals, Some(vec![card.clone()]));
+    assert_eq!(first.app_notifications, Some(vec![note.clone()]));
+    let quiet = s.take_changes();
+    assert!(quiet.approvals.is_none() && quiet.app_notifications.is_none(), "taken already");
+    s.report_all();
+    let again = s.take_changes();
+    assert_eq!(again.approvals, Some(vec![card]));
+    assert_eq!(again.app_notifications, Some(vec![note]));
+}
+
+#[test]
 fn held_ops_say_when_they_go_out() {
     use crate::HeldOp;
     let mut s = session();
