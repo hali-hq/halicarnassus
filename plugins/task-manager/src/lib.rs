@@ -768,11 +768,13 @@ fn row(row: &Row, selected: bool, wide: bool) -> El {
                 )
                 .when(!node.detail.is_empty(), |d| {
                     d.child(
+                        // Shrinks too, so a long detail (a terminal's id) in a
+                        // narrow pane can't run into the Memory column.
                         text(node.detail.clone())
-                            .flex_none()
+                            .min_w_0()
+                            .truncate()
                             .text_xs()
-                            .text_color("text-faint")
-                            .nowrap(),
+                            .text_color("text-faint"),
                     )
                 }),
         )
@@ -892,6 +894,10 @@ fn app_node(app: &AppUsage, cpu_before: Option<u64>, elapsed: Option<u64>) -> No
     app_node.pid = Some(app.pid);
     app_node.fixed_order = true;
     app_node.open_by_default = true;
+    // Only the Mac splits the app's memory up: elsewhere there are no parts to show.
+    if app.graphics == 0 && app.heap == 0 {
+        return app_node;
+    }
     let rest = app.footprint.saturating_sub(app.graphics + app.heap);
     for (key, label, tooltip, icon, memory) in [
         (
@@ -1120,6 +1126,19 @@ mod tests {
         assert_eq!(percent(42.4), "42%");
         assert_eq!(rate(2_000_000, Some(1_000_000), Some(10_000_000)), Some(10.));
         assert_eq!(rate(2_000_000, None, Some(10_000_000)), None);
+    }
+
+    #[test]
+    fn an_app_without_a_memory_split_has_no_parts() {
+        let mut now = sample(1000, Vec::new());
+        now.app.graphics = 0;
+        now.app.heap = 0;
+        now.app.heap_in_use = 0;
+        let app = app_node(&now.app, None, None);
+        assert_eq!(app.memory, Some(400 << 20));
+        assert!(app.children.is_empty());
+        // The Mac's split gives four.
+        assert_eq!(app_node(&sample(1000, Vec::new()).app, None, None).children.len(), 4);
     }
 
     #[test]

@@ -397,9 +397,10 @@ pub fn end(host: &mut HostState, pid: u32, force: bool) -> Result<(), String> {
     }
     let pid = i32::try_from(pid).map_err(|err| format!("No process {pid}: {err}"))?;
     // The pid was one of the app's descendants a moment ago; it could only
-    // belong to someone else if the process exited, was reaped and its pid
-    // was reused in between, which the kernel makes unlikely by handing out
-    // pids in turn.
+    // belong to someone else if the process exited and its pid was reused in
+    // the moment since. That's unlikely: an exited process keeps its pid
+    // while its parent hasn't reaped it (Unix) or holds a handle to it
+    // (Windows, where the parent usually does).
     sys::kill(pid, signal, false).map_err(|err| format!("Couldn't end process {pid}: {err}"))
 }
 

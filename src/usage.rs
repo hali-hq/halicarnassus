@@ -436,8 +436,308 @@ mod sys {
     }
 }
 
-/// Elsewhere there's nothing to measure (yet).
-#[cfg(not(target_os = "macos"))]
+/// What the system says on Windows and Linux: the process list, then each
+/// descendant's own figures. There's no split of the app's memory here, so
+/// the graphics and heap figures stay 0.
+#[cfg(any(target_os = "linux", windows))]
+mod sys {
+    use std::collections::{HashMap, VecDeque};
+
+    use super::{AppSample, ProcSample};
+
+    /// The most descendants it lists (a runaway fork loop shouldn't make it work forever).
+    const MAX_PROCESSES: usize = 2000;
+
+    /// A process as the system lists it.
+    pub(super) struct Listed {
+        pub(super) pid: u32,
+        pub(super) ppid: u32,
+        pub(super) name: String,
+    }
+
+    /// A process's own figures.
+    #[derive(Clone, Copy, Debug, Default)]
+    pub(super) struct Measured {
+        /// When it started, in the system's own units: only compared.
+        pub(super) start: u64,
+        pub(super) footprint: u64,
+        pub(super) footprint_peak: u64,
+        pub(super) cpu_ns: u64,
+    }
+
+    pub(super) fn app_sample(pid: u32) -> AppSample {
+        let measured = os::measure(pid).unwrap_or_default();
+        AppSample {
+            footprint: measured.footprint,
+            footprint_peak: measured.footprint_peak,
+            cpu_ns: measured.cpu_ns,
+            ..AppSample::default()
+        }
+    }
+
+    pub(super) fn descendants(root: u32) -> Vec<ProcSample> {
+        #[cfg_attr(windows, expect(unused_mut, reason = "Linux renames them"))]
+        let mut out = tree(root, os::list(), os::measure);
+        #[cfg(target_os = "linux")]
+        for p in &mut out {
+            os::full_name(p);
+        }
+        out
+    }
+
+    /// Whether `pid` is a process under this app (not the app itself).
+    pub(super) fn is_descendant(pid: u32) -> bool {
+        descendants(std::process::id()).iter().any(|p| p.pid == pid)
+    }
+
+    /// `root`'s descendants in `listed`, breadth first, so each parent comes
+    /// before its children.
+    pub(super) fn tree(
+        root: u32,
+        listed: Vec<Listed>,
+        mut measure: impl FnMut(u32) -> Option<Measured>,
+    ) -> Vec<ProcSample> {
+        let Some(root_start) = measure(root).map(|m| m.start) else {
+            return Vec::new();
+        };
+        let mut children: HashMap<u32, Vec<Listed>> = HashMap::new();
+        for p in listed.into_iter().filter(|p| p.pid != p.ppid) {
+            children.entry(p.ppid).or_default().push(p);
+        }
+        let mut out = Vec::new();
+        let mut queue = VecDeque::from([(root, root_start)]);
+        while let Some((parent, parent_start)) = queue.pop_front() {
+            // Taken out, so a pid seen twice can't loop.
+            for child in children.remove(&parent).unwrap_or_default() {
+                if out.len() >= MAX_PROCESSES {
+                    return out;
+                }
+                // Gone since it was listed, or not ours to read: leave it out.
+                let Some(m) = measure(child.pid) else { continue };
+                // Started before its parent: Windows keeps a dead parent's pid in
+                // its children's entries, and this pid has been reused since.
+                if m.start < parent_start {
+                    continue;
+                }
+                out.push(ProcSample {
+                    pid: child.pid,
+                    ppid: parent,
+                    name: child.name,
+                    footprint: m.footprint,
+                    cpu_ns: m.cpu_ns,
+                });
+                queue.push_back((child.pid, m.start));
+            }
+        }
+        out
+    }
+
+    /// Linux: `/proc`. Memory is anonymous resident pages plus swap, the
+    /// nearest to the Mac's footprint; there's no peak of that.
+    #[cfg(target_os = "linux")]
+    pub(super) mod os {
+        use std::sync::OnceLock;
+
+        use super::{Listed, Measured};
+
+        pub(super) fn list() -> Vec<Listed> {
+            let Ok(dir) = std::fs::read_dir("/proc") else {
+                return Vec::new();
+            };
+            dir.flatten()
+                .filter_map(|entry| {
+                    let pid = entry.file_name().to_str()?.parse().ok()?;
+                    let stat = read(pid, "stat").and_then(|text| parse_stat(&text))?;
+                    Some(Listed { pid, ppid: stat.ppid, name: stat.name })
+                })
+                .collect()
+        }
+
+        pub(super) fn measure(pid: u32) -> Option<Measured> {
+            let stat = parse_stat(&read(pid, "stat")?)?;
+            let status = read(pid, "status")?;
+            Some(Measured {
+                start: stat.start,
+                footprint: status_bytes(&status, "RssAnon:")
+                    .saturating_add(status_bytes(&status, "VmSwap:")),
+                footprint_peak: 0,
+                cpu_ns: stat.cpu_ticks.saturating_mul(1_000_000_000) / ticks_per_second(),
+            })
+        }
+
+        /// `stat` cuts a name at 15 bytes: a cut one is completed from the
+        /// executable's name, when that starts the same.
+        pub(in super::super) fn full_name(p: &mut super::ProcSample) {
+            if p.name.len() < 15 {
+                return;
+            }
+            let Ok(exe) = std::fs::read_link(format!("/proc/{}/exe", p.pid)) else { return };
+            if let Some(name) = exe.file_name().and_then(|n| n.to_str())
+                && name.starts_with(p.name.as_str())
+            {
+                name.clone_into(&mut p.name);
+            }
+        }
+
+        fn read(pid: u32, file: &str) -> Option<String> {
+            std::fs::read_to_string(format!("/proc/{pid}/{file}")).ok()
+        }
+
+        #[derive(Debug, PartialEq)]
+        pub(in super::super) struct Stat {
+            pub(in super::super) name: String,
+            pub(in super::super) ppid: u32,
+            pub(in super::super) cpu_ticks: u64,
+            pub(in super::super) start: u64,
+        }
+
+        /// `/proc/<pid>/stat`: "pid (name) state ppid …". The name may hold
+        /// spaces and parentheses, so it ends at the last ')'.
+        pub(in super::super) fn parse_stat(text: &str) -> Option<Stat> {
+            let name = text.get(text.find('(')? + 1..text.rfind(')')?)?.to_owned();
+            let fields: Vec<&str> = text.get(text.rfind(')')? + 1..)?.split_whitespace().collect();
+            // `n` is the field's number in proc(5); these start at the third.
+            let field = |n: usize| fields.get(n - 3)?.parse::<u64>().ok();
+            Some(Stat {
+                name,
+                ppid: u32::try_from(field(4)?).ok()?,
+                cpu_ticks: field(14)?.saturating_add(field(15)?),
+                start: field(22)?,
+            })
+        }
+
+        /// A "Key:   123 kB" line of `/proc/<pid>/status`, in bytes; 0 if missing.
+        pub(in super::super) fn status_bytes(status: &str, key: &str) -> u64 {
+            status
+                .lines()
+                .find_map(|line| {
+                    line.strip_prefix(key)?.trim().strip_suffix("kB")?.trim().parse().ok()
+                })
+                .map_or(0, |kb: u64| kb.saturating_mul(1024))
+        }
+
+        fn ticks_per_second() -> u64 {
+            static TICKS: OnceLock<u64> = OnceLock::new();
+            *TICKS.get_or_init(|| {
+                // SAFETY: a plain query with no pointers.
+                let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+                u64::try_from(ticks).ok().filter(|&t| t > 0).unwrap_or(100)
+            })
+        }
+    }
+
+    /// Windows: a Toolhelp snapshot, then each process's own handle. Memory is
+    /// its private bytes (commit charge), and the peak of that.
+    #[cfg(windows)]
+    mod os {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+
+        use windows_sys::Win32::{
+            Foundation::{FILETIME, INVALID_HANDLE_VALUE, STILL_ACTIVE},
+            System::{
+                Diagnostics::ToolHelp::{
+                    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+                    TH32CS_SNAPPROCESS,
+                },
+                ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX},
+                Threading::{
+                    GetExitCodeProcess, GetProcessTimes, OpenProcess,
+                    PROCESS_QUERY_LIMITED_INFORMATION,
+                },
+            },
+        };
+
+        use super::{Listed, Measured};
+
+        pub(super) fn list() -> Vec<Listed> {
+            // SAFETY: plain call; the handle is checked and owned right after.
+            let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+            if snapshot == INVALID_HANDLE_VALUE {
+                return Vec::new();
+            }
+            // SAFETY: just created, and ours alone.
+            let snapshot = unsafe { OwnedHandle::from_raw_handle(snapshot) };
+            // SAFETY: a plain C struct, valid zeroed; its size is set before use.
+            let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+            #[expect(clippy::cast_possible_truncation, reason = "a small struct's size")]
+            {
+                entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+            }
+            let mut out = Vec::new();
+            // SAFETY: a valid snapshot and entry.
+            let mut more =
+                unsafe { Process32FirstW(snapshot.as_raw_handle(), &raw mut entry) } != 0;
+            while more {
+                let name = &entry.szExeFile;
+                let len = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+                out.push(Listed {
+                    pid: entry.th32ProcessID,
+                    ppid: entry.th32ParentProcessID,
+                    name: String::from_utf16_lossy(&name[..len]),
+                });
+                // SAFETY: as above.
+                more = unsafe { Process32NextW(snapshot.as_raw_handle(), &raw mut entry) } != 0;
+            }
+            out
+        }
+
+        pub(super) fn measure(pid: u32) -> Option<Measured> {
+            // SAFETY: plain call; the handle is checked and owned right after.
+            let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+            if process.is_null() {
+                // Gone, or access denied.
+                return None;
+            }
+            // SAFETY: just opened, and ours alone.
+            let process = unsafe { OwnedHandle::from_raw_handle(process) };
+            let handle = process.as_raw_handle();
+            let mut code = 0u32;
+            // SAFETY: a valid process handle and out-pointer.
+            let ok = unsafe { GetExitCodeProcess(handle, &raw mut code) };
+            if ok == 0 || i64::from(code) != i64::from(STILL_ACTIVE) {
+                // Exited, though someone still holds its handle.
+                return None;
+            }
+            let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+            let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+            // SAFETY: a valid process handle and four out-pointers.
+            let ok = unsafe {
+                GetProcessTimes(
+                    handle,
+                    &raw mut created,
+                    &raw mut exited,
+                    &raw mut kernel,
+                    &raw mut user,
+                )
+            };
+            if ok == 0 {
+                return None;
+            }
+            // SAFETY: a plain C struct, valid zeroed; its size is passed.
+            let mut memory: PROCESS_MEMORY_COUNTERS_EX = unsafe { std::mem::zeroed() };
+            #[expect(clippy::cast_possible_truncation, reason = "a small struct's size")]
+            let size = size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+            // SAFETY: a valid process handle; `memory` has room for `size` bytes.
+            // On failure it stays zeroed: memory unknown, times still good.
+            unsafe { K32GetProcessMemoryInfo(handle, (&raw mut memory).cast(), size) };
+            let bytes = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
+            Some(Measured {
+                start: ticks(created),
+                footprint: bytes(memory.PrivateUsage),
+                footprint_peak: bytes(memory.PeakPagefileUsage.max(memory.PrivateUsage)),
+                // FILETIME counts 100 ns.
+                cpu_ns: ticks(kernel).saturating_add(ticks(user)).saturating_mul(100),
+            })
+        }
+
+        fn ticks(time: FILETIME) -> u64 {
+            u64::from(time.dwHighDateTime) << 32 | u64::from(time.dwLowDateTime)
+        }
+    }
+}
+
+/// Elsewhere there's nothing to measure.
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 mod sys {
     use super::{AppSample, ProcSample};
 
@@ -492,5 +792,112 @@ mod tests {
         let ticks_per_second = 1_000_000_000 * u64::from(info.denom) / u64::from(info.numer);
         let ns = mach_ticks_to_ns(ticks_per_second);
         assert!(ns.abs_diff(1_000_000_000) < 1_000, "{ns}");
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", windows)))]
+mod tests {
+    use super::{
+        sys::{Listed, Measured, tree},
+        *,
+    };
+
+    fn listed(pid: u32, parent: u32) -> Listed {
+        Listed { pid, ppid: parent, name: format!("p{pid}") }
+    }
+
+    #[test]
+    fn the_tree_skips_reused_pids_gone_processes_and_loops() {
+        // 1 is the app; 2 and 3 its children; 4 is 2's child; 5 started before
+        // the app, so its parent pid 1 is a dead process's, reused; 6 is gone
+        // by the time it's measured; 7 and 8 name each other.
+        let all = [1, 2, 3, 4, 5, 6, 7, 8].map(|pid| match pid {
+            1 => listed(1, 0),
+            2 | 3 | 5 | 6 => listed(pid, 1),
+            4 => listed(4, 2),
+            7 => listed(7, 8),
+            _ => listed(8, 7),
+        });
+        let measure = |pid: u32| match pid {
+            6 => None,
+            5 => Some(Measured { start: 5, ..Measured::default() }),
+            _ => Some(Measured { start: 10 + u64::from(pid), cpu_ns: 1, ..Measured::default() }),
+        };
+        let out = tree(1, all.into(), measure);
+        let got: Vec<(u32, u32)> = out.iter().map(|p| (p.pid, p.ppid)).collect();
+        assert_eq!(got, [(2, 1), (3, 1), (4, 2)]);
+        assert_eq!(out[2].name, "p4");
+        // A root that can't be measured has no tree.
+        assert!(tree(1, vec![listed(2, 1)], |_| None).is_empty());
+    }
+
+    #[test]
+    fn the_app_measures_itself() {
+        // Linux counts CPU time in ticks (10 ms): work until one is counted.
+        let started = Instant::now();
+        let mut app = sample().app;
+        while app.cpu_ns == 0 && started.elapsed() < Duration::from_secs(2) {
+            app = sample().app;
+        }
+        // A test binary's own memory is small (a few hundred KB on Linux).
+        assert!(app.footprint > 0, "footprint {}", app.footprint);
+        assert!(app.cpu_ns > 0);
+        assert_eq!((app.graphics, app.heap, app.heap_in_use), (0, 0, 0));
+    }
+
+    #[test]
+    fn children_are_listed_with_their_parent() {
+        #[cfg(windows)]
+        let mut child = std::process::Command::new("ping")
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn ping");
+        #[cfg(not(windows))]
+        let mut child = std::process::Command::new("sleep").arg("30").spawn().expect("spawn sleep");
+        let pid = child.id();
+        let sample = sample();
+        let found = sample.processes.iter().find(|p| p.pid == pid).cloned();
+        assert!(is_descendant(pid));
+        assert!(!is_descendant(std::process::id()));
+        assert!(!is_descendant(1));
+        child.kill().ok();
+        child.wait().ok();
+        let found = found.expect("the child is listed");
+        assert_eq!(found.ppid, std::process::id());
+        let expected = if cfg!(windows) { "ping" } else { "sleep" };
+        assert!(found.name.to_ascii_lowercase().starts_with(expected), "{}", found.name);
+        assert!(found.footprint > 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_long_name_is_listed_in_full() {
+        let dir = std::env::temp_dir().join(format!("hal-usage-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let exe = dir.join("a-sleeper-with-a-long-name");
+        std::fs::copy("/bin/sleep", &exe).expect("copy sleep");
+        let mut child = std::process::Command::new(&exe).arg("30").spawn().expect("spawn");
+        let found = sample().processes.into_iter().find(|p| p.pid == child.id());
+        child.kill().ok();
+        child.wait().ok();
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(found.expect("listed").name, "a-sleeper-with-a-long-name");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn proc_files_parse() {
+        use super::sys::os::{parse_stat, status_bytes};
+        let stat = "42 (a (b) c) S 7 42 42 0 -1 4194560 100 0 0 0 30 12 0 0 20 0 1 0 9876 100 50";
+        let stat = parse_stat(stat).expect("parses");
+        assert_eq!(
+            (stat.name.as_str(), stat.ppid, stat.cpu_ticks, stat.start),
+            ("a (b) c", 7, 42, 9876)
+        );
+        assert!(parse_stat("42 (cut").is_none());
+        let status = "Name:\tx\nRssAnon:\t    1200 kB\nVmSwap:\t       0 kB\n";
+        assert_eq!(status_bytes(status, "RssAnon:"), 1200 * 1024);
+        assert_eq!(status_bytes(status, "VmPeak:"), 0);
     }
 }

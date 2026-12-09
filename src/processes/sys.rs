@@ -64,7 +64,7 @@ mod windows {
     };
 
     use windows_sys::Win32::{
-        Foundation::{HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT},
+        Foundation::{HANDLE, INVALID_HANDLE_VALUE, STILL_ACTIVE, WAIT_OBJECT_0, WAIT_TIMEOUT},
         System::{
             Diagnostics::ToolHelp::{
                 CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First,
@@ -77,8 +77,9 @@ mod windows {
                 QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
             },
             Threading::{
-                GetExitCodeProcess, INFINITE, OpenThread, ResumeThread, THREAD_SUSPEND_RESUME,
-                WaitForSingleObject,
+                GetExitCodeProcess, INFINITE, OpenProcess, OpenThread,
+                PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, ResumeThread,
+                THREAD_SUSPEND_RESUME, TerminateProcess, WaitForSingleObject,
             },
         },
     };
@@ -230,13 +231,37 @@ mod windows {
     /// End process `pid` and everything it started (its job) for SIGHUP,
     /// SIGTERM and SIGKILL. Other signals are only logged: piped programs
     /// here get no Ctrl+C (turns are interrupted through their provider's
-    /// protocol).
+    /// protocol). A pid no job tracks (one we didn't start) ends just that
+    /// process. As on Unix, callers pass only a pid they know is still theirs.
     pub fn kill(pid: i32, signal: i32, _group: bool) -> std::io::Result<()> {
         if !matches!(signal, SIGHUP | SIGTERM | SIGKILL) {
             log!("[processes] signal {signal} for {pid} ignored: Windows has no signals for it");
             return Ok(());
         }
-        let job = handle(pid, true).ok_or(std::io::ErrorKind::NotFound)?;
+        let Some(job) = handle(pid, true) else {
+            // Not one we started (a process under one: the task manager's
+            // "End process"): end just that process.
+            let pid = u32::try_from(pid).map_err(|_| std::io::ErrorKind::NotFound)?;
+            // SAFETY: plain call; the handle is checked and owned right after.
+            let process = unsafe {
+                OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
+            };
+            if process.is_null() {
+                let err = std::io::Error::last_os_error();
+                // Windows says a gone pid is an "incorrect parameter".
+                let gone = err.raw_os_error()
+                    == i32::try_from(windows_sys::Win32::Foundation::ERROR_INVALID_PARAMETER).ok();
+                return Err(if gone { std::io::ErrorKind::NotFound.into() } else { err });
+            }
+            // SAFETY: just opened, and ours alone.
+            let process = unsafe { OwnedHandle::from_raw_handle(process) };
+            // Exited, though something (its console) still holds it.
+            if exit_code(process.as_raw_handle()) != Some(STILL_ACTIVE) {
+                return Err(std::io::ErrorKind::NotFound.into());
+            }
+            // SAFETY: a valid process handle.
+            return check(unsafe { TerminateProcess(process.as_raw_handle(), KILLED) });
+        };
         // SAFETY: a valid job handle.
         check(unsafe { TerminateJobObject(job.as_raw_handle(), KILLED) })
     }
@@ -411,6 +436,23 @@ mod windows {
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_untracked_process_is_ended_alone_and_then_not_found() {
+        let mut child = std::process::Command::new("ping")
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn ping");
+        let pid = i32::try_from(child.id()).expect("pid");
+        kill(pid, SIGKILL, false).expect("ended");
+        let status = child.wait().expect("waited");
+        assert_eq!(status.code().map(i32::cast_unsigned), Some(KILLED));
+        // Once nothing holds it, the pid is gone.
+        drop(child);
+        let err = kill(pid, SIGKILL, false).expect_err("gone");
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound, "{err}");
+    }
 
     #[test]
     fn bare_names_are_found_with_pathext() {
