@@ -295,3 +295,106 @@ fn a_file_is_shown_only_by_a_live_mounts_latest_tree() {
     assert!(m.remount_as(b, panel("panel:p/log")).is_some());
     assert_eq!(m.shows_file(b, 3), Some(false));
 }
+
+/// A tree showing `show` in slot `id`.
+fn slot_tree(id: &str, show: &str) -> Vec<proto::ViewNode> {
+    vec![proto::ViewNode::new(NodeKind::Slot {
+        show: show.into(),
+        id: id.into(),
+        props: Some(String::new()),
+    })]
+}
+
+/// A panel in a slot the host ended because its parent stopped showing it
+/// (as not offered) mounts again when the parent's tree shows that slot
+/// again, not before; one ended for good, or in another slot, doesn't.
+#[test]
+fn a_slot_its_parent_shows_again_mounts_again() {
+    let mut m = Mounts::new(Policy::DESKTOP);
+    let (parent, _) = m.mount(panel("panel:p/a"));
+    let (kid, _) = m.mount(child(parent, "s"));
+    let (other, _) = m.mount(child(parent, "t"));
+    let (failed, _) = m.mount(child(parent, "s"));
+    m.welcome(Some(offering(&[("p", "a")])));
+    m.tree(parent, 1, "p".into(), slot_tree("s", "panel:p/child"));
+    assert!(m.remount_shown(parent).is_empty(), "all mounted");
+    // The parent shows another slot: the host prunes them.
+    m.tree(parent, 2, "p".into(), slot_tree("u", "panel:p/child"));
+    assert!(m.view_gone(kid, "not shown".into(), true));
+    assert!(m.view_gone(other, "not shown".into(), true));
+    assert!(m.view_gone(failed, "broke".into(), false));
+    assert!(m.remount_shown(parent).is_empty(), "not shown yet");
+    // Shown again: only the waiting panel in that slot mounts.
+    m.tree(parent, 3, "p".into(), slot_tree("s", "panel:p/child"));
+    let again: Vec<u64> = m
+        .remount_shown(parent)
+        .iter()
+        .map(|(v, r)| {
+            assert_eq!(mounted_view(r).0, *v);
+            *v
+        })
+        .collect();
+    assert_eq!(again, [kid]);
+    assert!(m.remount_shown(parent).is_empty(), "once");
+    // Its own tree comes as for any mount.
+    assert!(m.tree(kid, 1, "p".into(), tree(&[], "")).0);
+}
+
+/// The ids `remount_shown` mounts again, each request its own view's.
+fn shown_again(m: &mut Mounts, parent: u64) -> Vec<u64> {
+    (m.remount_shown(parent).iter())
+        .map(|(v, r)| {
+            assert_eq!(mounted_view(r).0, *v);
+            *v
+        })
+        .collect()
+}
+
+/// A panel refused as not offered while its slot is shown waits for a
+/// catalog: the parent's next trees, still showing it, don't ask again.
+#[test]
+fn a_slot_refused_while_shown_isnt_asked_for_on_each_tree() {
+    let mut m = Mounts::new(Policy::DESKTOP);
+    let (parent, _) = m.mount(panel("panel:p/a"));
+    let (kid, _) = m.mount(child(parent, "s"));
+    m.welcome(Some(offering(&[("p", "a")])));
+    m.tree(parent, 1, "p".into(), slot_tree("s", "panel:p/child"));
+    assert!(m.view_gone(kid, "not offered".into(), true));
+    m.tree(parent, 2, "p".into(), slot_tree("s", "panel:p/child"));
+    assert!(shown_again(&mut m, parent).is_empty());
+    m.tree(parent, 3, "p".into(), slot_tree("s", "panel:p/child"));
+    assert!(shown_again(&mut m, parent).is_empty());
+}
+
+/// Mounted again, pruned again: it waits, and mounts again the next time
+/// its slot shows.
+#[test]
+fn a_slot_pruned_twice_mounts_again_twice() {
+    let mut m = Mounts::new(Policy::DESKTOP);
+    let (parent, _) = m.mount(panel("panel:p/a"));
+    let (kid, _) = m.mount(child(parent, "s"));
+    m.welcome(Some(offering(&[("p", "a")])));
+    for rev in [1, 3] {
+        m.tree(parent, rev, "p".into(), slot_tree("u", "panel:p/child"));
+        assert!(m.view_gone(kid, "not shown".into(), true));
+        assert!(shown_again(&mut m, parent).is_empty(), "not shown");
+        m.tree(parent, rev + 1, "p".into(), slot_tree("s", "panel:p/child"));
+        assert_eq!(shown_again(&mut m, parent), [kid]);
+    }
+}
+
+/// A catalog change retries a waiting panel in a slot only when its
+/// parent's tree shows that slot: else the host would end it again.
+#[test]
+fn a_catalog_change_retries_only_slots_their_parent_shows() {
+    let mut m = Mounts::new(Policy::DESKTOP);
+    let (parent, _) = m.mount(panel("panel:p/a"));
+    let (shown, _) = m.mount(child(parent, "s"));
+    let (hidden, _) = m.mount(child(parent, "t"));
+    m.welcome(Some(offering(&[("p", "a")])));
+    m.tree(parent, 1, "p".into(), slot_tree("s", "panel:p/child"));
+    assert!(m.view_gone(shown, "not offered".into(), true));
+    assert!(m.view_gone(hidden, "not shown".into(), true));
+    let again: Vec<u64> = m.remount_offered().into_iter().map(|(v, _)| v).collect();
+    assert_eq!(again, [shown]);
+}

@@ -270,6 +270,10 @@ impl Extension for Phone {
                 for request in requests {
                     out.send(request, None);
                 }
+                // Panels in slots it shows again mount again.
+                for (view, request) in self.mounted.remount_shown(view) {
+                    out.send(request, Some(view));
+                }
                 changed
             }
             Event::ListRows { view, list, rows } => self.mounted.rows(view, list, rows),

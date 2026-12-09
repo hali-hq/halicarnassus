@@ -409,8 +409,10 @@ fn end_children(parent: (u64, u64), told: Option<Gone>, cx: &mut App) {
 }
 
 /// The views in `parent`'s slots that neither its tree, the one before nor
-/// a row it was sent shows any more go, told for good: the phone drops them with the tree
-/// it was sent, and they'd count against [`proto::MAX_VIEWS`] meanwhile.
+/// a row it was sent shows any more go, told as not offered: they'd count
+/// against [`proto::MAX_VIEWS`] meanwhile, and the client mounts one again
+/// when `parent`'s tree shows its slot again (a phone drops them with the
+/// tree it was sent).
 fn prune_children(parent: (u64, u64), cx: &mut App) {
     let views = cx.global::<RemoteViews>();
     let Some(view) = views.views.get(&parent) else { return };
@@ -422,7 +424,12 @@ fn prune_children(parent: (u64, u64), cx: &mut App) {
         .filter(|(_, v)| v.slot.as_ref().is_some_and(|s| s.parent == parent.1) && !shown(v))
         .map(|(key, _)| *key)
         .collect();
-    end(gone, "The panel it was in doesn't show it any more.", cx);
+    for key in gone {
+        let Some(view) = cx.global_mut::<RemoteViews>().views.remove(&key) else { continue };
+        ended(key, view.view_id, cx);
+        send_gone(key, "The panel it was in doesn't show it now.", Gone::NotOffered, cx);
+        end_children(key, Some(Gone::NotOffered), cx);
+    }
 }
 
 fn form_factor(form_factor: proto::FormFactor) -> t::FormFactor {

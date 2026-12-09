@@ -2155,3 +2155,40 @@ fn a_match_in_view_stays_put_near_an_end_of_the_part_held(cx: &mut gpui::TestApp
         assert_eq!(asked_now(cx).start, 180);
     });
 }
+
+/// A panel in a slot the computer ended as not offered (its parent had
+/// stopped showing it) mounts again, as that view's mount, once the
+/// parent's tree shows its slot again.
+#[test]
+fn a_slot_the_parents_tree_shows_again_mounts_again() {
+    let mut desktop = Desktop::default();
+    desktop.mounts.mount_as(1, MountSpec { show: "panel:p/main".into(), ..MountSpec::default() });
+    let slot = Some(proto::SlotOf { parent: 1, id: "s".into() });
+    desktop
+        .mounts
+        .mount_as(2, MountSpec { show: "panel:p/child".into(), slot, ..MountSpec::default() });
+    welcomed(&mut desktop, vec![offer("p", "main")]);
+    let tree = |rev, id: &str| {
+        let kind = NodeKind::Slot {
+            show: "panel:p/child".into(),
+            id: id.into(),
+            props: Some(String::new()),
+        };
+        Event::View { view: 1, rev, plugin: "p".into(), nodes: vec![node(kind, vec![])] }
+    };
+    let mut out = ExtOut::default();
+    desktop.event(tree(1, "other"), &mut out);
+    desktop.event(
+        Event::ViewGone { view: 2, reason: "not shown".into(), not_offered: true },
+        &mut out,
+    );
+    let mut out = ExtOut::default();
+    desktop.event(tree(2, "s"), &mut out);
+    let mounts: Vec<_> = (out.requests().iter())
+        .filter_map(|(r, tag)| match r {
+            Request::MountView { view, .. } => Some((*view, *tag)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(mounts, [(2, Some(2))]);
+}

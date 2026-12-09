@@ -333,6 +333,12 @@ impl Mounted {
         self.store.tree(view, rev, plugin, nodes)
     }
 
+    /// The panels in `view`'s slots that its new tree shows again, to mount
+    /// again.
+    pub(crate) fn remount_shown(&mut self, view: u64) -> Vec<(u64, Request)> {
+        self.store.remount_shown(view)
+    }
+
     /// Rows of `view`'s list `list` arrived: whether the app has anything
     /// new to take.
     pub(crate) fn rows(&mut self, view: u64, list: String, rows: Vec<proto::ListRow>) -> bool {

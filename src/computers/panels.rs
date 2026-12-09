@@ -360,6 +360,9 @@ impl Extension for Desktop {
                 for request in requests {
                     out.send(request, None);
                 }
+                for (view, request) in self.mounts.remount_shown(view) {
+                    out.send(request, Some(view));
+                }
                 // A line that came before it: now or never.
                 if let Some((file, go)) = self.early.remove(&view)
                     && self.mounts.shows_file(view, file) == Some(true)

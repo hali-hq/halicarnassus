@@ -219,6 +219,9 @@ pub struct Mounts {
     released: Vec<(u64, String, Vec<String>)>,
     /// A scene came since the last take.
     scenes_dirty: bool,
+    /// Waiting panels in slots a parent's new tree shows and its tree
+    /// before didn't ([`Mounts::remount_shown`]).
+    shown_again: Vec<u64>,
 }
 
 impl Mounts {
@@ -561,9 +564,12 @@ impl Mounts {
             let Some(v) = self.views.get(&id) else { continue };
             let was = mounted(v);
             let again = match &v.spec.slot {
-                Some(slot) => {
-                    (v.waiting || was) && self.views.get(&slot.parent).is_some_and(|p| !p.waiting)
-                }
+                Some(slot) => self.views.get(&slot.parent).is_some_and(|p| {
+                    // A waiting one only if its parent's tree (if it has one
+                    // yet) shows it: else the host would end it again.
+                    let shown = p.tree.as_ref().is_none_or(|t| shows_slot(&t.nodes, &v.spec, slot));
+                    !p.waiting && (was || (v.waiting && shown))
+                }),
                 None => was || (v.waiting && offered(&self.catalog, v, self.policy)),
             };
             let generation = self.generation;
@@ -633,9 +639,47 @@ impl Mounts {
                 requests.extend(rows_requests(view, &list, keys));
             }
         }
-        v.tree = Some(Tree { rev, plugin, nodes: Arc::new(nodes) });
+        let before = v.tree.take().map(|t| t.nodes);
+        let nodes = Arc::new(nodes);
+        v.tree = Some(Tree { rev, plugin, nodes: nodes.clone() });
         self.dirty.insert(view);
+        // Waiting panels in slots it shows now and didn't before.
+        self.shown_again = (self.views.iter())
+            .filter(|(_, c)| {
+                c.waiting
+                    && c.spec.slot.as_ref().is_some_and(|s| {
+                        s.parent == view
+                            && shows_slot(&nodes, &c.spec, s)
+                            && !before.as_ref().is_some_and(|b| shows_slot(b, &c.spec, s))
+                    })
+            })
+            .map(|(id, _)| *id)
+            .collect();
         (true, requests)
+    }
+
+    /// The panels in slots `view`'s last tree shows and the one before
+    /// didn't, that wait because the host ended them as not offered (its
+    /// parent had stopped showing them), mount again. Call after
+    /// [`Self::tree`]; send each request as `view`'s mount, as
+    /// [`Self::remount_offered`]'s. One refused while its slot stays shown
+    /// waits for a catalog that offers it.
+    pub fn remount_shown(&mut self, view: u64) -> Vec<(u64, Request)> {
+        let generation = self.generation;
+        let keep = self.policy.keep_across_reconnect;
+        let form_factor = self.policy.form_factor;
+        let mut requests = Vec::new();
+        for id in std::mem::take(&mut self.shown_again) {
+            let Some(v) = self.views.get_mut(&id) else { continue };
+            if !v.waiting || v.spec.slot.as_ref().is_none_or(|s| s.parent != view) {
+                continue;
+            }
+            v.waiting = false;
+            v.generation = generation;
+            v.remount(keep);
+            requests.push((id, mount_request(id, v, form_factor)));
+        }
+        requests
     }
 
     /// Rows of `view`'s list `list` arrived: whether the caller has
@@ -1028,3 +1072,13 @@ fn mount_request(view: u64, v: &View, form_factor: proto::FormFactor) -> Request
 #[cfg(test)]
 #[path = "mounts_tests.rs"]
 mod tests;
+
+/// Whether `nodes` show the panel `spec` in its slot `slot`: its id,
+/// panel and props.
+fn shows_slot(nodes: &[proto::ViewNode], spec: &MountSpec, slot: &proto::SlotOf) -> bool {
+    nodes.iter().any(|n| {
+        matches!(&n.kind, proto::view::NodeKind::Slot { show, id, props }
+            if *id == slot.id && *show == spec.show
+                && props.as_deref().unwrap_or_default() == spec.props)
+    })
+}

@@ -1135,7 +1135,8 @@ fn a_panel_its_parents_trees_stop_showing_goes() {
     });
     let sent = sent(&rx);
     assert_eq!(sent.len(), 1, "{sent:?}");
-    assert_eq!((sent[0]["view"].as_u64(), sent[0].get("not_offered")), (Some(3), None));
+    // It waits: the client mounts it again when the slot shows again.
+    assert_eq!((sent[0]["view"].as_u64(), sent[0]["not_offered"].as_bool()), (Some(3), Some(true)));
 }
 
 #[test]
