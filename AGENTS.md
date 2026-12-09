@@ -549,14 +549,15 @@ Restarting in place keeps every conversation and terminal running, so it needs n
    `main`, after merging; it refuses from a worktree or another branch, because the installed
    app keeps building plugins from the tree it came from.
 6. Stop the test instances you started. Before removing a merged worktree, check whether any
-   saved thread still uses it. Use `hal query` on `threads` (including archived threads; it
-   has `id` and `metadata`, and titles are in `thread_stats`):
-   check both `json_extract(metadata,'$.cwd')` and `json_extract(metadata,'$.work_dir')`
-   for the worktree's absolute path or a directory beneath it. Also keep the worktree if
-   the current session is running there. An idle thread can resume later in the same folder.
-   Keep the checkout and branch while a thread depends on them or if you cannot verify the
-   paths. Once unused, verify the branch tip is the one you squash-merged before removing
-   its worktree and deleting the branch. Git's ancestry check cannot recognize a squash
+   active (not archived) thread still uses it. Use `hal query` on `threads` joined to
+   `thread_stats` (`threads` has `id` and `metadata`; `thread_stats` has the title and
+   `archived`): among threads with `archived = 0`, check both
+   `json_extract(metadata,'$.cwd')` and `json_extract(metadata,'$.work_dir')` for the
+   worktree's absolute path or a directory beneath it. Also keep the worktree if the current
+   session is running there. An idle thread can resume later in the same folder. Archived
+   threads don't count: their worktrees can be removed. Keep the checkout and branch while an
+   active thread depends on them or if you cannot verify the paths. Once unused, verify the
+   branch tip is the one you squash-merged before removing its worktree and deleting the branch. Git's ancestry check cannot recognize a squash
    merge, so use `git branch -D <branch>` only after verifying that tip landed in full.
 
 "Merge" on its own means all of these steps, install included. Skip the install only when the
