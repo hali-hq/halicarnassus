@@ -1990,6 +1990,7 @@ mod tests {
             submitted_at_ms: None,
             delivery: String::new(),
             unconfirmed: false,
+            release_on_answer: false,
             envelope: Default::default(),
         };
         assert_eq!(
@@ -2016,6 +2017,7 @@ mod tests {
             submitted_at_ms: None,
             delivery: String::new(),
             unconfirmed: false,
+            release_on_answer: false,
             envelope: Some(Sender::Mobile {
                 device: "d1".into(),
                 name: "Pixel 9".into(),

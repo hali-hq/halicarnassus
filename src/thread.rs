@@ -226,6 +226,11 @@ pub struct Outgoing {
     /// actions, wherever the queue is shown).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unconfirmed: bool,
+    /// Queued only because the running turn waited on a prompt (a plain
+    /// `hal thread send`): it steers once the last prompt is answered, if
+    /// the turn still runs (see [`Thread::release_answered`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub release_on_answer: bool,
     #[serde(flatten)]
     pub envelope: Envelope,
 }
@@ -497,8 +502,8 @@ pub(crate) fn worker_note(coordinator: &str) -> String {
         "This is a background thread: the thread {coordinator} started it to work on its behalf, \
          and the user follows this work through that thread, not here. While delegated, send \
          your questions, the decisions you need and your results to that thread with `hal thread \
-         send {coordinator} <text>` (add `--queue` for a report, so it arrives when that thread's \
-         turn ends), and keep working or end your turn once it's sent. That includes questions \
+         send {coordinator} <text>` (a plain send, reports included: it reaches that thread even \
+         mid-turn), and keep working or end your turn once it's sent. That includes questions \
          only the user can answer: that thread asks them and sends you the answer. Don't ask the \
          user questions, don't end a turn on a question to them, and don't show them screenshots or \
          files yourself (with the preview plugin or by opening them): send the paths to that \
@@ -2902,6 +2907,54 @@ impl Thread {
         self.queue_with(text, attachments, sender.into(), cx);
     }
 
+    /// [`Thread::queue_from`] for a message held only because the running
+    /// turn waits on a prompt: it steers as soon as the user answers (see
+    /// [`Outgoing::release_on_answer`]), or goes at the turn's end if that
+    /// comes first.
+    pub fn queue_until_answered(
+        &mut self,
+        text: String,
+        attachments: Vec<Attachment>,
+        sender: Option<Sender>,
+        cx: &mut Context<Self>,
+    ) {
+        let id = self.next_outgoing_id;
+        self.queue_from(text, attachments, sender, cx);
+        if let Some(held) =
+            self.outbox.iter_mut().find(|o| o.id == id && o.state == OutgoingState::Queued)
+        {
+            held.release_on_answer = true;
+        }
+    }
+
+    /// The last prompt is settled and the turn still runs: what was queued
+    /// only because of it ([`Outgoing::release_on_answer`]) steers now, in
+    /// its order. Explicit `--queue` messages still wait for the turn's end.
+    fn release_answered(&mut self, cx: &mut Context<Self>) {
+        let released = self.take_answered();
+        if !released.is_empty() {
+            self.dispatch_all(released, Place::First, Foreground::Keep, cx);
+        }
+    }
+
+    /// The messages [`Thread::release_answered`] sends, taken from the
+    /// outbox: none while a prompt waits or the turn is over.
+    fn take_answered(&mut self) -> Vec<Message> {
+        let marked = |o: &Outgoing| o.release_on_answer && o.sendable();
+        if !self.is_running()
+            || self.has_pending_permission()
+            || self.has_unconfirmed()
+            || !self.outbox.iter().any(marked)
+        {
+            return Vec::new();
+        }
+        let (released, rest): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut self.outbox).into_iter().partition(marked);
+        self.outbox = rest;
+        self.persist_dirty = true;
+        released.into_iter().map(Message::from).collect()
+    }
+
     /// [`Thread::queue_from`], with everything else that goes with the message.
     pub fn queue_with(
         &mut self,
@@ -2965,6 +3018,7 @@ impl Thread {
             submitted_at_ms: message.submitted_at_ms,
             delivery: message.delivery.unwrap_or_else(new_delivery_id),
             unconfirmed: false,
+            release_on_answer: false,
             envelope: message.envelope,
         }
     }
@@ -4580,6 +4634,7 @@ impl Thread {
         if let Err(err) = result {
             self.notice(format!("Couldn't deliver permission answer: {err:#}"), true);
         }
+        self.release_answered(cx);
         cx.notify();
         Ok(())
     }
@@ -4630,6 +4685,7 @@ impl Thread {
         if let Err(err) = result {
             self.notice(format!("Couldn't deliver your answer: {err:#}"), true);
         }
+        self.release_answered(cx);
         cx.emit(ThreadEvent::MetadataChanged);
         cx.notify();
         Ok(())
@@ -5302,6 +5358,7 @@ impl Thread {
                         self.mark_dirty(ix);
                     }
                 }
+                self.release_answered(cx);
             }
             AgentEvent::ContextUsageUnsupported => {
                 // Go without the meter.
@@ -7227,6 +7284,7 @@ mod tests {
             submitted_at_ms: None,
             delivery: new_delivery_id(),
             unconfirmed: false,
+            release_on_answer: false,
             envelope: Envelope::default(),
         });
         assert!(!thread.is_idle(0));
@@ -7310,6 +7368,7 @@ mod tests {
             submitted_at_ms: None,
             delivery: new_delivery_id(),
             unconfirmed: false,
+            release_on_answer: false,
             envelope: Envelope::default(),
         });
         let bytes = store::encode_thread(&thread.snapshot().unwrap()).unwrap();
@@ -7336,6 +7395,7 @@ mod tests {
             submitted_at_ms: None,
             delivery: new_delivery_id(),
             unconfirmed: false,
+            release_on_answer: false,
             envelope: Envelope::default(),
         }
     }
@@ -7826,6 +7886,7 @@ mod tests {
             submitted_at_ms: None,
             delivery: new_delivery_id(),
             unconfirmed: false,
+            release_on_answer: false,
             envelope: Envelope::default(),
         });
         let bytes = store::encode_thread(&thread.snapshot().unwrap()).unwrap();
@@ -8239,6 +8300,7 @@ mod tests {
                         submitted_at_ms: None,
                         delivery: new_delivery_id(),
                         unconfirmed: false,
+                        release_on_answer: false,
                         envelope: Envelope::default(),
                     });
                     push_written(&mut t.written, Some(id), Some(text.into()));
@@ -8343,6 +8405,7 @@ mod tests {
                         submitted_at_ms: None,
                         delivery: new_delivery_id(),
                         unconfirmed: false,
+                        release_on_answer: false,
                         envelope: Envelope::default(),
                     });
                     push_written(&mut t.written, Some(id), Some(text.into()));
@@ -8599,6 +8662,132 @@ mod tests {
                 ));
             });
         });
+    }
+
+    /// A thread running a turn that waits on prompts `asks`, with no
+    /// process behind it: what's released is held again, unmarked, rather
+    /// than steered.
+    fn waiting_on(asks: &[&str], cx: &mut gpui::App) -> (gpui::Entity<Thread>, Vec<usize>) {
+        let thread = cx.new(|_| {
+            Thread::with_provider(
+                "/repo".into(),
+                None,
+                None,
+                PermissionMode::Auto,
+                Some("org.test".into()),
+            )
+        });
+        let ixs = thread.update(cx, |t, cx| {
+            t.set_running(true, cx);
+            asks.iter().map(|id| t.push(pending_question(id))).collect()
+        });
+        (thread, ixs)
+    }
+
+    fn texts_marked(t: &Thread) -> Vec<(&str, bool)> {
+        t.outbox.iter().map(|o| (o.text.as_str(), o.release_on_answer)).collect()
+    }
+
+    /// A plain send behind a prompt is held and marked; `--queue` isn't
+    /// marked. Once the user answers, the marked ones go, in their order,
+    /// and the explicit one still waits for the turn's end.
+    #[test]
+    fn plain_sends_behind_a_prompt_go_once_it_is_answered() {
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            let (thread, asks) = waiting_on(&["q1"], cx);
+            thread.update(cx, |t, cx| {
+                t.queue_until_answered("Report A".into(), Vec::new(), None, cx);
+                t.queue_from("FYI".into(), Vec::new(), None, cx);
+                t.queue_until_answered("Report B".into(), Vec::new(), None, cx);
+                assert_eq!(
+                    texts_marked(t),
+                    [("Report A", true), ("FYI", false), ("Report B", true)]
+                );
+                // Nothing goes while the prompt waits.
+                assert!(t.take_answered().is_empty());
+                assert_eq!(t.outbox.len(), 3);
+
+                let Some(ItemKind::Tool(tool)) = t.items.get_mut(asks[0]).map(|i| &mut i.kind)
+                else {
+                    panic!("no prompt")
+                };
+                tool.permission = Some(PermissionState::Allowed);
+                let released: Vec<_> = t.take_answered().into_iter().map(|m| m.text).collect();
+                assert_eq!(released, ["Report A", "Report B"]);
+                assert_eq!(texts_marked(t), [("FYI", false)]);
+            });
+        });
+    }
+
+    /// Answering the prompt releases them: with no process to steer into,
+    /// they're held again, unmarked, behind the explicit one.
+    #[test]
+    fn answering_the_prompt_releases_what_waited_on_it() {
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            let (thread, asks) = waiting_on(&["q1"], cx);
+            thread.update(cx, |t, cx| {
+                t.queue_from("FYI".into(), Vec::new(), None, cx);
+                t.queue_until_answered("Report".into(), Vec::new(), None, cx);
+                t.answer_question(asks[0], Vec::new(), cx).unwrap();
+                assert!(t.is_running());
+                assert_eq!(texts_marked(t), [("FYI", false), ("Report", false)]);
+            });
+        });
+    }
+
+    /// With two prompts open, answering one isn't enough.
+    #[test]
+    fn held_messages_wait_for_the_last_prompt() {
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            let (thread, asks) = waiting_on(&["q1", "q2"], cx);
+            thread.update(cx, |t, cx| {
+                t.queue_until_answered("Report".into(), Vec::new(), None, cx);
+                t.answer_question(asks[0], Vec::new(), cx).unwrap();
+                assert_eq!(texts_marked(t), [("Report", true)]);
+                t.handle_event(0, AgentEvent::PermissionWithdrawn { request_id: "q2".into() }, cx);
+                assert_eq!(texts_marked(t), [("Report", false)]);
+            });
+        });
+    }
+
+    /// The turn ends before the user answers: the held message goes with
+    /// the queue, once, and answering later sends nothing again.
+    #[test]
+    fn a_held_message_goes_once_if_the_turn_ends_first() {
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            let (thread, asks) = waiting_on(&["q1"], cx);
+            thread.update(cx, |t, cx| {
+                t.queue_until_answered("Report".into(), Vec::new(), None, cx);
+                let done = TurnResult { subtype: "success".into(), ..Default::default() };
+                t.handle_event(0, AgentEvent::Result(done), cx);
+                assert!(t.outbox.is_empty());
+                assert_eq!(users(t), ["Report"]);
+                // The prompt outlives the turn (a background agent's).
+                assert!(t.has_pending_permission());
+                t.answer_question(asks[0], Vec::new(), cx).unwrap();
+                assert!(t.outbox.is_empty());
+                assert_eq!(users(t), ["Report"]);
+            });
+        });
+    }
+
+    /// The mark is kept with the queue across a restart; rows saved before
+    /// it existed read as unmarked.
+    #[test]
+    fn the_release_mark_is_saved() {
+        let mut held = queued(0, "Report");
+        held.release_on_answer = true;
+        let json = serde_json::to_value(&held).unwrap();
+        let back: Outgoing = serde_json::from_value(json.clone()).unwrap();
+        assert!(back.release_on_answer);
+        let mut old = json;
+        old.as_object_mut().unwrap().remove("release_on_answer");
+        let back: Outgoing = serde_json::from_value(old).unwrap();
+        assert!(!back.release_on_answer);
     }
 
     /// A turn stopped while its prompt waits keeps what was queued, as any
@@ -9536,6 +9725,7 @@ mod tests {
                     submitted_at_ms: Some(120),
                     delivery: new_delivery_id(),
                     unconfirmed: false,
+                    release_on_answer: false,
                     envelope: Envelope::default(),
                 });
                 push_written(&mut t.written, Some(7), Some("steer me".into()));
@@ -9740,6 +9930,7 @@ mod tests {
                     submitted_at_ms: None,
                     delivery: new_delivery_id(),
                     unconfirmed: false,
+                    release_on_answer: false,
                     envelope: Envelope::default(),
                 });
                 push_written(&mut t.written, Some(50), Some("Steered".into()));
@@ -9893,6 +10084,7 @@ mod tests {
             submitted_at_ms: None,
             delivery: new_delivery_id(),
             unconfirmed: true,
+            release_on_answer: false,
             envelope: Envelope::default(),
         }
     }

@@ -63,9 +63,12 @@ pub const HELP: &str = "\
   hal thread background <id> [on|off]  put a thread in background mode (default: on) or move it
                                     back to the foreground (`off`; alias `silent`)
   hal thread send <id> [--queue] [--wait] <text…>  send a message. While it's working the
-                                    message steers (Claude reads it at its next step); --queue
-                                    holds it until the turn ends instead, which also works
-                                    while it waits for the user to answer. Run by a thread's
+                                    message steers (its agent reads it at its next step); while
+                                    it waits for the user to answer a prompt, it goes once they
+                                    do. Reports, findings and sign-offs go this way. --queue
+                                    holds it until the turn ends instead: only for FYIs it
+                                    shouldn't act on mid-turn. Sent means the app took the
+                                    message; a reply shows it was read. Run by a thread's
                                     Claude, `send` and `new` mark the message as from that
                                     thread, for the recipient and in the transcript
   hal thread interrupt <id>         stop its running turn, as the Stop button does (alias
@@ -1266,23 +1269,19 @@ pub(crate) async fn deliver(
     load_history(thread, cx).await?;
     cx.update(|cx| {
         thread.update(cx, |t, cx| {
-            let behind_prompt =
-                behind_prompt(shown, t.has_pending_permission(), t.is_running(), queue)?;
+            let behind_prompt = behind_prompt(shown, t.has_pending_permission(), t.is_running())?;
             t.prepare_history()?;
             let before = t.item_count();
             if queue {
                 t.queue_from(text, Vec::new(), sender, cx);
+            } else if behind_prompt {
+                t.queue_until_answered(text, Vec::new(), sender, cx);
             } else {
                 t.send_from(text, Vec::new(), sender, cx);
             }
             match last_notice_error(t) {
                 Some(err) if t.item_count() > before => Err(err),
-                _ if behind_prompt => Ok((
-                    format!(
-                        "Queued for {shown}: it's waiting for the user to answer a prompt, and reads the message once that turn ends."
-                    ),
-                    true,
-                )),
+                _ if behind_prompt => Ok((behind_prompt_header(shown, queue), true)),
                 _ => Ok((format!("Sent to {shown}."), false)),
             }
         })
@@ -1345,19 +1344,29 @@ async fn send_reply(
 }
 
 /// Whether a message to thread `id` is held behind a prompt waiting for the
-/// user (`Ok(true)`), goes as usual (`Ok(false)`) or is refused. Queued, it
-/// waits for the turn that asked to end, as queued messages do. A steer
-/// would land in a turn stopped on the user. A prompt on an idle thread (a
-/// background agent's) has no turn to wait for, and a new turn would
-/// settle it unanswered.
-fn behind_prompt(id: &str, prompt: bool, running: bool, queue: bool) -> Result<bool, String> {
-    match (prompt, running, queue) {
-        (false, ..) => Ok(false),
-        (true, true, true) => Ok(true),
-        (true, true, false) => Err(format!(
-            "{id} is waiting for the user to answer a prompt. `--queue` holds the message until that turn ends."
-        )),
-        (true, false, _) => Err(format!("{id} is waiting for the user to answer a prompt.")),
+/// user (`Ok(true)`), goes as usual (`Ok(false)`) or is refused. A steer
+/// would land in a turn stopped on the user, so it's held: until the user
+/// answers (a plain send) or the turn ends (`--queue`). A prompt on an idle
+/// thread (a background agent's) has no turn to wait for, and a new turn
+/// would settle it unanswered.
+fn behind_prompt(id: &str, prompt: bool, running: bool) -> Result<bool, String> {
+    match (prompt, running) {
+        (false, _) => Ok(false),
+        (true, true) => Ok(true),
+        (true, false) => Err(format!("{id} is waiting for the user to answer a prompt.")),
+    }
+}
+
+/// What `hal thread send` says of a message held behind a prompt.
+fn behind_prompt_header(shown: &str, queue: bool) -> String {
+    if queue {
+        format!(
+            "Queued for {shown}: it's waiting for the user to answer a prompt, and reads the message once that turn ends."
+        )
+    } else {
+        format!(
+            "Queued for {shown}: it waits for the user to answer a prompt, and goes to {shown} as soon as they do."
+        )
     }
 }
 
@@ -1878,17 +1887,21 @@ mod tests {
     }
 
     #[test]
-    fn only_queued_messages_wait_behind_a_running_turns_prompt() {
-        assert_eq!(behind_prompt("t", false, true, false), Ok(false));
-        assert_eq!(behind_prompt("t", false, false, true), Ok(false));
-        assert_eq!(behind_prompt("t", true, true, true), Ok(true));
-        let steer = behind_prompt("t", true, true, false).unwrap_err();
-        assert!(steer.contains("--queue"), "{steer}");
+    fn messages_wait_behind_a_running_turns_prompt() {
+        assert_eq!(behind_prompt("t", false, true), Ok(false));
+        assert_eq!(behind_prompt("t", false, false), Ok(false));
+        assert_eq!(behind_prompt("t", true, true), Ok(true));
         // A background agent's prompt on an idle thread: nothing to wait for.
-        for queue in [false, true] {
-            let idle = behind_prompt("t", true, false, queue).unwrap_err();
-            assert!(!idle.contains("--queue"), "{idle}");
-        }
+        let idle = behind_prompt("t", true, false).unwrap_err();
+        assert_eq!(idle, "t is waiting for the user to answer a prompt.");
+    }
+
+    #[test]
+    fn a_held_message_says_when_it_goes() {
+        let plain = behind_prompt_header("t", false);
+        assert!(plain.contains("as soon as they do"), "{plain}");
+        let queued = behind_prompt_header("t", true);
+        assert!(queued.contains("once that turn ends"), "{queued}");
     }
 
     #[test]

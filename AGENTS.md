@@ -271,12 +271,16 @@ The user usually has several threads working on this repo at once.
   - File the issues first, so each brief can name its issue.
   - Have every worker's branch reviewed by an agent that didn't write it, as "Coordinating
     workers and reviewers" below describes, and merge only once the review signs off.
-  - Workers report by `hal thread send <coordinator> --queue`. While the coordinator waits on
-    a question to the user, the report stays queued until that turn ends (a plain send is
-    refused then). Check a quiet worker's thread file before assuming it's still busy.
+  - Workers and reviewers send reports, findings and sign-offs with a plain `hal thread send
+    <thread>`, never `--queue`: it steers the receiver's running turn, so a thread that waits
+    on background tasks still gets it. While the receiver waits on a prompt to the user, the
+    app holds the message and sends it once the user answers. "Sent" means the app took the
+    message; a reply from the receiver shows it was read. Check a quiet worker's thread file
+    before assuming it's still busy.
   - Coordinator to worker: anything that changes what the worker is doing goes as a plain
-    `hal thread send`, which steers its current turn. Use `--queue` only for FYIs: a queued
-    message can't be taken back, so it arrives even after plans change.
+    `hal thread send` too. Use `--queue` only for FYIs the receiver shouldn't act on mid-turn:
+    it waits for the turn to end, and a queued message can't be taken back, so it arrives even
+    after plans change.
   - Start a fresh worker for a new task once a worker's context is mostly full. `hal thread
     show <id>` says how full it is and how often it has compacted (`thread list` has the
     percentage).

@@ -323,7 +323,10 @@ sending, through the tool and the CLI alike; `hal(call github-pr issue-close)` c
   moving the user (e.g. workers in a workspace of their own: `--workspace new` for the first,
   then the number it printed). `hal thread send <id>
   [--queue] <text…>` sends a message (while it works, the message steers: the agent reads it at its
-  next step; `--queue` holds it until the turn ends). What you send this way, or with `new`, is
+  next step; while it waits on a prompt, the message goes once the user answers). Send reports,
+  findings and sign-offs this way. `--queue` holds a message until the turn ends: only for FYIs
+  the recipient shouldn't act on mid-turn. "Sent" means the app took the message; a reply shows
+  it was read. What you send this way, or with `new`, is
   marked as from your thread: the recipient reads `[From thread “<title>” (<id>), not typed by
   the user]` above it, and the user sees who sent it. A message that starts with such a line
   came from that thread (or `[From the “<name>” plugin …]`, a plugin), not from the user: answer
