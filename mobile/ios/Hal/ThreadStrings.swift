@@ -53,6 +53,8 @@ extension Strings {
     static let toolOutput = String(localized: "Output")
     static let toolError = String(localized: "Error")
     static let toolTruncated = String(localized: "Cut short: the rest is on the computer")
+    static let toolNoOutput = String(localized: "(no output)")
+    static let itemUnknown = String(localized: "Update the app to see this item")
     static let toolCutTap = String(localized: "Cut short · tap to see all")
     static let openFullInput = String(localized: "Open the full input")
     static let openFullOutput = String(localized: "Open the full output")
@@ -78,6 +80,7 @@ extension Strings {
     static let turnWorked = String(localized: "Worked")
     static let turnStopped = String(localized: "Interrupted")
     static let turnMaxTurns = String(localized: "Stopped: max turns")
+    static let turnFailed = String(localized: "Ended with an error")
 
     static let composerMessage = String(localized: "Message")
     static let composerSteer = String(localized: "Steer the agent")
@@ -124,9 +127,10 @@ extension Strings {
     static func thoughts(_ count: Int) -> String {
         count == 1 ? String(localized: "thought") : String(localized: "\(count) thoughts")
     }
-    static func turnWorkedFor(_ duration: String) -> String { String(localized: "Worked for \(duration)") }
-    static func turnStoppedFor(_ duration: String) -> String { String(localized: "Interrupted after \(duration)") }
-    static func turnFailed(_ why: String) -> String { String(localized: "Ended: \(why)") }
+    /// A turn end's label ("Worked", "Interrupted"…) and how long it ran.
+    static func turnLasted(_ label: String, _ duration: String) -> String {
+        String(localized: "\(label) for \(duration)")
+    }
     static func yesterdayTime(_ clock: String) -> String { String(localized: "Yesterday \(clock)") }
     static func modelHint(_ label: String) -> String { String(localized: "Model: \(label). Change model or effort") }
     static func contextHint(_ percent: Int) -> String {

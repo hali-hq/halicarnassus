@@ -179,6 +179,8 @@ final class ThreadUITests: XCTestCase {
         openThread("Add a dark theme")
         let allow = app.buttons["permission.allow"]
         XCTAssertTrue(allow.waitForExistence(timeout: timeout), "no approval")
+        // Open while it waits, as on the Mac: approve seeing what runs.
+        XCTAssertTrue(app.staticTexts["Input"].exists, "the approval doesn't show its input")
         shot("thread-approval")
         allow.tap()
         XCTAssertTrue(waitUntil(timeout: timeout) { !allow.exists }, "the approval stayed")
@@ -302,7 +304,8 @@ final class ThreadUITests: XCTestCase {
     /// In "Review the landing page screenshots", at its end.
     private func checkPreviewCard() {
         XCTAssertTrue(
-            app.staticTexts["Worked for 12s · $0.08"].waitForExistence(timeout: timeout), "the transcript isn't at its end")
+            app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "Worked for 12s · $0.0800")).firstMatch
+                .waitForExistence(timeout: timeout), "the transcript isn't at its end")
         // Scrolled back a little at a time until the card's heading is clear of
         // the bar (on a small screen at a large text size, until it's made at all).
         let heading = app.buttons["preview.heading"]

@@ -2,8 +2,9 @@ import XCTest
 
 /// Chats with no project against a Mac with no projects (`smoke-test.sh`
 /// runs it, with `HAL_PAIR_LINK_8`: a fake host started with
-/// `--no-projects`): the drawer lists the "No project" group, its new-thread
-/// screen offers no worktree, a chat starts there, and the first chat listed
+/// `--no-projects`): the drawer lists the "No project" group, its seeded
+/// chat draws what this app can't (an unknown kind, no output, unfinished
+/// turns) quietly, its new-thread screen offers no worktree, a chat starts there, and the first chat listed
 /// is archived and restored from the hub. `HAL_PAIR_LINK_8` may name a real
 /// test instance too (Allow it there), and `HAL_TEXT_SIZE` a text size.
 final class ProjectlessUITests: XCTestCase {
@@ -37,6 +38,33 @@ final class ProjectlessUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts["hub.title"].waitForExistence(timeout: timeout), "no hub")
         XCTAssertEqual(app.staticTexts["hub.title"].label, "No project")
         shot("projectless-hub")
+
+        // What a phone draws quietly (the trip chat): a kind from a newer Mac
+        // inside a group of calls, a call with no output, and turns that
+        // didn't finish.
+        let trip = liveRow("Plan a weekend trip")
+        XCTAssertTrue(trip.waitForExistence(timeout: timeout), "no trip chat")
+        trip.tap()
+        XCTAssertTrue(
+            app.staticTexts["Plan a weekend trip to the coast"].waitForExistence(timeout: timeout), "the chat didn't open")
+        shot("projectless-quiet-items")
+        let stopped = turnEnd("Interrupted for 1m 35s · $0.0123")
+        XCTAssertTrue(stopped.waitForExistence(timeout: timeout), "the interrupted turn reads wrong")
+        XCTAssertTrue(turnEnd("Ended with an error for 4.2s · $0.0007").exists, "the failed turn reads wrong")
+        let unknown = app.staticTexts["Update the app to see this item"]
+        let calls = app.buttons["toolGroup"].firstMatch
+        XCTAssertTrue(calls.waitForExistence(timeout: timeout), "the unknown item split the calls' group")
+        XCTAssertFalse(unknown.exists, "a folded group shows the unknown item")
+        calls.tap()
+        XCTAssertTrue(unknown.waitForExistence(timeout: 5), "an unknown item left a gap")
+        let bash = app.buttons.matching(identifier: "transcript.tool")
+            .matching(NSPredicate(format: "label CONTAINS %@", "Bash")).firstMatch
+        XCTAssertTrue(bash.waitForExistence(timeout: 5), "no Bash call")
+        bash.tap()
+        XCTAssertTrue(app.staticTexts["(no output)"].waitForExistence(timeout: 5), "empty output shows nothing")
+        shot("projectless-quiet-items-open")
+        app.buttons["thread.back"].tap()
+        XCTAssertTrue(app.staticTexts["hub.title"].waitForExistence(timeout: timeout), "no hub")
 
         // A new chat: no worktree to choose.
         let new = app.buttons["hub.newThread"]
@@ -90,6 +118,11 @@ final class ProjectlessUITests: XCTestCase {
         XCTAssertTrue(restore.waitForExistence(timeout: timeout), "no Restore")
         restore.tap()
         XCTAssertTrue(app.textFields["composer.text"].waitForExistence(timeout: timeout), "no composer after Restore")
+    }
+
+    private func turnEnd(_ text: String) -> XCUIElement {
+        app.staticTexts.matching(identifier: "transcript.turnEnd")
+            .matching(NSPredicate(format: "label BEGINSWITH %@", text)).firstMatch
     }
 
     /// A menu's button, by its identifier or (where iOS drops that) its label.

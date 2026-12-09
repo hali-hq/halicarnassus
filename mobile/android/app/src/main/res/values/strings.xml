@@ -233,6 +233,8 @@
     <string name="tool_output">Output</string>
     <string name="tool_error">Error</string>
     <string name="tool_truncated">Cut short: the rest is on the computer</string>
+    <string name="tool_no_output">(no output)</string>
+    <string name="item_unknown">Update the app to see this item</string>
     <string name="tool_cut_tap">Cut short · tap to see all</string>
     <string name="full_output_open_input">Open the full input</string>
     <string name="full_output_open_output">Open the full output</string>
@@ -269,11 +271,11 @@
     <string name="question_other_hint">Your answer</string>
     <string name="question_submit">Answer</string>
     <string name="turn_worked">Worked</string>
-    <string name="turn_worked_for">Worked for %1$s</string>
+    <!-- A turn end's label ("Worked", "Interrupted"…) and how long it ran. -->
+    <string name="turn_lasted">%1$s for %2$s</string>
     <string name="turn_stopped">Interrupted</string>
-    <string name="turn_stopped_for">Interrupted after %1$s</string>
     <string name="turn_max_turns">Stopped: max turns</string>
-    <string name="turn_failed">Ended: %1$s</string>
+    <string name="turn_failed">Ended with an error</string>
     <string name="time_yesterday_at">Yesterday %1$s</string>
     <string name="composer_message">Message</string>
     <string name="composer_steer">Steer the agent</string>

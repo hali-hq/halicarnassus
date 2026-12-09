@@ -60,6 +60,9 @@ func itemGroupKind(_ body: ItemBody) -> GroupItemKind {
         return .call(tool.output != nil ? .ok : .running)
     case .thinking(let text, _):
         return text.isBlank ? .quiet : .thought
+    // A kind this app can't draw ("Update the app" row) doesn't split a run of calls.
+    case .unknown:
+        return .quiet
     case .assistant(let blocks, _, let images):
         // A reply that's only a picture (`![](/tmp/a.png)`) still shows.
         return blocks.isEmpty && images.isEmpty ? .quiet : .other

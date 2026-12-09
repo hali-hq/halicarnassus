@@ -270,6 +270,14 @@ final class ThreadTests: XCTestCase {
         XCTAssertEqual(last, [false, false, true, true])
     }
 
+    func testAnUnknownItemDoesntSplitAGroup() {
+        let state = TranscriptState(thread: "t")
+        state.apply(patch([item(0, tool()), item(1, .unknown), item(2, tool()), item(3, text)], reset: true))
+        guard case .header(let header) = state.rows.first else { return XCTFail("no group: \(state.rows)") }
+        XCTAssertEqual(header.group.items, 0...2)
+        XCTAssertEqual(header.group.count, 2)
+    }
+
     func testFoldingAGroupKeepsItByItsFirstItem() {
         let state = TranscriptState(thread: "t")
         state.apply(patch([item(0, tool()), item(1, tool())], reset: true))

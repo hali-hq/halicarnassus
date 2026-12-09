@@ -95,7 +95,7 @@ struct TranscriptItemView: View {
                     offer: actions.readOnly ? nil : folderGone, actions: actions
                 )
             case .unknown:
-                EmptyView()
+                UnknownItemRow()
             }
         }
         .padding(.horizontal, 16)
@@ -388,9 +388,23 @@ private struct ToolRow: View {
     let tool: ToolView
     let actions: TranscriptActions
     let inRunningTurn: Bool
-    @State private var open = false
+    // Open while it waits for an answer, as on the Mac: approve seeing what
+    // runs. Closes again once it's answered, here or elsewhere.
+    @State private var open: Bool
+
+    init(id: Int64, tool: ToolView, actions: TranscriptActions, inRunningTurn: Bool) {
+        self.id = id
+        self.tool = tool
+        self.actions = actions
+        self.inRunningTurn = inRunningTurn
+        _open = State(initialValue: isPending(tool))
+    }
 
     var body: some View {
+        rows.onChange(of: isPending(tool)) { _, pending in open = pending }
+    }
+
+    @ViewBuilder private var rows: some View {
         let kind = toolRowKind(tool, readOnly: actions.readOnly)
         if kind == .questionForm {
             QuestionCard(id: id, tool: tool, actions: actions)
@@ -474,6 +488,23 @@ private struct ToolRow: View {
     }
 }
 
+private func isPending(_ tool: ToolView) -> Bool {
+    if case .pending = tool.permission { true } else { false }
+}
+
+/// An item kind this app is too old to draw (a newer Mac sent it): a quiet
+/// line, not a gap.
+private struct UnknownItemRow: View {
+    var body: some View {
+        Label(Strings.itemUnknown, systemImage: "info.circle")
+            .font(.caption)
+            .foregroundStyle(HalColors.textFaint)
+            .padding(.horizontal, 4)
+            .padding(.vertical, 4)
+            .accessibilityIdentifier("transcript.unknown")
+    }
+}
+
 /// Lines of a `hal` call's command line before it's cut, as on the Mac.
 private let commandMaxLines = 40
 
@@ -495,11 +526,14 @@ private struct ToolDetails: View {
                     cut: tool.inputTruncated, transcript: transcript)
             }
             if let output = tool.output {
-                if !output.text.isEmpty || output.truncated {
+                if !output.text.isBlank || output.truncated {
                     ToolBox(
                         text: output.text, label: output.error ? Strings.toolError : Strings.toolOutput,
                         part: .toolOutput, item: item, call: tool.summary, cut: output.truncated,
                         transcript: transcript, error: output.error)
+                } else {
+                    // As on the Mac, so an open row doesn't look broken.
+                    Text(Strings.toolNoOutput).font(.caption2).foregroundStyle(HalColors.textFaint)
                 }
             }
         }
@@ -899,20 +933,22 @@ private struct TurnEndRow: View {
     let stoppedByUser: Bool
 
     var body: some View {
-        // A stop the user asked for isn't a failure.
-        let stopped = subtype == "interrupted" || stoppedByUser
+        // Labels and colour as on the Mac: a stop (the user's, or an interrupted
+        // run) isn't a failure, so only other errors are red.
+        let stopped = subtype == "interrupted" || subtype == "error_during_execution" || stoppedByUser
         let failed = error && !stopped
-        let lead: String =
+        let label: String =
             if stopped {
-                durationMs.map { Strings.turnStoppedFor(formatDuration($0)) } ?? Strings.turnStopped
+                Strings.turnStopped
             } else if failed && subtype == "error_max_turns" {
                 Strings.turnMaxTurns
             } else if failed {
-                Strings.turnFailed(subtype.replacingOccurrences(of: "_", with: " "))
+                Strings.turnFailed
             } else {
-                durationMs.map { Strings.turnWorkedFor(formatDuration($0)) } ?? Strings.turnWorked
+                Strings.turnWorked
             }
-        let cost = costUsd.flatMap { $0 > 0 ? String(format: "$%.2f", $0) : nil }
+        let lead = durationMs.map { Strings.turnLasted(label, formatDuration($0)) } ?? label
+        let cost = costUsd.flatMap { $0 > 0 ? String(format: "$%.4f", locale: Locale(identifier: "en_US_POSIX"), $0) : nil }
         let when = at.flatMap { $0 > 0 ? transcriptTime($0) : nil }
         let parts = [lead, cost, when].compactMap { $0 }
         HStack(spacing: 10) {
@@ -970,7 +1006,7 @@ private struct NoticeRow: View {
                     .font(.system(size: 14))
                     .foregroundStyle(error ? HalColors.danger : HalColors.textMuted)
                     .accessibilityHidden(true)
-                Text(text).font(.callout).foregroundStyle(HalColors.text)
+                Text(text).font(.callout).foregroundStyle(HalColors.text).textSelection(.enabled)
                 Spacer(minLength: 0)
             }
             if let offer {

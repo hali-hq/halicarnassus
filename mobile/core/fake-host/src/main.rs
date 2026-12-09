@@ -561,6 +561,7 @@ impl World {
                 from_other: None,
             },
         );
+        self.seed_odd_items("t-trip");
         self.add_thread("t-audit", site, "Audit the agent config", None, None);
         self.seed_audit("t-audit");
         self.add_thread("t-diagrams", site, "Sketch the signup flow", None, None);
@@ -986,6 +987,55 @@ impl World {
                     .into(),
                 streaming: false,
                 images: vec![],
+            },
+        );
+    }
+
+    /// What a phone draws quietly: a kind it doesn't know between two calls,
+    /// a call with no output, a notice and two turns that didn't finish.
+    fn seed_odd_items(&mut self, thread: &str) {
+        self.push(
+            thread,
+            ItemKind::Thinking {
+                text: "Check the forecast before picking a town.".into(),
+                streaming: false,
+            },
+        );
+        self.push(
+            thread,
+            ItemKind::Tool(tool("WebSearch", "coast weather this weekend", "{}", "Sunny, 21°C")),
+        );
+        // A newer Mac's kind: the phone shows an "update the app" line.
+        self.push(thread, ItemKind::Unknown);
+        self.push(
+            thread,
+            ItemKind::Tool(tool("Bash", "mkdir -p trip", r#"{"command":"mkdir -p trip"}"#, "")),
+        );
+        self.push(
+            thread,
+            ItemKind::TurnEnd {
+                error: true,
+                subtype: "error_during_execution".into(),
+                duration_ms: Some(95_000),
+                cost_usd: Some(0.0123),
+            },
+        );
+        self.push(
+            thread,
+            ItemKind::Notice {
+                text: "Couldn't reach the booking site: the request timed out.".into(),
+                error: false,
+                divider: false,
+                folder_gone: None,
+            },
+        );
+        self.push(
+            thread,
+            ItemKind::TurnEnd {
+                error: true,
+                subtype: "error_api".into(),
+                duration_ms: Some(4_200),
+                cost_usd: Some(0.0007),
             },
         );
     }

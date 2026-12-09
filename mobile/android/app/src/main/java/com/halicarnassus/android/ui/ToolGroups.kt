@@ -85,6 +85,8 @@ fun itemGroupKind(item: ItemView): GroupItemKind = when (val body = item.body) {
         }
     }
     is ItemBody.Thinking -> if (body.text.isBlank()) GroupItemKind.Quiet else GroupItemKind.Thought
+    // A kind this app can't draw ("Update the app" row) doesn't split a run of calls.
+    is ItemBody.Unknown -> GroupItemKind.Quiet
     // A reply that's only a picture (`![](/tmp/a.png)`) still shows.
     is ItemBody.Assistant ->
         if (body.blocks.isEmpty() && body.images.isEmpty()) GroupItemKind.Quiet else GroupItemKind.Other

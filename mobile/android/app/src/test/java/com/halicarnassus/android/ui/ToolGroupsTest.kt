@@ -1,5 +1,9 @@
 package com.halicarnassus.android.ui
 
+import com.halicarnassus.core.ItemBody
+import com.halicarnassus.core.ItemView
+import com.halicarnassus.core.ToolOutputView
+import com.halicarnassus.core.ToolView
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -22,6 +26,32 @@ class ToolGroupsTest {
             listOf(ToolGroup(items = 1..6, lastCall = 5, count = 3, status = ToolCallStatus.Ok)),
             findToolGroups(kinds),
         )
+    }
+
+    @Test
+    fun anUnknownItemDoesntSplitAGroup() {
+        fun item(id: Long, body: ItemBody) = ItemView(id = id, ix = id, at = null, body = body)
+        fun call(id: Long) = item(
+            id,
+            ItemBody.Tool(
+                ToolView(
+                    name = "Bash",
+                    summary = "ls",
+                    input = "",
+                    output = ToolOutputView(text = "ok", error = false, truncated = false),
+                    permission = null,
+                    questions = emptyList(),
+                    answers = emptyList(),
+                    images = emptyList(),
+                    imageCaptions = emptyList(),
+                    halCall = null,
+                    preview = null,
+                ),
+            ),
+        )
+        val rows = transcriptRows(listOf(call(0), item(1, ItemBody.Unknown), call(2)), emptyMap())
+        val group = ToolGroup(items = 0..2, lastCall = 2, count = 2, status = ToolCallStatus.Ok)
+        assertEquals(listOf(TranscriptRow.Header(group, folded = true)), rows)
     }
 
     @Test

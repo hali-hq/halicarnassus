@@ -342,7 +342,30 @@ fun TranscriptItem(
         } else {
             Notice(item.id, body, actions, padded)
         }
-        ItemBody.Unknown -> Unit
+        ItemBody.Unknown -> UnknownItem(padded)
+    }
+}
+
+/** An item kind this app is too old to draw (a newer Mac sent it): a quiet line, not a gap. */
+@Composable
+private fun UnknownItem(modifier: Modifier) {
+    val colors = HalTheme.colors
+    Row(
+        modifier.padding(horizontal = 4.dp, vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Icon(
+            Icons.Outlined.Info,
+            contentDescription = null,
+            modifier = Modifier.size(14.dp),
+            tint = colors.textFaint,
+        )
+        Text(
+            stringResource(R.string.item_unknown),
+            style = MaterialTheme.typography.labelSmall,
+            color = colors.textFaint,
+        )
     }
 }
 
@@ -505,12 +528,14 @@ private fun Thinking(body: ItemBody.Thinking, modifier: Modifier) {
         if (open && body.text.isNotBlank()) {
             Row(Modifier.height(IntrinsicSize.Min).padding(start = 10.dp, top = 2.dp, bottom = 4.dp)) {
                 Box(Modifier.width(1.dp).fillMaxHeight().background(colors.border))
-                Text(
-                    body.text,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = colors.textMuted,
-                    modifier = Modifier.padding(start = 12.dp),
-                )
+                SelectionContainer {
+                    Text(
+                        body.text,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = colors.textMuted,
+                        modifier = Modifier.padding(start = 12.dp),
+                    )
+                }
             }
         }
     }
@@ -555,9 +580,11 @@ private fun ToolRow(
         return
     }
 
-    var open by rememberSaveable { mutableStateOf(false) }
     val permission = tool.permission
     val pending = permission is PermissionState.Pending
+    // Open while it waits for an answer, as on the Mac: approve seeing what runs.
+    // Closes again once it's answered, here or elsewhere.
+    var open by rememberSaveable(pending) { mutableStateOf(pending) }
     val denied = permission == PermissionState.Denied
     val failed = tool.output?.error == true
     val succeeded = tool.output != null && !failed && !denied
@@ -716,41 +743,55 @@ private fun ToolDetails(
     transcript: TranscriptState? = null,
 ) {
     val colors = HalTheme.colors
+    // Input and output can be selected and copied, each on its own.
     Column(modifier, verticalArrangement = Arrangement.spacedBy(8.dp)) {
         val halCall = tool.halCall
         if (halCall != null) {
             // Blank only when an older Mac sent neither input nor summary.
             if (halCall.commandLine.isNotBlank()) {
                 // Wrapped, as the Mac shows it: a message is often the most of it.
-                CodeBlock(
-                    halCall.commandLine,
-                    label = stringResource(R.string.tool_command),
-                    wrap = true,
-                    maxLines = COMMAND_MAX_LINES,
-                )
+                SelectionContainer {
+                    CodeBlock(
+                        halCall.commandLine,
+                        label = stringResource(R.string.tool_command),
+                        wrap = true,
+                        maxLines = COMMAND_MAX_LINES,
+                    )
+                }
             }
         } else if (tool.input.isNotBlank()) {
-            ToolBox(
-                tool.input,
-                stringResource(R.string.tool_input),
-                DetailPart.TOOL_INPUT,
-                item,
-                tool.summary,
-                tool.inputTruncated,
-                transcript,
-            )
-        }
-        tool.output?.let { output ->
-            if (output.text.isNotEmpty() || output.truncated) {
+            SelectionContainer {
                 ToolBox(
-                    output.text,
-                    stringResource(if (output.error) R.string.tool_error else R.string.tool_output),
-                    DetailPart.TOOL_OUTPUT,
+                    tool.input,
+                    stringResource(R.string.tool_input),
+                    DetailPart.TOOL_INPUT,
                     item,
                     tool.summary,
-                    output.truncated,
+                    tool.inputTruncated,
                     transcript,
-                    output.error,
+                )
+            }
+        }
+        tool.output?.let { output ->
+            if (output.text.isNotBlank() || output.truncated) {
+                SelectionContainer {
+                    ToolBox(
+                        output.text,
+                        stringResource(if (output.error) R.string.tool_error else R.string.tool_output),
+                        DetailPart.TOOL_OUTPUT,
+                        item,
+                        tool.summary,
+                        output.truncated,
+                        transcript,
+                        output.error,
+                    )
+                }
+            } else {
+                // As on the Mac, so an open row doesn't look broken.
+                Text(
+                    stringResource(R.string.tool_no_output),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.textFaint,
                 )
             }
         }
@@ -1153,20 +1194,22 @@ private fun AnsweredQuestions(tool: ToolView, modifier: Modifier, unanswered: Bo
 @Composable
 private fun TurnEnd(body: ItemBody.TurnEnd, at: Long?, stoppedByUser: Boolean, modifier: Modifier) {
     val colors = HalTheme.colors
-    // A stop the user asked for isn't a failure.
-    val stopped = body.subtype == "interrupted" || stoppedByUser
+    // Labels and colour as on the Mac: a stop (the user's, or an interrupted run)
+    // isn't a failure, so only other errors are red.
+    val stopped = body.subtype == "interrupted" || body.subtype == "error_during_execution" || stoppedByUser
     val failed = body.error && !stopped
-    val lead = when {
-        stopped -> body.durationMs?.let { stringResource(R.string.turn_stopped_for, duration(it)) }
-            ?: stringResource(R.string.turn_stopped)
-        failed && body.subtype == "error_max_turns" -> stringResource(R.string.turn_max_turns)
-        failed -> stringResource(R.string.turn_failed, body.subtype.replace('_', ' '))
-        else -> body.durationMs?.let { stringResource(R.string.turn_worked_for, duration(it)) }
-            ?: stringResource(R.string.turn_worked)
-    }
+    val label = stringResource(
+        when {
+            stopped -> R.string.turn_stopped
+            failed && body.subtype == "error_max_turns" -> R.string.turn_max_turns
+            failed -> R.string.turn_failed
+            else -> R.string.turn_worked
+        },
+    )
+    val lead = body.durationMs?.let { stringResource(R.string.turn_lasted, label, duration(it)) } ?: label
     val parts = buildList {
         add(lead)
-        body.costUsd?.takeIf { it > 0.0 }?.let { add(String.format(Locale.US, "$%.2f", it)) }
+        body.costUsd?.takeIf { it > 0.0 }?.let { add(String.format(Locale.US, "$%.4f", it)) }
         at?.takeIf { it > 0L }?.let { transcriptTime(it) }?.takeIf { it.isNotEmpty() }?.let(::add)
     }
     Row(modifier, verticalAlignment = Alignment.CenterVertically) {
@@ -1232,12 +1275,13 @@ private fun Notice(id: Long, body: ItemBody.Notice, actions: TranscriptActions, 
                     modifier = Modifier.padding(top = 3.dp).size(16.dp),
                     tint = iconTint,
                 )
-                Text(
-                    body.text,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = colors.text,
-                    modifier = Modifier.weight(1f),
-                )
+                SelectionContainer(Modifier.weight(1f)) {
+                    Text(
+                        body.text,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = colors.text,
+                    )
+                }
             }
             if (offer != null) {
                 FolderGoneButtons(offer, actions.failures) { folder -> actions.moveToFolder(id, folder) }
