@@ -1040,9 +1040,17 @@ type StreamedItems = Vec<(StreamedKind, usize, bool)>;
 
 pub type HistoryLoad = Shared<Task<Result<(), String>>>;
 
+/// The newest items read ahead of the rest of a long transcript: a pane draws
+/// its last 80 (the conversation's `FIRST_ITEMS`), with room above to start
+/// where a group of calls ends.
+const TAIL_ITEMS: usize = 120;
+
 struct DeferredItems {
     reader: ThreadReader,
     loading: Option<HistoryLoad>,
+    /// Its last `TAIL_ITEMS` items, read ahead of the rest (`load_tail`).
+    tail: Option<Vec<Item>>,
+    tail_loading: Option<HistoryLoad>,
     count: usize,
     ids: std::cell::OnceCell<Vec<u64>>,
     // The first interrupted item repaired on read goes into the next save.
@@ -1343,6 +1351,8 @@ impl Thread {
                 ids: Default::default(),
                 body: Default::default(),
                 loading: None,
+                tail: None,
+                tail_loading: None,
             });
         }
         Ok(Some(thread))
@@ -1444,6 +1454,67 @@ impl Thread {
             .shared();
         stored.loading = Some(load.clone());
         Some(load)
+    }
+
+    /// Read its last `TAIL_ITEMS` items in the background, ahead of the
+    /// rest, so a pane can draw them first. `None` when they're in memory
+    /// already (or the whole history is).
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "`stored` borrows the thread's own field and ends with its block: nothing is held"
+    )]
+    pub fn load_tail(&mut self, cx: &mut Context<Self>) -> Option<HistoryLoad> {
+        let reader = {
+            let stored = self.deferred.as_ref()?;
+            if stored.body.get().is_some() || stored.tail.is_some() {
+                return None;
+            }
+            if let Some(load) = &stored.tail_loading {
+                return Some(load.clone());
+            }
+            stored.reader.clone()
+        };
+        let id = self.id.clone();
+        let load = cx
+            .spawn(async move |thread, cx| {
+                let tail = cx
+                    .background_spawn(async move {
+                        let mut items = reader
+                            .tail(TAIL_ITEMS)
+                            .map_err(|err| format!("Couldn't load thread {id}: {err:#}"))?;
+                        Self::settle_items(&mut items);
+                        Ok::<_, String>(items)
+                    })
+                    .await;
+                thread
+                    .update(cx, |thread, _| {
+                        if let Some(stored) = &mut thread.deferred {
+                            stored.tail_loading = None;
+                            if stored.body.get().is_none() {
+                                stored.tail = Some(tail?);
+                            }
+                        }
+                        Ok(())
+                    })
+                    .map_err(|err| err.to_string())?
+            })
+            .shared();
+        if let Some(stored) = &mut self.deferred {
+            stored.tail_loading = Some(load.clone());
+        }
+        Some(load)
+    }
+
+    /// The items at its end that are in memory, without reading the disk,
+    /// and the position of the first: all of them once its history is in,
+    /// else its tail (`load_tail`), else none.
+    pub fn held_tail(&self) -> (&[Item], usize) {
+        let Some(stored) = &self.deferred else { return (&self.items, 0) };
+        if let Some((body, _)) = stored.body.get() {
+            return (body, 0);
+        }
+        let tail = stored.tail.as_deref().unwrap_or_default();
+        (tail, stored.count.saturating_sub(tail.len()))
     }
 
     /// Promote the read cache before a turn or another transcript mutation.
@@ -5909,6 +5980,14 @@ impl Thread {
     }
 
     pub fn item(&self, id: u64) -> Option<&Item> {
+        // Drawing the tail mustn't load the rest on the window's thread.
+        if let Some(stored) = &self.deferred
+            && stored.body.get().is_none()
+            && let Some(tail) = &stored.tail
+            && let Ok(ix) = tail.binary_search_by_key(&id, |item| item.id)
+        {
+            return Some(&tail[ix]);
+        }
         match self.history() {
             Ok(items) => Some(&items[items.binary_search_by_key(&id, |item| item.id).ok()?]),
             Err(err) => {

@@ -424,6 +424,20 @@ pub(crate) fn delete_item_for_test(dir: &Path, thread: &str, item: u64) {
         .unwrap();
 }
 
+/// Break item `item` of thread `thread` in the database in `dir`: its
+/// payload no longer reads as an item.
+#[cfg(test)]
+pub(crate) fn corrupt_item_for_test(dir: &Path, thread: &str, item: u64) {
+    let (db, _, _) = block_on(open(dir)).unwrap();
+    let c = db.connect().unwrap();
+    let item = i64::try_from(item).unwrap();
+    block_on(c.execute(
+        "UPDATE items SET payload='not an item' WHERE thread_id=? AND item_id=?",
+        (thread, item),
+    ))
+    .unwrap();
+}
+
 /// A reader of thread `doc` (its JSON, with `id` and `items`), saved in a
 /// new database under `dir`, as a restore at launch finds it.
 #[cfg(test)]
@@ -482,6 +496,26 @@ impl ThreadReader {
 
     pub fn items(&self) -> Result<Vec<crate::thread::Item>> {
         block_on(read_items(&self.db.connect()?, &self.id))
+    }
+
+    /// Its last `count` items, oldest first: what a pane draws while the
+    /// rest of a long transcript loads.
+    pub fn tail(&self, count: usize) -> Result<Vec<crate::thread::Item>> {
+        block_on(async {
+            let c = self.db.connect()?;
+            let mut rows = c
+                .query(
+                    "SELECT payload FROM items WHERE thread_id=? ORDER BY position DESC LIMIT ?",
+                    (self.id.as_str(), i64::try_from(count)?),
+                )
+                .await?;
+            let mut items = Vec::new();
+            while let Some(row) = rows.next().await? {
+                items.push(serde_json::from_str(&row.get::<String>(0)?)?);
+            }
+            items.reverse();
+            Ok(items)
+        })
     }
 }
 
@@ -1208,6 +1242,20 @@ pub(super) async fn commit(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// A transcript's tail: its last items, oldest first; all of a shorter one.
+    #[test]
+    fn a_tail_is_the_last_items_in_order() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let notice = |id: u64| json!({"id": id, "kind": {"Notice": {"text": "n", "error": false}}});
+        let doc = json!({"id":"t","cwd":"/test","mode":"Ask","total_cost":0.0,"created_at":1,
+            "updated_at":2,"items":[notice(1), notice(2), notice(3)]});
+        let reader = reader_for_test(&dir, &doc);
+        let ids = |items: Vec<crate::thread::Item>| items.iter().map(|i| i.id).collect::<Vec<_>>();
+        assert_eq!(ids(reader.tail(2).unwrap()), [2, 3]);
+        assert_eq!(ids(reader.tail(10).unwrap()), [1, 2, 3]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     /// Two writes at once: the second waits for the first to commit, instead
     /// of failing with "database is locked", and keeps what it read.

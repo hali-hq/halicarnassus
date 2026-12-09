@@ -296,6 +296,23 @@ impl Host for HostState {
         Some(keys_where(&thread, entity.read(cx), revs, keep))
     }
 
+    fn thread_items_tail(&mut self, thread: String, count: u32) -> Vec<t::ItemKey> {
+        self.reads("thread-items-tail", &[Topic::ThreadItems], Read::Thread(&thread));
+        let cx = self.app();
+        let count = usize::try_from(count).unwrap_or(usize::MAX);
+        if ids::is_remote(&thread) {
+            let mut keys =
+                ids::remote(&thread).map(|r| routing::item_keys(r, cx)).unwrap_or_default();
+            keys.drain(..keys.len().saturating_sub(count));
+            return keys;
+        }
+        let Some(entity) = app_state::get(cx).read(cx).thread(&thread, cx) else {
+            return Vec::new();
+        };
+        let revs = app_state::get(cx).read(cx).item_revs(&thread);
+        tail_keys(entity.read(cx), revs, count)
+    }
+
     /// Its item count, from the thread's header (a remote thread's: the items
     /// held of it): no transcript is read.
     fn thread_item_count(&mut self, thread: String) -> u64 {
@@ -3259,6 +3276,20 @@ fn local_utc_offset() -> i32 {
     crate::log::local_time(crate::store::now_unix()).map_or(0, |t| t.utc_offset)
 }
 
+/// The keys of the last `count` items of `thread` held in memory.
+fn tail_keys(thread: &Thread, revs: &[u64], count: usize) -> Vec<t::ItemKey> {
+    let (held, first) = thread.held_tail();
+    let skip = held.len().saturating_sub(count);
+    held[skip..]
+        .iter()
+        .enumerate()
+        .map(|(ix, item)| t::ItemKey {
+            id: item.id,
+            rev: revs.get(first + skip + ix).copied().unwrap_or(0),
+        })
+        .collect()
+}
+
 /// The keys of a loaded thread's items that `keep` takes, by kind and tool name.
 fn keys_where(
     id: &str,
@@ -3583,6 +3614,69 @@ mod tests {
                 Host::thread_items_of(&mut host, "cold".into(), vec![t::ItemKind::Notice], vec![]);
             assert_eq!(keys.map(|k| k.len()), Some(2));
             assert_eq!(loads(&host), 0);
+        });
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A cold thread's tail: nothing is held until `load_tail` reads it; then
+    /// `thread-items-tail` and reads of its items answer from memory, and
+    /// the rest of the history stays on disk.
+    #[test]
+    fn a_cold_threads_tail_is_read_alone() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let (app, thread) = cold_thread(&dir);
+        let ids = |keys: Vec<t::ItemKey>| keys.iter().map(|k| k.id).collect::<Vec<_>>();
+        app.update(|cx| {
+            let mut host = plugin_host(cx, false);
+            assert!(Host::thread_items_tail(&mut host, "cold".into(), 80).is_empty());
+            assert!(thread.update(cx, |t, cx| t.load_tail(cx)).is_some());
+        });
+        app.run_until_parked();
+        app.update(|cx| {
+            assert!(thread.update(cx, |t, cx| t.load_tail(cx)).is_none(), "the tail is held");
+            let mut host = plugin_host(cx, false);
+            assert_eq!(ids(Host::thread_items_tail(&mut host, "cold".into(), 80)), [1, 2]);
+            assert_eq!(ids(Host::thread_items_tail(&mut host, "cold".into(), 1)), [2]);
+            assert!(Host::thread_item(&mut host, "cold".into(), 2).is_some());
+            assert!(!thread.read(cx).history_ready(), "the rest wasn't read");
+            assert_eq!(loads(&host), 0);
+        });
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The full history lands after the tail: the tail goes with the deferred
+    /// state, every item is held, and there's no tail left to load.
+    #[test]
+    fn the_full_history_replaces_the_tail() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let (app, thread) = cold_thread(&dir);
+        app.update(|cx| assert!(thread.update(cx, |t, cx| t.load_tail(cx)).is_some()));
+        app.run_until_parked();
+        app.update(|cx| assert!(thread.update(cx, |t, cx| t.load_history(cx)).is_some()));
+        app.run_until_parked();
+        app.update(|cx| {
+            assert!(thread.read(cx).history_ready());
+            assert_eq!(thread.read(cx).held_tail().0.len(), 2);
+            assert!(thread.update(cx, |t, cx| t.load_tail(cx)).is_none());
+            let mut host = plugin_host(cx, false);
+            assert_eq!(Host::thread_items_tail(&mut host, "cold".into(), 80).len(), 2);
+        });
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A tail that can't be read holds nothing and can be asked for again.
+    #[test]
+    fn a_failed_tail_read_is_tried_again() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let (app, thread) = cold_thread(&dir);
+        crate::store::database::corrupt_item_for_test(&dir, "cold", 2);
+        app.update(|cx| assert!(thread.update(cx, |t, cx| t.load_tail(cx)).is_some()));
+        app.run_until_parked();
+        app.update(|cx| {
+            let mut host = plugin_host(cx, false);
+            assert!(Host::thread_items_tail(&mut host, "cold".into(), 80).is_empty());
+            assert!(thread.update(cx, |t, cx| t.load_tail(cx)).is_some(), "asked for again");
+            assert!(!thread.read(cx).history_ready());
         });
         std::fs::remove_dir_all(dir).unwrap();
     }

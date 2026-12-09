@@ -2597,6 +2597,13 @@ interface host {
     /// `thread-items-changed` follows once it's in. Plugins with the
     /// `agent-provider` capability always get the items at once.
     thread-items-of: func(thread: string, kinds: list<item-kind>, tools: list<string>) -> option<list<item-key>>;
+    /// The keys of the last `count` items held in memory, never read from
+    /// disk. While a long thread's history loads (`thread-items-of` says
+    /// `none`), these are its newest items, read ahead for a `thread:` pane
+    /// to draw first; before that pane asks, none are held and the list is
+    /// empty. Once the history is in memory, the last `count` of all its
+    /// items. For a paired computer's thread, the last of those held here.
+    thread-items-tail: func(thread: string, count: u32) -> list<item-key>;
     /// Who sent a `user` item that wasn't typed at this Mac: another thread, a
     /// plugin or another Claude session; or `mobile:<device id>`, the user on
     /// their phone, so the message is the user's own (`message-sender`'s

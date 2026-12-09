@@ -1023,15 +1023,37 @@ impl PluginView {
         let remote_links = remote_thread_of(&record.reference, &record.props).map(|thread| {
             Rc::new(crate::computers::links::Origin::thread(&thread).unwrap_or_default())
         });
+        // A thread still on disk draws once its last items are in; the rest
+        // loads beside it (or, if the tail can't be read, it waits for that).
         let history = mount
             .reference
             .strip_prefix("thread:")
             .and_then(|id| crate::app_state::get(cx).read(cx).thread(id, cx))
-            .and_then(|thread| thread.update(cx, |t, cx| t.load_history(cx)));
-        let history_ready = history.is_none();
-        if let Some(history) = history {
+            .and_then(|thread| {
+                thread.update(cx, |t, cx| {
+                    let full = t.load_history(cx)?;
+                    Some((t.load_tail(cx), full))
+                })
+            });
+        // Ready at once when nothing loads or the tail is in already.
+        let history_ready = history.as_ref().is_none_or(|(tail, _)| tail.is_none());
+        if let Some((tail, full)) = history {
             cx.spawn(async move |view, cx| {
-                let result = history.await;
+                if let Some(tail) = tail
+                    && tail.await.is_ok()
+                {
+                    let shown = view.update(cx, |view, cx| {
+                        view.history_ready = true;
+                        cx.notify();
+                    });
+                    // The view is gone: nothing waits for the rest.
+                    if shown.is_err() {
+                        return;
+                    }
+                }
+                // Still waited for: a full load that fails shows its error,
+                // rather than the tail passing for the whole thread.
+                let result = full.await;
                 let _ = view.update(cx, |view, cx| {
                     view.history_ready = result.is_ok();
                     view.error = result.err();

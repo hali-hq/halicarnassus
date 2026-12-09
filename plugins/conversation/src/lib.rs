@@ -1178,7 +1178,15 @@ impl Conversation {
 
     fn transcript(&mut self, view: u64, thread: &str) -> El {
         let is_remote = hal_sdk::is_remote(thread);
-        let items = host::thread_items(thread);
+        let items = if is_remote {
+            host::thread_items(thread)
+        } else {
+            match host::thread_items_of(thread, &ALL_KINDS, &[]) {
+                Some(items) => items,
+                // Its history is still loading: the newest items held.
+                None => return self.loading_transcript(thread),
+            }
+        };
         // A view showing a paired computer's thread, or one with no items
         // yet, has nothing unread: rows that come while it shows them are
         // read as they come (the user's first message among them).
@@ -1369,6 +1377,28 @@ impl Conversation {
             host::request_render();
         }
         start
+    }
+
+    /// A local transcript whose history is still loading: its newest items,
+    /// which the host reads first. Once the rest is in (`thread-items-changed`),
+    /// it grows from there, as `shown_from` does.
+    fn loading_transcript(&mut self, thread: &str) -> El {
+        let held = host::thread_items_tail(thread, u32::MAX);
+        // Where a group of calls ends, as `shown_from` starts; and never on
+        // the first item held unless it's the thread's first, so every row
+        // drawn has the item before it (a turn's end looks at it).
+        let mut start =
+            grow_from(held.len(), None, |ix| self.item_info(thread, &held[ix]).1 == Kind::Other);
+        let whole = usize::try_from(host::thread_item_count(thread)).unwrap_or(usize::MAX);
+        if held.len() < whole {
+            start = start.max(1);
+        }
+        let shown = held.get(start..).unwrap_or_default();
+        if let Some(first) = shown.first() {
+            self.whole.remove(thread);
+            self.growing.insert(thread.to_owned(), first.id);
+        }
+        self.growing_transcript(thread, shown)
     }
 
     /// A long transcript's first draws, while its older items are worked out:
@@ -3311,16 +3341,36 @@ fn grow_from(
     start
 }
 
+/// Every kind of item, for `thread-items-of` to keep them all.
+const ALL_KINDS: [ItemKind; 6] = [
+    ItemKind::User,
+    ItemKind::Assistant,
+    ItemKind::Thinking,
+    ItemKind::Tool,
+    ItemKind::TurnEnd,
+    ItemKind::Notice,
+];
+
+/// The keys of a thread's items in memory, never read from disk on the
+/// window's thread: all of them, or its newest while its history loads.
+fn loaded_keys(thread: &str) -> Vec<ItemKey> {
+    if hal_sdk::is_remote(thread) {
+        return host::thread_items(thread);
+    }
+    host::thread_items_of(thread, &ALL_KINDS, &[])
+        .unwrap_or_else(|| host::thread_items_tail(thread, u32::MAX))
+}
+
 /// The item before `item` in the thread, if any.
 fn previous_item(thread: &str, item: u64) -> Option<u64> {
-    let items = host::thread_items(thread);
+    let items = loaded_keys(thread);
     let ix = items.iter().position(|k| k.id == item)?;
     Some(items.get(ix.checked_sub(1)?)?.id)
 }
 
 /// The item after `item` in the thread, if any.
 fn next_item(thread: &str, item: u64) -> Option<Item> {
-    let items = host::thread_items(thread);
+    let items = loaded_keys(thread);
     let ix = items.iter().position(|k| k.id == item)?;
     host::thread_item(thread, items.get(ix + 1)?.id)
 }
@@ -4138,7 +4188,7 @@ fn pending_question(thread: &str) -> Option<u64> {
     if !host::thread(thread).is_some_and(|t| t.needs_input) {
         return None;
     }
-    host::thread_items(thread).iter().rev().take(40).map(|key| key.id).find(|&id| {
+    loaded_keys(thread).iter().rev().take(40).map(|key| key.id).find(|&id| {
         matches!(
             host::thread_item(thread, id),
             Some(Item::Tool(tool)) if tool.name == "AskUserQuestion" && tool.permission == PermissionState::Pending
