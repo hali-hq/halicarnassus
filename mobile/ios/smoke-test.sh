@@ -561,8 +561,9 @@ run_pass() {
     start_host fake-host-4 "Thread Mac" --chunk-ms 800 --hold-thread t-backoff; fourth=$link ;;
   esac
   case " $classes " in *" SettingsUITests "*)
-    # A reply that ends while the app's away.
-    start_host fake-host-5 "Settings Mac" --chunk-ms 300; fifth=$link ;;
+    # A reply that ends while the app's away: t-dark's hold before their
+    # final chunk until the test, with the app in the background, releases them.
+    start_host fake-host-5 "Settings Mac" --chunk-ms 300 --hold-thread t-dark; fifth=$link ;;
   esac
   case " $classes " in *" DesignShotsUITests "*)
     # t-backoff's replies hold, so the handover question's refusal (a busy thread) can be shot.

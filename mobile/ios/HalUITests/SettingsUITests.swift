@@ -3,8 +3,9 @@ import XCTest
 /// Settings, Appearance, the app icon and notifications against a fake host
 /// of its own (`smoke-test.sh` runs it, with `HAL_PAIR_LINK_5`, its pairing
 /// text, and the screenshot settings as `HalUITests`; its replies stream at
-/// `--chunk-ms 300`): the theme and text size from the pairing screen, kept
-/// across a restart; Settings with the Mac, notifications and Appearance;
+/// `--chunk-ms 300`, t-dark's held before their end, `--hold-thread t-dark`):
+/// the theme and text size from the pairing screen, kept across a restart;
+/// Settings with the Mac, notifications and Appearance;
 /// themes on the hub and a thread; an alternate icon (iOS's alert answered);
 /// notifications allowed, one posted for a thread that finishes while the
 /// app is in the background, and tapping it opening that thread.
@@ -125,6 +126,7 @@ final class SettingsUITests: XCTestCase {
         openThread("Add a dark theme")
         send("Make the dark theme warmer")
         XCUIDevice.shared.press(.home)
+        try finishInBackground("t-dark", link: link)
         let done = "Done, and all tests pass"
         let banner = springboard.descendants(matching: .any)
             .matching(NSPredicate(format: "label CONTAINS %@", done)).firstMatch
@@ -139,6 +141,7 @@ final class SettingsUITests: XCTestCase {
         // Another turn: Notification Center keeps it, as the lock screen shows it.
         send("And the light one cooler")
         XCUIDevice.shared.press(.home)
+        try finishInBackground("t-dark", link: link)
         XCTAssertTrue(banner.waitForExistence(timeout: timeout), "no notification for the second turn")
         XCTAssertTrue(waitUntil(timeout: 15) { !banner.exists }, "the banner didn't go")
         let start = springboard.coordinate(withNormalizedOffset: CGVector(dx: 0.3, dy: 0.005))
@@ -150,6 +153,17 @@ final class SettingsUITests: XCTestCase {
     }
 
     // Steps
+
+    /// Let `thread`'s held reply end (`--hold-thread`) once the app is in
+    /// the background. A turn that ends while its thread is on screen gets no
+    /// notification, and on a busy Mac a reply that isn't held can end before
+    /// slow XCTest queries and the app's move to the background are done.
+    private func finishInBackground(_ thread: String, link: String) throws {
+        XCTAssertTrue(app.wait(for: .runningBackground, timeout: timeout), "the app didn't go to the background")
+        // XCTest can see it there a moment before the app itself hears so.
+        Thread.sleep(forTimeInterval: 1)
+        try releaseHeldReply(thread, link: link)
+    }
 
     /// The smallest element on SpringBoard whose label has `text`: the
     /// notification, not the list holding it.
