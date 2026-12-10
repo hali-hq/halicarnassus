@@ -40,6 +40,15 @@ const REMOTE_ATTACHMENT: &str = "remote:~:attachment/";
 /// exact ids (`claude-haiku-5-5`, `hal.codex:gpt-6.2-sol`). A model that's
 /// new isn't in it, so it shows (and [`KNOWN_MODELS_KEY`] announces it).
 const HIDDEN_MODELS_KEY: &str = "hidden-models";
+/// `host::kv_*`: the sources a bare `@` leaves out, a JSON array of
+/// [`THREADS_SOURCE`], [`FILES_SOURCE`] and plugins' mention kinds. A
+/// source that's new isn't in it, so it shows. Their prefix (`@thread:`,
+/// `@file:`, `@issue:`) still lists them, and files show for a path.
+const MENU_HIDDEN_KEY: &str = "at-menu-hidden";
+/// The `@` menu's thread source, also its prefix (`@thread:`).
+const THREADS_SOURCE: &str = "thread";
+/// The `@` menu's file source, also its prefix (`@file:`).
+const FILES_SOURCE: &str = "file";
 /// `host::kv_*`: every model seen so far, by provider: a JSON object of
 /// arrays of exact ids. A model that isn't in it is new.
 const KNOWN_MODELS_KEY: &str = "known-models";
@@ -456,6 +465,7 @@ impl Plugin for Composer {
                 "Permission mode for new threads",
                 "default ask auto accept edits full access",
             )
+            .setting("at-menu", "What @ lists", "mention threads files issues completion menu")
             // Mounted in each provider's tab in Settings › Providers.
             .panel(MODELS_PANEL, "Models in the picker")
             // A part of the conversation (another computer draws its own,
@@ -1290,6 +1300,17 @@ impl Composer {
                     host::log(&format!("couldn't save new thread defaults: {err}"));
                 }
             }
+            // Settings → Composer: "at-menu:<source>" shows or hides it.
+            "at-menu" => {
+                let mut hidden = menu_hidden();
+                if !hidden.iter().any(|h| h == arg) {
+                    hidden.push(arg.to_owned());
+                } else {
+                    hidden.retain(|h| h != arg);
+                }
+                set_menu_hidden(&hidden);
+                host::request_render();
+            }
             "open-project-settings" => open_settings(Some("hal.settings/projects")),
             // Settings › Providers: "show-model:<value>", "hide-model:<value>".
             "show-model" | "hide-model" => set_model_shown(arg, name == "show-model"),
@@ -2044,36 +2065,34 @@ fn completion_items(
                     .take(MAX_ITEMS)
                     .collect();
             }
-            // `@thread:…` narrows to threads; otherwise threads come first,
-            // then what plugins offer, then files.
-            let thread_query = query.strip_prefix(&THREAD_MENTION[1..]);
-            let mut items = thread_items(thread_query.unwrap_or(query), thread);
-            if thread_query.is_none() {
-                items.extend(sources.iter().flat_map(|s| {
-                    // `@tas` brings up tasks, matched or not.
-                    let by_kind = !query.is_empty() && s.kind.starts_with(query);
-                    mentionable_items(s, if by_kind { "" } else { query }, MAX_PLUGIN_ITEMS)
-                }));
-                // Paths have no spaces: several words are a thread or task.
-                let room = if query.contains(char::is_whitespace) {
-                    0
-                } else {
-                    MAX_ITEMS.saturating_sub(items.len())
-                };
-                items.extend(host::search_files(cwd, query, room as u32).into_iter().map(|path| {
-                    let (dir, name) = match path.rsplit_once('/') {
-                        Some((dir, name)) => (dir.to_owned(), name.to_owned()),
-                        None => (String::new(), path.clone()),
-                    };
-                    CompletionItem {
-                        icon: "file".into(),
-                        group: "Files".into(),
-                        thread: None,
-                        label: name,
-                        detail: dir,
-                        insert: mention(&path),
-                    }
-                }));
+            // `@thread:…` and `@file:…` narrow to threads or files.
+            if let Some(rest) = query.strip_prefix(THREADS_SOURCE).and_then(|q| q.strip_prefix(':'))
+            {
+                return thread_items(rest, thread, MAX_ITEMS);
+            }
+            if let Some(rest) = query.strip_prefix(FILES_SOURCE).and_then(|q| q.strip_prefix(':')) {
+                return file_items(cwd, rest, MAX_ITEMS);
+            }
+            // Otherwise threads come first, then what plugins offer, then
+            // files: those the user hasn't hidden (Settings → Composer).
+            let hidden = menu_hidden();
+            let shown = |source: &str| !hidden.iter().any(|h| h == source);
+            let mut items = if shown(THREADS_SOURCE) {
+                thread_items(query, thread, MAX_THREAD_ITEMS)
+            } else {
+                Vec::new()
+            };
+            items.extend(sources.iter().filter(|s| shown(&s.kind)).flat_map(|s| {
+                // `@tas` brings up tasks, matched or not.
+                let by_kind = !query.is_empty() && s.kind.starts_with(query);
+                mentionable_items(s, if by_kind { "" } else { query }, MAX_PLUGIN_ITEMS)
+            }));
+            // Paths have no spaces: several words are a thread or task.
+            if !query.contains(char::is_whitespace)
+                && (shown(FILES_SOURCE) || looks_like_path(query))
+            {
+                let room = MAX_ITEMS.saturating_sub(items.len());
+                items.extend(file_items(cwd, query, room));
             }
             items
         }
@@ -2084,6 +2103,51 @@ fn completion_items(
             command_items(&host::thread_commands(thread, true), query, "sparkle", "Skills")
         }
     }
+}
+
+/// Up to `limit` of the project's files matching `query`, each inserted as
+/// a mention of its path.
+fn file_items(cwd: &str, query: &str, limit: usize) -> Vec<CompletionItem> {
+    let limit = u32::try_from(limit).unwrap_or(u32::MAX);
+    host::search_files(cwd, query, limit)
+        .into_iter()
+        .map(|path| {
+            let (dir, name) = match path.rsplit_once('/') {
+                Some((dir, name)) => (dir.to_owned(), name.to_owned()),
+                None => (String::new(), path.clone()),
+            };
+            CompletionItem {
+                icon: "file".into(),
+                group: "Files".into(),
+                thread: None,
+                label: name,
+                detail: dir,
+                insert: mention(&path),
+            }
+        })
+        .collect()
+}
+
+/// Whether an `@` query reads as a path (`src/`, `main.rs`): it lists
+/// files even when they're hidden from a bare `@`.
+fn looks_like_path(query: &str) -> bool {
+    query.contains(['/', '.'])
+}
+
+/// The sources a bare `@` leaves out ([`MENU_HIDDEN_KEY`]).
+fn menu_hidden() -> Vec<String> {
+    let Some(saved) = host::kv_get(MENU_HIDDEN_KEY) else { return Vec::new() };
+    json::Value::parse(&saved)
+        .as_ref()
+        .and_then(json::Value::as_array)
+        .map(|values| values.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
+        .unwrap_or_default()
+}
+
+fn set_menu_hidden(hidden: &[String]) {
+    let values = hidden.iter().map(|v| json::Value::String(v.clone())).collect();
+    let saved = (!hidden.is_empty()).then(|| json::Value::Array(values).to_string());
+    host::kv_set(MENU_HIDDEN_KEY, saved.as_deref());
 }
 
 /// Up to `limit` of what `source` offers that match `query` (best first,
@@ -2234,9 +2298,9 @@ fn thread_summaries() -> Vec<ThreadSummary> {
     thread_targets().into_iter().map(|t| t.summary).collect()
 }
 
-/// Other threads whose title matches `query`: those in the composer's
+/// Up to `limit` other threads whose title matches `query`: those in the composer's
 /// project first, then the rest, each most recently updated first.
-fn thread_items(query: &str, current: &str) -> Vec<CompletionItem> {
+fn thread_items(query: &str, current: &str, limit: usize) -> Vec<CompletionItem> {
     let targets = thread_targets();
     // A remote draft isn't listed yet: ask for its project.
     let project = targets
@@ -2248,7 +2312,7 @@ fn thread_items(query: &str, current: &str) -> Vec<CompletionItem> {
     let has_items = |id: &str| hal_sdk::is_remote(id) || host::thread_item_count(id) > 0;
     menu_threads(targets, current, project.as_deref(), query, has_items)
         .into_iter()
-        .take(MAX_THREAD_ITEMS)
+        .take(limit)
         .map(|t| {
             let title = t.summary.title.unwrap_or_default();
             CompletionItem {
@@ -3867,6 +3931,8 @@ fn settings_section(hl: Option<&str>) -> El {
         .child(group("Effort", "default-effort", effort_options, defaults.effort.as_deref().unwrap_or_default()))
         .child(group("Permission mode", "default-mode", mode_options, &mode_value))
         .child(div().h(1.).bg("border"))
+        .child(menu_sources_section(hl == Some("at-menu")))
+        .child(div().h(1.).bg("border"))
         .child(
             div()
                 .flex_row()
@@ -3891,6 +3957,42 @@ fn settings_section(hl: Option<&str>) -> El {
                         .on_click("open-project-settings")
                         .child("Project settings…"),
                 ),
+        )
+}
+
+/// Settings → Composer: what a bare `@` lists, each source a chip to show
+/// or hide it. Plugins' sources are those offered in the active thread's
+/// project.
+fn menu_sources_section(highlighted: bool) -> El {
+    let cwd = host::active_thread().and_then(|id| host::thread(&id)).map(|t| t.cwd);
+    let mut sources = vec![
+        (THREADS_SOURCE.to_owned(), "Threads".to_owned()),
+        (FILES_SOURCE.to_owned(), "Files".to_owned()),
+    ];
+    for s in cwd.map(|cwd| host::mentionables(&cwd)).unwrap_or_default() {
+        if !sources.iter().any(|(kind, _)| *kind == s.kind) {
+            sources.push((s.kind, s.name));
+        }
+    }
+    let hidden = menu_hidden();
+    let prefixes: Vec<String> = sources.iter().map(|(kind, _)| format!("@{kind}:")).collect();
+    div()
+        .flex_col()
+        .gap(6.)
+        .child(ui::section_heading_highlighted("What @ lists", highlighted))
+        .child(div().flex_row().flex_wrap().gap(6.).children(sources.into_iter().map(
+            |(kind, name)| {
+                let shown = !hidden.contains(&kind);
+                ui::chip(name).selected(shown).on_click(action("at-menu", &kind))
+            },
+        )))
+        .child(
+            text(format!(
+                "A hidden source still lists for its prefix ({}), and files for a path (with / or .).",
+                prefixes.join(", ")
+            ))
+            .text_xs()
+            .text_color("text-muted"),
         )
 }
 
@@ -4027,6 +4129,16 @@ mod tests {
                 ("remote:s1:b", "remote:s1:/srv/gone", "api · Ada's Mac mini"),
             ]
         );
+    }
+
+    /// A query with a slash or a dot reads as a path: it lists files even
+    /// when a bare `@` hides them.
+    #[test]
+    fn paths_list_files_even_when_hidden() {
+        assert!(looks_like_path("src/"));
+        assert!(looks_like_path("main.rs"));
+        assert!(!looks_like_path("build"));
+        assert!(!looks_like_path(""));
     }
 
     /// A local composer offers every computer's threads; another
