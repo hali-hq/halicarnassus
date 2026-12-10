@@ -2538,6 +2538,13 @@ interface host {
     /// or gone to it since. Its next turn clears it too. Show it as done
     /// (`status-kind::done`); `thread-status-changed` says when it changes.
     thread-finished-unseen: func(thread: string) -> bool;
+    /// For each of `threads` (this app's ids or another computer's), the
+    /// question its last turn ended on: the item id of the agent's final
+    /// message when its last sentence asks the user something. None while a
+    /// turn runs, for a background thread, after an interrupted or failed
+    /// turn, and for another computer's thread while that computer is
+    /// offline, not synced yet, or too old to say. Read under `threads`.
+    thread-asked: func(threads: list<string>) -> list<option<u64>>;
     /// The user saw item `item` of `thread` (and so everything before it):
     /// moves `thread-info.unread-from` past it, never back, and never past
     /// the thread's items.

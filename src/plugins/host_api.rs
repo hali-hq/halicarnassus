@@ -211,6 +211,20 @@ impl Host for HostState {
             .is_some_and(|t| t.read(cx).finished_unseen())
     }
 
+    fn thread_asked(&mut self, threads: Vec<String>) -> Vec<Option<u64>> {
+        self.reads("thread-asked", &[Topic::Threads], Read::EveryThread);
+        let cx = self.app();
+        let state = app_state::get(cx).read(cx);
+        threads
+            .iter()
+            .map(|id| match ids::remote(id) {
+                Some(remote) => routing::asked(remote, cx),
+                None if ids::is_remote(id) => None,
+                None => state.thread(id, cx).and_then(|t| t.read(cx).asked()),
+            })
+            .collect()
+    }
+
     fn mark_read(&mut self, thread: String, item: u64) {
         if !ids::is_remote(&thread) {
             self.effects.push(Effect::MarkRead(thread, item));

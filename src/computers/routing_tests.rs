@@ -778,6 +778,33 @@ fn a_remote_items_time_is_what_its_server_sent() {
 }
 
 #[test]
+#[expect(clippy::significant_drop_tightening, reason = "an entity read, not a lock")]
+fn thread_asked_answers_here_and_for_a_synced_computer_only() {
+    let app = colliding_app();
+    app.update(|cx| {
+        let mut host = host(cx);
+        let local = app_state::get(cx).read(cx).thread(SHARED_ID, cx).unwrap();
+        local.update(cx, |t, _| t.set_asked_for_test(Some(4)));
+        let mut remote = summary(SHARED_ID, SHARED_PATH);
+        remote.asked = Some(9);
+        cx.global_mut::<Remotes>()
+            .mirror
+            .apply(A, synced(vec![project(SHARED_PATH, &[SHARED_ID])], vec![remote]));
+        let ids = vec![
+            SHARED_ID.into(),
+            remote_id(),
+            qualify(B, SHARED_ID),
+            "remote:bad".into(),
+            "no-such-local".into(),
+        ];
+        assert_eq!(host.thread_asked(ids), [Some(4), Some(9), None, None, None]);
+        // Its computer offline: not known, so none.
+        cx.global_mut::<Remotes>().mirror.set_servers(vec![info(A, ServerState::Offline)]);
+        assert_eq!(host.thread_asked(vec![remote_id()]), [None]);
+    });
+}
+
+#[test]
 fn a_remote_turn_counts_from_the_hosts_start() {
     let idle = summary("t1", "/p");
     assert_eq!(turn_elapsed_ms(&idle, 10_000), None);

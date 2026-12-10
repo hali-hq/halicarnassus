@@ -508,6 +508,13 @@ pub fn unseen(thread: Remote, cx: &App) -> bool {
     mirror(cx).and_then(|m| m.summary(thread)).is_some_and(|s| s.unseen)
 }
 
+/// The question its last turn ended on (its server's mark), while its
+/// server is connected and has sent its list: none while that's unknown.
+pub fn asked(thread: Remote, cx: &App) -> Option<u64> {
+    let mirror = mirror(cx)?;
+    (mirror.presence(thread) == Presence::Present).then(|| mirror.summary(thread)?.asked).flatten()
+}
+
 /// The items held of remote thread `thread`, with their revisions. Kinds
 /// this app doesn't know are left out.
 pub fn item_keys(thread: Remote, cx: &App) -> Vec<t::ItemKey> {

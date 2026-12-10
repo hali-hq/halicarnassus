@@ -188,6 +188,7 @@ mod tests {
             bg_agents: 0,
             bg_commands: 0,
             unseen,
+            asked: None,
             background: false,
             updated_at: 0,
             parent: None,

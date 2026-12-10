@@ -680,6 +680,7 @@ impl World {
                 bg_agents: 0,
                 bg_commands: 0,
                 unseen: false,
+                asked: None,
                 background: false,
                 updated_at: now(),
                 parent: parent.map(str::to_owned),

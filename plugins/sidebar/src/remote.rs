@@ -234,6 +234,7 @@ pub(crate) fn row_menu(
     subthreads: usize,
     folded: bool,
     caps: MenuCaps,
+    ask: Option<El>,
 ) -> El {
     let item = |label: &str, hint: &str, act: String| ui::menu_item(label).hint(hint).on_click(act);
     let id = &thread.id;
@@ -287,6 +288,7 @@ pub(crate) fn row_menu(
             })
         })
         .when(caps.move_to, |d| d.child(item("Move to project…", "", action("move-menu", id))))
+        .children(ask)
         .when(caps.archive, |d| d.child(item("Archive", "", action("archive", id))))
 }
 

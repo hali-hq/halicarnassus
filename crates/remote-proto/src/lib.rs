@@ -1744,6 +1744,11 @@ pub struct ThreadSummary {
     pub bg_commands: u32,
     /// Finished since the user last looked at it (on any device).
     pub unseen: bool,
+    /// Its last turn ended on a question to the user: the item id of the
+    /// agent's final message. `None` otherwise, while a turn runs, and from
+    /// an older Mac.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked: Option<u64>,
     /// Running in background mode: finished/error alerts and unseen badges are
     /// muted. False from an older Mac.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

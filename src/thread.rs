@@ -642,6 +642,7 @@ enum SessionCommandGate {
 
 impl EventEmitter<ThreadEvent> for Thread {}
 
+#[expect(clippy::struct_excessive_bools, reason = "independent saved flags, not one state")]
 pub struct Thread {
     /// Stable id; also the file name it's saved under.
     pub id: String,
@@ -799,6 +800,9 @@ pub struct Thread {
     /// A turn ended that the user hasn't looked at yet (see
     /// [`Thread::set_finished_unseen`]).
     finished_unseen: bool,
+    /// Its last turn ended on a question to the user: the item id of the
+    /// agent's final message (see [`Thread::asked`]).
+    asked: Option<u64>,
     /// Secrets its agent asked for that the user hasn't answered
     /// ([`crate::secrets`]): it waits on the user meanwhile. Not saved: the
     /// requests aren't either.
@@ -1172,6 +1176,7 @@ impl Thread {
             compactions: 0,
             tasks: Tasks::default(),
             finished_unseen: false,
+            asked: None,
             secret_requests: 0,
             background: false,
             context_poll: ContextPoll::default(),
@@ -1633,6 +1638,7 @@ impl Thread {
         thread.tasks = snapshot.tasks;
         thread.background = snapshot.background;
         thread.finished_unseen = snapshot.finished_unseen && !snapshot.background;
+        thread.asked = snapshot.asked.filter(|_| !snapshot.background);
         thread.claude_config_dir = snapshot.claude_config_dir;
         thread.account = snapshot.account;
         thread.work_dir = snapshot.work_dir;
@@ -1803,6 +1809,7 @@ impl Thread {
             worktree: self.worktree.as_deref(),
             tasks: &self.tasks,
             finished_unseen: self.finished_unseen,
+            asked: self.asked,
             background: self.background,
             tokens: &self.tokens,
             turns: &self.turns,
@@ -2062,6 +2069,35 @@ impl Thread {
         cx.notify();
     }
 
+    /// Its last turn ended cleanly on a question to the user: the item id of
+    /// the agent's final message, whose last sentence asks ([`crate::asks`]).
+    /// Set when a turn ends, cleared when the next starts or it goes to the
+    /// background; saved with the thread. Never for a background thread.
+    pub fn asked(&self) -> Option<u64> {
+        self.asked
+    }
+
+    /// Sets [`Thread::asked`] as a finished turn would.
+    #[cfg(test)]
+    pub fn set_asked_for_test(&mut self, asked: Option<u64>) {
+        self.asked = asked;
+    }
+
+    /// The agent's final message of the turn that ended at item index
+    /// `end`, if it asks the user something: the last message or tool call
+    /// before it, back to the previous turn's end.
+    fn final_question(&self, end: usize) -> Option<u64> {
+        let last = self.items[..end].iter().rev().find(|item| {
+            !matches!(item.kind, ItemKind::Thinking { .. } | ItemKind::Notice { .. })
+        })?;
+        match &last.kind {
+            ItemKind::Assistant { text, streaming: false } if crate::asks::asks(text) => {
+                Some(last.id)
+            }
+            _ => None,
+        }
+    }
+
     /// The read cursor: items with `id >= unread_from()` are unread.
     /// [`ALL_READ`] for a thread saved before the cursor whose history
     /// hasn't been read in yet.
@@ -2116,6 +2152,7 @@ impl Thread {
         self.background = background;
         if background {
             self.finished_unseen = false;
+            self.asked = None;
         }
     }
 
@@ -2128,6 +2165,7 @@ impl Thread {
         self.background = background;
         if background {
             self.finished_unseen = false;
+            self.asked = None;
         }
         self.persist_dirty = true;
         cx.emit(ThreadEvent::MetadataChanged);
@@ -5188,6 +5226,9 @@ impl Thread {
     fn set_running(&mut self, running: bool, cx: &mut Context<Self>) {
         if running {
             self.status = ThreadStatus::Running;
+            if self.asked.take().is_some() {
+                self.persist_dirty = true;
+            }
             self.turn_started = Some(Instant::now());
             self.turn_started_at = Some(crate::log::now_ms());
             // Tick once a second so the elapsed-time indicator stays live.
@@ -5589,6 +5630,11 @@ impl Thread {
                 } else {
                     TurnStatus::from_turn_end(result_failed, &result_subtype)
                 };
+                // Ended cleanly on a question, with nothing else waiting on the user.
+                let clean = turn_status == TurnStatus::Completed
+                    && !self.background
+                    && !self.has_pending_permission();
+                self.asked = if clean { self.final_question(end) } else { None };
                 self.finish_active_turn(Some(end_item_id), now_ms, turn_status);
                 self.tokens.turn_ended();
                 self.tokens_touched();
@@ -9148,6 +9194,93 @@ mod tests {
             ],
         });
         assert_eq!(thread.unread_from(), 2);
+    }
+
+    /// A turn of `t` whose agent says `text`, ending with `result`: the
+    /// message's item id.
+    fn turn_saying(
+        t: &mut Thread,
+        text: &str,
+        result: TurnResult,
+        cx: &mut Context<Thread>,
+    ) -> u64 {
+        t.set_running(true, cx);
+        let ix = t.push(ItemKind::Assistant { text: text.into(), streaming: false });
+        let id = t.items[ix].id;
+        t.push(ItemKind::Thinking { text: "done".into(), streaming: false, expanded: false });
+        t.handle_event(0, AgentEvent::Result(result), cx);
+        id
+    }
+
+    #[test]
+    fn a_turn_that_ends_on_a_question_asks_until_the_next_one() {
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            let thread = cx.new(|_| Thread::new("/repo".into(), None, None, PermissionMode::Auto));
+            thread.update(cx, |t, cx| {
+                let ok = || TurnResult { subtype: "success".into(), ..Default::default() };
+                let id = turn_saying(t, "Tests pass.\n\nShould I merge it?", ok(), cx);
+                assert_eq!(t.asked(), Some(id));
+                // The next turn clears it; a statement leaves it clear.
+                t.set_running(true, cx);
+                assert_eq!(t.asked(), None);
+                turn_saying(t, "Merged.", ok(), cx);
+                assert_eq!(t.asked(), None);
+                // A failed turn doesn't ask, whatever it said last.
+                let failed = TurnResult { is_error: true, ..ok() };
+                turn_saying(t, "Should I retry?", failed, cx);
+                assert_eq!(t.asked(), None);
+                // Nor an interrupted one.
+                t.set_running(true, cx);
+                t.push(ItemKind::Assistant { text: "Which one?".into(), streaming: false });
+                t.ensure_active_turn();
+                if let Some(turn) = t.active_turn_mut() {
+                    turn.interrupted = true;
+                }
+                t.handle_event(0, AgentEvent::Result(ok()), cx);
+                assert_eq!(t.asked(), None);
+                // A process that exits isn't a turn that ended.
+                t.set_running(true, cx);
+                t.push(ItemKind::Assistant { text: "Go on?".into(), streaming: false });
+                t.handle_event(0, AgentEvent::Exited { code: Some(0) }, cx);
+                assert_eq!(t.asked(), None);
+                // Moving to the background clears it.
+                turn_saying(t, "Ready to ship?", ok(), cx);
+                assert!(t.asked().is_some());
+                t.set_background(true, cx);
+                assert_eq!(t.asked(), None);
+                // A background thread never asks.
+                turn_saying(t, "Ready to ship?", ok(), cx);
+                assert_eq!(t.asked(), None);
+            });
+        });
+    }
+
+    #[test]
+    fn the_question_is_saved_with_the_thread() {
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            let thread = cx.new(|_| Thread::new("/repo".into(), None, None, PermissionMode::Auto));
+            thread.update(cx, |t, _| {
+                let decode = |t: &Thread| -> store::ThreadSnapshot {
+                    serde_json::from_slice(&store::encode_thread(&t.snapshot().unwrap()).unwrap())
+                        .unwrap()
+                };
+                // Item 0 is a question like any other.
+                t.asked = Some(0);
+                assert_eq!(Thread::from_snapshot(decode(t)).asked(), Some(0));
+                // A thread saved without one (or by an older build) has none.
+                t.asked = None;
+                let bytes = store::encode_thread(&t.snapshot().unwrap()).unwrap();
+                assert!(!String::from_utf8_lossy(&bytes).contains("\"asked\""));
+                assert_eq!(Thread::from_snapshot(decode(t)).asked(), None);
+                // A background thread's saved question doesn't come back.
+                let mut snap = decode(t);
+                snap.asked = Some(3);
+                snap.background = true;
+                assert_eq!(Thread::from_snapshot(snap).asked(), None);
+            });
+        });
     }
 
     #[test]

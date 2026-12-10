@@ -105,6 +105,7 @@ fn summary(id: &str, status: ThreadStatus) -> ThreadSummary {
         bg_agents: 0,
         bg_commands: 0,
         unseen: false,
+        asked: None,
         background: false,
         updated_at: 1,
         parent: None,

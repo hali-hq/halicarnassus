@@ -1,5 +1,6 @@
 //! The project/thread sidebar.
 
+mod asks;
 mod now;
 mod remote;
 mod scope;
@@ -38,6 +39,10 @@ const OLD_FOLDED_KEY: &str = "folded-threads";
 /// `host::kv_*`: collapsed remote servers and projects, one opaque key per
 /// line (`s:<server id>`, `p:<server id>:<hash>`). Never stores remote paths.
 const REMOTE_COLLAPSED_KEY: &str = "remote-collapsed";
+/// The questions the user dismissed from "Asked you" ([`asks::Asks::saved`]).
+const DISMISSED_KEY: &str = "dismissed-asks";
+/// What an unreleased build saved: which threads asked. The host says now.
+const OLD_ASKED_KEY: &str = "asked-threads";
 /// The thread list's scrolling box, for `scroll_to_child`.
 const LIST: &str = "sidebar-scroll";
 /// The "Now" tab's scrolling box.
@@ -188,6 +193,11 @@ struct Sidebar {
     keys: Option<Vec<(&'static str, Vec<String>)>>,
     /// The list last drew the "Now" tab.
     now_shown: bool,
+    /// Threads that ended their turn on a question.
+    asks: asks::Asks,
+    /// The question each listed thread ended on, as the host said at the
+    /// last render (`thread-asked`).
+    questions: HashMap<String, u64>,
     /// Whether `Topic::Catalog` is currently in our declared interests (only
     /// while at least one paired computer is listed, so local catalog changes
     /// don't redraw the sidebar when no computer is paired).
@@ -296,6 +306,10 @@ impl Plugin for Sidebar {
             .map(|f| f.lines().filter(|l| !l.is_empty()).map(str::to_owned).collect())
             .unwrap_or_default();
         self.scope.load();
+        self.asks = asks::Asks::load(host::kv_get(DISMISSED_KEY).as_deref());
+        if host::kv_get(OLD_ASKED_KEY).is_some() {
+            host::kv_set(OLD_ASKED_KEY, None);
+        }
         self.expanded = session::load(EXPANDED_KEY).unwrap_or_default();
         // Every thread's title, status, background tasks and place, the
         // projects, the active thread and the archive (`threads`); which
@@ -378,12 +392,25 @@ impl Plugin for Sidebar {
             servers.iter().map(|s| host::remote_threads(&s.id)).collect();
         // What every thread is doing, here and on the paired computers, in
         // one read: the host rolls subthreads up across computers.
-        let activity = hal_sdk::thread_activity(threads.iter().map(|t| t.id.as_str()).chain(
-            shares.iter().flatten().flat_map(|s| s.threads.iter().map(|t| t.summary.id.as_str())),
-        ));
+        // And which ended on a question.
+        let listed: Vec<String> = threads
+            .iter()
+            .map(|t| t.id.clone())
+            .chain(
+                shares
+                    .iter()
+                    .flatten()
+                    .flat_map(|s| s.threads.iter().map(|t| t.summary.id.clone())),
+            )
+            .collect();
+        let activity = hal_sdk::thread_activity(listed.iter().map(String::as_str));
+        let asked = host::thread_asked(&listed);
+        self.questions =
+            listed.into_iter().zip(asked).filter_map(|(id, q)| Some((id, q?))).collect();
         // A section's plugin lists its own threads ("Now" lists them too).
         let (threads, section_threads): (Vec<ThreadSummary>, Vec<ThreadSummary>) =
             threads.into_iter().partition(|t| !owned_by_section(t, &sections));
+        let now = host::now();
         let active = host::active_thread();
         let views = host::views();
         let offscreen = host::offscreen();
@@ -403,7 +430,6 @@ impl Plugin for Sidebar {
             .iter()
             .filter_map(|r| Some(Ref::parse(r)?.id_of(Ref::THREAD)?.to_owned()))
             .collect();
-        let now = host::now();
         self.plugin_names =
             if threads.iter().any(|t| matches!(t.parent, Some(ThreadParent::Plugin(_)))) {
                 host::plugins().into_iter().map(|p| (p.id, p.name)).collect()
@@ -909,7 +935,22 @@ impl Plugin for Sidebar {
                         threads.iter().chain(&section_threads),
                         &shares,
                         remote_scope.as_ref(),
-                    ),
+                    )
+                    .into_iter()
+                    .map(|c| {
+                        let id = c.thread.id.as_str();
+                        // Counted here (only for an idle one); a paired
+                        // computer's thread says by its status.
+                        let count = || count_background_tasks(&host::thread_tasks(id));
+                        let counts: Option<&dyn Fn() -> (usize, usize)> =
+                            (!hal_sdk::is_remote(id)).then_some(&count);
+                        now::Candidate {
+                            asked: self.asked(id),
+                            tasks: now::Tasks::of(activity.get(id), counts),
+                            ..c
+                        }
+                    })
+                    .collect(),
                     titles: threads
                         .iter()
                         .chain(&section_threads)
@@ -1524,6 +1565,13 @@ impl Plugin for Sidebar {
             "fork" => {
                 self.menu = None;
                 host::fork_thread(arg);
+            }
+            "dismiss-ask" | "mark-asked" => {
+                self.menu = None;
+                let question = self.questions.get(arg).copied();
+                if self.asks.set_dismissed(arg, question, name == "dismiss-ask") {
+                    self.save_asks();
+                }
             }
             "pin" => {
                 self.menu = None;
@@ -2551,6 +2599,8 @@ impl Sidebar {
                 thread_need_mark(need)
             } else if running {
                 thread_working_mark()
+            } else if !hovered && self.asked(&thread.id) {
+                asks::asked_mark()
             } else if !hovered && let Some(mark) = idle_mark(place.unseen(), place.subthreads()) {
                 mark
             } else if hovered {
@@ -2562,7 +2612,7 @@ impl Sidebar {
                     .text_color("text-faint")
             })
             .when(self.menu.as_deref() == Some(thread.id.as_str()), |d| {
-                d.child(row_menu(thread, place))
+                d.child(row_menu(thread, place, self.ask_item(&thread.id)))
             })
             .when_some(self.moving.as_ref().filter(|m| m.thread == thread.id), |d, m| {
                 d.child(move_menu(m))
@@ -2599,11 +2649,7 @@ impl Sidebar {
             if let Some(ThreadParent::Plugin(p)) = &thread.parent {
                 info.push(started_by_label(plugin_name(&self.plugin_names, p)));
             }
-            if remote.is_none() && !place.running() {
-                let (agents, commands) = count_background_tasks(&host::thread_tasks(id));
-                info.extend((agents > 0).then(|| background_agent_chip(agents)));
-                info.extend((commands > 0).then(|| background_command_chip(commands)));
-            }
+            // Its background tasks' chips are on the row itself ([`now::Tasks`]).
             info.extend(thread.background.then(background_bell));
         }
         let menu = (self.menu.as_deref() == Some(key)).then(|| match remote {
@@ -2614,17 +2660,49 @@ impl Sidebar {
                 0,
                 false,
                 remote::MenuCaps::for_thread(id),
+                self.ask_item(id),
             ),
-            None => row_menu(thread, place),
+            None => row_menu(thread, place, self.ask_item(id)),
         });
         let moving = self.moving.as_ref().filter(|m| own && m.thread == id).map(move_menu);
         now::Decor {
             hovered,
             renaming,
             info,
-            buttons: remote.is_none().then(|| hover_buttons(thread)),
+            buttons: match remote {
+                None => {
+                    Some(hover_buttons(thread).children(self.asked(id).then(|| dismiss_button(id))))
+                }
+                Some(_) => self.asked(id).then(|| dismiss_button(id)),
+            },
             overlay: menu.or(moving),
         }
+    }
+
+    /// It ended on a question the user hasn't dismissed.
+    fn asked(&self, id: &str) -> bool {
+        self.asks.asked(id, self.questions.get(id).copied())
+    }
+
+    /// A row menu's "Dismiss question" or "Mark as asked", for a thread
+    /// that ended on a question.
+    fn ask_item(&self, id: &str) -> Option<El> {
+        let ask = self.asks.menu(id, self.questions.get(id).copied())?;
+        let (label, act) =
+            if ask { ("Dismiss question", "dismiss-ask") } else { ("Mark as asked", "mark-asked") };
+        Some(ui::menu_item(label).on_click(action(act, id)).into())
+    }
+
+    /// Saves the dismissals, dropping those of threads that are gone for
+    /// good (never one whose computer is only offline or syncing).
+    fn save_asks(&mut self) {
+        let gone = |id: &str| {
+            matches!(
+                host::thread_presence(id),
+                host::Existence::Removed | host::Existence::Forgotten
+            )
+        };
+        host::kv_set(DISMISSED_KEY, self.asks.saved(&gone).as_deref());
     }
 
     fn save_remote_collapsed(&self) {
@@ -2792,6 +2870,8 @@ impl Sidebar {
                 thread_need_mark(need)
             } else if place.running() {
                 thread_working_mark()
+            } else if self.asked(&thread.id) {
+                asks::asked_mark()
             } else if let Some(mark) = idle_mark(place.unseen(), place.subthreads()) {
                 mark
             } else {
@@ -2808,12 +2888,18 @@ impl Sidebar {
                     place.row.subthreads,
                     place.folded(),
                     caps,
+                    self.ask_item(&thread.id),
                 ))
             })
             .when_some(self.moving.as_ref().filter(|m| m.thread == thread.id), |d, m| {
                 d.child(move_menu(m))
             })
     }
+}
+
+/// The hover button that dismisses an asked thread's question.
+fn dismiss_button(id: &str) -> El {
+    icon_button("x").size(18.).tooltip("Dismiss question").on_click(action("dismiss-ask", id))
 }
 
 /// A thread row's buttons on hover, in place of its age.
@@ -2999,7 +3085,12 @@ fn now_candidates<'a>(
         }
     }
     let local = threads.filter_map(|t| {
-        Some(now::Candidate { thread: t, project: project_of.get(t.id.as_str())? })
+        Some(now::Candidate {
+            thread: t,
+            project: project_of.get(t.id.as_str())?,
+            asked: false,
+            tasks: now::Tasks::None,
+        })
     });
     let remote = shares.iter().flatten().flat_map(|share| {
         share.threads.iter().filter_map(|rt| {
@@ -3008,7 +3099,12 @@ fn now_candidates<'a>(
             })?;
             let name =
                 if hal_sdk::remote::is_no_project(&p.path) { NO_PROJECT_NAME } else { &p.name };
-            Some(now::Candidate { thread: &rt.summary, project: name })
+            Some(now::Candidate {
+                thread: &rt.summary,
+                project: name,
+                asked: false,
+                tasks: now::Tasks::None,
+            })
         })
     });
     local.chain(remote).collect()
@@ -3562,7 +3658,8 @@ fn section_label(project: &str, pinned: bool) -> El {
 }
 
 /// Right-click on a thread: where to open it, and what else to do with it.
-fn row_menu(thread: &ThreadSummary, place: Place) -> El {
+/// `ask`: its "Dismiss question" or "Mark as asked", if it asked.
+fn row_menu(thread: &ThreadSummary, place: Place, ask: Option<El>) -> El {
     let item = |label: &str, hint: &str, act: String| ui::menu_item(label).hint(hint).on_click(act);
     let id = &thread.id;
     ui::menu_frame(OverlayAnchor::BelowLeft, "close-menu")
@@ -3614,6 +3711,7 @@ fn row_menu(thread: &ThreadSummary, place: Place) -> El {
                 action("reveal-folder", id),
             ))
         })
+        .children(ask)
         .child(item("Archive", "", action("archive", id)))
 }
 

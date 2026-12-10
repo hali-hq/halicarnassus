@@ -39,6 +39,7 @@ pub(crate) fn summary(id: &str, project: &str) -> proto::ThreadSummary {
         bg_agents: 0,
         bg_commands: 0,
         unseen: false,
+        asked: None,
         updated_at: 1,
         parent: None,
         reports_to: None,

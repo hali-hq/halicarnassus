@@ -14,12 +14,73 @@ pub(super) struct Candidate<'a> {
     pub thread: &'a ThreadSummary,
     /// Its project's name.
     pub project: &'a str,
+    /// It ended its turn on a question the user hasn't dismissed
+    /// ([`super::asks`]).
+    pub asked: bool,
+    /// Its background work still running.
+    pub tasks: Tasks,
+}
+
+/// A thread's background work (subagents, workflows, shell commands,
+/// monitors) still running while its own turn doesn't: it isn't done.
+#[derive(Clone, Default, Debug)]
+pub(super) enum Tasks {
+    #[default]
+    None,
+    /// This computer's thread: how many of each, as the tree counts them.
+    Counted { agents: usize, commands: usize },
+    /// A paired computer's: only the kind its status names (subagents, else
+    /// commands), the counts in its label.
+    Status(EntryStatus),
+}
+
+impl Tasks {
+    /// `state`'s, for an idle thread: `count` (subagents, commands) where
+    /// it can be counted, asked only then, else what its status says.
+    pub fn of(
+        state: Option<&host::ThreadState>,
+        count: Option<&dyn Fn() -> (usize, usize)>,
+    ) -> Self {
+        if state.is_none_or(|s| s.running) {
+            return Self::None;
+        }
+        match count.map(|count| count()) {
+            Some((0, 0)) => Self::None,
+            Some((agents, commands)) => Self::Counted { agents, commands },
+            None => match state.and_then(|s| s.status.clone()) {
+                Some(s) if matches!(s.kind, StatusKind::Waiting | StatusKind::Background) => {
+                    Self::Status(s)
+                }
+                _ => Self::None,
+            },
+        }
+    }
+
+    fn runs(&self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    /// The tree's chips for them, shown on the row without hovering.
+    fn chips(&self) -> Vec<El> {
+        match self {
+            Self::None => Vec::new(),
+            Self::Counted { agents, commands } => [
+                (*agents > 0).then(|| background_agent_chip(*agents)),
+                (*commands > 0).then(|| background_command_chip(*commands)),
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
+            Self::Status(status) => vec![status_mark(status)],
+        }
+    }
 }
 
 /// Where a thread goes on the tab, most pressing first.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Bucket {
     NeedsYou,
+    Asked,
     Finished,
     Working,
     Today,
@@ -28,8 +89,9 @@ pub(super) enum Bucket {
 
 impl Bucket {
     /// The ones listed, in order, with their heading and its color.
-    const LISTED: [(Bucket, &'static str, &'static str); 4] = [
+    const LISTED: [(Bucket, &'static str, &'static str); 5] = [
         (Bucket::NeedsYou, "Needs you", "warning"),
+        (Bucket::Asked, "Asked you", super::asks::COLOR),
         (Bucket::Finished, "Finished, not seen", "success"),
         (Bucket::Working, "Working", "info"),
         (Bucket::Today, "Earlier today", "text-faint"),
@@ -37,21 +99,28 @@ impl Bucket {
 }
 
 /// Where `thread` goes, doing `state` (none: not known, as for a paired
-/// computer's thread until that computer is fresh). `today`: when the local
-/// day began (Unix seconds). A background subthread never lands in
-/// "Finished": its result goes to the thread that started it.
+/// computer's thread until that computer is fresh). `asked`: it ended its
+/// turn on a question, which wins over its background work. `tasks`: that
+/// work still runs, so it isn't done, seen or not. `today`: when the local
+/// day began (Unix seconds). A
+/// background subthread never lands in "Finished": its result goes to the
+/// thread that started it.
 pub(super) fn bucket(
     thread: &ThreadSummary,
     state: Option<&host::ThreadState>,
+    asked: bool,
+    tasks: bool,
     today: u64,
 ) -> Bucket {
     let subthread = matches!(thread.parent, Some(ThreadParent::Thread(_)));
     if state.is_some_and(|s| s.need().is_some()) {
         Bucket::NeedsYou
+    } else if asked && state.is_some_and(|s| !s.running) {
+        Bucket::Asked
+    } else if tasks || state.is_some_and(|s| s.running) {
+        Bucket::Working
     } else if state.is_some_and(|s| s.idle_unseen) && !(subthread && thread.background) {
         Bucket::Finished
-    } else if state.is_some_and(|s| s.running) {
-        Bucket::Working
     } else if thread.updated_at >= today {
         Bucket::Today
     } else {
@@ -98,7 +167,7 @@ fn rolls_up_to<'a>(
 /// many are older, and the live (working or waiting) background workers each
 /// row stands for, most recent first.
 pub(super) struct Grouped<'a, 'b> {
-    pub groups: [Vec<&'b Candidate<'a>>; 4],
+    pub groups: [Vec<&'b Candidate<'a>>; 5],
     pub older: usize,
     pub workers: HashMap<&'a str, Vec<&'a ThreadSummary>>,
 }
@@ -131,13 +200,14 @@ pub(super) fn group<'a, 'b>(
         w.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
     }
     let runs = |t: &&ThreadSummary| works(activity.get(&t.id));
-    let mut groups: [Vec<&Candidate>; 4] = Default::default();
+    let mut groups: [Vec<&Candidate>; 5] = Default::default();
     let mut older = 0;
     for c in candidates {
         if rolled.contains(c.thread.id.as_str()) {
             continue;
         }
-        let mut place = bucket(c.thread, activity.get(&c.thread.id), today);
+        let mut place =
+            bucket(c.thread, activity.get(&c.thread.id), c.asked, c.tasks.runs(), today);
         if workers.get(c.thread.id.as_str()).is_some_and(|w| w.iter().any(runs))
             && matches!(place, Bucket::Finished | Bucket::Today | Bucket::Older)
         {
@@ -146,9 +216,10 @@ pub(super) fn group<'a, 'b>(
         match place {
             Bucket::Older => older += 1,
             Bucket::NeedsYou => groups[0].push(c),
-            Bucket::Finished => groups[1].push(c),
-            Bucket::Working => groups[2].push(c),
-            Bucket::Today => groups[3].push(c),
+            Bucket::Asked => groups[1].push(c),
+            Bucket::Finished => groups[2].push(c),
+            Bucket::Working => groups[3].push(c),
+            Bucket::Today => groups[4].push(c),
         }
     }
     for g in &mut groups {
@@ -200,7 +271,7 @@ pub(super) fn elsewhere<'a>(
         .filter_map(|(name, ids)| {
             let (mut needs, mut finished) = (Vec::new(), Vec::new());
             for t in ids.iter().filter_map(|id| by_id.get(id.as_str())) {
-                match bucket(t, activity.get(&t.id), 0) {
+                match bucket(t, activity.get(&t.id), false, false, 0) {
                     Bucket::NeedsYou => needs.push(t.id.as_str()),
                     Bucket::Finished => finished.push(t.id.as_str()),
                     _ => {}
@@ -396,13 +467,13 @@ fn now_row(
         _ => None,
     };
     let (place, need_text) = subtitle(now.all_projects.then_some(c.project), under, need);
+    let need_text = if bucket == Bucket::Asked { Some("asked a question") } else { need_text };
     let active = now.highlighted == Some(thread.id.as_str());
     let mark = match (bucket, need) {
         (Bucket::NeedsYou, Some(need)) => Some(thread_need_mark(need)),
+        (Bucket::Asked, _) => Some(super::asks::asked_mark()),
         (Bucket::Finished, _) => Some(thread_done_mark()),
-        // Its own turn ended unseen, its workers still run.
-        (Bucket::Working, _) if state.is_some_and(|s| s.idle_unseen) => Some(thread_done_mark()),
-        (Bucket::Working, _) => Some(thread_working_mark()),
+        (Bucket::Working, _) => working_mark(state),
         _ => None,
     };
     let title = thread.title.clone().unwrap_or_else(|| "New thread".into());
@@ -411,7 +482,9 @@ fn now_row(
     div()
         .id(Entry::thread_entry(thread.id.clone()).node_id())
         .relative()
-        .flex_col()
+        .flex_row()
+        .items_start()
+        .gap(8.)
         .pl(8.)
         .pr(6.)
         .py(4.)
@@ -433,39 +506,57 @@ fn now_row(
             d.draggable_reference(Ref::thread(thread.id.clone())).tooltip(title.clone())
         })
         .child(
+            // At least one mark wide; a coordinator's two (its workers', its
+            // unseen check) take what they need, and both lines move with it.
+            div().flex_none().min_w(14.).h(20.).flex_row().items_center().children(mark),
+        )
+        .child(
             div()
-                .flex_row()
-                .items_center()
-                .gap(8.)
-                .child(div().flex_none().w(14.).flex_row().items_center().children(mark))
-                .child(if renaming {
-                    rename_editor(&thread.id)
-                } else {
-                    div().flex_1().min_w_0().truncate().child(title)
-                })
-                .when(hovered && !renaming, |d| d.children(info))
-                .when(!workers.is_empty() && !renaming, |d| d.child(worker_chip(workers)))
-                .child(match buttons {
-                    Some(buttons) => buttons,
-                    None => age(now.now, thread.updated_at),
+                .flex_1()
+                .min_w_0()
+                .flex_col()
+                .child(
+                    div()
+                        .flex_row()
+                        .items_center()
+                        .gap(8.)
+                        .min_h(20.)
+                        .child(if renaming {
+                            rename_editor(&thread.id)
+                        } else {
+                            div().flex_1().min_w_0().truncate().child(title)
+                        })
+                        .when(hovered && !renaming, |d| d.children(info))
+                        .when(!workers.is_empty() && !renaming, |d| d.child(worker_chip(workers)))
+                        .when(!renaming, |d| d.children(c.tasks.chips()))
+                        .child(match buttons {
+                            Some(buttons) => buttons,
+                            None => age(now.now, thread.updated_at),
+                        }),
+                )
+                .when_some(second_line(place, need_text, bucket == Bucket::Asked), |d, line| {
+                    d.child(line)
                 }),
         )
-        .when(place.is_some() || need_text.is_some(), |d| {
-            d.child(
-                div()
-                    .pl(22.)
-                    .flex_row()
-                    .min_w_0()
-                    .text_xs()
-                    .text_color("text-faint")
-                    .when_some(place.clone(), |d, p| d.child(div().min_w_0().truncate().child(p)))
-                    .when_some(need_text, |d, n| {
-                        let sep = if place.is_some() { " · " } else { "" };
-                        d.child(div().flex_none().child(format!("{sep}{n}")))
-                    }),
-            )
-        })
         .children(overlay)
+}
+
+/// A row's second line: its place and what it waits for. The wait stays in
+/// sight when the place is cut short, except "asked a question", which every
+/// row in that group shares: there the place matters more, and both truncate.
+fn second_line(place: Option<String>, need: Option<&str>, shared: bool) -> Option<El> {
+    let line = div().flex_row().min_w_0().text_xs().text_color("text-faint");
+    Some(match (place, need) {
+        (None, None) => return None,
+        (Some(p), Some(n)) if shared => {
+            line.child(div().min_w_0().truncate().child(format!("{p} · {n}")))
+        }
+        (Some(p), Some(n)) => line
+            .child(div().min_w_0().truncate().child(p))
+            .child(div().flex_none().child(format!(" · {n}"))),
+        (Some(p), None) => line.child(div().min_w_0().truncate().child(p)),
+        (None, Some(n)) => line.child(div().min_w_0().truncate().child(n.to_owned())),
+    })
 }
 
 /// A coordinator's live background worker, nested under its row. `waits`:
@@ -514,6 +605,15 @@ fn worker_row(thread: &ThreadSummary, now: &Now<'_>, cursor: bool, waits: bool) 
             None => age(now.now, thread.updated_at),
         })
         .children(overlay)
+}
+
+/// A "Working" row's mark: its own turn runs, or only its workers do (as the
+/// tree draws that: their mark, beside the check if its own turn ended unseen).
+fn working_mark(state: Option<&host::ThreadState>) -> Option<El> {
+    match state {
+        Some(s) if !s.running => super::idle_mark(s.idle_unseen, s.rollup()),
+        _ => Some(thread_working_mark()),
+    }
 }
 
 /// The key a waiting worker's copy under its coordinator hovers and opens
@@ -671,18 +771,20 @@ mod tests {
         .into_iter()
         .map(|(id, s)| (id.to_owned(), s))
         .collect();
-        let candidates: Vec<Candidate> =
-            threads.iter().map(|t| Candidate { thread: t, project: "orbit" }).collect();
+        let candidates: Vec<Candidate> = threads
+            .iter()
+            .map(|t| Candidate { thread: t, project: "orbit", asked: false, tasks: Tasks::None })
+            .collect();
         let Grouped { groups, older, workers } = group(&candidates, &activity, today);
         let ids = |ix: usize| groups[ix].iter().map(|c| c.thread.id.as_str()).collect::<Vec<_>>();
         // A background subthread waiting still needs you.
         assert_eq!(ids(0), ["waits"]);
-        assert_eq!(ids(1), ["done"]);
+        assert_eq!(ids(2), ["done"]);
         // The background builder shows under its coordinator, and so does
         // the waiting one (its own row is in "Needs you").
-        assert_eq!(ids(2), ["coord"]);
+        assert_eq!(ids(3), ["coord"]);
         assert_eq!(workers["coord"].len(), 2);
-        assert_eq!(ids(3), ["today-later", "today"]);
+        assert_eq!(ids(4), ["today-later", "today"]);
         // Not known (a computer not fresh yet) and old: counted, not listed.
         assert_eq!(older, 2);
     }
@@ -695,8 +797,10 @@ mod tests {
     ) -> (Vec<Vec<String>>, HashMap<String, usize>) {
         let activity: HashMap<String, host::ThreadState> =
             states.iter().map(|&(id, r, w, u)| (id.to_owned(), state(r, w, u))).collect();
-        let candidates: Vec<Candidate> =
-            threads.iter().map(|t| Candidate { thread: t, project: "orbit" }).collect();
+        let candidates: Vec<Candidate> = threads
+            .iter()
+            .map(|t| Candidate { thread: t, project: "orbit", asked: false, tasks: Tasks::None })
+            .collect();
         let g = group(&candidates, &activity, 0);
         let ids = g
             .groups
@@ -727,17 +831,17 @@ mod tests {
             ],
         );
         // The subthread the user started keeps its own row.
-        assert_eq!(ids[2], ["mine", "coord"]);
+        assert_eq!(ids[3], ["mine", "coord"]);
         assert_eq!(workers["coord"], 2);
         // No background subthread in Earlier today.
-        assert_eq!(ids[3], Vec::<String>::new());
+        assert_eq!(ids[4], Vec::<String>::new());
         // One worker: a count of 1.
         let (ids, workers) = rolled(&threads, &[("w2", true, false, false)]);
-        assert_eq!(ids[2], ["coord"]);
+        assert_eq!(ids[3], ["coord"]);
         assert_eq!(workers["coord"], 1);
         // Nothing runs: the coordinator is in Earlier today, alone.
         let (ids, workers) = rolled(&threads, &[]);
-        assert_eq!(ids[3], ["mine", "coord"]);
+        assert_eq!(ids[4], ["mine", "coord"]);
         assert!(workers.is_empty());
     }
 
@@ -746,11 +850,11 @@ mod tests {
         let threads = [thread("coord", 10, None, false), thread("w1", 11, Some("coord"), true)];
         let (ids, _) =
             rolled(&threads, &[("coord", false, false, true), ("w1", true, false, false)]);
-        assert!(ids[1].is_empty());
-        assert_eq!(ids[2], ["coord"]);
+        assert!(ids[2].is_empty());
+        assert_eq!(ids[3], ["coord"]);
         // Its workers done: back to Finished.
         let (ids, _) = rolled(&threads, &[("coord", false, false, true)]);
-        assert_eq!(ids[1], ["coord"]);
+        assert_eq!(ids[2], ["coord"]);
     }
 
     #[test]
@@ -764,14 +868,14 @@ mod tests {
         let (ids, workers) =
             rolled(&threads, &[("asks", true, true, false), ("runs", true, false, false)]);
         assert_eq!(ids[0], ["asks"]);
-        assert_eq!(ids[2], ["coord"]);
+        assert_eq!(ids[3], ["coord"]);
         // Both live: the waiting one is nested under it too.
         assert_eq!(workers["coord"], 2);
         // The only worker waits: the coordinator isn't working.
         let (ids, _) = rolled(&threads, &[("asks", true, true, false)]);
         assert!(!works(Some(&state(true, true, false))));
         assert_eq!(ids[0], ["asks"]);
-        assert!(ids[2].is_empty());
+        assert!(ids[3].is_empty());
     }
 
     #[test]
@@ -782,7 +886,7 @@ mod tests {
         let (ids, workers) =
             rolled(&threads, &[("orphan", true, false, false), ("sub", true, false, false)]);
         // The orphan is the top it can reach: it lists, with its worker's count.
-        assert_eq!(ids[2], ["orphan"]);
+        assert_eq!(ids[3], ["orphan"]);
         assert_eq!(workers["orphan"], 1);
     }
 
@@ -801,7 +905,7 @@ mod tests {
             now: 65,
             decorate: &decorate,
         };
-        let c = Candidate { thread: &t, project: "orbit" };
+        let c = Candidate { thread: &t, project: "orbit", asked: false, tasks: Tasks::None };
         format!("{:?}", now_row(&c, Bucket::Today, workers, &now, false))
     }
 
@@ -880,11 +984,134 @@ mod tests {
     }
 
     #[test]
+    fn an_asked_thread_lists_under_asked_you() {
+        let threads = [
+            thread("asked", 10, None, false),
+            thread("asked-unseen", 11, None, false),
+            thread("runs", 12, None, false),
+            thread("plain", 13, None, false),
+        ];
+        let activity: HashMap<String, host::ThreadState> = [
+            ("asked", state(false, false, false)),
+            ("asked-unseen", state(false, false, true)),
+            ("runs", state(true, false, false)),
+            ("plain", state(false, false, false)),
+        ]
+        .into_iter()
+        .map(|(id, s)| (id.to_owned(), s))
+        .collect();
+        // The cache may still say "asked" while a new turn runs.
+        let candidates: Vec<Candidate> = threads
+            .iter()
+            .map(|t| Candidate {
+                thread: t,
+                project: "orbit",
+                asked: t.id != "plain",
+                tasks: Tasks::None,
+            })
+            .collect();
+        let Grouped { groups, .. } = group(&candidates, &activity, 0);
+        let ids = |ix: usize| groups[ix].iter().map(|c| c.thread.id.as_str()).collect::<Vec<_>>();
+        assert_eq!(ids(1), ["asked-unseen", "asked"]);
+        assert!(ids(2).is_empty());
+        assert_eq!(ids(3), ["runs"]);
+        assert_eq!(ids(4), ["plain"]);
+    }
+
+    #[test]
+    fn a_working_row_marks_whose_turn_runs() {
+        let tips = |el: Option<El>| {
+            el.into_iter().flat_map(El::into_nodes).filter_map(|n| n.tooltip).collect::<Vec<_>>()
+        };
+        // Only its workers run: their mark, not the working one.
+        let idle = host::ThreadState { subthreads_working: 1, ..state(false, false, false) };
+        assert_eq!(tips(working_mark(Some(&idle))), ["1 subthread working"]);
+        let unseen = host::ThreadState { subthreads_working: 2, ..state(false, false, true) };
+        assert_eq!(tips(working_mark(Some(&unseen))), ["2 subthreads working", "Finished"]);
+        // Its own turn runs.
+        let runs = host::ThreadState { subthreads_working: 1, ..state(true, false, false) };
+        assert_eq!(tips(working_mark(Some(&runs))), ["Working"]);
+    }
+
+    #[test]
+    fn an_idle_thread_with_background_work_is_working() {
+        let idle = state(false, false, false);
+        let waiting_on = |kind, label: &str| host::ThreadState {
+            status: Some(EntryStatus { kind, label: label.into() }),
+            ..state(false, false, false)
+        };
+        let t = thread("t", 5, None, false);
+        let place = |tasks: Tasks, asked: bool, s: &host::ThreadState| {
+            bucket(&t, Some(s), asked, tasks.runs(), 0)
+        };
+        // This computer's: a background command, a subagent.
+        let command = Tasks::of(Some(&idle), Some(&|| (0, 1)));
+        let agent = Tasks::of(Some(&idle), Some(&|| (2, 0)));
+        assert_eq!(place(command.clone(), false, &idle), Bucket::Working);
+        assert_eq!(place(agent, false, &idle), Bucket::Working);
+        assert_eq!(command.chips().len(), 1);
+        // A paired computer's, by its status.
+        let remote = waiting_on(StatusKind::Waiting, "Waiting on 2 subagents");
+        assert_eq!(place(Tasks::of(Some(&remote), None), false, &remote), Bucket::Working);
+        let remote = waiting_on(StatusKind::Background, "1 background process");
+        assert_eq!(place(Tasks::of(Some(&remote), None), false, &remote), Bucket::Working);
+        // Nothing runs: Earlier today.
+        assert_eq!(place(Tasks::of(Some(&idle), Some(&|| (0, 0))), false, &idle), Bucket::Today);
+        assert_eq!(place(Tasks::of(Some(&idle), None), false, &idle), Bucket::Today);
+        // A question wins over its tasks.
+        assert_eq!(place(Tasks::of(Some(&idle), Some(&|| (1, 0))), true, &idle), Bucket::Asked);
+        // Unseen, but its work isn't done: Working; once it stops, Finished.
+        let unseen = state(false, false, true);
+        assert_eq!(
+            place(Tasks::of(Some(&unseen), Some(&|| (0, 2))), false, &unseen),
+            Bucket::Working
+        );
+        assert_eq!(
+            place(Tasks::of(Some(&unseen), Some(&|| (0, 0))), false, &unseen),
+            Bucket::Finished
+        );
+        // Its own turn runs: that's the reason, not its tasks.
+        assert!(!Tasks::of(Some(&state(true, false, false)), Some(&|| panic!("counted"))).runs());
+    }
+
+    #[test]
+    fn an_asked_row_shows_its_task_chips() {
+        let t = thread("t1", 5, None, false);
+        let activity = HashMap::from([("t1".to_owned(), state(false, false, false))]);
+        let decorate = |_: &ThreadSummary, _: &str| Decor::default();
+        let now = Now {
+            candidates: Vec::new(),
+            titles: HashMap::new(),
+            activity: &activity,
+            all_projects: false,
+            others: Vec::new(),
+            highlighted: None,
+            cursor: None,
+            now: 65,
+            decorate: &decorate,
+        };
+        let tasks = Tasks::of(activity.get("t1"), Some(&|| (0, 1)));
+        let c = Candidate { thread: &t, project: "orbit", asked: true, tasks };
+        let row = format!("{:?}", now_row(&c, Bucket::Asked, &[], &now, false));
+        assert!(row.contains("Asked you a question"), "the asked mark");
+        assert!(row.contains("terminal"), "the command chip");
+    }
+
+    #[test]
     fn a_background_subthread_never_lands_in_finished() {
         let unseen = state(false, false, true);
-        assert_eq!(bucket(&thread("b", 5, Some("c"), true), Some(&unseen), 0), Bucket::Today);
-        assert_eq!(bucket(&thread("f", 5, Some("c"), false), Some(&unseen), 0), Bucket::Finished);
-        assert_eq!(bucket(&thread("t", 5, None, true), Some(&unseen), 0), Bucket::Finished);
+        assert_eq!(
+            bucket(&thread("b", 5, Some("c"), true), Some(&unseen), false, false, 0),
+            Bucket::Today
+        );
+        assert_eq!(
+            bucket(&thread("f", 5, Some("c"), false), Some(&unseen), false, false, 0),
+            Bucket::Finished
+        );
+        assert_eq!(
+            bucket(&thread("t", 5, None, true), Some(&unseen), false, false, 0),
+            Bucket::Finished
+        );
     }
 
     #[test]
@@ -893,7 +1120,7 @@ mod tests {
         assert!(groups.iter().all(Vec::is_empty));
         assert_eq!(older, 0);
         let t = thread("old", 1, None, false);
-        let candidates = [Candidate { thread: &t, project: "p" }];
+        let candidates = [Candidate { thread: &t, project: "p", asked: false, tasks: Tasks::None }];
         let Grouped { groups, older, .. } = group(&candidates, &HashMap::new(), 100);
         assert!(groups.iter().all(Vec::is_empty));
         assert_eq!(older, 1);

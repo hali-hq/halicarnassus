@@ -141,6 +141,7 @@ pub struct ProjectEntry {
 
 /// Everything needed to restore a thread.
 #[derive(Serialize, Deserialize)]
+#[expect(clippy::struct_excessive_bools, reason = "independent saved flags, not one state")]
 pub struct ThreadSnapshot {
     pub id: String,
     pub title: Option<String>,
@@ -259,6 +260,10 @@ pub struct ThreadSnapshot {
     /// A turn ended that the user hasn't looked at yet.
     #[serde(default)]
     pub finished_unseen: bool,
+    /// Its last turn ended on a question: the agent's message's item id
+    /// (`Thread::asked`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked: Option<u64>,
     /// Running in the background: finished/error alerts and unseen badges muted.
     #[serde(default)]
     pub background: bool,
@@ -289,6 +294,7 @@ pub struct ThreadSnapshot {
 
 /// Borrowing twin of [`ThreadSnapshot`] so saving doesn't clone the transcript.
 #[derive(Serialize)]
+#[expect(clippy::struct_excessive_bools, reason = "independent saved flags, not one state")]
 pub struct ThreadSnapshotRef<'a> {
     pub id: &'a str,
     pub title: Option<&'a str>,
@@ -353,6 +359,8 @@ pub struct ThreadSnapshotRef<'a> {
     pub tasks: &'a Tasks,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub finished_unseen: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub asked: Option<u64>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub background: bool,
     #[serde(skip_serializing_if = "TokenLog::is_empty")]

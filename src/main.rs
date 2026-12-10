@@ -12,6 +12,7 @@
 mod log;
 mod agent;
 mod app_state;
+mod asks;
 mod attachments;
 mod background;
 mod claude;

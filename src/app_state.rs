@@ -2098,6 +2098,8 @@ impl AppState {
         self.auto_archive_spared.insert(id.to_owned());
         let entry = self.archived.remove(ix);
         self.archive_rev += 1;
+        // Its question was asked before it was archived.
+        let snapshot = store::ThreadSnapshot { asked: None, ..snapshot };
         let thread = cx.new(|_| Thread::from_snapshot(snapshot));
         self.register_thread(&thread, cx);
         let project = (!entry.projectless).then(|| self.project_at(entry.project.clone()));
@@ -3661,6 +3663,7 @@ fn as_fork(snapshot: &mut store::ThreadSnapshot, title: &str, now: u64) {
     // The original stands for the import; a fork is a thread of its own.
     snapshot.imported = None;
     snapshot.finished_unseen = false;
+    snapshot.asked = None;
     snapshot.background = false;
     // A fork is the user's own, not delegated work, and wrote to no other
     // computer.
@@ -3716,6 +3719,7 @@ fn cut_at(snapshot: &mut store::ThreadSnapshot, item: u64) -> Result<(), String>
     snapshot.context = None;
     snapshot.cache = None;
     snapshot.finished_unseen = false;
+    snapshot.asked = None;
     snapshot.background = false;
     snapshot.resume_pending = None;
     snapshot.skills_pending = None;
@@ -3855,6 +3859,12 @@ mod tests {
             as_fork(&mut fork, "T", 20);
             cut_at(&mut fork, item).map(|()| fork)
         };
+        // Cut on its own, it drops the question its original ended on.
+        let mut cut: store::ThreadSnapshot =
+            serde_json::from_slice(&serde_json::to_vec(&original).unwrap()).unwrap();
+        cut.asked = Some(1);
+        cut_at(&mut cut, 1).unwrap();
+        assert_eq!(cut.asked, None);
         // Through the first turn, from the session the point is in.
         let through = fork(1).unwrap();
         assert_eq!(through.items.len(), 2);
@@ -4052,12 +4062,15 @@ mod tests {
             assert!(state.read(cx).archived_entry(&away, generation).is_some());
             let bytes = state.read(cx).archived_bytes(&away);
             assert!(bytes.is_some(), "not saved yet: read from memory");
-            let snapshot = read_archived(&away, bytes).unwrap();
+            let mut snapshot = read_archived(&away, bytes).unwrap();
+            snapshot.asked = Some(2);
             let active = state.read(cx).active.clone();
             state.update(cx, |s, cx| s.restore_archived(&away, snapshot, false, cx)).unwrap();
             let s = state.read(cx);
             assert_eq!(s.active, active, "not shown");
             assert!(s.thread(&away, cx).is_some());
+            // Its question was asked before it was archived.
+            assert_eq!(s.thread(&away, cx).unwrap().read(cx).asked(), None);
             assert_eq!(s.projects.len(), 1);
             assert!(s.auto_archive_spared.contains(&away));
             assert!(s.archived_entry(&away, generation).is_none());
@@ -4763,9 +4776,12 @@ mod tests {
             let bytes = store::encode_thread(&parent.read(cx).snapshot().unwrap()).unwrap();
             let mut fork: store::ThreadSnapshot = serde_json::from_slice(&bytes).unwrap();
             assert!(fork.background);
+            fork.asked = Some(5);
             as_fork(&mut fork, "Worker", 123);
             assert!(!fork.background);
             assert!(!fork.finished_unseen);
+            // The question was the original's to ask.
+            assert_eq!(fork.asked, None);
 
             // Archiving an empty background thread keeps an archive entry so it can be restored.
             let empty_bg = state.update(cx, |s, cx| {
