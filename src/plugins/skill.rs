@@ -171,7 +171,7 @@ fn plugin_skills(cx: &App) -> Vec<(String, String)> {
                  ToolSearch `select:mcp__hal__hal`), which talks to the running app and takes a command's \
                  words as a list: `hal call {id} <method> [args…]` is `{{\"args\": [\"call\", \"{id}\", \
                  \"<method>\", …]}}`, and runs this plugin's methods. Use the tool, not a shell; the CLI \
-                 `{hal}` is for scripts and other instances.\n\n{}\n",
+                 `{hal}` is for shell scripts and background commands.\n\n{}\n",
                 serde_json::to_string(&description).unwrap_or_default(),
                 manifest.id,
                 skill.body.trim(),
