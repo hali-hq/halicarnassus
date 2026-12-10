@@ -55,6 +55,8 @@ use rpc::{object, str_field, string};
 
 const ID: &str = "hal.codex";
 const SESSIONS: &str = "sessions";
+/// Per-session stream byte offset key prefix (`offset:<id>`).
+const OFFSET_PREFIX: &str = "offset:";
 /// The short-lived app-server that lists models.
 const PROBE: &str = "probe";
 /// `codex --version`, run while Codex is off to tell whether it's installed.
@@ -679,9 +681,126 @@ fn hal_approval(rules: &agent::Rules) -> &'static str {
     if rules.asks_before_hal() { "prompt" } else { "approve" }
 }
 
+fn offset_key(id: &str) -> String {
+    format!("{OFFSET_PREFIX}{id}")
+}
+
+#[cfg(not(test))]
+mod state {
+    use super::*;
+
+    pub fn load_sessions() -> BTreeMap<String, Sess> {
+        session::load(SESSIONS).unwrap_or_default()
+    }
+
+    pub fn save_sessions(sessions: &BTreeMap<String, Sess>) {
+        session::save(SESSIONS, sessions);
+    }
+
+    pub fn load_offset(id: &str) -> Option<u64> {
+        session::get(&offset_key(id))?.parse().ok()
+    }
+
+    pub fn save_offset(id: &str, offset: u64) {
+        session::set(&offset_key(id), &offset.to_string());
+    }
+
+    pub fn clear_offset(id: &str) {
+        session::remove(&offset_key(id));
+    }
+}
+
+#[cfg(test)]
+mod state {
+    use std::cell::RefCell;
+
+    use hal_sdk::json::Persist;
+
+    use super::*;
+
+    #[derive(Default)]
+    pub struct Store {
+        pub map: BTreeMap<String, String>,
+        pub sessions_saves: usize,
+        pub offset_writes: usize,
+        pub bytes_written: usize,
+    }
+
+    thread_local! {
+        static STORE: RefCell<Store> = RefCell::new(Store::default());
+    }
+
+    pub fn reset() {
+        STORE.with(|s| *s.borrow_mut() = Store::default());
+    }
+
+    pub fn get(key: &str) -> Option<String> {
+        STORE.with(|s| s.borrow().map.get(key).cloned())
+    }
+
+    pub fn set_raw(key: &str, value: &str) {
+        STORE.with(|s| s.borrow_mut().map.insert(key.to_owned(), value.to_owned()));
+    }
+
+    pub fn stats() -> (usize, usize, usize) {
+        STORE.with(|s| {
+            let s = s.borrow();
+            (s.sessions_saves, s.offset_writes, s.bytes_written)
+        })
+    }
+
+    pub fn load_sessions() -> BTreeMap<String, Sess> {
+        get(SESSIONS)
+            .and_then(|text| Value::parse(&text))
+            .and_then(|v| BTreeMap::<String, Sess>::from_json(&v))
+            .unwrap_or_default()
+    }
+
+    pub fn save_sessions(sessions: &BTreeMap<String, Sess>) {
+        let encoded = sessions.to_json().to_string();
+        STORE.with(|s| {
+            let mut s = s.borrow_mut();
+            s.sessions_saves += 1;
+            s.bytes_written += encoded.len();
+            s.map.insert(SESSIONS.to_owned(), encoded);
+        });
+    }
+
+    pub fn load_offset(id: &str) -> Option<u64> {
+        get(&offset_key(id))?.parse().ok()
+    }
+
+    pub fn save_offset(id: &str, offset: u64) {
+        let key = offset_key(id);
+        let value = offset.to_string();
+        STORE.with(|s| {
+            let mut s = s.borrow_mut();
+            s.offset_writes += 1;
+            s.bytes_written += value.len();
+            s.map.insert(key, value);
+        });
+    }
+
+    pub fn clear_offset(id: &str) {
+        let key = offset_key(id);
+        STORE.with(|s| {
+            s.borrow_mut().map.remove(&key);
+        });
+    }
+}
+
 impl Codex {
     fn save(&self) {
-        session::save(SESSIONS, &self.sessions);
+        state::save_sessions(&self.sessions);
+    }
+
+    fn load_sessions(&mut self) {
+        self.sessions = state::load_sessions();
+        for (id, sess) in &mut self.sessions {
+            if let Some(offset) = state::load_offset(id) {
+                sess.offset = offset;
+            }
+        }
     }
 
     fn write(id: &str, message: &Value) -> Result<(), String> {
@@ -707,6 +826,7 @@ impl Codex {
     fn start(&mut self, id: &str, config: &StartRequest) -> Result<(), String> {
         session_spawn(config, self.compact.0.value()).start(id)?;
         self.lines.remove(id);
+        state::clear_offset(id);
         self.sessions.insert(
             id.to_owned(),
             Sess {
@@ -998,7 +1118,7 @@ impl Codex {
             return Ok(());
         }
         match command {
-            Command::Send { content } => return self.send(id, rpc::input(&content)),
+            Command::Send { content } => self.send(id, rpc::input(&content))?,
             Command::Interrupt => match sess.stop_plan() {
                 StopPlan::Interrupt => {
                     // A message that waited for the turn to end (a failed
@@ -1137,6 +1257,7 @@ impl Codex {
         }
         self.sessions.remove(id);
         self.lines.remove(id);
+        state::clear_offset(id);
         self.save();
     }
 
@@ -1148,34 +1269,74 @@ impl Codex {
         let lines =
             self.lines.entry(id.to_owned()).or_insert_with(|| Lines::from_offset(id, offset));
         let read = lines.read();
+        if read.is_empty() {
+            return;
+        }
         let start = lines.start();
+        let events = self.process_lines(id, &read, start);
+        emit(id, &events);
+    }
+
+    fn process_lines(&mut self, id: &str, read: &[String], start: u64) -> Vec<Event> {
+        if read.is_empty() || !self.sessions.contains_key(id) {
+            return Vec::new();
+        }
         let mut events = Vec::new();
+        let mut dirty = false;
         for line in read.iter().filter(|l| !l.trim().is_empty()) {
             match Value::parse(line) {
-                Some(message) => events.extend(self.message(id, &message)),
+                Some(message) => {
+                    let (msg_events, msg_dirty) = self.message(id, &message);
+                    events.extend(msg_events);
+                    dirty |= msg_dirty;
+                }
                 // stderr shares the pipe.
                 None => events.push(Event::Stderr { line: line.clone() }),
             }
         }
-        if let Some(sess) = self.sessions.get_mut(id) {
+        if let Some(sess) = self.sessions.get_mut(id)
+            && start != sess.offset
+        {
             sess.offset = start;
+            state::save_offset(id, start);
         }
-        emit(id, &events);
-        self.save();
+        if dirty {
+            self.save();
+        }
+        events
+    }
+
+    /// Whether a server notification can mutate persisted [`Sess`] state.
+    /// Defaults to `true` (fail-safe) except for pure streaming delta notifications.
+    fn notification_mutates_session(method: &str) -> bool {
+        !matches!(
+            method,
+            "item/agentMessage/delta"
+                | "item/reasoning/textDelta"
+                | "item/reasoning/summaryTextDelta"
+                | "item/reasoning/summaryPartAdded"
+                | "item/plan/delta"
+                | "item/commandExecution/outputDelta"
+                | "item/fileChange/outputDelta"
+        )
     }
 
     /// One message from the app-server: a response, a request or a notification.
-    fn message(&mut self, id: &str, message: &Value) -> Vec<Event> {
+    /// Returns the emitted events and whether persisted session state changed.
+    fn message(&mut self, id: &str, message: &Value) -> (Vec<Event>, bool) {
         let rpc_id = message.get("id");
         let method = message.get("method").and_then(Value::as_str);
-        let params = message.get("params").cloned().unwrap_or(Value::Null);
+        let params = message.get("params").unwrap_or(&Value::Null);
         match (rpc_id, method) {
-            (Some(rpc_id), None) => self.response(id, rpc_id, message),
+            (Some(rpc_id), None) => (self.response(id, rpc_id, message), true),
             (Some(rpc_id), Some(method)) => {
-                self.server_request(id, rpc_id.clone(), method, &params)
+                (self.server_request(id, rpc_id.clone(), method, params), true)
             }
-            (None, Some(method)) => self.notification(id, method, &params),
-            (None, None) => Vec::new(),
+            (None, Some(method)) => {
+                let events = self.notification(id, method, params);
+                (events, Self::notification_mutates_session(method))
+            }
+            (None, None) => (Vec::new(), false),
         }
     }
 
@@ -1278,10 +1439,10 @@ impl Codex {
                 steered,
             );
         }
-        let result = message.get("result").cloned().unwrap_or(Value::Null);
+        let result = message.get("result").unwrap_or(&Value::Null);
         if purpose == "terminals" {
-            let events = sess.terminals.page(&result);
-            if let Some(cursor) = str_field(&result, "nextCursor")
+            let events = sess.terminals.page(result);
+            if let Some(cursor) = str_field(result, "nextCursor")
                 && let Some(thread) = sess.thread.clone()
             {
                 self.list_terminals(id, &thread, Some(cursor));
@@ -1304,17 +1465,17 @@ impl Codex {
             if !sess.children.running(child) {
                 return Vec::new();
             }
-            return self.stop_child_turn(id, child, &result);
+            return self.stop_child_turn(id, child, result);
         }
         match purpose.as_str() {
             "thread" => {
                 let thread = result.get("thread");
                 sess.thread = thread.and_then(|t| str_field(t, "id"));
-                let model = str_field(&result, "model");
+                let model = str_field(result, "model");
                 sess.resolved_model.clone_from(&model);
                 let event = sess.thread.clone().map(|session_id| Event::SessionInfo {
                     session_id,
-                    cwd: str_field(&result, "cwd").or_else(|| Some(sess.cwd.clone())),
+                    cwd: str_field(result, "cwd").or_else(|| Some(sess.cwd.clone())),
                     model,
                     permission_mode: sess.mode,
                     skills: sess.skill_paths.keys().cloned().collect(),
@@ -2107,7 +2268,7 @@ impl Plugin for Codex {
             interests::Interest::all(interests::Topic::Views),
             interests::Interest::all(interests::Topic::Plugins),
         ]);
-        self.sessions = session::load(SESSIONS).unwrap_or_default();
+        self.load_sessions();
         host::sliders(&[self.compact.0.slider()]);
         self.compact.0.load();
         Queries::recover_imports();
@@ -3081,5 +3242,109 @@ mod tests {
         s.mode = Some(PermissionMode::FullAccess);
         assert!(s.allows_by_itself(false));
         assert!(!s.allows_by_itself(true));
+    }
+
+    #[test]
+    fn streaming_avoids_full_session_saves_and_persists_offset() {
+        state::reset();
+        let mut plugin = Codex::default();
+        for i in 0..5 {
+            let mut s = sess(Some(&format!("thread-{i}")), Some(&format!("turn-{i}")), 0);
+            s.cwd = format!("/Users/me/example-app-{i}");
+            s.mode = Some(PermissionMode::Auto);
+            s.resolved_model = Some("gpt-6-astra".into());
+            s.skill_paths.insert("plan".into(), "/Users/me/.codex/skills/plan/SKILL.md".into());
+            plugin.sessions.insert(format!("s{i}"), s);
+        }
+        plugin.save();
+
+        // Empty read does zero session writes.
+        let stats_before_empty = state::stats();
+        assert!(plugin.process_lines("s0", &[], 0).is_empty());
+        assert_eq!(state::stats(), stats_before_empty);
+
+        let chunk_text = "x".repeat(80);
+        let lines: Vec<String> = (0..500)
+            .map(|i| {
+                let method = if i < 250 {
+                    "item/reasoning/textDelta"
+                } else {
+                    "item/agentMessage/delta"
+                };
+                format!(
+                    r#"{{"method":"{method}","params":{{"threadId":"thread-0","turnId":"turn-0","itemId":"item-1","delta":"{chunk_text}"}}}}"#
+                )
+            })
+            .collect();
+
+        let (saves_0, offsets_0, bytes_0) = state::stats();
+        let mut offset = 0u64;
+        for line in &lines {
+            offset += line.len() as u64 + 1;
+            let events = plugin.process_lines("s0", std::slice::from_ref(line), offset);
+            assert!(!events.is_empty());
+        }
+        let (saves_1, offsets_1, bytes_1) = state::stats();
+        let full_saves = saves_1 - saves_0;
+        let offset_writes = offsets_1 - offsets_0;
+        let total_bytes = bytes_1 - bytes_0;
+        assert_eq!(full_saves, 0);
+        assert_eq!(offset_writes, 500);
+        assert!(total_bytes < 5_000, "unexpected bytes written: {total_bytes}");
+        assert_eq!(state::load_offset("s0"), Some(offset));
+
+        // Hot reload restores offset from `offset:<id>`.
+        let mut reloaded = Codex::default();
+        reloaded.load_sessions();
+        assert_eq!(reloaded.sessions["s0"].offset, offset);
+
+        // Structural change (`turn/completed`) persists to `sessions`.
+        let saves_before_turn = state::stats().0;
+        let done_line =
+            r#"{"method":"turn/completed","params":{"threadId":"thread-0","turn":{"id":"turn-0","status":"completed"}}}"#
+                .to_owned();
+        reloaded.process_lines("s0", &[done_line], offset + 100);
+        assert_eq!(state::stats().0, saves_before_turn + 1);
+        let mut reloaded2 = Codex::default();
+        reloaded2.load_sessions();
+        assert_eq!(reloaded2.sessions["s0"].turn, None);
+        assert_eq!(reloaded2.sessions["s0"].last_turn.as_deref(), Some("turn-0"));
+
+        // Clearing offset removes `offset:<id>`.
+        state::clear_offset("s0");
+        assert_eq!(state::load_offset("s0"), None);
+    }
+
+    #[test]
+    fn load_sessions_falls_back_to_legacy_offset() {
+        state::reset();
+        state::set_raw(SESSIONS, r#"{"legacy":{"offset":9001,"thread":"t1","cwd":"/repo"}}"#);
+        let mut plugin = Codex::default();
+        plugin.load_sessions();
+        assert_eq!(plugin.sessions["legacy"].offset, 9001);
+        assert_eq!(plugin.sessions["legacy"].thread.as_deref(), Some("t1"));
+    }
+
+    #[test]
+    fn command_send_persists_session_state() {
+        state::reset();
+        let mut plugin = Codex::default();
+        let mut s = sess(None, None, 0);
+        s.pending.insert("1".into(), "thread".into());
+        plugin.sessions.insert("s0".into(), s);
+
+        plugin
+            .command(
+                "s0",
+                Command::Send {
+                    content: vec![Value::parse(r#"{"type":"text","text":"hi"}"#).unwrap()],
+                },
+            )
+            .unwrap();
+        assert_eq!(state::stats().0, 1);
+
+        let mut reloaded = Codex::default();
+        reloaded.load_sessions();
+        assert_eq!(reloaded.sessions["s0"].queued.len(), 1);
     }
 }

@@ -296,6 +296,17 @@ fn parse_message(msg: &Value) -> Option<Event> {
             parse_peer(msg).map(Event::PeerMessage)
         }
 
+        // A message the CLI made itself (a task notification, a hook's
+        // context: it replays those with `isSynthetic`): not one we wrote,
+        // so not an echo.
+        "user"
+            if parent.is_none()
+                && bool_field(msg, "isSynthetic") == Some(true)
+                && is_echo(msg.get("message")?.get("content")?) =>
+        {
+            None
+        }
+
         // One of our messages, echoed as the CLI reads it (`--replay-user-messages`).
         "user" if parent.is_none() && is_echo(msg.get("message")?.get("content")?) => {
             Some(Event::UserEcho { text: user_text(msg.get("message")?.get("content")?)? })
@@ -1026,5 +1037,37 @@ mod tests {
             user.get("message").and_then(|m| m.get("role")).and_then(Value::as_str),
             Some("user")
         );
+    }
+
+    #[test]
+    fn synthetic_user_replays_do_not_emit_user_echo() {
+        // Synthetic string content is dropped.
+        let syn_str = r#"{"type":"user","isSynthetic":true,"message":{"role":"user","content":"<task-notification>done</task-notification>"}}"#;
+        assert_eq!(parse_line(syn_str), None);
+
+        // Synthetic text-block array is dropped.
+        let syn_blocks = r#"{"type":"user","isSynthetic":true,"message":{"role":"user","content":[{"type":"text","text":"hook context"}]}}"#;
+        assert_eq!(parse_line(syn_blocks), None);
+
+        // Synthetic message with tool_result still parses the tool result.
+        let syn_tool = r#"{"type":"user","isSynthetic":true,"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"ok"}]}}"#;
+        assert_eq!(
+            parse_line(syn_tool),
+            Some(Event::ToolResults {
+                parent_tool_use_id: None,
+                results: vec![ToolResult {
+                    tool_use_id: "toolu_1".into(),
+                    content: "ok".into(),
+                    is_error: false,
+                }],
+            })
+        );
+
+        // Real (non-synthetic) user echo still emits UserEcho.
+        let real_str = r#"{"type":"user","message":{"role":"user","content":"hello"}}"#;
+        assert_eq!(parse_line(real_str), Some(Event::UserEcho { text: "hello".into() }));
+
+        let real_false = r#"{"type":"user","isSynthetic":false,"message":{"role":"user","content":[{"type":"text","text":"hi"}]}}"#;
+        assert_eq!(parse_line(real_false), Some(Event::UserEcho { text: "hi".into() }));
     }
 }

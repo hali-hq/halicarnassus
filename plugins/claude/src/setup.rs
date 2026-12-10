@@ -468,6 +468,7 @@ impl Claude {
         sess.deferred.clear();
         let relaunch = sess.relaunch.clone();
         self.lines.remove(id);
+        crate::state::clear_offset(id);
         process::forget(id);
         let started = relaunch.ok_or_else(|| "nothing to start".to_owned()).and_then(|r| {
             let mut spawn = Spawn::new(r.command()).cwd(&r.cwd);

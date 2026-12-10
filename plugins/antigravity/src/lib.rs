@@ -73,6 +73,8 @@ const CANT_MOVE: &str = "Antigravity threads can't move once they've started: An
 a conversation in the folder it began in, so resumed elsewhere its commands would still run in \
 the old folder.";
 const SESSIONS: &str = "sessions";
+/// Per-session stream byte offset key prefix (`offset:<id>`).
+const OFFSET_PREFIX: &str = "offset:";
 /// Session storage key for cached import offers and in-flight load recovery.
 const IMPORT_STATE: &str = "import";
 /// The short-lived `agy acp` that lists models.
@@ -153,7 +155,6 @@ struct Open {
     /// What streamed so far.
     text: String,
 }
-persist!(Open { message_id, thinking, text });
 
 /// A startup JSON-RPC request waiting for the previous step to answer.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -270,7 +271,6 @@ persist!(Sess {
     tools,
     children,
     skills,
-    open,
     messages,
     hal,
     hal_asks,
@@ -996,9 +996,126 @@ fn utility_text(output: &str) -> Option<String> {
     )
 }
 
+fn offset_key(id: &str) -> String {
+    format!("{OFFSET_PREFIX}{id}")
+}
+
+#[cfg(not(test))]
+mod state {
+    use super::*;
+
+    pub fn load_sessions() -> BTreeMap<String, Sess> {
+        session::load(SESSIONS).unwrap_or_default()
+    }
+
+    pub fn save_sessions(sessions: &BTreeMap<String, Sess>) {
+        session::save(SESSIONS, sessions);
+    }
+
+    pub fn load_offset(id: &str) -> Option<u64> {
+        session::get(&offset_key(id))?.parse().ok()
+    }
+
+    pub fn save_offset(id: &str, offset: u64) {
+        session::set(&offset_key(id), &offset.to_string());
+    }
+
+    pub fn clear_offset(id: &str) {
+        session::remove(&offset_key(id));
+    }
+}
+
+#[cfg(test)]
+mod state {
+    use std::cell::RefCell;
+
+    use hal_sdk::json::Persist;
+
+    use super::*;
+
+    #[derive(Default)]
+    pub struct Store {
+        pub map: BTreeMap<String, String>,
+        pub sessions_saves: usize,
+        pub offset_writes: usize,
+        pub bytes_written: usize,
+    }
+
+    thread_local! {
+        static STORE: RefCell<Store> = RefCell::new(Store::default());
+    }
+
+    pub fn reset() {
+        STORE.with(|s| *s.borrow_mut() = Store::default());
+    }
+
+    pub fn get(key: &str) -> Option<String> {
+        STORE.with(|s| s.borrow().map.get(key).cloned())
+    }
+
+    pub fn set_raw(key: &str, value: &str) {
+        STORE.with(|s| s.borrow_mut().map.insert(key.to_owned(), value.to_owned()));
+    }
+
+    pub fn stats() -> (usize, usize, usize) {
+        STORE.with(|s| {
+            let s = s.borrow();
+            (s.sessions_saves, s.offset_writes, s.bytes_written)
+        })
+    }
+
+    pub fn load_sessions() -> BTreeMap<String, Sess> {
+        get(SESSIONS)
+            .and_then(|text| Value::parse(&text))
+            .and_then(|v| BTreeMap::<String, Sess>::from_json(&v))
+            .unwrap_or_default()
+    }
+
+    pub fn save_sessions(sessions: &BTreeMap<String, Sess>) {
+        let encoded = sessions.to_json().to_string();
+        STORE.with(|s| {
+            let mut s = s.borrow_mut();
+            s.sessions_saves += 1;
+            s.bytes_written += encoded.len();
+            s.map.insert(SESSIONS.to_owned(), encoded);
+        });
+    }
+
+    pub fn load_offset(id: &str) -> Option<u64> {
+        get(&offset_key(id))?.parse().ok()
+    }
+
+    pub fn save_offset(id: &str, offset: u64) {
+        let key = offset_key(id);
+        let value = offset.to_string();
+        STORE.with(|s| {
+            let mut s = s.borrow_mut();
+            s.offset_writes += 1;
+            s.bytes_written += value.len();
+            s.map.insert(key, value);
+        });
+    }
+
+    pub fn clear_offset(id: &str) {
+        let key = offset_key(id);
+        STORE.with(|s| {
+            s.borrow_mut().map.remove(&key);
+        });
+    }
+}
+
 impl Antigravity {
     fn save(&self) {
-        session::save(SESSIONS, &self.sessions);
+        state::save_sessions(&self.sessions);
+    }
+
+    fn load_sessions(&mut self) {
+        self.sessions = state::load_sessions();
+        for (id, sess) in &mut self.sessions {
+            if let Some(offset) = state::load_offset(id) {
+                sess.offset = offset;
+            }
+        }
     }
 
     fn write(id: &str, message: &Value) -> Result<(), String> {
@@ -1038,6 +1155,7 @@ impl Antigravity {
         let package = prep.as_ref().map(|p| p.package.as_str());
         command(config, package).start(id)?;
         self.lines.remove(id);
+        state::clear_offset(id);
         self.sessions.insert(
             id.to_owned(),
             Sess {
@@ -1592,7 +1710,7 @@ impl Antigravity {
         let sess = self.sessions.get_mut(id).ok_or("There's no such session.")?;
         let mut events = Vec::new();
         match command {
-            Command::Send { content } => return self.send(id, content),
+            Command::Send { content } => events = self.send(id, content)?,
             Command::Interrupt => match sess.stop_plan() {
                 StopPlan::Cancel => {
                     let session = sess.session.clone().unwrap_or_default();
@@ -1694,6 +1812,7 @@ impl Antigravity {
         let prep = self.sessions.remove(id).and_then(|s| s.prep);
         self.drop_package(id, prep);
         self.lines.remove(id);
+        state::clear_offset(id);
         self.save();
     }
 
@@ -1705,32 +1824,67 @@ impl Antigravity {
         let lines =
             self.lines.entry(id.to_owned()).or_insert_with(|| Lines::from_offset(id, offset));
         let read = lines.read();
+        if read.is_empty() {
+            return;
+        }
         let start = lines.start();
+        let events = self.process_lines(id, &read, start);
+        emit(id, &events);
+    }
+
+    fn process_lines(&mut self, id: &str, read: &[String], start: u64) -> Vec<Event> {
+        if read.is_empty() || !self.sessions.contains_key(id) {
+            return Vec::new();
+        }
         let mut events = Vec::new();
+        let mut dirty = false;
         for line in read.iter().filter(|l| !l.trim().is_empty()) {
             match Value::parse(line) {
-                Some(message) => events.extend(self.message(id, &message)),
+                Some(message) => {
+                    let (msg_events, msg_dirty) = self.message(id, &message);
+                    events.extend(msg_events);
+                    dirty |= msg_dirty;
+                }
                 // stderr shares the pipe.
                 None => events.push(Event::Stderr { line: line.clone() }),
             }
         }
-        if let Some(sess) = self.sessions.get_mut(id) {
+        if let Some(sess) = self.sessions.get_mut(id)
+            && start != sess.offset
+        {
             sess.offset = start;
+            state::save_offset(id, start);
         }
-        emit(id, &events);
-        self.save();
+        if dirty {
+            self.save();
+        }
+        events
     }
 
     /// One message from the agent: a response, a request or a notification.
-    fn message(&mut self, id: &str, message: &Value) -> Vec<Event> {
+    /// Returns the emitted events and whether persisted session state changed.
+    fn message(&mut self, id: &str, message: &Value) -> (Vec<Event>, bool) {
         let rpc_id = message.get("id");
         let method = message.get("method").and_then(Value::as_str);
-        let params = message.get("params").cloned().unwrap_or(Value::Null);
+        let params = message.get("params").unwrap_or(&Value::Null);
         match (rpc_id, method) {
-            (Some(rpc_id), None) => self.response(id, rpc_id, message),
-            (Some(rpc_id), Some(method)) => self.agent_request(id, rpc_id.clone(), method, &params),
-            (None, Some("session/update")) => self.update(id, &params),
-            _ => Vec::new(),
+            (Some(rpc_id), None) => (self.response(id, rpc_id, message), true),
+            (Some(rpc_id), Some(method)) => {
+                (self.agent_request(id, rpc_id.clone(), method, params), true)
+            }
+            (None, Some("session/update")) => {
+                let is_chunk = params
+                    .get("update")
+                    .and_then(|u| u.get("sessionUpdate"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|k| k == "agent_message_chunk" || k == "agent_thought_chunk");
+                let prev = self.sessions.get(id).map(|s| (s.messages, s.early.len()));
+                let events = self.update(id, params);
+                let dirty =
+                    !is_chunk || self.sessions.get(id).map(|s| (s.messages, s.early.len())) != prev;
+                (events, dirty)
+            }
+            _ => (Vec::new(), false),
         }
     }
 
@@ -1759,7 +1913,7 @@ impl Antigravity {
         let Some(purpose) = sess.pending.remove(&acp::id_key(rpc_id)) else {
             return Vec::new();
         };
-        let result = message.get("result").cloned().unwrap_or(Value::Null);
+        let result = message.get("result").unwrap_or(&Value::Null);
         if let Some(error) = message.get("error") {
             let error = error_text(error);
             return match purpose.as_str() {
@@ -1825,29 +1979,29 @@ impl Antigravity {
         }
         match purpose.as_str() {
             "initialize" => {
-                if let Some(version) = acp::agent_version(&result) {
+                if let Some(version) = acp::agent_version(result) {
                     self.version = Some(version);
                 }
                 self.advance_open(id)
             }
             "authenticate" => self.advance_open(id),
             "skills-base" => {
-                self.base_opened(id, &result);
+                self.base_opened(id, result);
                 Vec::new()
             }
             "session" => {
-                let session = str_field(&result, "sessionId").or_else(|| sess.resume.take());
+                let session = str_field(result, "sessionId").or_else(|| sess.resume.take());
                 sess.session.clone_from(&session);
-                sess.current_model = acp::option_value(&result, "model");
+                sess.current_model = acp::option_value(result, "model");
                 let need_model = sess
                     .model
                     .as_deref()
-                    .is_some_and(|m| acp::option_value(&result, "model").as_deref() != Some(m));
+                    .is_some_and(|m| acp::option_value(result, "model").as_deref() != Some(m));
                 let need_effort = sess.effort.as_deref().is_some_and(|e| {
-                    need_model || acp::option_value(&result, "thought_level").as_deref() != Some(e)
+                    need_model || acp::option_value(result, "thought_level").as_deref() != Some(e)
                 });
                 let need_mode = sess.mode.is_some_and(|m| {
-                    acp::option_value(&result, "mode").as_deref() != Some(acp::mode_id(m))
+                    acp::option_value(result, "mode").as_deref() != Some(acp::mode_id(m))
                 });
                 let reported_model = if need_model {
                     sess.model.clone()
@@ -1870,7 +2024,7 @@ impl Antigravity {
             }
             "config" => {
                 let mut changed = false;
-                if let Some(model) = acp::option_value(&result, "model")
+                if let Some(model) = acp::option_value(result, "model")
                     && sess.current_model.as_deref() != Some(model.as_str())
                 {
                     sess.current_model = Some(model);
@@ -1891,13 +2045,13 @@ impl Antigravity {
             // turn goes on under the steer. Only its tokens count.
             "steered" => {
                 let model = sess.current_model.clone().unwrap_or_else(|| NAME.to_owned());
-                if let Some(usage) = acp::turn_usage(&result, &model) {
+                if let Some(usage) = acp::turn_usage(result, &model) {
                     add_usage(&mut sess.steered_usage, usage);
                 }
                 Vec::new()
             }
             "prompt" => {
-                let turn_result = acp::turn_result(&result);
+                let turn_result = acp::turn_result(result);
                 let child_status = match turn_result.subtype.as_str() {
                     "success" => "completed",
                     "error_during_execution" => "stopped",
@@ -1906,7 +2060,7 @@ impl Antigravity {
                 let mut models = std::mem::take(&mut sess.steered_usage);
                 let mut events = sess.end_turn(child_status);
                 let model = sess.current_model.clone().unwrap_or_else(|| NAME.to_owned());
-                if let Some(usage) = acp::turn_usage(&result, &model) {
+                if let Some(usage) = acp::turn_usage(result, &model) {
                     add_usage(&mut models, usage);
                 }
                 if !models.is_empty() {
@@ -3059,7 +3213,7 @@ impl Plugin for Antigravity {
         // Nothing of the app's: its settings draw only what it knows, and it
         // hears about its own processes whatever it lists.
         interests::subscribe(&[interests::Interest::all(interests::Topic::Plugins)]);
-        self.sessions = session::load(SESSIONS).unwrap_or_default();
+        self.load_sessions();
         self.package_prefix =
             timer_token("p").rsplit(':').next().unwrap_or_default().chars().take(8).collect();
         host::extend(&[settings_subsection(
@@ -3782,7 +3936,7 @@ mod tests {
         assert_eq!(back.deferred_questions, s.deferred_questions);
         assert_eq!(back.children, s.children);
         assert_eq!(back.skills, s.skills);
-        assert_eq!(back.open, s.open);
+        assert!(back.open.is_none());
 
         // Older persisted state without `open_steps`, `config_queue`, elicitations, or children still loads.
         let legacy = parse(r#"{"cwd":"/repo","mode":"Auto"}"#);
@@ -4496,5 +4650,110 @@ mod tests {
         s.steered_usage.push(agent::ModelUsage::default());
         s.end_turn("stopped");
         assert!(!s.cancelling && s.pending.is_empty() && s.steered_usage.is_empty());
+    }
+
+    #[test]
+    fn streaming_avoids_full_session_saves_and_persists_offset() {
+        state::reset();
+        let mut plugin = Antigravity::default();
+        for i in 0..5 {
+            let mut s = sess();
+            s.session = Some(format!("acp-session-{i}"));
+            s.cwd = format!("/Users/me/example-app-{i}");
+            s.mode = Some(PermissionMode::Auto);
+            s.current_model = Some("gemini-4-neon".into());
+            s.prompting = true;
+            s.skills = vec!["plan".into(), "review".into(), "test".into()];
+            plugin.sessions.insert(format!("s{i}"), s);
+        }
+        plugin.save();
+        let (init_saves, _, _) = state::stats();
+        assert_eq!(init_saves, 1);
+
+        // Empty read does zero session writes.
+        let stats_before_empty = state::stats();
+        assert!(plugin.process_lines("s0", &[], 0).is_empty());
+        assert_eq!(state::stats(), stats_before_empty);
+
+        let chunk_text = "x".repeat(80);
+        let lines: Vec<String> = (0..500)
+            .map(|i| {
+                let kind = if i < 250 { "agent_thought_chunk" } else { "agent_message_chunk" };
+                format!(
+                    r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-session-0","update":{{"sessionUpdate":"{kind}","content":{{"type":"text","text":"{chunk_text}"}}}}}}}}"#
+                )
+            })
+            .collect();
+
+        let (saves_0, offsets_0, bytes_0) = state::stats();
+        let mut offset = 0u64;
+        for line in &lines {
+            offset += line.len() as u64 + 1;
+            let events = plugin.process_lines("s0", std::slice::from_ref(line), offset);
+            assert!(!events.is_empty());
+        }
+        let (saves_1, offsets_1, bytes_1) = state::stats();
+        let full_saves = saves_1 - saves_0;
+        let offset_writes = offsets_1 - offsets_0;
+        let total_bytes = bytes_1 - bytes_0;
+        // Only the two block starts (thinking + text) bump `messages` and save `sessions`.
+        assert_eq!(full_saves, 2);
+        assert_eq!(offset_writes, 500);
+        assert!(total_bytes < 20_000, "unexpected bytes written: {total_bytes}");
+        assert_eq!(state::load_offset("s0"), Some(offset));
+
+        // Hot reload restores offset from `offset:<id>` and resumes cleanly without `open`.
+        let mut reloaded = Antigravity::default();
+        reloaded.load_sessions();
+        assert_eq!(reloaded.sessions["s0"].offset, offset);
+        assert!(reloaded.sessions["s0"].open.is_none());
+        let next_line = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-session-0","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"after reload"}}}}"#.to_owned();
+        let resumed = reloaded.process_lines("s0", &[next_line], offset + 100);
+        assert!(matches!(resumed.first(), Some(Event::MessageStart { .. })));
+
+        // Structural change (tool call) persists to `sessions`.
+        let saves_before_tool = state::stats().0;
+        let tool_line = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-session-0","update":{"sessionUpdate":"tool_call","toolCallId":"call_1","name":"read_file","status":"in_progress","kind":"read"}}}"#.to_owned();
+        reloaded.process_lines("s0", &[tool_line], offset + 200);
+        assert_eq!(state::stats().0, saves_before_tool + 1);
+        let mut reloaded2 = Antigravity::default();
+        reloaded2.load_sessions();
+        assert!(reloaded2.sessions["s0"].tools.contains_key("call_1"));
+
+        // Clearing offset removes `offset:<id>`.
+        state::clear_offset("s0");
+        assert_eq!(state::load_offset("s0"), None);
+    }
+
+    #[test]
+    fn load_sessions_falls_back_to_legacy_offset() {
+        state::reset();
+        state::set_raw(
+            SESSIONS,
+            r#"{"legacy":{"offset":4242,"cwd":"/repo","open":{"message_id":"m1","thinking":false,"text":"old"}}}"#,
+        );
+        let mut plugin = Antigravity::default();
+        plugin.load_sessions();
+        assert_eq!(plugin.sessions["legacy"].offset, 4242);
+        assert!(plugin.sessions["legacy"].open.is_none());
+    }
+
+    #[test]
+    fn command_send_persists_session_state() {
+        state::reset();
+        let mut plugin = Antigravity::default();
+        let mut s = sess();
+        s.pending.insert("1".into(), "session".into());
+        plugin.sessions.insert("s0".into(), s);
+
+        let events = plugin
+            .command("s0", Command::Send { content: vec![parse(r#"{"type":"text","text":"hi"}"#)] })
+            .unwrap();
+        assert!(events.is_empty());
+        assert_eq!(state::stats().0, 1);
+
+        let mut reloaded = Antigravity::default();
+        reloaded.load_sessions();
+        assert_eq!(reloaded.sessions["s0"].queued.len(), 1);
     }
 }

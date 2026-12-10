@@ -36,6 +36,8 @@ const ID: &str = "hal.claude";
 
 /// Session storage key for [`Claude::sessions`].
 const SESSIONS: &str = "sessions";
+/// Per-session stream byte offset key prefix (`offset:<id>`).
+const OFFSET_PREFIX: &str = "offset:";
 /// Short-lived usage checks: `usage-<n>`, a new number each, so output from
 /// one that was stopped can't pass for a later one's.
 const USAGE_PROC: &str = "usage-";
@@ -296,9 +298,124 @@ fn utility_text(output: &str) -> Option<String> {
     )
 }
 
+fn offset_key(id: &str) -> String {
+    format!("{OFFSET_PREFIX}{id}")
+}
+
+#[cfg(not(test))]
+mod state {
+    use super::*;
+
+    pub fn load_sessions() -> BTreeMap<String, Sess> {
+        session::load(SESSIONS).unwrap_or_default()
+    }
+
+    pub fn save_sessions(sessions: &BTreeMap<String, Sess>) {
+        session::save(SESSIONS, sessions);
+    }
+
+    pub fn load_offset(id: &str) -> Option<u64> {
+        session::get(&offset_key(id))?.parse().ok()
+    }
+
+    pub fn save_offset(id: &str, offset: u64) {
+        session::set(&offset_key(id), &offset.to_string());
+    }
+
+    pub fn clear_offset(id: &str) {
+        session::remove(&offset_key(id));
+    }
+}
+
+#[cfg(test)]
+mod state {
+    use std::cell::RefCell;
+
+    use super::*;
+
+    #[derive(Default)]
+    pub struct Store {
+        pub map: BTreeMap<String, String>,
+        pub sessions_saves: usize,
+        pub offset_writes: usize,
+        pub bytes_written: usize,
+    }
+
+    thread_local! {
+        static STORE: RefCell<Store> = RefCell::new(Store::default());
+    }
+
+    pub fn reset() {
+        STORE.with(|s| *s.borrow_mut() = Store::default());
+    }
+
+    pub fn get(key: &str) -> Option<String> {
+        STORE.with(|s| s.borrow().map.get(key).cloned())
+    }
+
+    pub fn set_raw(key: &str, value: &str) {
+        STORE.with(|s| s.borrow_mut().map.insert(key.to_owned(), value.to_owned()));
+    }
+
+    pub fn stats() -> (usize, usize, usize) {
+        STORE.with(|s| {
+            let s = s.borrow();
+            (s.sessions_saves, s.offset_writes, s.bytes_written)
+        })
+    }
+
+    pub fn load_sessions() -> BTreeMap<String, Sess> {
+        get(SESSIONS)
+            .and_then(|text| Value::parse(&text))
+            .and_then(|v| BTreeMap::<String, Sess>::from_json(&v))
+            .unwrap_or_default()
+    }
+
+    pub fn save_sessions(sessions: &BTreeMap<String, Sess>) {
+        let encoded = sessions.to_json().to_string();
+        STORE.with(|s| {
+            let mut s = s.borrow_mut();
+            s.sessions_saves += 1;
+            s.bytes_written += encoded.len();
+            s.map.insert(SESSIONS.to_owned(), encoded);
+        });
+    }
+
+    pub fn load_offset(id: &str) -> Option<u64> {
+        get(&offset_key(id))?.parse().ok()
+    }
+
+    pub fn save_offset(id: &str, offset: u64) {
+        let key = offset_key(id);
+        let value = offset.to_string();
+        STORE.with(|s| {
+            let mut s = s.borrow_mut();
+            s.offset_writes += 1;
+            s.bytes_written += value.len();
+            s.map.insert(key, value);
+        });
+    }
+
+    pub fn clear_offset(id: &str) {
+        let key = offset_key(id);
+        STORE.with(|s| {
+            s.borrow_mut().map.remove(&key);
+        });
+    }
+}
+
 impl Claude {
     fn save(&self) {
-        session::save(SESSIONS, &self.sessions);
+        state::save_sessions(&self.sessions);
+    }
+
+    fn load_sessions(&mut self) {
+        self.sessions = state::load_sessions();
+        for (id, sess) in &mut self.sessions {
+            if let Some(offset) = state::load_offset(id) {
+                sess.offset = offset;
+            }
+        }
     }
 
     fn start(&mut self, id: &str, config: &StartRequest) -> Result<(), String> {
@@ -359,6 +476,7 @@ impl Claude {
             self.sweep_imports();
         }
         self.lines.remove(id);
+        state::clear_offset(id);
         // Armed first: whatever fails next, held messages don't wait forever.
         if preparing {
             host::set_timer(setup::PREP_TIMEOUT_MS, &format!("{}{id}", setup::PREP_TIMEOUT));
@@ -474,6 +592,7 @@ impl Claude {
         }
         let prep = self.sessions.remove(id).and_then(|s| s.prep);
         self.lines.remove(id);
+        state::clear_offset(id);
         self.save();
         if prep.is_some() {
             self.sweep_imports();
@@ -482,18 +601,50 @@ impl Claude {
 
     /// Read what the session's process wrote since last time, and report it.
     fn read(&mut self, id: &str) {
-        let Some(sess) = self.sessions.get_mut(id) else {
+        let Some(sess) = self.sessions.get(id) else {
             return;
         };
+        let offset = sess.offset;
         let lines = self
             .lines
             .entry(id.to_owned())
-            .or_insert_with(|| process::Lines::from_offset(id, sess.offset));
+            .or_insert_with(|| process::Lines::from_offset(id, offset));
         let read = lines.read();
-        sess.offset = lines.start();
         if read.is_empty() {
             return;
         }
+        let start = lines.start();
+        let (events, answers) = self.process_lines(id, &read, start);
+        if let Some(account) = self.sessions.get(id).map(|s| s.account.clone()) {
+            for event in &events {
+                if let Event::Initialized { models, version, .. } = event {
+                    self.remember_catalog(&account, models.clone(), version.clone());
+                }
+            }
+        }
+        emit(id, &events);
+        if !answers.is_empty() {
+            let owner = Owner::Session(id.to_owned());
+            for (label, response) in answers {
+                self.prep_answer(&owner, label, &response);
+            }
+            self.save();
+        }
+    }
+
+    fn process_lines(
+        &mut self,
+        id: &str,
+        read: &[String],
+        start: u64,
+    ) -> (Vec<Event>, Vec<(&'static str, Value)>) {
+        if read.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+        let Some(sess) = self.sessions.get_mut(id) else {
+            return (Vec::new(), Vec::new());
+        };
+        let mut dirty = false;
         let preparing = sess.prep.as_ref().is_some_and(|p| !p.done);
         let mut answers = Vec::new();
         let mut events = Vec::new();
@@ -507,6 +658,7 @@ impl Claude {
             // Its commands come with the imported skills.
             if preparing && setup::is_initialize_answer(line) {
                 sess.deferred.push(line.clone());
+                dirty = true;
                 continue;
             }
             match protocol::parse_events(line) {
@@ -528,19 +680,16 @@ impl Claude {
             && let Some(prep) = &mut sess.prep
         {
             prep.trim(true);
+            dirty = true;
         }
-        let account = sess.account.clone();
-        for event in &events {
-            if let Event::Initialized { models, version, .. } = event {
-                self.remember_catalog(&account, models.clone(), version.clone());
-            }
+        if start != sess.offset {
+            sess.offset = start;
+            state::save_offset(id, start);
         }
-        emit(id, &events);
-        self.save();
-        let owner = Owner::Session(id.to_owned());
-        for (label, response) in answers {
-            self.prep_answer(&owner, label, &response);
+        if dirty {
+            self.save();
         }
+        (events, answers)
     }
 
     // ---- Usage allowance ----------------------------------------------------------
@@ -847,7 +996,7 @@ impl Plugin for Claude {
         )]);
         host::sliders(&[self.settings.compact.slider()]);
         self.settings.compact.load();
-        self.sessions = session::load(SESSIONS).unwrap_or_default();
+        self.load_sessions();
         self.allowance = Emitter::load();
         self.account_dirs = account_dirs();
         accounts::Accounts::load().publish();
@@ -1128,5 +1277,93 @@ mod tests {
         // A resumed session goes back into its own.
         config.resume = Some("s".to_owned());
         assert!(!command(&config).iter().any(|a| a == "--worktree"));
+    }
+
+    #[test]
+    fn streaming_avoids_full_session_saves_and_persists_offset() {
+        state::reset();
+        let mut plugin = Claude::default();
+        for i in 0..5 {
+            plugin.sessions.insert(
+                format!("s{i}"),
+                Sess { next_request: 3, account: "default".into(), ..Sess::default() },
+            );
+        }
+        plugin.save();
+
+        // Empty read does zero session writes.
+        let stats_before_empty = state::stats();
+        let (events, answers) = plugin.process_lines("s0", &[], 0);
+        assert!(events.is_empty() && answers.is_empty());
+        assert_eq!(state::stats(), stats_before_empty);
+
+        let chunk_text = "x".repeat(80);
+        let lines: Vec<String> = (0..500)
+            .map(|i| {
+                let (delta_type, field) =
+                    if i < 250 { ("thinking_delta", "thinking") } else { ("text_delta", "text") };
+                format!(
+                    r#"{{"type":"stream_event","event":{{"type":"content_block_delta","index":0,"delta":{{"type":"{delta_type}","{field}":"{chunk_text}"}}}}}}"#
+                )
+            })
+            .collect();
+
+        let (saves_0, offsets_0, bytes_0) = state::stats();
+        let mut offset = 0u64;
+        for line in &lines {
+            offset += line.len() as u64 + 1;
+            let (events, _) = plugin.process_lines("s0", std::slice::from_ref(line), offset);
+            assert!(!events.is_empty());
+        }
+        let (saves_1, offsets_1, bytes_1) = state::stats();
+        let full_saves = saves_1 - saves_0;
+        let offset_writes = offsets_1 - offsets_0;
+        let total_bytes = bytes_1 - bytes_0;
+        assert_eq!(full_saves, 0);
+        assert_eq!(offset_writes, 500);
+        assert!(total_bytes < 5_000, "unexpected bytes written: {total_bytes}");
+        assert_eq!(state::load_offset("s0"), Some(offset));
+
+        // Hot reload restores offset from `offset:<id>`.
+        let mut reloaded = Claude::default();
+        reloaded.load_sessions();
+        assert_eq!(reloaded.sessions["s0"].offset, offset);
+
+        // Structural change (deferred initialize during prep) persists to `sessions`.
+        let mut prep = imports::Prep::new(
+            "/tmp/imports".into(),
+            agent::ImportedSkills {
+                skills: vec![agent::ImportedSkill {
+                    name: "notes".into(),
+                    path: "/tmp/notes".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        )
+        .0;
+        prep.done = false;
+        reloaded.sessions.get_mut("s0").unwrap().prep = Some(prep);
+        let saves_before_defer = state::stats().0;
+        let init_line = r#"{"type":"control_response","response":{"subtype":"success","request_id":"initialize_0","response":{}}}"#.to_owned();
+        reloaded.process_lines("s0", &[init_line], offset + 100);
+        assert_eq!(state::stats().0, saves_before_defer + 1);
+        let mut reloaded2 = Claude::default();
+        reloaded2.load_sessions();
+        assert_eq!(reloaded2.sessions["s0"].deferred.len(), 1);
+
+        // Clearing offset removes `offset:<id>`.
+        state::clear_offset("s0");
+        assert_eq!(state::load_offset("s0"), None);
+    }
+
+    #[test]
+    fn load_sessions_falls_back_to_legacy_offset() {
+        state::reset();
+        state::set_raw(SESSIONS, r#"{"legacy":{"offset":1337,"next_request":2,"account":"main"}}"#);
+        let mut plugin = Claude::default();
+        plugin.load_sessions();
+        assert_eq!(plugin.sessions["legacy"].offset, 1337);
+        assert_eq!(plugin.sessions["legacy"].next_request, 2);
     }
 }
