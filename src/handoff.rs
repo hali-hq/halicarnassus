@@ -154,7 +154,25 @@ struct AdoptedLegacyCurtain {
     fd: OwnedFd,
 }
 
+#[cfg(not(test))]
 static LEGACY_CURTAIN: Mutex<Option<AdoptedLegacyCurtain>> = Mutex::new(None);
+
+/// The adopted curtain.
+#[cfg(not(test))]
+fn legacy_curtain<R>(f: impl FnOnce(&mut Option<AdoptedLegacyCurtain>) -> R) -> R {
+    f(&mut LEGACY_CURTAIN.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+}
+
+/// Tests keep one curtain per thread: every test that draws a root window
+/// dismisses it (`drew_window`), and would close another test's.
+#[cfg(test)]
+fn legacy_curtain<R>(f: impl FnOnce(&mut Option<AdoptedLegacyCurtain>) -> R) -> R {
+    thread_local! {
+        static LEGACY_CURTAIN: std::cell::RefCell<Option<AdoptedLegacyCurtain>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    LEGACY_CURTAIN.with_borrow_mut(f)
+}
 
 #[cfg(windows)]
 fn adopt_legacy_curtain(_curtain: Option<LegacyCurtain>) {}
@@ -175,15 +193,12 @@ fn adopt_legacy_curtain(curtain: Option<LegacyCurtain>) {
     // it survived `exec`, we just verified it is open, and `take_from_env` hands
     // it to `LEGACY_CURTAIN` once so nothing else owns or closes it.
     let fd = unsafe { OwnedFd::from_raw_fd(curtain.fd) };
-    *LEGACY_CURTAIN.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
-        Some(AdoptedLegacyCurtain { pid: curtain.pid, fd });
+    legacy_curtain(|slot| *slot = Some(AdoptedLegacyCurtain { pid: curtain.pid, fd }));
 }
 
 /// Dismiss a `hal-curtain` helper handed over by an older build, if any.
 pub fn dismiss_legacy_curtain() {
-    let Some(curtain) =
-        LEGACY_CURTAIN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
-    else {
+    let Some(curtain) = legacy_curtain(Option::take) else {
         return;
     };
     drop(curtain.fd);
@@ -1288,9 +1303,11 @@ mod tests {
             tx.send(()).ok();
         });
         let started = Instant::now();
-        futures::executor::block_on(wait_for_reply(rx, sleep_future(Duration::from_millis(500))));
+        // A fallback far longer than any wait for the signal, even on a
+        // loaded machine.
+        futures::executor::block_on(wait_for_reply(rx, sleep_future(Duration::from_secs(30))));
         assert!(
-            started.elapsed() < Duration::from_millis(100),
+            started.elapsed() < Duration::from_secs(10),
             "should not wait for fallback timeout (took {:?})",
             started.elapsed()
         );
@@ -1301,9 +1318,11 @@ mod tests {
         let (tx, rx) = futures::channel::oneshot::channel();
         drop(tx);
         let started = Instant::now();
-        futures::executor::block_on(wait_for_reply(rx, sleep_future(Duration::from_millis(500))));
+        // A fallback far longer than any wait for the signal, even on a
+        // loaded machine.
+        futures::executor::block_on(wait_for_reply(rx, sleep_future(Duration::from_secs(30))));
         assert!(
-            started.elapsed() < Duration::from_millis(100),
+            started.elapsed() < Duration::from_secs(10),
             "should wake immediately on disconnect (took {:?})",
             started.elapsed()
         );
@@ -1315,8 +1334,9 @@ mod tests {
         let started = Instant::now();
         futures::executor::block_on(wait_for_reply(rx, sleep_future(Duration::from_millis(25))));
         assert!(started.elapsed() >= Duration::from_millis(20));
+        // Without the timeout it would wait for good.
         assert!(
-            started.elapsed() < Duration::from_millis(200),
+            started.elapsed() < Duration::from_secs(10),
             "should finish promptly after short timeout (took {:?})",
             started.elapsed()
         );
@@ -1372,10 +1392,24 @@ mod tests {
 
     #[test]
     fn legacy_curtain_adopt_sets_cloexec_and_dismiss_closes_fd() {
-        use std::{io::Read as _, os::fd::IntoRawFd as _};
+        use std::os::fd::IntoRawFd as _;
 
-        let (mut read, write) = std::io::pipe().unwrap();
+        /// The file `fd` is open on, if it's open.
+        fn identity(fd: libc::c_int) -> Option<(libc::dev_t, libc::ino_t)> {
+            let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+            // SAFETY: `fstat` only writes the buffer, which is large enough.
+            if unsafe { libc::fstat(fd, stat.as_mut_ptr()) } != 0 {
+                return None;
+            }
+            // SAFETY: `fstat` succeeded, so it filled the buffer.
+            let stat = unsafe { stat.assume_init() };
+            Some((stat.st_dev, stat.st_ino))
+        }
+
+        let (read, write) = std::io::pipe().unwrap();
         let fd = write.into_raw_fd();
+        let pipe = identity(fd);
+        assert!(pipe.is_some());
         crate::processes::set_cloexec(fd, false);
         assert!(!cloexec(fd));
 
@@ -1383,12 +1417,11 @@ mod tests {
         assert!(cloexec(fd), "adopt_legacy_curtain must set FD_CLOEXEC");
 
         dismiss_legacy_curtain();
-        assert!(
-            crate::processes::readable(read.as_raw_fd(), 1000).unwrap(),
-            "closing the write end should wake the read end with EOF"
-        );
-        let mut buf = [0u8; 1];
-        assert_eq!(read.read(&mut buf).unwrap(), 0, "dismiss_legacy_curtain must close the fd");
+        // Closed: the number is free, or already another file's. (Not an
+        // end of file on `read`: a child another test forked while the
+        // write end could be inherited holds a copy.)
+        assert_ne!(identity(fd), pipe, "dismiss_legacy_curtain must close the fd");
+        drop(read);
         // Adopting an invalid fd or stdio fd is ignored safely (never re-adopt
         // a just-closed fd number that another parallel test might reuse).
         adopt_legacy_curtain(Some(LegacyCurtain { pid: 0, fd: libc::c_int::MAX }));

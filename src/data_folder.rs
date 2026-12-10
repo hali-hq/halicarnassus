@@ -509,10 +509,8 @@ mod tests {
             ),
             "expected WouldBlock, got {err:#}"
         );
-        assert!(
-            elapsed < Duration::from_millis(50),
-            "expected immediate failure, took {elapsed:?}"
-        );
+        // Well short of the retry window a plain `lock_profile` waits out.
+        assert!(elapsed < LOCK_RETRY_TIMEOUT / 2, "expected immediate failure, took {elapsed:?}");
         drop(held);
         fs::remove_dir_all(dir).unwrap();
     }
@@ -525,7 +523,9 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
             drop(held);
         });
-        let acquired = lock_profile_with_retry(&dir, Duration::from_millis(250)).unwrap();
+        // A window far longer than the 20 ms the lock is held, even when the
+        // releasing thread runs late.
+        let acquired = lock_profile_with_retry(&dir, Duration::from_secs(10)).unwrap();
         releaser.join().unwrap();
         drop(acquired);
         fs::remove_dir_all(dir).unwrap();

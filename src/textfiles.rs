@@ -1462,17 +1462,15 @@ mod tests {
         // Woken: it looks, and finds the new line.
         file.wake();
         eventually("woken", || file.line_count() == 2 && file.is_indexed());
-        // It changed, so it looks again soon by itself: a steady stream of
-        // writes shows faster than the watcher hands them over.
-        append(&path, b"three\n");
-        eventually("settling", || file.line_count() == 3 && file.is_indexed());
-        // That look found a change too; the one after finds none and stops.
-        // (Any look that found none before "three" was indexed would have
-        // stopped it, and "settling" above would have failed.)
+        // It changed, so it looks again by itself (a steady stream of writes
+        // shows faster than the watcher hands them over). Nothing changed
+        // since, so that look is a quiet one and stops it. (Appending a line
+        // for that look to find raced it: a test slower than `SETTLE` missed
+        // it.)
         eventually("a quiet look", || file.quiet_looks.load(Ordering::Relaxed) > 0);
-        append(&path, b"four\n");
+        append(&path, b"three\n");
         std::thread::sleep(SETTLE * 2);
-        assert_eq!(file.line_count(), 3);
+        assert_eq!(file.line_count(), 2);
         file.cancel();
     }
 

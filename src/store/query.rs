@@ -115,8 +115,24 @@ pub async fn run(args: &[String]) -> Result<String> {
 pub(super) async fn reader(db: &Database) -> Result<Connection> {
     let c = db.connect()?;
     c.busy_timeout(super::database::WRITE_LOCK_WAIT)?;
-    c.execute(THREAD_STATS_VIEW, ()).await?;
-    c.execute(TURN_USAGE_VIEW, ()).await?;
+    // Turso's busy timeout waits out a save holding the lock, but a lock
+    // taken as the save commits can fail at once with "database is locked"
+    // (an error, which its busy handler never sees): make the view again,
+    // for as long as the busy timeout would have waited.
+    let deadline = std::time::Instant::now() + super::database::WRITE_LOCK_WAIT;
+    for view in [THREAD_STATS_VIEW, TURN_USAGE_VIEW] {
+        loop {
+            match c.execute(view, ()).await {
+                Err(turso::Error::Busy(_)) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                made => {
+                    made?;
+                    break;
+                }
+            }
+        }
+    }
     c.execute("PRAGMA query_only=1", ()).await?;
     c.set_query_timeout(Duration::from_secs(10))?;
     Ok(c)

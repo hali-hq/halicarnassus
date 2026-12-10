@@ -1258,15 +1258,15 @@ fn notifications_connections_use_slower_keepalives_and_reset_ping_on_client_ping
     };
     assert_eq!(mode, Mode::Notifications);
 
-    // 1. Pinging faster than NOTIFICATIONS_PING_EVERY (400 ms) but slower than
-    //    PING_EVERY (200 ms) keeps the Mac from sending unsolicited Pings,
+    // 1. Pinging faster than NOTIFICATIONS_PING_EVERY (1 s) but slower than
+    //    PING_EVERY (500 ms) keeps the Mac from sending unsolicited Pings,
     //    proving Out::Authenticated switched mode and Out::Raw reset the timer.
     //    A Ping the Mac sends anyway must come a whole NOTIFICATIONS_PING_EVERY
     //    after its timer last reset (a sleep that ran long under load), never
     //    sooner. `reset`: when the timer reset at the earliest. The first Pong
     //    comes after the switch (the outbox keeps order), so a Ping before it
     //    may still be the full mode's.
-    let step = Duration::from_millis(250);
+    let step = (PING_EVERY + NOTIFICATIONS_PING_EVERY) / 2;
     let mut reset: Option<Instant> = None;
     for round in 0..5 {
         if round > 0 {
@@ -1293,9 +1293,9 @@ fn notifications_connections_use_slower_keepalives_and_reset_ping_on_client_ping
         reset = Some(sent);
     }
 
-    // 2. Stay completely silent past IDLE_TIMEOUT (700 ms) but under
-    //    NOTIFICATIONS_IDLE_TIMEOUT (3 s): the Mac sends a Ping after
-    //    NOTIFICATIONS_PING_EVERY (400 ms) and does NOT drop at IDLE_TIMEOUT.
+    // 2. Stay completely silent past IDLE_TIMEOUT (2 s) but under
+    //    NOTIFICATIONS_IDLE_TIMEOUT (6 s): the Mac sends a Ping after
+    //    NOTIFICATIONS_PING_EVERY (1 s) and does NOT drop at IDLE_TIMEOUT.
     std::thread::sleep(IDLE_TIMEOUT + Duration::from_millis(150));
     let event = hal_remote_proto::Event::WithdrawNotify { thread: "t1".into() };
     out.send(&ServerMessage::Event(event.clone()));

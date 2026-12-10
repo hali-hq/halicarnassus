@@ -1065,9 +1065,9 @@ mod tests {
     }
 
     /// The answer to `action` of `plugin`'s commit, once the storage writer
-    /// gives one (10 s at most).
+    /// gives one (60 s at most: see `kv_writer`'s own `answered`).
     fn answered(plugin: &str, action: &str) -> Option<super::super::kv_writer::Answer> {
-        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        let deadline = Instant::now() + std::time::Duration::from_secs(60);
         loop {
             match super::super::kv_writer::answer(plugin, action) {
                 Some(answer) => return Some(answer),

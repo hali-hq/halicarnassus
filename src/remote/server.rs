@@ -112,14 +112,16 @@ pub const FAILURE_FRESH: Duration = Duration::from_secs(3);
 /// How often the writer pings a quiet connection.
 #[cfg(not(test))]
 const PING_EVERY: Duration = Duration::from_secs(40);
+/// In tests, with room for a test thread a loaded machine runs late
+/// (`IDLE_TIMEOUT` minus this) before a quiet client is dropped.
 #[cfg(test)]
-const PING_EVERY: Duration = Duration::from_millis(200);
+const PING_EVERY: Duration = Duration::from_millis(500);
 /// How often the writer pings a quiet background notifications connection:
 /// slow enough to let a phone's cellular radio sleep between keepalives.
 #[cfg(not(test))]
 const NOTIFICATIONS_PING_EVERY: Duration = Duration::from_secs(240);
 #[cfg(test)]
-const NOTIFICATIONS_PING_EVERY: Duration = Duration::from_millis(400);
+const NOTIFICATIONS_PING_EVERY: Duration = Duration::from_secs(1);
 /// How long a write may go without any of it going out before the
 /// connection is dropped: a phone that stopped reading (or a network that
 /// stopped carrying) would otherwise hold its writer, and its reader
@@ -133,7 +135,7 @@ const WRITE_TIMEOUT: Duration = Duration::from_millis(500);
 #[cfg(not(test))]
 const IDLE_TIMEOUT: Duration = Duration::from_secs(100);
 #[cfg(test)]
-const IDLE_TIMEOUT: Duration = Duration::from_millis(700);
+const IDLE_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long a background notifications connection may stay silent before
 /// it's dropped.
 #[cfg(not(test))]
@@ -141,7 +143,7 @@ const NOTIFICATIONS_IDLE_TIMEOUT: Duration = Duration::from_secs(540);
 /// Well past `IDLE_TIMEOUT`: a test stays quiet between the two, and a
 /// sleep can run long on a loaded machine.
 #[cfg(test)]
-const NOTIFICATIONS_IDLE_TIMEOUT: Duration = Duration::from_secs(3);
+const NOTIFICATIONS_IDLE_TIMEOUT: Duration = Duration::from_secs(6);
 
 fn ping_interval(mode: Mode) -> Duration {
     match mode {

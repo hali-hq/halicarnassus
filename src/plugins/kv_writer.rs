@@ -486,9 +486,11 @@ mod tests {
         format!("test.kv-writer.{name}")
     }
 
-    /// The answer to `action`, once the writer thread gives one (10 s at most).
+    /// The answer to `action`, once the writer thread gives one (60 s at
+    /// most). One writer syncs every plugin's copies in turn: on a loaded
+    /// machine each sync can take seconds, and an answer 15 s.
     fn answered(id: &str, action: &str) -> Option<Answer> {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             match answer(id, action) {
                 Some(answer) => return Some(answer),

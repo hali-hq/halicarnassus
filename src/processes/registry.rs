@@ -1211,7 +1211,12 @@ fn run(
 }
 
 /// How often the group of a process that exited is checked for what's left.
+#[cfg(not(test))]
 const GROUP_POLL: Duration = Duration::from_millis(250);
+/// Slow in tests, so a test can tell a signal's fast reaping from this poll
+/// even on a loaded machine.
+#[cfg(test)]
+const GROUP_POLL: Duration = Duration::from_secs(2);
 /// How often it's checked for a while after it was signalled to end.
 const GROUP_TICK: Duration = Duration::from_millis(10);
 const GROUP_FAST_FOR: Duration = Duration::from_secs(3);
@@ -1831,8 +1836,9 @@ mod tests {
         let job: i32 = all_output(&r, "p", "bg").trim().parse().expect("the job's pid");
         let started = Instant::now();
         r.kill_all_blocking(Duration::from_secs(2));
-        // Reaped soon after the job went, not a slow poll later.
-        assert!(started.elapsed() < Duration::from_millis(200), "{:?}", started.elapsed());
+        // Reaped soon after the job went, not at the next slow poll
+        // (`GROUP_POLL`, 2 s in tests).
+        assert!(started.elapsed() < GROUP_POLL / 2, "{:?}", started.elapsed());
         let deadline = Instant::now() + Duration::from_secs(5);
         // SAFETY: signal 0 only checks that it exists.
         while unsafe { libc::kill(job, 0) } == 0 {

@@ -58,10 +58,12 @@ pub fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Tests: waits up to 10 s for `cond`, failing with `what` past it.
+/// Tests: waits up to 60 s for `cond`, failing with `what` past it. A
+/// generous deadline: on a loaded machine a terminal's program can take half
+/// a minute to start (seen on Windows CI with four test processes at once).
 #[cfg(test)]
 pub fn eventually(what: &str, mut cond: impl FnMut() -> bool) {
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
     while !cond() {
         assert!(std::time::Instant::now() < deadline, "timed out waiting for {what}");
         std::thread::sleep(Duration::from_millis(10));
