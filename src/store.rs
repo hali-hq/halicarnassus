@@ -496,11 +496,26 @@ pub struct SaveBatch {
     pub deleted: Vec<String>,
 }
 
+/// Encoded thread payload for [`ThreadWrite`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ThreadPayload {
+    /// Pre-serialized metadata JSON (`"items":[]`) and per-item `(item_id, json)`
+    /// payloads, avoiding a `bytes -> Value -> String` round-trip in `database::put`.
+    Split {
+        metadata: String,
+        items: Vec<(i64, String)>,
+        /// True when any item in `items` is User, Tool, or TurnEnd.
+        has_turn_items: bool,
+    },
+    /// Whole thread snapshot JSON bytes (legacy import, archived copies, and tests).
+    Raw(Vec<u8>),
+}
+
 /// A thread's file, to write.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ThreadWrite {
     pub id: String,
-    pub bytes: Vec<u8>,
+    pub payload: ThreadPayload,
     /// None updates only an existing metadata row, leaving all items intact.
     pub from: Option<usize>,
     /// Its place in the order of writes (see [`SaveBatch::seq`]): `None`,
@@ -511,9 +526,33 @@ pub struct ThreadWrite {
 }
 
 impl ThreadWrite {
-    /// A copy collected now.
+    /// A copy collected now from whole-snapshot JSON bytes.
     pub fn new(id: String, bytes: Vec<u8>) -> Self {
-        ThreadWrite { id, bytes, from: Some(0), seq: None }
+        ThreadWrite { id, payload: ThreadPayload::Raw(bytes), from: Some(0), seq: None }
+    }
+
+    /// A copy collected from pre-serialized metadata and item payloads.
+    pub fn split(
+        id: String,
+        metadata: String,
+        items: Vec<(i64, String)>,
+        has_turn_items: bool,
+        from: Option<usize>,
+    ) -> Self {
+        ThreadWrite {
+            id,
+            payload: ThreadPayload::Split { metadata, items, has_turn_items },
+            from,
+            seq: None,
+        }
+    }
+
+    /// Whole-snapshot JSON bytes when constructed via [`Self::new`].
+    pub fn raw_bytes(&self) -> Option<&[u8]> {
+        match &self.payload {
+            ThreadPayload::Raw(bytes) => Some(bytes),
+            ThreadPayload::Split { .. } => None,
+        }
     }
 
     /// Whether a write later than this one's place has written or deleted
@@ -601,7 +640,7 @@ impl SaveBatch {
             if let Some(error) = self.encoding_error.take() {
                 return Err(error);
             }
-            let _writer = database::write_lock();
+            let mut writer = database::write_lock();
             let db = db?;
             let key = |id: &str| dir.join("threads").join(format!("{id}.json"));
             let index_key = dir.join("index.json");
@@ -621,7 +660,13 @@ impl SaveBatch {
                 .collect();
             let index = self.index.as_deref().filter(|_| current(&index_key, seq));
             drop(latest);
-            futures::executor::block_on(database::commit(db, &writes, &deletes, index))?;
+            futures::executor::block_on(database::commit_locked(
+                &mut writer,
+                db,
+                &writes,
+                &deletes,
+                index,
+            ))?;
             let mut latest = WRITTEN.lock().unwrap_or_else(PoisonError::into_inner);
             for w in writes {
                 latest.insert(key(&w.id), w.seq.unwrap_or(seq));

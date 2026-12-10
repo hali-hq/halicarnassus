@@ -1,6 +1,7 @@
 //! Conversation metadata and ordered transcript items share one transaction.
 //! A schema version of zero is importable only when the database is empty.
 use std::{
+    collections::HashMap,
     fs,
     io::ErrorKind,
     path::Path,
@@ -15,7 +16,7 @@ use futures::executor::block_on;
 use serde_json::Value;
 use turso::{Builder, Connection, Database, transaction::TransactionBehavior};
 
-use super::{Index, ThreadSnapshot, ThreadWrite};
+use super::{Index, ThreadPayload, ThreadSnapshot, ThreadWrite};
 
 static DATABASE: OnceLock<Database> = OnceLock::new();
 static TURNS_REVISION: AtomicU64 = AtomicU64::new(1);
@@ -105,16 +106,52 @@ pub(super) fn database() -> Result<&'static Database> {
 /// How long a write waits for another one to finish before it fails.
 pub(super) const WRITE_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// Reusable writer connection kept alongside [`WRITE`] so routine autosaves
+/// don't open a new SQLite connection and re-run PRAGMAs every 750 ms.
+pub(super) struct WriterCache {
+    conn: Option<Connection>,
+}
+
+impl WriterCache {
+    async fn run<T>(
+        &mut self,
+        db: &Database,
+        f: impl AsyncFnOnce(&mut Connection) -> Result<T>,
+    ) -> Result<T> {
+        let mut conn = match self.conn.take() {
+            Some(conn) => conn,
+            None => writer(db).await?,
+        };
+        let res = f(&mut conn).await;
+        if res.is_ok() {
+            self.conn = Some(conn);
+        }
+        res
+    }
+
+    fn invalidate(&mut self) {
+        self.conn = None;
+    }
+}
+
 /// Held around every write in this process. SQLite (and Turso) let one
 /// transaction write at a time; a save that met the pricing backfill at
 /// startup failed with "database is locked". Turso's own wait for the lock
 /// spins a core, so writers here queue on this mutex instead.
-static WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static WRITE: std::sync::Mutex<WriterCache> = std::sync::Mutex::new(WriterCache { conn: None });
+
+fn is_global_db(db: &Database) -> bool {
+    DATABASE.get().is_some_and(|global| std::ptr::eq(db, global))
+}
 
 /// Wait for this process's other writes to finish. Take it before
 /// [`writer`]'s transactions, outside the async block.
-pub(super) fn write_lock() -> std::sync::MutexGuard<'static, ()> {
-    WRITE.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+pub(super) fn write_lock() -> std::sync::MutexGuard<'static, WriterCache> {
+    WRITE.lock().unwrap_or_else(|poisoned| {
+        let mut guard = poisoned.into_inner();
+        guard.invalidate();
+        guard
+    })
 }
 
 /// A connection for writing. A write transaction takes the database's lock
@@ -135,14 +172,20 @@ async fn writer(db: &Database) -> Result<Connection> {
 /// protects, so reopening the store or restoring a database backup keeps it.
 #[expect(dead_code, reason = "this build reads stores marked so; nothing marks one yet")]
 pub fn require_accounts() -> Result<()> {
-    let _write = write_lock();
-    block_on(record_requirement(database()?, REQUIRES_ACCOUNTS))
+    let mut cache = write_lock();
+    let db = database()?;
+    block_on(cache.run(db, async |conn| record_requirement_on(conn, REQUIRES_ACCOUNTS).await))
 }
 
-async fn record_requirement(db: &Database, key: &str) -> Result<()> {
-    let conn = writer(db).await?;
+async fn record_requirement_on(conn: &Connection, key: &str) -> Result<()> {
     conn.execute("INSERT INTO settings VALUES (?, '1') ON CONFLICT(key) DO NOTHING", [key]).await?;
     Ok(())
+}
+
+#[cfg(test)]
+async fn record_requirement(db: &Database, key: &str) -> Result<()> {
+    let conn = writer(db).await?;
+    record_requirement_on(&conn, key).await
 }
 
 async fn check_requirements(conn: &Connection) -> Result<()> {
@@ -190,13 +233,10 @@ async fn open(dir: &Path) -> Result<(Database, Index, bool)> {
             }
             drop(rows);
             for id in &ids {
-                let doc = read_document(&tx, id).await?;
-                if let Some(mut doc) = doc {
-                    let items = match doc["items"].take() {
-                        Value::Array(items) => items,
-                        _ => Vec::new(),
-                    };
-                    sync_turns(&tx, id, &doc, &items).await?;
+                let meta = read_metadata(&tx, id).await?;
+                if let Some(meta) = meta {
+                    let items = read_turn_items(&tx, id).await?;
+                    sync_turns_rows(&tx, id, &meta, &items).await?;
                 }
             }
             tx.execute("PRAGMA user_version=2", ()).await?;
@@ -385,10 +425,14 @@ async fn import(c: &Connection, dir: &Path) -> Result<bool> {
     Ok(fresh)
 }
 
-async fn read_document(c: &Connection, id: &str) -> Result<Option<Value>> {
+async fn read_metadata(c: &Connection, id: &str) -> Result<Option<Value>> {
     let mut rows = c.query("SELECT metadata FROM threads WHERE id=?", [id]).await?;
     let Some(row) = rows.next().await? else { return Ok(None) };
-    let mut document: Value = serde_json::from_str(&row.get::<String>(0)?)?;
+    Ok(Some(serde_json::from_str(&row.get::<String>(0)?)?))
+}
+
+async fn read_document(c: &Connection, id: &str) -> Result<Option<Value>> {
+    let Some(mut document) = read_metadata(c, id).await? else { return Ok(None) };
     document["items"] = Value::Array(read_items(c, id).await?);
     Ok(Some(document))
 }
@@ -401,6 +445,78 @@ async fn read_items<T: serde::de::DeserializeOwned>(c: &Connection, id: &str) ->
     while let Some(row) = rows.next().await? {
         ensure!(usize::try_from(row.get::<i64>(0)?)? == items.len(), "missing item in thread {id}");
         items.push(serde_json::from_str(&row.get::<String>(1)?)?);
+    }
+    Ok(items)
+}
+
+/// Slim item projection for `sync_turns`: ignores `Assistant`, `Thinking`,
+/// `Notice`, and `Tool` bodies without allocating strings or maps.
+#[derive(serde::Deserialize)]
+struct TurnItemRow {
+    #[serde(default)]
+    id: Option<u64>,
+    #[serde(default)]
+    at: Option<u64>,
+    #[serde(default)]
+    turn_id: Option<String>,
+    #[serde(default)]
+    kind: Option<TurnItemKind>,
+}
+
+impl TurnItemRow {
+    fn affects_turns(&self) -> bool {
+        self.kind
+            .as_ref()
+            .is_some_and(|k| k.user.is_some() || k.tool.is_some() || k.turn_end.is_some())
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct TurnItemKind {
+    #[serde(rename = "User", default)]
+    user: Option<TurnUserRow>,
+    #[serde(rename = "Tool", default)]
+    tool: Option<serde::de::IgnoredAny>,
+    #[serde(rename = "TurnEnd", default)]
+    turn_end: Option<TurnEndRow>,
+}
+
+#[derive(serde::Deserialize)]
+struct TurnUserRow {
+    #[serde(default)]
+    text: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct TurnEndRow {
+    #[serde(default)]
+    turn_cost: Option<f64>,
+    #[serde(default)]
+    result: Option<TurnEndResultRow>,
+}
+
+#[derive(serde::Deserialize)]
+struct TurnEndResultRow {
+    #[serde(default)]
+    output_tokens: Option<u64>,
+    #[serde(default)]
+    is_error: Option<bool>,
+    #[serde(default)]
+    subtype: Option<String>,
+}
+
+/// Read only the turn-relevant item fields for `sync_turns` using slim
+/// deserialization (`TurnItemRow`), skipping `Assistant`, `Thinking`, `Notice`,
+/// and `Tool` bodies without allocating any `serde_json::Value` DOMs.
+async fn read_turn_items(c: &Connection, id: &str) -> Result<Vec<TurnItemRow>> {
+    let mut items = Vec::new();
+    let mut rows =
+        c.query("SELECT payload FROM items WHERE thread_id=? ORDER BY position", [id]).await?;
+    while let Some(row) = rows.next().await? {
+        let parsed: TurnItemRow = serde_json::from_str(&row.get::<String>(0)?)?;
+        if parsed.affects_turns() {
+            items.push(parsed);
+        }
     }
     Ok(items)
 }
@@ -519,6 +635,54 @@ impl ThreadReader {
     }
 }
 
+/// Load headers `(ThreadSnapshot, item_count)` for `ids` in one batched SQLite
+/// query on one connection, keyed by thread id. A corrupt row is stored as
+/// `Err` under its id so other threads still restore.
+pub fn load_headers(ids: &[&str]) -> Result<HashMap<String, Result<(ThreadSnapshot, usize)>>> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    load_headers_in(database()?, ids)
+}
+
+pub(super) fn load_headers_in(
+    db: &Database,
+    ids: &[&str],
+) -> Result<HashMap<String, Result<(ThreadSnapshot, usize)>>> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    block_on(async {
+        let c = db.connect()?;
+        let mut out = HashMap::with_capacity(ids.len());
+        // Chunk to stay comfortably below SQLite's bind parameter limit.
+        for chunk in ids.chunks(500) {
+            let placeholders = vec!["?"; chunk.len()].join(",");
+            let sql = format!(
+                "SELECT id, metadata, (SELECT COUNT(*) FROM items WHERE thread_id=threads.id) \
+                 FROM threads WHERE id IN ({placeholders})"
+            );
+            let params: Vec<turso::Value> =
+                chunk.iter().map(|id| turso::Value::Text((*id).to_owned())).collect();
+            let mut rows = c.query(&sql, params).await?;
+            while let Some(row) = rows.next().await? {
+                let id: String = row.get(0)?;
+                let parsed = (|| -> Result<(ThreadSnapshot, usize)> {
+                    let snapshot: ThreadSnapshot = serde_json::from_str(&row.get::<String>(1)?)?;
+                    ensure!(
+                        snapshot.id == id && snapshot.items.is_empty(),
+                        "invalid thread metadata for {id}"
+                    );
+                    let count = usize::try_from(row.get::<i64>(2)?)?;
+                    Ok((snapshot, count))
+                })();
+                out.insert(id, parsed);
+            }
+        }
+        Ok(out)
+    })
+}
+
 pub(super) fn load(id: &str) -> Result<Option<ThreadSnapshot>> {
     let db = database()?;
     block_on(async {
@@ -546,7 +710,7 @@ async fn has_turns(c: &Connection, thread_id: &str) -> Result<bool> {
     Ok(rows.next().await?.is_some())
 }
 
-async fn put_metadata(c: &Connection, id: &str, doc: &Value) -> Result<bool> {
+async fn put_metadata(c: &Connection, id: &str, metadata: &str) -> Result<bool> {
     // A quit/restart collects even unchanged threads. Avoid rewriting
     // their metadata pages, and never recreate a missing transcript.
     let row = c
@@ -555,20 +719,25 @@ async fn put_metadata(c: &Connection, id: &str, doc: &Value) -> Result<bool> {
         .next()
         .await?
         .with_context(|| format!("missing thread {id}"))?;
-    let previous: Value = serde_json::from_str(&row.get::<String>(0)?)?;
-    if previous == *doc {
+    let prev_raw = row.get::<String>(0)?;
+    if prev_raw == metadata {
         return Ok(false);
     }
-    c.execute("UPDATE threads SET metadata=? WHERE id=?", (doc.to_string(), id)).await?;
+    let previous: Value = serde_json::from_str(&prev_raw)?;
+    let doc: Value = serde_json::from_str(metadata)?;
+    if previous == doc {
+        return Ok(false);
+    }
+    c.execute("UPDATE threads SET metadata=? WHERE id=?", (metadata, id)).await?;
     // Only `TURNS_META_KEYS` feed `reconcile_input`. A rename does
     // not require opening every payload, even if one is unreadable.
     let mut changed = false;
-    if any_meta_key_changed(&previous, doc, &TURNS_META_KEYS) {
-        let stored = read_items(c, id).await?;
-        changed = sync_turns(c, id, doc, &stored).await?;
+    if any_meta_key_changed(&previous, &doc, &TURNS_META_KEYS) {
+        let stored = read_turn_items(c, id).await?;
+        changed = sync_turns_rows(c, id, &doc, &stored).await?;
     }
     if !changed
-        && any_meta_key_changed(&previous, doc, &THREAD_STATS_META_KEYS)
+        && any_meta_key_changed(&previous, &doc, &THREAD_STATS_META_KEYS)
         && has_turns(c, id).await?
     {
         changed = true;
@@ -587,8 +756,8 @@ async fn replaced_suffix_affects_turns(c: &Connection, id: &str, from: usize) ->
         .await?;
     while let Some(row) = rows.next().await? {
         let raw = row.get::<String>(0)?;
-        let affected = serde_json::from_str::<Value>(&raw)
-            .map_or(true, |payload| item_affects_turns(&payload));
+        let affected = serde_json::from_str::<TurnItemRow>(&raw)
+            .map_or(true, |payload| payload.affects_turns());
         if affected {
             return Ok(true);
         }
@@ -600,81 +769,121 @@ async fn replaced_suffix_affects_turns(c: &Connection, id: &str, from: usize) ->
 // unacknowledged earlier changes, so a newer batch may safely overtake it.
 // Returns `true` when rows visible to `turn_usage` actually changed.
 async fn put(c: &Connection, w: &ThreadWrite) -> Result<bool> {
-    let mut doc: Value = serde_json::from_slice(&w.bytes)?;
-    ensure!(doc["id"].as_str() == Some(&w.id), "thread ID mismatch");
-    let Value::Array(items) = doc["items"].take() else { bail!("missing transcript") };
-    doc["items"] = Value::Array(Vec::new());
-    let Some(from) = w.from else {
+    match &w.payload {
+        ThreadPayload::Split { metadata, items, has_turn_items } => {
+            put_split(c, &w.id, w.from, metadata, items, *has_turn_items).await
+        }
+        ThreadPayload::Raw(bytes) => {
+            let mut doc: Value = serde_json::from_slice(bytes)?;
+            ensure!(doc["id"].as_str() == Some(&w.id), "thread ID mismatch");
+            let Value::Array(raw_items) = doc["items"].take() else {
+                bail!("missing transcript");
+            };
+            doc["items"] = Value::Array(Vec::new());
+            let metadata = doc.to_string();
+            let mut items = Vec::with_capacity(raw_items.len());
+            let mut has_turn_items = false;
+            for item in &raw_items {
+                if item_affects_turns(item) {
+                    has_turn_items = true;
+                }
+                let item_id = item["id"].as_i64().context("invalid item ID")?;
+                items.push((item_id, item.to_string()));
+            }
+            put_split(c, &w.id, w.from, &metadata, &items, has_turn_items).await
+        }
+    }
+}
+
+async fn put_split(
+    c: &Connection,
+    id: &str,
+    from: Option<usize>,
+    metadata: &str,
+    items: &[(i64, String)],
+    has_turn_items: bool,
+) -> Result<bool> {
+    let Some(from) = from else {
         ensure!(items.is_empty(), "metadata write contains items");
-        return put_metadata(c, &w.id, &doc).await;
+        return put_metadata(c, id, metadata).await;
     };
     if from > 0 {
         let prefix = c
             .query(
                 "SELECT 1 FROM items WHERE thread_id=? AND position=?",
-                (w.id.as_str(), i64::try_from(from - 1)?),
+                (id, i64::try_from(from - 1)?),
             )
             .await?
             .next()
             .await?;
-        ensure!(prefix.is_some(), "missing transcript prefix for thread {}", w.id);
+        ensure!(prefix.is_some(), "missing transcript prefix for thread {id}");
     }
-    let previous: Option<Value> = {
-        let mut rows = c.query("SELECT metadata FROM threads WHERE id=?", [w.id.as_str()]).await?;
-        rows.next()
-            .await?
-            .map(|row| -> Result<Value> { Ok(serde_json::from_str(&row.get::<String>(0)?)?) })
-            .transpose()?
+    let prev_raw: Option<String> = {
+        let mut rows = c.query("SELECT metadata FROM threads WHERE id=?", [id]).await?;
+        rows.next().await?.map(|row| row.get::<String>(0)).transpose()?
     };
-    match &previous {
+    let mut parsed_doc: Option<Value> = None;
+    let (turns_meta_dirty, stats_meta_dirty) = match prev_raw.as_deref() {
         None => {
-            c.execute(
-                "INSERT INTO threads(id,metadata) VALUES (?,?)",
-                (w.id.as_str(), doc.to_string()),
-            )
-            .await?;
+            c.execute("INSERT INTO threads(id,metadata) VALUES (?,?)", (id, metadata)).await?;
+            (true, false)
         }
-        Some(prev) if prev != &doc => {
-            c.execute("UPDATE threads SET metadata=? WHERE id=?", (doc.to_string(), w.id.as_str()))
-                .await?;
+        Some(prev) if prev == metadata => (false, false),
+        Some(prev) => {
+            let prev_val: Value = serde_json::from_str(prev)?;
+            let doc_val: Value = serde_json::from_str(metadata)?;
+            let result = if prev_val != doc_val {
+                c.execute("UPDATE threads SET metadata=? WHERE id=?", (metadata, id)).await?;
+                (
+                    any_meta_key_changed(&prev_val, &doc_val, &TURNS_META_KEYS),
+                    any_meta_key_changed(&prev_val, &doc_val, &THREAD_STATS_META_KEYS),
+                )
+            } else {
+                (false, false)
+            };
+            parsed_doc = Some(doc_val);
+            result
         }
-        Some(_) => {}
-    }
-    let turns_meta_dirty =
-        previous.as_ref().is_none_or(|p| any_meta_key_changed(p, &doc, &TURNS_META_KEYS));
-    let stats_meta_dirty =
-        previous.as_ref().is_some_and(|p| any_meta_key_changed(p, &doc, &THREAD_STATS_META_KEYS));
+    };
     let resync_turns = from > 0
         && (turns_meta_dirty
-            || items.iter().any(item_affects_turns)
-            || replaced_suffix_affects_turns(c, &w.id, from).await?);
+            || has_turn_items
+            || replaced_suffix_affects_turns(c, id, from).await?);
     {
         c.execute(
             "DELETE FROM items WHERE thread_id=? AND position>=?",
-            (w.id.as_str(), i64::try_from(from)?),
+            (id, i64::try_from(from)?),
         )
         .await?;
         let mut insert = c.prepare("INSERT INTO items VALUES (?,?,?,?)").await?;
-        for (n, item) in items.iter().enumerate() {
-            insert
-                .execute((
-                    w.id.as_str(),
-                    i64::try_from(from + n)?,
-                    item["id"].as_i64().context("invalid item ID")?,
-                    item.to_string(),
-                ))
-                .await?;
+        for (n, (item_id, payload)) in items.iter().enumerate() {
+            insert.execute((id, i64::try_from(from + n)?, *item_id, payload.as_str())).await?;
         }
     }
     let mut changed = if from == 0 {
-        sync_turns(c, &w.id, &doc, &items).await?
+        let doc = match parsed_doc {
+            Some(doc) => doc,
+            None => serde_json::from_str(metadata)?,
+        };
+        let mut rows = Vec::with_capacity(items.len());
+        for (_, payload) in items {
+            let row: TurnItemRow = serde_json::from_str(payload)?;
+            if row.affects_turns() {
+                rows.push(row);
+            }
+        }
+        sync_turns_rows(c, id, &doc, &rows).await?
     } else if resync_turns {
-        let all_items = read_items(c, &w.id).await?;
-        sync_turns(c, &w.id, &doc, &all_items).await?
+        let doc = match parsed_doc {
+            Some(doc) => doc,
+            None => serde_json::from_str(metadata)?,
+        };
+        let all_items = read_turn_items(c, id).await?;
+        sync_turns_rows(c, id, &doc, &all_items).await?
     } else {
         false
     };
-    if !changed && stats_meta_dirty && has_turns(c, &w.id).await? {
+    if !changed && stats_meta_dirty && has_turns(c, id).await? {
         changed = true;
     }
     Ok(changed)
@@ -705,13 +914,13 @@ async fn read_turns_rows(c: &Connection, thread_id: &str) -> Result<Vec<Vec<turs
 /// Reconcile a thread's turns via the shared [`crate::turn_usage::reconcile`]
 /// logic and replace its rows in `turns` inside the caller's transaction only
 /// when the resulting rows actually differ. Returns `true` if `turns` changed.
-pub(super) async fn sync_turns(
+async fn sync_turns_rows(
     c: &Connection,
     thread_id: &str,
     metadata: &Value,
-    items: &[Value],
+    items: &[TurnItemRow],
 ) -> Result<bool> {
-    let input = reconcile_input(thread_id, metadata, items);
+    let input = reconcile_input_from_rows(thread_id, metadata, items);
     let reconciled = crate::turn_usage::reconcile(&input);
     let mut next_rows = Vec::with_capacity(reconciled.turns.len());
     for turn in &reconciled.turns {
@@ -807,10 +1016,12 @@ fn val_opt_f64(v: Option<f64>) -> turso::Value {
     }
 }
 
-pub(super) fn reconcile_input(
+fn reconcile_input_with_parsed(
     thread_id: &str,
     metadata: &Value,
-    items: &[Value],
+    users: Vec<crate::turn_usage::UserInput>,
+    tool_calls: Vec<crate::turn_usage::ToolCallInput>,
+    turn_ends: Vec<crate::turn_usage::TurnEndInput>,
 ) -> crate::turn_usage::ReconcileInput {
     let default_provider = metadata
         .get("provider")
@@ -818,8 +1029,6 @@ pub(super) fn reconcile_input(
         .filter(|s| !s.is_empty())
         .unwrap_or("hal.claude")
         .to_owned();
-    let forked_from_item = metadata.get("forked_from_item").and_then(Value::as_u64);
-    let (users, tool_calls, turn_ends) = parse_items(items, forked_from_item);
     let requests = parse_requests(metadata);
     let summaries = parse_summaries(metadata);
     let turn_meta = parse_turn_meta(metadata);
@@ -836,6 +1045,27 @@ pub(super) fn reconcile_input(
         tool_calls,
         prices,
     }
+}
+
+fn reconcile_input_from_rows(
+    thread_id: &str,
+    metadata: &Value,
+    items: &[TurnItemRow],
+) -> crate::turn_usage::ReconcileInput {
+    let forked_from_item = metadata.get("forked_from_item").and_then(Value::as_u64);
+    let (users, tool_calls, turn_ends) = parse_turn_item_rows(items, forked_from_item);
+    reconcile_input_with_parsed(thread_id, metadata, users, tool_calls, turn_ends)
+}
+
+#[cfg(test)]
+pub(super) fn reconcile_input(
+    thread_id: &str,
+    metadata: &Value,
+    items: &[Value],
+) -> crate::turn_usage::ReconcileInput {
+    let forked_from_item = metadata.get("forked_from_item").and_then(Value::as_u64);
+    let (users, tool_calls, turn_ends) = parse_items(items, forked_from_item);
+    reconcile_input_with_parsed(thread_id, metadata, users, tool_calls, turn_ends)
 }
 
 fn parse_and_resolve_prices(
@@ -991,6 +1221,49 @@ fn parse_turn_meta(metadata: &Value) -> Vec<crate::turn_usage::TurnMetaInput> {
         .unwrap_or_default()
 }
 
+fn parse_turn_item_rows(
+    items: &[TurnItemRow],
+    forked_from_item: Option<u64>,
+) -> (
+    Vec<crate::turn_usage::UserInput>,
+    Vec<crate::turn_usage::ToolCallInput>,
+    Vec<crate::turn_usage::TurnEndInput>,
+) {
+    let mut users = Vec::new();
+    let mut tool_calls = Vec::new();
+    let mut turn_ends = Vec::new();
+    for item in items {
+        let Some(id) = item.id else { continue };
+        if forked_from_item.is_some_and(|boundary| id <= boundary) {
+            continue;
+        }
+        let at_ms = item.at.map(|s| s.saturating_mul(1000));
+        let turn_id = item.turn_id.clone();
+        let Some(kind) = &item.kind else { continue };
+        if let Some(user) = &kind.user {
+            let text = user.text.as_deref().unwrap_or_default();
+            if !text.starts_with(HANDBACK) {
+                users.push(crate::turn_usage::UserInput { turn_id, item: id, at_ms });
+            }
+        } else if kind.tool.is_some() {
+            tool_calls.push(crate::turn_usage::ToolCallInput { turn_id, item: id });
+        } else if let Some(end) = &kind.turn_end {
+            let result = end.result.as_ref();
+            turn_ends.push(crate::turn_usage::TurnEndInput {
+                turn_id,
+                item: id,
+                at_ms,
+                cost: end.turn_cost,
+                output_tokens: result.and_then(|r| r.output_tokens),
+                is_error: result.and_then(|r| r.is_error).unwrap_or(false),
+                subtype: result.and_then(|r| r.subtype.clone()).unwrap_or_default(),
+            });
+        }
+    }
+    (users, tool_calls, turn_ends)
+}
+
+#[cfg(test)]
 fn parse_items(
     items: &[Value],
     forked_from_item: Option<u64>,
@@ -1049,12 +1322,17 @@ fn parse_items(
 pub fn backfill_pricing() -> Result<usize> {
     let db = database()?;
     let fp = crate::pricing::fingerprint();
-    let _write = write_lock();
-    block_on(backfill_pricing_in(db, &fp))
+    let mut cache = write_lock();
+    block_on(cache.run(db, async |conn| backfill_pricing_on(conn, &fp).await))
 }
 
+#[cfg(test)]
 pub(super) async fn backfill_pricing_in(db: &Database, fingerprint: &str) -> Result<usize> {
     let mut c = writer(db).await?;
+    backfill_pricing_on(&mut c, fingerprint).await
+}
+
+async fn backfill_pricing_on(c: &mut Connection, fingerprint: &str) -> Result<usize> {
     let stored: Option<String> = {
         let mut rows =
             c.query("SELECT value FROM settings WHERE key='pricing_fingerprint'", ()).await?;
@@ -1085,13 +1363,9 @@ pub(super) async fn backfill_pricing_in(db: &Database, fingerprint: &str) -> Res
     drop(rows);
     let mut updated = 0;
     for id in &ids {
-        let doc = read_document(&tx, id).await?;
-        if let Some(mut doc) = doc {
-            let items = match doc["items"].take() {
-                Value::Array(items) => items,
-                _ => Vec::new(),
-            };
-            if sync_turns(&tx, id, &doc, &items).await? {
+        if let Some(meta) = read_metadata(&tx, id).await? {
+            let items = read_turn_items(&tx, id).await?;
+            if sync_turns_rows(&tx, id, &meta, &items).await? {
                 updated += 1;
             }
         }
@@ -1173,13 +1447,12 @@ fn changed_membership_threads<'a>(
     ids
 }
 
-async fn commit_inner(
-    db: &Database,
+async fn commit_on(
+    c: &mut Connection,
     writes: &[&ThreadWrite],
     deleted: &[&str],
     index: Option<&[u8]>,
 ) -> Result<bool> {
-    let mut c = writer(db).await?;
     let tx = c.transaction().await?;
     let mut usage_changed = false;
     for w in writes {
@@ -1226,13 +1499,45 @@ async fn commit_inner(
     Ok(usage_changed)
 }
 
+#[cfg(test)]
+async fn commit_inner(
+    db: &Database,
+    writes: &[&ThreadWrite],
+    deleted: &[&str],
+    index: Option<&[u8]>,
+) -> Result<bool> {
+    let mut c = writer(db).await?;
+    commit_on(&mut c, writes, deleted, index).await
+}
+
+pub(super) async fn commit_locked(
+    cache: &mut WriterCache,
+    db: &Database,
+    writes: &[&ThreadWrite],
+    deleted: &[&str],
+    index: Option<&[u8]>,
+) -> Result<()> {
+    let changed = if is_global_db(db) {
+        cache.run(db, async |conn| commit_on(conn, writes, deleted, index).await).await?
+    } else {
+        let mut c = writer(db).await?;
+        commit_on(&mut c, writes, deleted, index).await?
+    };
+    if changed {
+        bump_turns_revision();
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 pub(super) async fn commit(
     db: &Database,
     writes: &[&ThreadWrite],
     deleted: &[&str],
     index: Option<&[u8]>,
 ) -> Result<()> {
-    if commit_inner(db, writes, deleted, index).await? {
+    let mut c = writer(db).await?;
+    if commit_on(&mut c, writes, deleted, index).await? {
         bump_turns_revision();
     }
     Ok(())
@@ -1830,7 +2135,7 @@ mod tests {
             meta["items"] = json!([]);
             let meta_write = |m: &Value| ThreadWrite {
                 id: "t1".into(),
-                bytes: serde_json::to_vec(m).unwrap(),
+                payload: ThreadPayload::Raw(serde_json::to_vec(m).unwrap()),
                 from: None,
                 seq: None,
             };
@@ -1871,7 +2176,7 @@ mod tests {
             empty["title"] = json!("Still empty");
             let w_empty_rename = ThreadWrite {
                 id: "empty".into(),
-                bytes: serde_json::to_vec(&empty).unwrap(),
+                payload: ThreadPayload::Raw(serde_json::to_vec(&empty).unwrap()),
                 from: None,
                 seq: None,
             };
@@ -2074,5 +2379,171 @@ mod tests {
             drop(db3);
             fs::remove_dir_all(dir).unwrap();
         });
+    }
+
+    #[test]
+    fn sync_turns_slim_matches_value_reconcile() {
+        block_on(async {
+            let dir = std::env::temp_dir().join(format!("hal-slim-{}", uuid::Uuid::new_v4()));
+            let (db, _, _) = open(&dir).await.unwrap();
+
+            let items = vec![
+                json!({"id": 1, "at": 1000, "turn_id": "t0", "kind": {"User": {"text": "forked"}}}),
+                json!({"id": 2, "at": 1001, "turn_id": "t1", "kind": {"User": {"text": "real question"}}}),
+                json!({"id": 3, "at": 1002, "turn_id": "t1", "kind": {"User": {"text": "[Subagent hand-back] done"}}}),
+                json!({"id": 4, "at": 1003, "turn_id": "t1", "kind": {"Thinking": {"text": "hmm", "streaming": false, "expanded": false}}}),
+                json!({"id": 5, "at": 1004, "turn_id": "t1", "kind": {"Tool": {"id": "tc-1", "name": "Read", "input": {"big": "x".repeat(4096)}, "output": "y".repeat(4096), "state": "Done"}}}),
+                json!({"id": 6, "at": 1005, "turn_id": "t1", "kind": {"Assistant": {"text": "answer", "streaming": false}}}),
+                json!({"id": 7, "at": 1006, "turn_id": "t1", "kind": {"TurnEnd": {"result": {"is_error": false, "subtype": "success", "output_tokens": 80}, "turn_cost": 0.12}}}),
+                json!({"id": 8, "at": 1007, "turn_id": "t2", "kind": {"User": {"text": "second"}}}),
+                json!({"id": 9, "at": 1008, "turn_id": "t2", "kind": {"TurnEnd": {"result": {"is_error": true, "subtype": "error_max_turns", "output_tokens": 10}, "turn_cost": 0.03}}}),
+            ];
+            let meta = json!({
+                "id": "t-slim",
+                "cwd": "/test",
+                "provider": "hal.claude",
+                "mode": "Ask",
+                "total_cost": 0.15,
+                "created_at": 1000,
+                "updated_at": 1008,
+                "forked_from_item": 1,
+                "tokens": {
+                    "requests": [
+                        {"turn": "t1", "item": 5, "at_ms": 1_004_000u64, "model": "claude-sonnet-4-6", "in": 100, "out": 80, "read": 20}
+                    ]
+                },
+                "items": [],
+            });
+            let split_items: Vec<(i64, String)> =
+                items.iter().map(|it| (it["id"].as_i64().unwrap(), it.to_string())).collect();
+            let w =
+                ThreadWrite::split("t-slim".into(), meta.to_string(), split_items, true, Some(0));
+            commit(&db, &[&w], &[], None).await.unwrap();
+
+            // Compare slim read_turn_items reconciliation against full Value reconciliation.
+            let c = db.connect().unwrap();
+            let slim_rows = read_turn_items(&c, "t-slim").await.unwrap();
+            let from_slim = crate::turn_usage::reconcile(&reconcile_input_from_rows(
+                "t-slim", &meta, &slim_rows,
+            ));
+            let from_value =
+                crate::turn_usage::reconcile(&reconcile_input("t-slim", &meta, &items));
+            assert_eq!(from_slim.turns.len(), from_value.turns.len());
+            assert_eq!(from_slim.turns.len(), 2);
+            for (a, b) in from_slim.turns.iter().zip(&from_value.turns) {
+                assert_eq!(a.turn_id, b.turn_id);
+                assert_eq!(a.user_item, b.user_item);
+                assert_eq!(a.end_item, b.end_item);
+                assert_eq!(a.tool_call_count, b.tool_call_count);
+                assert_eq!(a.status, b.status);
+                assert_eq!(a.total_tokens(), b.total_tokens());
+                assert_eq!(a.cost(), b.cost());
+            }
+
+            // Truncating off the second turn via incremental split write re-reconciles turns.
+            let trunc =
+                ThreadWrite::split("t-slim".into(), meta.to_string(), Vec::new(), false, Some(7));
+            commit(&db, &[&trunc], &[], None).await.unwrap();
+            let remaining = read_turns_rows(&c, "t-slim").await.unwrap();
+            assert_eq!(remaining.len(), 1);
+
+            drop(c);
+            drop(db);
+            fs::remove_dir_all(dir).unwrap();
+        });
+    }
+
+    #[test]
+    fn writer_cache_reuses_connection_and_recovers_after_error() {
+        let (dir, db) = block_on(async {
+            let dir = std::env::temp_dir().join(format!("hal-wcache-{}", uuid::Uuid::new_v4()));
+            let (db, _, _) = open(&dir).await.unwrap();
+            let mut cache = WriterCache { conn: None };
+
+            let doc1 = json!({"id": "t1", "cwd": "/test", "mode": "Ask", "total_cost": 0.0, "created_at": 1, "updated_at": 1, "items": []});
+            let w1 = ThreadWrite::new("t1".into(), serde_json::to_vec(&doc1).unwrap());
+            cache.run(&db, async |conn| commit_on(conn, &[&w1], &[], None).await).await.unwrap();
+            assert!(cache.conn.is_some());
+
+            // Force an error with a broken write; `WriterCache::run` must
+            // invalidate the cached connection automatically.
+            let bad = ThreadWrite::new("broken".into(), b"not-json".to_vec());
+            let err = cache.run(&db, async |conn| commit_on(conn, &[&bad], &[], None).await).await;
+            assert!(err.is_err());
+            assert!(cache.conn.is_none());
+
+            // Next write reconnects cleanly and succeeds.
+            let doc2 = json!({"id": "t2", "cwd": "/test", "mode": "Ask", "total_cost": 0.0, "created_at": 2, "updated_at": 2, "items": []});
+            let w2 = ThreadWrite::new("t2".into(), serde_json::to_vec(&doc2).unwrap());
+            cache.run(&db, async |conn| commit_on(conn, &[&w2], &[], None).await).await.unwrap();
+            assert!(cache.conn.is_some());
+            drop(cache);
+            (dir, db)
+        });
+
+        let headers = load_headers_in(&db, &["t1", "t2"]).unwrap();
+        assert_eq!(headers.len(), 2);
+        assert!(headers["t1"].is_ok());
+        assert!(headers["t2"].is_ok());
+
+        drop(db);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn load_headers_batches_live_threads_and_isolates_corrupt_rows() {
+        let (dir, db, ids) = block_on(async {
+            let dir = std::env::temp_dir().join(format!("hal-hdrs-{}", uuid::Uuid::new_v4()));
+            let (db, _, _) = open(&dir).await.unwrap();
+            let mut ids = Vec::with_capacity(101);
+            for i in 0..101 {
+                let id = format!("live-{i}");
+                let doc = json!({
+                    "id": id,
+                    "cwd": "/test",
+                    "mode": "Ask",
+                    "total_cost": 0.0,
+                    "created_at": 1700000000 + i,
+                    "updated_at": 1700000000 + i,
+                    "items": [
+                        {"id": 1, "kind": {"Notice": {"text": "a", "error": false}}},
+                        {"id": 2, "kind": {"Notice": {"text": "b", "error": false}}}
+                    ],
+                });
+                let w = ThreadWrite::new(id.clone(), serde_json::to_vec(&doc).unwrap());
+                commit(&db, &[&w], &[], None).await.unwrap();
+                ids.push(id);
+            }
+            // Insert one corrupt metadata row directly.
+            let c = db.connect().unwrap();
+            c.execute("INSERT INTO threads(id, metadata) VALUES ('corrupt', '{bad')", ())
+                .await
+                .unwrap();
+            drop(c);
+            (dir, db, ids)
+        });
+
+        // Span past the 500-id chunk boundary so both chunks return real rows.
+        let fillers: Vec<String> = (0..450).map(|i| format!("absent-{i}")).collect();
+        let mut query_ids: Vec<&str> = Vec::with_capacity(553);
+        query_ids.extend(ids[..100].iter().map(String::as_str));
+        query_ids.extend(fillers.iter().map(String::as_str));
+        query_ids.push("corrupt");
+        query_ids.push(ids[100].as_str());
+        query_ids.push("missing");
+        assert!(query_ids.len() > 500);
+
+        let loaded = load_headers_in(&db, &query_ids).unwrap();
+        assert_eq!(loaded.len(), 102);
+        assert!(!loaded.contains_key("missing"));
+        assert!(loaded["corrupt"].is_err());
+        for id in &ids {
+            let (snap, count) = loaded[id].as_ref().unwrap();
+            assert_eq!(snap.id, *id);
+            assert_eq!(*count, 2);
+        }
+
+        drop(db);
+        fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -256,6 +256,7 @@ struct Revs {
     unconfirmed: bool,
 }
 
+#[expect(clippy::struct_excessive_bools, reason = "independent runtime flags on AppState")]
 pub struct AppState {
     pub projects: Vec<Project>,
     /// Conversations with no project, each working in a folder the app made
@@ -317,6 +318,13 @@ pub struct AppState {
     retry_at: Option<Instant>,
     /// Paces those retries while saves keep failing.
     save_retry: Retry,
+    /// Whether anything persisted in [`Index`] has changed since the last
+    /// collected index save (or needs saving after startup repair/migration).
+    index_dirty: bool,
+    /// Live thread ids included in the last persisted [`Index`], so a thread
+    /// transitioning out of (or into) `is_disposable_empty` automatically marks
+    /// `index_dirty`.
+    indexed_threads: HashSet<String>,
     /// Permission mode new threads start in: the last one the user picked
     /// (never Plan), defaulting to Auto.
     last_mode: PermissionMode,
@@ -416,6 +424,8 @@ impl AppState {
             retry_task: None,
             retry_at: None,
             save_retry: Retry::new(SAVE_RETRY, SAVE_RETRY_MAX),
+            index_dirty: false,
+            indexed_threads: HashSet::new(),
             last_mode: PermissionMode::Auto,
             revs: HashMap::new(),
             next_rev: 1,
@@ -458,6 +468,7 @@ impl AppState {
         this.next_archive_gen = next;
         if numbered {
             // Kept, so they keep these generations after a restart.
+            this.index_dirty = true;
             this.schedule_save(cx);
         }
         crate::handoff::discard_unclaimed();
@@ -506,27 +517,64 @@ impl AppState {
         // Projects in the scratch root (an index edited, or from before the
         // check): never projects, so their threads have no project.
         let mut stray = Vec::new();
+        let mut kept_entries: Vec<(&ProjectEntry, Option<PathBuf>)> = Vec::new();
         for entry in &index.projects {
             if crate::scratch::is_inside(&entry.path) {
                 log!("[store] {} isn't a project: its threads have none", entry.path.display());
                 stray.push(entry);
+                self.index_dirty = true;
                 continue;
             }
             let fold_into = if entry.path.is_dir() {
                 None
             } else {
                 match gone_worktree_main(&entry.path) {
-                    Some(main) => Some(main),
-                    None => continue,
+                    Some(main) => {
+                        self.index_dirty = true;
+                        Some(main)
+                    }
+                    None => {
+                        self.index_dirty = true;
+                        continue;
+                    }
                 }
             };
+            kept_entries.push((entry, fold_into));
+        }
+        // Batch all live thread headers in one SQLite query on one connection
+        // and cache `git::checkout` by directory across threads sharing a folder.
+        let all_ids: Vec<&str> = kept_entries
+            .iter()
+            .flat_map(|(entry, _)| entry.threads.iter().map(String::as_str))
+            .chain(index.projectless.threads.iter().map(String::as_str))
+            .chain(stray.iter().flat_map(|p| p.threads.iter().map(String::as_str)))
+            .collect();
+        let mut headers = store::database::load_headers(&all_ids);
+        let mut checkouts: HashMap<PathBuf, Option<crate::git::Checkout>> = HashMap::new();
+        let mut lookup_checkout = |dir: &Path| -> Option<crate::git::Checkout> {
+            if let Some(cached) = checkouts.get(dir) {
+                return cached.clone();
+            }
+            let found = crate::git::checkout(dir);
+            checkouts.insert(dir.to_path_buf(), found.clone());
+            found
+        };
+        for (entry, fold_into) in kept_entries {
             let mut threads = Vec::new();
             // The ids kept (no file: dropped), and whether each is unreadable.
             let mut kept: Vec<(&str, bool)> = Vec::new();
             for id in &entry.threads {
-                let thread = match Self::restore_thread(id, cx) {
+                let thread = match Self::restore_batched_thread(
+                    id,
+                    &mut headers,
+                    &mut lookup_checkout,
+                    cx,
+                ) {
                     Ok(Some(thread)) => thread,
-                    Ok(None) => continue,
+                    Ok(None) => {
+                        self.index_dirty = true;
+                        continue;
+                    }
                     Err(err) => {
                         log!("[store] couldn't restore thread {id}: {err:#}");
                         kept.push((id, true));
@@ -534,6 +582,7 @@ impl AppState {
                     }
                 };
                 kept.push((id, false));
+                self.indexed_threads.insert(id.clone());
                 self.register_thread(&thread, cx);
                 threads.push(thread);
             }
@@ -565,16 +614,21 @@ impl AppState {
         let mut kept: Vec<(&str, bool)> = Vec::new();
         let ids = index.projectless.threads.iter().chain(stray.iter().flat_map(|p| &p.threads));
         for id in ids {
-            let thread = match Self::restore_thread(id, cx) {
-                Ok(Some(thread)) => thread,
-                Ok(None) => continue,
-                Err(err) => {
-                    log!("[store] couldn't restore thread {id}: {err:#}");
-                    kept.push((id, true));
-                    continue;
-                }
-            };
+            let thread =
+                match Self::restore_batched_thread(id, &mut headers, &mut lookup_checkout, cx) {
+                    Ok(Some(thread)) => thread,
+                    Ok(None) => {
+                        self.index_dirty = true;
+                        continue;
+                    }
+                    Err(err) => {
+                        log!("[store] couldn't restore thread {id}: {err:#}");
+                        kept.push((id, true));
+                        continue;
+                    }
+                };
             kept.push((id, false));
+            self.indexed_threads.insert(id.clone());
             thread.update(cx, |t, _| {
                 // One with no scratch id (it shouldn't happen) gets one of
                 // its own rather than working wherever it was recorded.
@@ -600,6 +654,7 @@ impl AppState {
             for project in &mut self.projects {
                 project.threads.sort_by_key(|t| std::cmp::Reverse(t.read(cx).updated_at));
             }
+            self.index_dirty = true;
         }
     }
 
@@ -717,6 +772,45 @@ impl AppState {
         })))
     }
 
+    fn restore_batched_thread(
+        id: &str,
+        headers: &mut anyhow::Result<
+            HashMap<String, anyhow::Result<(store::ThreadSnapshot, usize)>>,
+        >,
+        lookup_checkout: &mut impl FnMut(&Path) -> Option<crate::git::Checkout>,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<Option<Entity<Thread>>> {
+        let Ok(map) = headers else {
+            return Self::restore_thread(id, cx);
+        };
+        let Some(entry) = map.remove(id) else {
+            return Ok(None);
+        };
+        let header = entry?;
+        Self::restore_thread_with_header(id, header, lookup_checkout, cx).map(Some)
+    }
+
+    fn restore_thread_with_header(
+        id: &str,
+        header: (store::ThreadSnapshot, usize),
+        lookup_checkout: &mut impl FnMut(&Path) -> Option<crate::git::Checkout>,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<Entity<Thread>> {
+        let reader = store::database::ThreadReader::new(id)?;
+        let mut thread = Thread::restore_with_header(
+            reader,
+            header,
+            crate::handoff::has_thread(id),
+            lookup_checkout,
+        )?;
+        Ok(cx.new(|cx| {
+            if let Some(handoff) = crate::handoff::take_thread(id) {
+                thread.adopt(handoff, cx);
+            }
+            thread
+        }))
+    }
+
     // ---- Queries -------------------------------------------------------------
 
     pub fn all_threads(&self) -> impl Iterator<Item = &Entity<Thread>> {
@@ -812,8 +906,10 @@ impl AppState {
             // Plan is a one-off step, not a default to start threads in.
             if let ThreadEvent::ModeChosen(mode) = event
                 && *mode != PermissionMode::Plan
+                && this.last_mode != *mode
             {
                 this.last_mode = *mode;
+                this.index_dirty = true;
             }
             this.changes.threads.entry(thread.read(cx).id.clone()).or_default();
             this.schedule_save(cx);
@@ -1040,6 +1136,7 @@ impl AppState {
                 if let Some(old) = old {
                     cx.background_spawn(async move { crate::project_icon::remove(&old) }).detach();
                 }
+                this.index_dirty = true;
                 this.schedule_save(cx);
                 this.list_changed(cx);
             })
@@ -1084,6 +1181,7 @@ impl AppState {
         let id = thread.read(cx).id.clone();
         thread.update(cx, |t, cx| t.load_history(cx));
         self.active = Some(thread);
+        self.index_dirty = true;
         cx.emit(AppEvent::ActiveThreadChanged(Some(id)));
         self.schedule_save(cx);
         self.list_changed(cx);
@@ -1316,6 +1414,7 @@ impl AppState {
         });
         self.register_thread(&thread, cx);
         self.projectless.threads.insert(0, thread.clone());
+        self.index_dirty = true;
         cx.emit(AppEvent::ThreadCreated(thread.read(cx).id.clone()));
         self.activate(thread.clone(), cx);
         thread
@@ -1396,6 +1495,7 @@ impl AppState {
         let found = self.projects.iter().position(|p| p.path == path);
         if found.is_none() {
             self.projects.insert(0, Project::new(path, Vec::new(), Vec::new()));
+            self.index_dirty = true;
         }
         Some(found.unwrap_or(0))
     }
@@ -1442,6 +1542,7 @@ impl AppState {
         });
         self.register_thread(&thread, cx);
         self.projects[project_ix].threads.insert(0, thread.clone());
+        self.index_dirty = true;
         cx.emit(AppEvent::ThreadCreated(thread.read(cx).id.clone()));
         self.activate(thread.clone(), cx);
         thread
@@ -1677,6 +1778,7 @@ impl AppState {
         let thread = cx.new(|_| new);
         self.register_thread(&thread, cx);
         self.group_mut(group).threads.insert(0, thread.clone());
+        self.index_dirty = true;
         cx.emit(AppEvent::ThreadCreated(thread.read(cx).id.clone()));
         self.schedule_save(cx);
         self.list_changed(cx);
@@ -1767,6 +1869,7 @@ impl AppState {
         });
         let at = project.threads.iter().position(|t| t == parent).map_or(0, |i| i + 1);
         project.threads.insert(at, fork.clone());
+        self.index_dirty = true;
         self.register_thread(&fork, cx);
         cx.emit(AppEvent::ThreadCreated(fork.read(cx).id.clone()));
         if activate {
@@ -1833,6 +1936,7 @@ impl AppState {
             .position(|t| t.read(cx).updated_at <= updated_at)
             .unwrap_or(threads.len());
         threads.insert(at, thread.clone());
+        self.index_dirty = true;
         let id = thread.read(cx).id.clone();
         cx.emit(AppEvent::ThreadCreated(id.clone()));
         self.schedule_save(cx);
@@ -1895,6 +1999,7 @@ impl AppState {
             self.next_archive_gen += 1;
             self.archived.insert(0, entry);
             self.archive_rev += 1;
+            self.index_dirty = true;
             self.next_archive_gen - 1
         });
         self.schedule_save(cx);
@@ -1924,7 +2029,7 @@ impl AppState {
     /// database yet ([`Self::archived_copy`]), to read it from: `None`
     /// when the database has it.
     pub fn archived_bytes(&self, id: &str) -> Option<Vec<u8>> {
-        self.archived_copy(id).map(|write| write.bytes.clone())
+        self.archived_copy(id).and_then(|write| write.raw_bytes().map(<[u8]>::to_vec))
     }
 
     /// Delete archived thread `id` for good, only if `generation` is its
@@ -1954,6 +2059,7 @@ impl AppState {
         self.deleted.push(entry.id);
         self.release_scratch(entry.scratch, crate::scratch::Removal::Whole, cx);
         self.archive_rev += 1;
+        self.index_dirty = true;
         self.schedule_save(cx);
         self.list_changed(cx);
     }
@@ -2012,6 +2118,7 @@ impl AppState {
             Group::Projectless
         };
         self.group_mut(group).threads.insert(0, thread.clone());
+        self.index_dirty = true;
         // The index lists it again, but its file has to be there for that:
         // rewrite it in case it was archived before the last save.
         thread.update(cx, |t, _| t.mark_persist_dirty());
@@ -2030,6 +2137,7 @@ impl AppState {
             return;
         };
         if move_to(&mut self.projects, from, to) {
+            self.index_dirty = true;
             self.schedule_save(cx);
             self.list_changed(cx);
         }
@@ -2054,6 +2162,7 @@ impl AppState {
         let was_active = self.active.as_ref().is_some_and(|a| threads.contains(a));
         if was_active {
             self.active = None;
+            self.index_dirty = true;
         }
         let ids: Vec<String> = threads.iter().map(|t| t.read(cx).id.clone()).collect();
         let archived = ids.iter().try_for_each(|id| self.archive_thread(id, cx).map(drop));
@@ -2064,6 +2173,7 @@ impl AppState {
             if let Some(icon) = self.projects.remove(pix).picked_icon {
                 cx.background_spawn(async move { crate::project_icon::remove(&icon) }).detach();
             }
+            self.index_dirty = true;
             self.schedule_save(cx);
             self.list_changed(cx);
         }
@@ -2072,6 +2182,7 @@ impl AppState {
             if self.remote_active.is_some() {
                 // The user is in a remote thread: it stays the active one.
                 self.active = next;
+                self.index_dirty = true;
                 self.schedule_save(cx);
                 return archived;
             }
@@ -2104,6 +2215,7 @@ impl AppState {
             return;
         };
         if move_to(&mut project.threads, from, to) {
+            self.index_dirty = true;
             self.schedule_save(cx);
             self.list_changed(cx);
         }
@@ -2136,6 +2248,7 @@ impl AppState {
             .map_or(project.pinned.len(), |(ix, _)| ix);
         project.pinned.insert(at, id.to_owned());
         if project.pinned != before {
+            self.index_dirty = true;
             self.schedule_save(cx);
             self.list_changed(cx);
         }
@@ -2150,6 +2263,7 @@ impl AppState {
             changed |= project.pinned.len() != len;
         }
         if changed {
+            self.index_dirty = true;
             self.schedule_save(cx);
             self.list_changed(cx);
         }
@@ -2272,6 +2386,7 @@ impl AppState {
                 project.pinned.retain(|p| !ids.contains(p));
             }
             self.projects[to].threads.splice(0..0, movers);
+            self.index_dirty = true;
         }
         self.schedule_save(cx);
         self.list_changed(cx);
@@ -2366,6 +2481,7 @@ impl AppState {
         let pix = self.group_of(&thread)?;
         self.group_mut(pix).threads.retain(|t| t != &thread);
         self.group_mut(pix).pinned.retain(|p| p != id);
+        self.index_dirty = true;
         thread.update(cx, |t, cx| t.interrupt(cx)).ok();
         self.revs.remove(id);
         cx.emit(AppEvent::ThreadDeleted(id.to_owned()));
@@ -2422,6 +2538,7 @@ impl AppState {
             crate::scratch::Removal::Whole => {
                 if !self.scratch_reclaim.contains(&scratch) {
                     self.scratch_reclaim.push(scratch);
+                    self.index_dirty = true;
                 }
                 self.schedule_save(cx);
             }
@@ -2460,6 +2577,7 @@ impl AppState {
             }
         }
         if changed {
+            self.index_dirty = true;
             self.schedule_save(cx);
         }
         if go.is_empty() {
@@ -2478,17 +2596,23 @@ impl AppState {
                 })
                 .await;
             this.update(cx, |this, cx| {
+                let mut removed_any = false;
                 for (id, result) in removed {
                     this.reclaiming.remove(&id);
                     this.reclaim_due.remove(&id);
                     match result {
                         Ok(_) => {
+                            let before = this.scratch_reclaim.len();
                             this.scratch_reclaim.retain(|r| r != &id);
+                            removed_any |= this.scratch_reclaim.len() != before;
                             crate::project::forget_under(&crate::scratch::root().join(&id), cx);
                         }
                         // Listed still: the next launch tries again.
                         Err(err) => log!("[scratch] couldn't remove the folder {id}: {err}"),
                     }
+                }
+                if removed_any {
+                    this.index_dirty = true;
                 }
                 this.schedule_save(cx);
             })
@@ -2786,7 +2910,9 @@ impl AppState {
             }
         }
         self.keep_unsaved(failed.threads, cx);
-        // The index needs no keeping: it's in every batch.
+        if failed.index {
+            self.index_dirty = true;
+        }
         let wait = self.save_retry.delay();
         self.schedule_retry(wait, cx);
     }
@@ -2895,7 +3021,17 @@ impl AppState {
                 .map(|w| (seq, ThreadWrite { seq: Some(w.seq.unwrap_or(seq)), ..w.clone() })),
         );
         batch.threads.extend(archived);
-        let mut index = Index::default();
+        struct GroupIndex {
+            group: Group,
+            ids: Vec<String>,
+            pinned: Vec<String>,
+            icon: Option<PathBuf>,
+            path: PathBuf,
+        }
+        let mut need_index = all || self.index_dirty;
+        let mut scratch_unused = Vec::new();
+        let mut group_ids: Vec<GroupIndex> = Vec::new();
+        let mut scratch_holders: BTreeMap<String, String> = BTreeMap::new();
         for (group, project) in self.groups_by_kind() {
             let mut ids = Vec::new();
             let mut orphans = Vec::new();
@@ -2909,14 +3045,22 @@ impl AppState {
                         // Saved over a restart (see `save_now`): drop the file now.
                         orphan =
                             std::mem::take(&mut thread.persisted_empty).then(|| thread.id.clone());
+                        if orphan.is_some() || self.indexed_threads.contains(&thread.id) {
+                            need_index = true;
+                        }
                         // Its folder goes at the next launch, if it's still
                         // empty and nothing else holds it then.
-                        index.scratch_unused.extend(thread.scratch.clone());
+                        if let Some(scratch) = &thread.scratch {
+                            scratch_unused.push(scratch.clone());
+                        }
                         return;
+                    }
+                    if !self.indexed_threads.contains(&thread.id) {
+                        need_index = true;
                     }
                     ids.push(thread.id.clone());
                     if let Some(scratch) = &thread.scratch {
-                        index.scratch_holders.insert(thread.id.clone(), scratch.clone());
+                        scratch_holders.insert(thread.id.clone(), scratch.clone());
                     }
                     if thread.take_persist_dirty() || all {
                         match thread.encode_changes(
@@ -2939,28 +3083,48 @@ impl AppState {
             // Only pins of threads saved here (a safety net: leaving a
             // project already takes a thread's pin away).
             let pinned = project.pinned.iter().filter(|id| ids.contains(id)).cloned().collect();
-            if group == Group::Projectless {
-                index.projectless = store::ProjectlessEntry { threads: ids, pinned };
-                continue;
-            }
-            index.projects.push(ProjectEntry {
-                path: project.path.clone(),
-                threads: ids,
-                icon: project.picked_icon.clone(),
+            group_ids.push(GroupIndex {
+                group,
+                ids,
                 pinned,
+                icon: project.picked_icon.clone(),
+                path: project.path.clone(),
             });
         }
-        index.scratch_holders.extend(self.unreadable_scratch.clone());
-        index.scratch_reclaim.clone_from(&self.scratch_reclaim);
-        self.reclaim_batches.push((seq, self.scratch_reclaim.clone()));
-        index.active_thread = self.active.as_ref().map(|t| t.read(cx).id.clone());
-        index.manual_order = true;
-        index.last_mode = Some(self.last_mode);
-        index.archived.clone_from(&self.archived);
-        index.next_archive_gen = self.next_archive_gen;
-        match store::encode_index(&index) {
-            Ok(index) => batch.index = Some(index),
-            Err(err) => batch.encoding_error = Some(err.context("encoding the project index")),
+        if need_index {
+            let mut next_indexed = HashSet::new();
+            let mut index = Index::default();
+            for GroupIndex { group, ids, pinned, icon, path } in group_ids {
+                for id in &ids {
+                    next_indexed.insert(id.clone());
+                }
+                if group == Group::Projectless {
+                    index.projectless = store::ProjectlessEntry { threads: ids, pinned };
+                    continue;
+                }
+                index.projects.push(ProjectEntry { path, threads: ids, icon, pinned });
+            }
+            index.scratch_unused = scratch_unused;
+            index.scratch_holders = scratch_holders;
+            index.scratch_holders.extend(self.unreadable_scratch.clone());
+            index.scratch_reclaim.clone_from(&self.scratch_reclaim);
+            self.reclaim_batches.push((seq, self.scratch_reclaim.clone()));
+            index.active_thread = self.active.as_ref().map(|t| t.read(cx).id.clone());
+            index.manual_order = true;
+            index.last_mode = Some(self.last_mode);
+            index.archived.clone_from(&self.archived);
+            index.next_archive_gen = self.next_archive_gen;
+            match store::encode_index(&index) {
+                Ok(encoded) => {
+                    batch.index = Some(encoded);
+                    self.index_dirty = false;
+                    self.indexed_threads = next_indexed;
+                }
+                Err(err) => {
+                    self.index_dirty = true;
+                    batch.encoding_error = Some(err.context("encoding the project index"));
+                }
+            }
         }
         batch
     }
@@ -3913,26 +4077,26 @@ mod tests {
     fn unarchiving_takes_the_newest_copy_queued_or_in_flight() {
         let write = |id: &str, bytes: &str, seq: Option<u64>| ThreadWrite {
             id: id.into(),
-            bytes: bytes.into(),
+            payload: store::ThreadPayload::Raw(bytes.into()),
             from: Some(0),
             seq,
         };
         // A failed v1 (batch 5) back in the queue; v2 being written (batch 6).
         let queued = [write("a", "v1", Some(5)), write("b", "b", None)];
         let in_flight = [(6, write("a", "v2", Some(6))), (6, write("c", "c", Some(6)))];
-        assert_eq!(newest_copy("a", &queued, &in_flight).unwrap().bytes, b"v2");
-        assert_eq!(newest_copy("c", &queued, &in_flight).unwrap().bytes, b"c");
+        assert_eq!(newest_copy("a", &queued, &in_flight).unwrap().raw_bytes().unwrap(), b"v2");
+        assert_eq!(newest_copy("c", &queued, &in_flight).unwrap().raw_bytes().unwrap(), b"c");
         assert_eq!(newest_copy("x", &queued, &in_flight), None);
         // Archived again since: newer than anything with a place.
         let queued = [write("a", "v3", None)];
-        assert_eq!(newest_copy("a", &queued, &in_flight).unwrap().bytes, b"v3");
+        assert_eq!(newest_copy("a", &queued, &in_flight).unwrap().raw_bytes().unwrap(), b"v3");
     }
 
     #[test]
     fn a_failed_archived_write_goes_back_unless_a_newer_one_is_queued() {
         let write = |bytes: &str, seq: Option<u64>| ThreadWrite {
             id: "a".into(),
-            bytes: bytes.into(),
+            payload: store::ThreadPayload::Raw(bytes.into()),
             from: Some(0),
             seq,
         };
@@ -5481,5 +5645,113 @@ mod scratch_tests {
         }))
         .unwrap();
         assert!(thread.scratch.is_none() && thread.scratch_pending.is_none());
+    }
+
+    #[test]
+    fn index_dirty_gates_streaming_deltas_and_tracks_mutations_and_retries() {
+        let app = gpui::TestAppContext::single();
+        let state = fresh(&app);
+        app.run_until_parked();
+        let dir = std::env::temp_dir().join(format!("hal-idx-gate-{}", scratch::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let (t1, t2) = app.update(|cx| {
+            state.update(cx, |s, cx| {
+                s.add_project_now(dir.clone(), cx);
+                // Seed 200 archived entries to exercise the non-trivial Index payload.
+                for i in 0..200u64 {
+                    s.archived.push(ArchivedEntry {
+                        id: format!("arch-{i}"),
+                        title: Some(format!("Archived thread {i}")),
+                        project: dir.clone(),
+                        preview: "preview".into(),
+                        parent: None,
+                        updated_at: 1000 + i,
+                        archived_at: 2000 + i,
+                        archive_gen: i + 1,
+                        scratch: None,
+                        projectless: false,
+                    });
+                }
+                s.next_archive_gen = 201;
+                s.index_dirty = true;
+                let t1 = s.projects[0].threads[0].clone();
+                t1.update(cx, |t, _| t.notice("first message", false));
+                let t2 = s.start_thread_with(dir.clone(), None, NewThread::default(), cx);
+                t2.update(cx, |t, _| t.notice("second thread", false));
+                // Initial save writes Index and clears index_dirty.
+                let init = s.collect_save(false, &[], cx);
+                assert!(init.index.is_some());
+                assert!(!s.index_dirty);
+                (t1, t2)
+            })
+        });
+
+        // 50 streaming-delta collect_save(false) calls produce 0 Index serializations.
+        let mut index_saves = 0usize;
+        app.update(|cx| {
+            for i in 0..50 {
+                t1.update(cx, |t, _| t.notice(format!("delta {i}"), false));
+                let batch = state.update(cx, |s, cx| s.collect_save(false, &[], cx));
+                if batch.index.is_some() {
+                    index_saves += 1;
+                }
+                assert_eq!(batch.threads.len(), 1);
+            }
+        });
+        assert_eq!(index_saves, 0);
+
+        // Mutations to Index fields mark index_dirty = true and persist Index.
+        app.update(|cx| {
+            state.update(cx, |s, cx| {
+                let id1 = t1.read(cx).id.clone();
+                let id2 = t2.read(cx).id.clone();
+
+                // Active thread change
+                s.activate(t2.clone(), cx);
+                assert!(s.collect_save(false, &[], cx).index.is_some());
+                assert!(s.collect_save(false, &[], cx).index.is_none());
+
+                // Pin & unpin
+                s.pin_thread(&id1, None, cx);
+                assert!(s.collect_save(false, &[], cx).index.is_some());
+                s.unpin_thread(&id1, cx);
+                assert!(s.collect_save(false, &[], cx).index.is_some());
+
+                // Thread reorder
+                s.move_thread(&id1, 0, cx);
+                assert!(s.collect_save(false, &[], cx).index.is_some());
+
+                // Failed save with index = true re-marks index_dirty for retry.
+                // Seed a prior failure so `save_failed` doesn't dispatch a toast
+                // to the uninitialized `PluginRegistry` in this unit test.
+                s.save_retry.failed("prior", Instant::now());
+                s.save_failed(
+                    SaveError {
+                        threads: Vec::new(),
+                        index: true,
+                        deleted: Vec::new(),
+                        error: anyhow::anyhow!("disk full"),
+                    },
+                    cx,
+                );
+                assert!(s.index_dirty);
+                assert!(s.collect_save(false, &[], cx).index.is_some());
+                assert!(!s.index_dirty);
+
+                // Empty-to-non-empty thread transition automatically marks index_dirty.
+                let empty = s.new_thread_in(0, None, &[], cx);
+                assert!(s.collect_save(false, &[], cx).index.is_some());
+                empty.update(cx, |t, _| t.notice("now non-empty", false));
+                drop(empty);
+                assert!(s.collect_save(false, &[], cx).index.is_some());
+                assert!(s.collect_save(false, &[], cx).index.is_none());
+
+                // Archiving marks index_dirty.
+                s.archive_thread(&id2, cx).unwrap();
+                assert!(s.collect_save(false, &[], cx).index.is_some());
+            });
+        });
+        drop(std::fs::remove_dir_all(&dir));
     }
 }

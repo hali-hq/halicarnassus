@@ -1092,6 +1092,19 @@ impl Thread {
         mode: PermissionMode,
         provider: Option<String>,
     ) -> Self {
+        let checkout = git::checkout(&cwd);
+        Self::with_provider_and_checkout(cwd, model, effort, mode, provider, checkout)
+    }
+
+    #[expect(clippy::too_many_lines, reason = "struct initializer for Thread's fields")]
+    fn with_provider_and_checkout(
+        cwd: PathBuf,
+        model: Option<String>,
+        effort: Option<String>,
+        mode: PermissionMode,
+        provider: Option<String>,
+        checkout: Option<git::Checkout>,
+    ) -> Self {
         let model = model.map(|value| match provider.as_deref() {
             Some(id) if !value.strip_prefix(id).is_some_and(|rest| rest.starts_with(':')) => {
                 format!("{id}:{value}")
@@ -1105,7 +1118,7 @@ impl Thread {
             id: uuid::Uuid::new_v4().to_string(),
             title: None,
             pending_title: None,
-            checkout: git::checkout(&cwd),
+            checkout,
             cwd,
             work_dir: None,
             moved_from: None,
@@ -1321,7 +1334,19 @@ impl Thread {
     /// notices also append to the saved items. Idle threads need only a
     /// header until a pane, provider or other history consumer asks.
     pub fn restore(reader: ThreadReader, handed_over: bool) -> anyhow::Result<Option<Self>> {
-        let Some((mut snapshot, count)) = reader.header()? else { return Ok(None) };
+        let Some(header) = reader.header()? else { return Ok(None) };
+        Self::restore_with_header(reader, header, handed_over, &mut git::checkout).map(Some)
+    }
+
+    /// Like [`Self::restore`], using a pre-fetched `(snapshot, item_count)`
+    /// header from a batched startup query and a caller-provided checkout
+    /// lookup cache.
+    pub fn restore_with_header(
+        reader: ThreadReader,
+        (mut snapshot, count): (ThreadSnapshot, usize),
+        handed_over: bool,
+        lookup_checkout: &mut impl FnMut(&Path) -> Option<git::Checkout>,
+    ) -> anyhow::Result<Self> {
         let deferred = count != 0
             && !handed_over
             && snapshot.worktree_pending.is_none()
@@ -1341,7 +1366,7 @@ impl Thread {
         // Saved before the read cursor: all read, which is only known
         // once the deferred history is in (`set_items`).
         let all_read = snapshot.unread_from.is_none();
-        let mut thread = Self::restore_snapshot(snapshot, true);
+        let mut thread = Self::restore_snapshot_with_checkout(snapshot, true, lookup_checkout);
         if !handed_over {
             thread.settle_interrupted();
         }
@@ -1360,7 +1385,7 @@ impl Thread {
                 tail_loading: None,
             });
         }
-        Ok(Some(thread))
+        Ok(thread)
     }
 
     pub fn item_count(&self) -> usize {
@@ -1558,7 +1583,15 @@ impl Thread {
         Self::restore_snapshot(snapshot, false)
     }
 
-    fn restore_snapshot(mut snapshot: ThreadSnapshot, persisted: bool) -> Self {
+    fn restore_snapshot(snapshot: ThreadSnapshot, persisted: bool) -> Self {
+        Self::restore_snapshot_with_checkout(snapshot, persisted, &mut git::checkout)
+    }
+
+    fn restore_snapshot_with_checkout(
+        mut snapshot: ThreadSnapshot,
+        persisted: bool,
+        lookup_checkout: &mut impl FnMut(&Path) -> Option<git::Checkout>,
+    ) -> Self {
         // Saved while git was making the worktree it moved into: whether git
         // finished isn't known, so it goes back to where it was.
         let moved_to = snapshot
@@ -1572,12 +1605,15 @@ impl Thread {
                 (snapshot.session_id.is_some() || snapshot.worktree.is_some())
                     .then(|| agent::CLAUDE.into())
             });
-        let mut thread = Self::with_provider(
+        let checkout =
+            lookup_checkout(Self::resolve_work_dir(snapshot.work_dir.as_deref(), &snapshot.cwd));
+        let mut thread = Self::with_provider_and_checkout(
             snapshot.cwd,
             snapshot.model,
             snapshot.effort,
             snapshot.mode,
             provider,
+            checkout,
         );
         thread.id = snapshot.id;
         thread.title = snapshot.title.map(Into::into);
@@ -1599,10 +1635,7 @@ impl Thread {
         thread.finished_unseen = snapshot.finished_unseen && !snapshot.background;
         thread.claude_config_dir = snapshot.claude_config_dir;
         thread.account = snapshot.account;
-        if snapshot.work_dir.is_some() {
-            thread.work_dir = snapshot.work_dir;
-            thread.checkout = git::checkout(thread.work_dir());
-        }
+        thread.work_dir = snapshot.work_dir;
         thread.moved_from = snapshot.moved_from;
         thread.began_in = snapshot.began_in;
         thread.scratch = snapshot.scratch.filter(|id| crate::scratch::valid_id(id));
@@ -1791,11 +1824,15 @@ impl Thread {
     /// Where the session is working now: `cwd` unless Claude moved. Never
     /// the scratch root, which no one works in: a session that says it moved
     /// there is shown in its own folder.
-    pub fn work_dir(&self) -> &Path {
-        match self.work_dir.as_deref() {
+    fn resolve_work_dir<'a>(work_dir: Option<&'a Path>, cwd: &'a Path) -> &'a Path {
+        match work_dir {
             Some(dir) if crate::scratch::place(dir) != crate::scratch::Place::Root => dir,
-            _ => &self.cwd,
+            _ => cwd,
         }
+    }
+
+    pub fn work_dir(&self) -> &Path {
+        Self::resolve_work_dir(self.work_dir.as_deref(), &self.cwd)
     }
 
     /// Catch up with where the session is working (the end of its
@@ -1956,16 +1993,32 @@ impl Thread {
     pub fn encode_changes(&mut self, full: bool) -> anyhow::Result<store::ThreadWrite> {
         self.take_cached_history();
         if self.deferred.is_some() {
-            let bytes = store::encode_thread(&self.snapshot_with(&[]))?;
-            return Ok(store::ThreadWrite { id: self.id.clone(), bytes, from: None, seq: None });
+            let metadata = serde_json::to_string(&self.snapshot_with(&[]))?;
+            return Ok(store::ThreadWrite::split(
+                self.id.clone(),
+                metadata,
+                Vec::new(),
+                false,
+                None,
+            ));
         }
-        let mut snapshot = self.snapshot_with(&self.items);
-        let from = if full { 0 } else { self.persist_from.min(snapshot.items.len()) };
-        snapshot.items = &snapshot.items[from..];
-        let bytes = store::encode_thread(&snapshot)?;
+        let from = if full { 0 } else { self.persist_from.min(self.items.len()) };
+        let metadata = serde_json::to_string(&self.snapshot_with(&[]))?;
+        let slice = &self.items[from..];
+        let mut items = Vec::with_capacity(slice.len());
+        let mut has_turn_items = false;
+        for item in slice {
+            if matches!(
+                item.kind,
+                ItemKind::User { .. } | ItemKind::Tool(_) | ItemKind::TurnEnd { .. }
+            ) {
+                has_turn_items = true;
+            }
+            items.push((i64::try_from(item.id)?, serde_json::to_string(item)?));
+        }
         self.persist_from = usize::MAX;
         self.persisted_empty = self.items.is_empty();
-        Ok(store::ThreadWrite { id: self.id.clone(), bytes, from: Some(from), seq: None })
+        Ok(store::ThreadWrite::split(self.id.clone(), metadata, items, has_turn_items, Some(from)))
     }
 
     pub fn take_persist_dirty(&mut self) -> bool {
@@ -10211,5 +10264,76 @@ mod tests {
                 assert!(t.take_dirty().is_some_and(|from| from <= at));
             });
         });
+    }
+
+    #[test]
+    fn restore_with_header_caches_checkout_lookup_and_skips_duplicate_work_dir_lookup() {
+        let dir = std::env::temp_dir().join(format!("hal-checkout-cache-{}", uuid::Uuid::new_v4()));
+        let folder = dir.join("repo");
+        let other = dir.join("worktree");
+        let scratch_root = crate::scratch::root();
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let mut cache: std::collections::HashMap<PathBuf, Option<git::Checkout>> =
+            std::collections::HashMap::new();
+        let looked_up: std::cell::RefCell<Vec<PathBuf>> = std::cell::RefCell::new(Vec::new());
+        let mut lookup = |p: &Path| -> Option<git::Checkout> {
+            if let Some(hit) = cache.get(p) {
+                return hit.clone();
+            }
+            looked_up.borrow_mut().push(p.to_path_buf());
+            let found = git::checkout(p);
+            cache.insert(p.to_path_buf(), found.clone());
+            found
+        };
+
+        let make_snap =
+            |id: String, cwd: &Path, work_dir: Option<&Path>| -> store::ThreadSnapshot {
+                serde_json::from_value(serde_json::json!({
+                    "id": id,
+                    "title": null,
+                    "cwd": cwd,
+                    "work_dir": work_dir,
+                    "model": null,
+                    "mode": "Auto",
+                    "session_id": null,
+                    "total_cost": 0.0,
+                    "created_at": 1,
+                    "updated_at": 1,
+                    "items": []
+                }))
+                .unwrap()
+            };
+
+        // 50 threads in `folder` (no work_dir): 1 lookup on `folder`.
+        for i in 0..50 {
+            let _ = Thread::restore_snapshot_with_checkout(
+                make_snap(format!("same-{i}"), &folder, None),
+                true,
+                &mut lookup,
+            );
+        }
+        assert_eq!(*looked_up.borrow(), [folder.clone()]);
+
+        // Thread with a distinct `work_dir`: looks up `other` once, NOT `folder` again.
+        let t_distinct = Thread::restore_snapshot_with_checkout(
+            make_snap("distinct".into(), &folder, Some(&other)),
+            true,
+            &mut lookup,
+        );
+        assert_eq!(t_distinct.work_dir(), other.as_path());
+        assert_eq!(*looked_up.borrow(), [folder.clone(), other.clone()]);
+
+        // Thread whose `work_dir` is the scratch root falls back to `cwd` (`folder`),
+        // matching `Thread::work_dir()` and never probing the scratch root.
+        let t_scratch = Thread::restore_snapshot_with_checkout(
+            make_snap("scratch-root".into(), &folder, Some(&scratch_root)),
+            true,
+            &mut lookup,
+        );
+        assert_eq!(t_scratch.work_dir(), folder.as_path());
+        assert_eq!(*looked_up.borrow(), [folder, other]);
+
+        drop(std::fs::remove_dir_all(&dir));
     }
 }
