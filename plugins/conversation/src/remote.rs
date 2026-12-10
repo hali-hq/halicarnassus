@@ -58,7 +58,7 @@ pub fn classify_banner(
 
 /// Compact banner rendered above a remote transcript that already has cached
 /// items to read.
-pub fn status_banner(server_name: &str, kind: &BannerKind) -> El {
+pub fn status_banner(server_name: &str, kind: &BannerKind, max_w: f32) -> El {
     let (icon_name, fg, bg, border, message, show_settings) = match kind {
         BannerKind::Offline => (
             "alert",
@@ -120,7 +120,7 @@ pub fn status_banner(server_name: &str, kind: &BannerKind) -> El {
     div().flex_none().w_full().flex_row().justify_center().px(24.).pt(10.).pb(4.).child(
         div()
             .w_full()
-            .max_w(crate::CONTENT_MAX_W)
+            .max_w(max_w)
             .flex_row()
             .items_center()
             .gap(8.)

@@ -210,7 +210,8 @@ pub fn read_through(
     if let Some(id) = key.strip_prefix(END).and_then(|end| end.strip_prefix('@')) {
         return id.parse().ok();
     }
-    if key == DIVIDER {
+    // With the column's width after it, if not the default.
+    if key.starts_with(DIVIDER) {
         return divider.and_then(before);
     }
     if let Some(first) = key.strip_prefix("g:").and_then(|g| g.split(':').next()) {
@@ -494,6 +495,8 @@ mod tests {
         let open = [Row::Item(0), Row::Header { group, folded: false }, Row::Item(1)];
         assert_eq!(read_through("g:1:3:2:ok:o:0", &open, &ids, None), Some(0));
         assert_eq!(read_through(DIVIDER, &open, &ids, Some(3)), Some(2));
+        // At a width other than the default, its key says which.
+        assert_eq!(read_through("unreadw2", &open, &ids, Some(3)), Some(2));
         assert_eq!(read_through(DIVIDER, &open, &ids, Some(0)), None);
         assert_eq!(read_through("end", &open, &ids, None), Some(7));
         // Rows changed since the host measured: an item no row shows.

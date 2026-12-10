@@ -51,6 +51,14 @@ pub fn extend() {
             summary: String::new(),
             order: 100,
         },
+        // Settings › Layout › Conversation, beside Workspaces.
+        hal_sdk::settings_subsection(
+            "hal.plugins/layout",
+            crate::width::SETTINGS,
+            "Conversation",
+            "message",
+            2,
+        ),
     ]);
 }
 

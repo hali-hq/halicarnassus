@@ -30,9 +30,9 @@ mod secret;
 mod subthreads;
 mod time;
 mod unread;
+mod width;
 
 const ID: &str = "hal.conversation";
-const CONTENT_MAX_W: f32 = 760.;
 /// The composer's width at most (`CONTENT_MAX_W` in `plugins/composer`).
 const COMPOSER_MAX_W: f32 = 780.;
 /// Subagent steps shown under a collapsed, still-running Agent call.
@@ -130,6 +130,8 @@ struct Conversation {
     /// Views whose visit ended as they left the screen (another workspace):
     /// back on screen, they render again to start a new one.
     left: HashSet<u64>,
+    /// How wide the column is: kept in the plugin's store, not its state.
+    width: width::Width,
 }
 persist!(Conversation { drafts, counter, drawers, mentions_rev, worktree_default });
 
@@ -227,7 +229,13 @@ impl Plugin for Conversation {
             .command("interrupt", "Interrupt the agent", Some("escape"))
             .command("fork", "Fork thread", None)
             .command("fork-last-turn", "Fork thread from its last finished turn", None)
-            .command("drawer", "Open or close the thread's drawer", Some("cmd-alt-b"));
+            .command("drawer", "Open or close the thread's drawer", Some("cmd-alt-b"))
+            .command(width::WIDER, "Conversation width: Wider", None)
+            .command(width::NARROWER, "Conversation width: Narrower", None)
+            .settings(width::SETTINGS, "Conversation", "message")
+            .setting(width::SETTING, "Conversation width", "wide narrow full column messages")
+            // Each computer's own: Settings there shows its sections.
+            .not_on_computers(width::SETTINGS);
         let built = QUESTION_KEYS
             .iter()
             .fold(built, |m, (name, title, defaults)| m.key(name, title, defaults));
@@ -248,6 +256,7 @@ impl Plugin for Conversation {
         // computer's card may not be here yet (its transcript comes once
         // shown): kept until it says the question is settled.
         self.drafts.retain(|slot, _| keep_on_load(slot));
+        self.width = width::Width::load();
         // A file or terminal tab can have focus while the last conversation
         // is still the active thread. Its shortcuts belong to its views.
         host::scope_commands(&["interrupt", "drawer", "fork", "fork-last-turn"].map(str::to_owned));
@@ -261,6 +270,10 @@ impl Plugin for Conversation {
     }
 
     fn render(&mut self, view: &ViewInfo) -> El {
+        if view.surface == width::SETTINGS {
+            let highlighted = highlighted_setting(view).as_deref() == Some(width::SETTING);
+            return width::settings(self.width, highlighted);
+        }
         self.list_marks.start(view.id);
         // A phone's Subthreads tab: its own thread (never the Mac's active
         // one) and its own touch layout, and no keyboard to claim.
@@ -465,9 +478,9 @@ impl Plugin for Conversation {
         if rest.starts_with(unread::END) {
             return div().h(24.);
         }
-        if rest == unread::DIVIDER {
+        if rest.starts_with(unread::DIVIDER) {
             return div().w_full().flex_row().justify_center().px(24.).child(
-                div().w_full().max_w(CONTENT_MAX_W).min_w_0().py(4.).child(unread_divider()),
+                div().w_full().max_w(self.width.max_w()).min_w_0().py(4.).child(unread_divider()),
             );
         }
         if let Some((earlier, loading, can_load)) = remote::parse_earlier_key(rest) {
@@ -477,7 +490,7 @@ impl Plugin for Conversation {
             return div().w_full().flex_row().justify_center().px(24.).child(
                 div()
                     .w_full()
-                    .max_w(CONTENT_MAX_W)
+                    .max_w(self.width.max_w())
                     .min_w_0()
                     .py(4.)
                     .child(tool_group(thread, header)),
@@ -544,7 +557,7 @@ impl Plugin for Conversation {
             .flex_row()
             .justify_center()
             .px(24.)
-            .child(div().w_full().max_w(CONTENT_MAX_W).min_w_0().py(4.).child(content))
+            .child(div().w_full().max_w(self.width.max_w()).min_w_0().py(4.).child(content))
     }
 
     fn handle(&mut self, view: Option<&ViewInfo>, event: UiEvent) {
@@ -583,6 +596,11 @@ impl Plugin for Conversation {
                 match last {
                     Some(k) => fork_at(&thread, k.id),
                     None => host::log("fork-last-turn: no finished turn to fork from"),
+                }
+            }
+            UiEvent::Command(c) if c == width::WIDER || c == width::NARROWER => {
+                if let Some(next) = self.width.step(c == width::WIDER) {
+                    self.set_width(next);
                 }
             }
             UiEvent::Command(c) if c == "drawer" => {
@@ -1048,6 +1066,7 @@ fn group_key(
     group: &groups::Group,
     folded: bool,
     running: bool,
+    width: width::Width,
 ) -> String {
     let first = items[group.items.start].id;
     let last = &items[group.last_call];
@@ -1060,7 +1079,13 @@ fn group_key(
         Call::Running => "incomplete",
     };
     let state = if folded { "f" } else { "o" };
-    format!("{thread}|g:{first}:{}:{count}:{status}:{state}:{}", last.id, last.rev)
+    let mut key = format!("{thread}|g:{first}:{}:{count}:{status}:{state}:{}", last.id, last.rev);
+    // A field `GroupHeader::parse` doesn't read: a new width draws it again.
+    let tag = width.key_tag();
+    if !tag.is_empty() {
+        write!(key, ":{tag}").ok();
+    }
+    key
 }
 
 /// What's kept of the conversation's state (over a reload, and in the
@@ -1223,10 +1248,13 @@ impl Conversation {
             self.set_marks(view, thread, &items, &rows, keys.len(), !has_earlier, None);
             keys.extend(self.row_keys(thread, &items, &rows, running));
             keys.push(format!("{thread}|end"));
+            let max_w = self.width.max_w();
             return div()
                 .size_full()
                 .flex_col()
-                .when_some(banner, |d, kind| d.child(remote::status_banner(&server_name, &kind)))
+                .when_some(banner, |d, kind| {
+                    d.child(remote::status_banner(&server_name, &kind, max_w))
+                })
                 .child(div().flex_1().min_h_0().child(list(transcript_list(thread), keys, true)));
         }
         if items.is_empty() {
@@ -1248,12 +1276,9 @@ impl Conversation {
                 // Not an item yet: no id for its links to look up, nor to fold it by.
                 let message =
                     user_message(thread, u64::MAX, first.text.clone(), &[], sender.as_ref(), true);
-                return div()
-                    .size_full()
-                    .flex_row()
-                    .justify_center()
-                    .px(24.)
-                    .child(div().w_full().max_w(CONTENT_MAX_W).min_w_0().py(4.).child(message));
+                return div().size_full().flex_row().justify_center().px(24.).child(
+                    div().w_full().max_w(self.width.max_w()).min_w_0().py(4.).child(message),
+                );
             }
             // Its first message may have been delivered: no greeting with
             // project and worktree menus that no longer apply, but where
@@ -1308,7 +1333,8 @@ impl Conversation {
             None => {}
         }
         if let Some(row) = divider {
-            keys.insert(row, format!("{thread}|{}", unread::DIVIDER));
+            let tag = self.width.key_tag();
+            keys.insert(row, format!("{thread}|{}{tag}", unread::DIVIDER));
         }
         self.set_marks(view, thread, &items, &rows, 0, true, divider);
         // Breathing room under the last row. Its key names the last item,
@@ -1417,6 +1443,15 @@ impl Conversation {
         div().size_full().relative().child(list(transcript_list(thread), keys, true).report_seen())
     }
 
+    /// Save `next` and draw every conversation at it.
+    fn set_width(&mut self, next: width::Width) {
+        if self.width != next {
+            self.width = next;
+            next.save();
+            host::request_render();
+        }
+    }
+
     /// The list keys of `rows` of `items`.
     fn row_keys(
         &mut self,
@@ -1428,7 +1463,9 @@ impl Conversation {
         rows.iter()
             .map(|row| match row {
                 &Row::Item(ix) => self.row_key(thread, &items[ix], items.get(ix + 1), running),
-                Row::Header { group, folded } => group_key(thread, items, group, *folded, running),
+                Row::Header { group, folded } => {
+                    group_key(thread, items, group, *folded, running, self.width)
+                }
             })
             .collect()
     }
@@ -1547,11 +1584,22 @@ impl Conversation {
         if let Some(err) = self.folder_errors.get(&slot) {
             write!(out, "#f{}", err.len()).ok();
         }
+        // Rows are cached by key: a new width draws them again.
+        let tag = self.width.key_tag();
+        if !tag.is_empty() {
+            write!(out, "#{tag}").ok();
+        }
         out
     }
 
     fn action(&mut self, action: &str) {
         let (name, arg) = action.split_once(':').unwrap_or((action, ""));
+        if name == width::ACTION {
+            if let Some(next) = width::Width::parse(arg) {
+                self.set_width(next);
+            }
+            return;
+        }
         if self.subthreads.handle_action(name, arg) {
             return;
         }
