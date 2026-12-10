@@ -1890,7 +1890,7 @@ impl Composer {
                             Some((id, title))
                         }
                         None => {
-                            let threads = all_threads.get_or_insert_with(host::threads);
+                            let threads = all_threads.get_or_insert_with(thread_summaries);
                             mention::thread_by_slug(threads, &token)
                                 .map(|t| (t.id.clone(), t.title.clone()))
                         }
@@ -2169,36 +2169,143 @@ fn command_items(
         .collect()
 }
 
-/// Other threads whose title matches `query` (most recently updated first).
-fn thread_items(query: &str, current: &str) -> Vec<CompletionItem> {
-    let query = query.to_lowercase();
-    let mut threads: Vec<ThreadSummary> = host::threads()
+/// A thread `@thread:` can name: this computer's or a paired computer's.
+struct ThreadTarget {
+    summary: ThreadSummary,
+    /// Its project: the folder here, the qualified project id on another
+    /// computer.
+    project: String,
+    /// Where the menu says it is: its project's folder name, then the
+    /// computer's name for another computer's thread.
+    place: String,
+}
+
+/// Every thread `@thread:` can name: this computer's, then each paired
+/// computer's, as last heard.
+fn thread_targets() -> Vec<ThreadTarget> {
+    let servers = host::remote_servers();
+    let names = hal_sdk::remote::display_names(&servers);
+    let shares = servers
+        .iter()
+        .zip(names)
+        .filter_map(|(server, name)| Some((name, host::remote_threads(&server.id)?)))
+        .collect();
+    targets_from(host::threads(), &host::projects(), shares)
+}
+
+/// [`thread_targets`] from what the host lists: `local` threads (each in its
+/// project among `projects`, else its folder), then the threads of each
+/// paired computer's share, by that computer's name.
+fn targets_from(
+    local: Vec<ThreadSummary>,
+    projects: &[Project],
+    shares: Vec<(String, host::RemoteShare)>,
+) -> Vec<ThreadTarget> {
+    let mut targets: Vec<ThreadTarget> = local
         .into_iter()
-        .filter(|t| t.id != current && t.title.is_some() && host::thread_item_count(&t.id) > 0)
-        .filter(|t| {
-            let title = t.title.as_deref().unwrap_or_default();
-            let (lower, slugged) = (title.to_lowercase(), slug(title));
-            query.split_whitespace().all(|word| lower.contains(word) || slugged.contains(word))
+        .map(|t| {
+            let (project, place) = match projects.iter().find(|p| p.threads.contains(&t.id)) {
+                Some(p) => (p.path.clone(), p.name.clone()),
+                None => (t.cwd.clone(), hal_sdk::remote::project_name(&t.cwd).to_owned()),
+            };
+            ThreadTarget { summary: t, project, place }
         })
         .collect();
-    threads.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
-    threads
+    for (computer, share) in shares {
+        let names: HashMap<&str, &str> =
+            share.projects.iter().map(|p| (p.id.as_str(), p.name.as_str())).collect();
+        targets.extend(share.threads.into_iter().map(|t| {
+            let name = names
+                .get(t.project.as_str())
+                .copied()
+                .unwrap_or_else(|| hal_sdk::remote::project_name(&t.path));
+            ThreadTarget {
+                place: format!("{name} · {computer}"),
+                project: t.project,
+                summary: t.summary,
+            }
+        }));
+    }
+    targets
+}
+
+/// Every thread `@thread:` can name, for [`mention::thread_by_slug`].
+fn thread_summaries() -> Vec<ThreadSummary> {
+    thread_targets().into_iter().map(|t| t.summary).collect()
+}
+
+/// Other threads whose title matches `query`: those in the composer's
+/// project first, then the rest, each most recently updated first.
+fn thread_items(query: &str, current: &str) -> Vec<CompletionItem> {
+    let targets = thread_targets();
+    // A remote draft isn't listed yet: ask for its project.
+    let project = targets
+        .iter()
+        .find(|t| t.summary.id == current)
+        .map(|t| t.project.clone())
+        .or_else(|| host::remote_thread_info(current).map(|t| t.project));
+    // A remote thread's count is only what's held here: don't ask.
+    let has_items = |id: &str| hal_sdk::is_remote(id) || host::thread_item_count(id) > 0;
+    menu_threads(targets, current, project.as_deref(), query, has_items)
         .into_iter()
         .take(MAX_THREAD_ITEMS)
         .map(|t| {
-            let title = t.title.unwrap_or_default();
-            let project =
-                t.cwd.trim_end_matches('/').rsplit('/').next().unwrap_or_default().to_owned();
+            let title = t.summary.title.unwrap_or_default();
             CompletionItem {
                 icon: "message".into(),
                 group: "Threads".into(),
-                thread: Some(t.id),
+                thread: Some(t.summary.id),
                 insert: format!("{THREAD_MENTION}{} ", slug(&title)),
                 label: title,
-                detail: format!("Thread · {project}"),
+                detail: format!("Thread · {}", t.place),
             }
         })
         .collect()
+}
+
+/// What the `@` menu offers in thread `current`'s composer (in `project`)
+/// for `query`, in order: [`offered_thread`]s that `has_items`, sorted by
+/// [`sort_threads`]. Another computer's thread gets no context from here
+/// (see `submit`), so its composer offers only that computer's threads,
+/// which it can read itself.
+fn menu_threads(
+    targets: Vec<ThreadTarget>,
+    current: &str,
+    project: Option<&str>,
+    query: &str,
+    has_items: impl Fn(&str) -> bool,
+) -> Vec<ThreadTarget> {
+    let server = hal_sdk::remote::server_id(current);
+    let mut offered: Vec<ThreadTarget> = targets
+        .into_iter()
+        .filter(|t| t.summary.id != current && offered_thread(&t.summary, query))
+        .filter(|t| server.is_none() || hal_sdk::remote::server_id(&t.summary.id) == server)
+        .filter(|t| has_items(&t.summary.id))
+        .collect();
+    sort_threads(&mut offered, project);
+    offered
+}
+
+/// Whether the `@` menu offers `thread` for `query`: it has a title with
+/// every word of `query`, and no thread started it. Subthreads (workers,
+/// reviewers) would crowd out the threads people talk about.
+fn offered_thread(thread: &ThreadSummary, query: &str) -> bool {
+    if matches!(thread.parent, Some(ThreadParent::Thread(_))) {
+        return false;
+    }
+    let Some(title) = thread.title.as_deref() else { return false };
+    let (lower, slugged) = (title.to_lowercase(), slug(title));
+    query
+        .to_lowercase()
+        .split_whitespace()
+        .all(|word| lower.contains(word) || slugged.contains(word))
+}
+
+/// `targets` in `project` first, then the rest, each newest first.
+fn sort_threads(targets: &mut [ThreadTarget], project: Option<&str>) {
+    targets.sort_by_key(|t| {
+        (Some(t.project.as_str()) != project, std::cmp::Reverse(t.summary.updated_at))
+    });
 }
 
 /// Thread ids mentioned in `text` as `@thread:<slug>`, in order, deduplicated.
@@ -2208,7 +2315,7 @@ fn mentioned_threads(text: &str, picked: &HashMap<String, String>, current: &str
     for m in mention::parse(text) {
         let MentionKind::Thread(token) = m.kind else { continue };
         let id = picked.get(token).cloned().or_else(|| {
-            let threads = threads.get_or_insert_with(host::threads);
+            let threads = threads.get_or_insert_with(thread_summaries);
             mention::thread_by_slug(threads, token).map(|t| t.id.clone())
         });
         if let Some(id) = id.filter(|id| id != current && !ids.contains(id)) {
@@ -2339,6 +2446,15 @@ fn thread_context(id: &str) -> Option<String> {
     });
     let (kept, cut) = newest_within(lines, MAX_TRANSCRIPT_CHARS);
     let mut body = String::new();
+    if hal_sdk::is_remote(id) {
+        // Only what was loaded here: the reader can fetch the rest.
+        writeln!(
+            body,
+            "(on another computer: only what this one holds of it; \
+                        `hal thread show {id}` reads it all)"
+        )
+        .ok();
+    }
     if cut {
         body.push_str("(earlier entries omitted)\n");
     }
@@ -3801,6 +3917,142 @@ mod tests {
     }
 
     use super::*;
+
+    fn summary(id: &str, title: Option<&str>, updated_at: u64) -> ThreadSummary {
+        ThreadSummary {
+            id: id.into(),
+            title: title.map(Into::into),
+            cwd: "/p".into(),
+            status: ThreadStatus::Idle,
+            updated_at,
+            needs_input: false,
+            pending_question: false,
+            plugin_source: None,
+            parent: None,
+            background: false,
+        }
+    }
+
+    /// The `@` menu matches every word of the query against the title, and
+    /// leaves out threads another thread started (workers, reviewers).
+    #[test]
+    fn the_at_menu_skips_subthreads_and_untitled_threads() {
+        let fix = summary("a", Some("Fix the build"), 1);
+        assert!(offered_thread(&fix, ""));
+        assert!(offered_thread(&fix, "BUILD fix"));
+        assert!(offered_thread(&fix, "the-build"));
+        assert!(!offered_thread(&fix, "fix tests"));
+        assert!(!offered_thread(&summary("b", None, 1), ""));
+        let worker =
+            ThreadSummary { parent: Some(ThreadParent::Thread("a".into())), ..fix.clone() };
+        assert!(!offered_thread(&worker, "fix"));
+        // A plugin's thread isn't a subthread.
+        let plugin = ThreadSummary { parent: Some(ThreadParent::Plugin("p".into())), ..fix };
+        assert!(offered_thread(&plugin, "fix"));
+    }
+
+    /// The composer's project comes first, then every other project's
+    /// (another computer's included), each newest first.
+    #[test]
+    fn the_at_menu_lists_this_projects_threads_first() {
+        let target = |id: &str, project: &str, updated_at| ThreadTarget {
+            summary: summary(id, Some(id), updated_at),
+            project: project.into(),
+            place: String::new(),
+        };
+        let mut targets = vec![
+            target("other-new", "/q", 9),
+            target("remote-newest", "remote:s1:/p", 10),
+            target("here-old", "/p", 1),
+            target("here-new", "/p", 5),
+        ];
+        sort_threads(&mut targets, Some("/p"));
+        let order: Vec<&str> = targets.iter().map(|t| t.summary.id.as_str()).collect();
+        assert_eq!(order, ["here-new", "here-old", "remote-newest", "other-new"]);
+        // No project known: newest first.
+        sort_threads(&mut targets, None);
+        assert_eq!(targets[0].summary.id, "remote-newest");
+    }
+
+    /// Local threads belong to the project that lists them (a worktree
+    /// thread's folder is elsewhere), and read as its name; remote ones
+    /// read as their project's name there and their computer's.
+    #[test]
+    fn thread_targets_take_projects_not_folders() {
+        let worktree = ThreadSummary {
+            cwd: "/me/app/.hal/worktrees/fix".into(),
+            ..summary("w", Some("Fix"), 1)
+        };
+        let loose = ThreadSummary { cwd: "/me/notes".into(), ..summary("n", Some("Notes"), 1) };
+        let projects = [Project {
+            path: "/me/app".into(),
+            name: "Example App".into(),
+            threads: vec!["w".into()],
+            pinned: Vec::new(),
+            icon: None,
+            icon_picked: false,
+        }];
+        let remote = |id: &str, project: &str| host::RemoteThread {
+            summary: summary(&format!("remote:s1:{id}"), Some(id), 1),
+            server: "s1".into(),
+            project: project.into(),
+            path: "/srv/api".into(),
+            branch: None,
+            worktree_status: None,
+            unseen: false,
+        };
+        let share = host::RemoteShare {
+            synced: true,
+            projects: vec![host::RemoteProject {
+                id: "remote:s1:/srv/api".into(),
+                path: "/srv/api".into(),
+                name: "API".into(),
+                threads: vec!["remote:s1:a".into()],
+                git: None,
+            }],
+            threads: vec![remote("a", "remote:s1:/srv/api"), remote("b", "remote:s1:/srv/gone")],
+        };
+        let targets =
+            targets_from(vec![worktree, loose], &projects, vec![("Ada's Mac mini".into(), share)]);
+        let got: Vec<(&str, &str, &str)> = targets
+            .iter()
+            .map(|t| (t.summary.id.as_str(), t.project.as_str(), t.place.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("w", "/me/app", "Example App"),
+                ("n", "/me/notes", "notes"),
+                ("remote:s1:a", "remote:s1:/srv/api", "API · Ada's Mac mini"),
+                ("remote:s1:b", "remote:s1:/srv/gone", "api · Ada's Mac mini"),
+            ]
+        );
+    }
+
+    /// A local composer offers every computer's threads; another
+    /// computer's offers only that computer's. Threads with nothing in
+    /// them, and the composer's own, are left out.
+    #[test]
+    fn a_remote_composer_offers_only_its_computers_threads() {
+        let targets = || {
+            ["here", "empty", "remote:s1:a", "remote:s1:b", "remote:s2:c"]
+                .map(|id| ThreadTarget {
+                    summary: summary(id, Some("Fix"), 1),
+                    project: String::new(),
+                    place: String::new(),
+                })
+                .into()
+        };
+        let ids = |offered: Vec<ThreadTarget>| -> Vec<String> {
+            offered.into_iter().map(|t| t.summary.id).collect()
+        };
+        let has_items = |id: &str| id != "empty";
+        let local = menu_threads(targets(), "here", None, "fix", has_items);
+        assert_eq!(ids(local), ["remote:s1:a", "remote:s1:b", "remote:s2:c"]);
+        let remote = menu_threads(targets(), "remote:s1:a", None, "", has_items);
+        assert_eq!(ids(remote), ["remote:s1:b"]);
+        assert!(menu_threads(targets(), "here", None, "nothing", has_items).is_empty());
+    }
 
     /// A remote thread's hint only joins its "Message … on …" when both fit
     /// on one line.
