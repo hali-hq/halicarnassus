@@ -227,24 +227,36 @@ mod tests {
     };
 
     use super::*;
+    use crate::processes::eventually;
 
     /// A writer on a pipe whose other end the test reads (or doesn't).
     fn writer(limit: Option<usize>) -> (Arc<Stdin>, std::io::PipeReader) {
         let stdin = Arc::new(Stdin::new(limit));
+        let reader = start(&stdin);
+        (stdin, reader)
+    }
+
+    /// Starts `stdin`'s writer on a pipe and returns its other end. A test
+    /// that fills the user lane first starts it after: a running writer may
+    /// have written some already (the pipe takes up to 64 KiB), making room.
+    fn start(stdin: &Arc<Stdin>) -> std::io::PipeReader {
         let (reader, pipe) = std::io::pipe().unwrap();
         let lanes = stdin.clone();
         std::thread::spawn(move || lanes.write_loop(pipe, &AtomicBool::new(false)));
-        (stdin, reader)
+        reader
     }
 
     #[test]
     fn replies_jump_the_queue_and_are_taken_when_the_user_lane_is_full() {
-        let (stdin, mut reader) = writer(Some(256 * 1024));
-        // Nobody reads: the writer blocks on the first chunk, the rest queue.
+        let stdin = Arc::new(Stdin::new(Some(256 * 1024)));
         for _ in 0..4 {
             stdin.user_from(Some(1), &[b'u'; 64 * 1024]).unwrap();
         }
         assert_eq!(stdin.user_from(Some(1), &[b'u'; 1]), Err(BUSY), "full");
+        // Nobody reads: the writer takes the first chunk and blocks on it (or
+        // on the second, once the pipe took the first), the rest queue.
+        let mut reader = start(&stdin);
+        eventually("the writer to take a chunk", || stdin.lock().user.len() < 4);
         assert!(stdin.reply(b"R"), "a reply is still taken");
         let mut got = Vec::new();
         reader.read_to_end_until(&mut got, 4 * 64 * 1024 + 1);
@@ -256,16 +268,18 @@ mod tests {
 
     #[test]
     fn the_user_lane_counts_until_written() {
-        let (stdin, mut reader) = writer(Some(10));
-        stdin.user_from(Some(1), b"0123456789").unwrap();
-        assert_eq!(stdin.user_from(Some(1), b"x"), Err(BUSY));
-        let mut buf = [0u8; 10];
-        reader.read_exact(&mut buf).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while stdin.user_bytes() > 0 {
-            assert!(Instant::now() < deadline);
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        // Bigger than any pipe's buffer: with nobody reading, the writer
+        // stays in the middle of it.
+        const BIG: usize = 1 << 20;
+        let stdin = Arc::new(Stdin::new(Some(BIG)));
+        stdin.user_from(Some(1), &vec![0; BIG]).unwrap();
+        assert_eq!(stdin.user_from(Some(1), b"x"), Err(BUSY), "counted while queued");
+        let mut reader = start(&stdin);
+        eventually("the writer to take it", || stdin.lock().user.is_empty());
+        assert_eq!(stdin.user_from(Some(1), b"x"), Err(BUSY), "counted while written");
+        let mut got = Vec::new();
+        reader.read_to_end_until(&mut got, BIG);
+        eventually("the count to drop", || stdin.user_bytes() == 0);
         stdin.user_from(Some(1), b"x").unwrap();
         // Unbounded without a limit.
         let (piped, _reader) = writer(None);
@@ -291,9 +305,7 @@ mod tests {
         // The writer blocks on the first; the rest wait.
         stdin.user_from(Some(1), &vec![0; 1 << 20]).unwrap();
         // Until the writer has taken it.
-        while stdin.lock().user.len() == 1 {
-            std::thread::yield_now();
-        }
+        eventually("the writer to take it", || stdin.lock().user.is_empty());
         stdin.user_from(Some(1), b"one").unwrap();
         stdin.user_from(Some(2), b"two").unwrap();
         stdin.user_from(None, b"local").unwrap();
@@ -315,6 +327,8 @@ mod tests {
         let (stdin, _reader) = writer(None);
         // Bigger than a pipe's buffer, with nobody reading.
         stdin.user(&vec![0; 1 << 20]).unwrap();
+        // Not before the writer has the big one: else both are left.
+        eventually("the writer to take it", || stdin.lock().user.is_empty());
         stdin.user(b"left").unwrap();
         let started = Instant::now();
         assert_eq!(stdin.drain_user(Duration::from_millis(100)), 4);

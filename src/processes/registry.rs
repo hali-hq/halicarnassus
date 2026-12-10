@@ -1557,6 +1557,16 @@ mod tests {
         }
     }
 
+    /// [`wait_exit`], then waits for the reader to have read the last
+    /// output: an exit is reported at most `DRAIN_WAIT` after it happened,
+    /// read or not, and under load the reader can take longer.
+    fn wait_drained(r: &Registry, plugin: &str, id: &str) -> t::ProcessInfo {
+        wait_exit(r, plugin, id);
+        let shared = r.get(plugin, id).expect("process exists").shared.clone();
+        eventually("the output's end", || shared.reader_done.load(Ordering::Acquire));
+        r.info(plugin, id).expect("process exists")
+    }
+
     /// A program that exits at once, everywhere (`true` isn't on Windows' PATH).
     const TRUE: &[&str] = &["sh", "-c", "true"];
 
@@ -1574,7 +1584,7 @@ mod tests {
             opts(&["sh", "-c", "echo out $HAL_TEST_VAR; echo err >&2; exit 3"], None),
         )
         .unwrap();
-        let info = wait_exit(&r, "p", "e");
+        let info = wait_drained(&r, "p", "e");
         assert_eq!(info.exit_code, Some(3));
         assert!(!info.pty);
         let out = all_output(&r, "p", "e");
@@ -1655,7 +1665,7 @@ mod tests {
         new.close_stdin("p", "cat");
         // Its exit is seen. (Not its code: unlike after a real `exec`, the old
         // registry's waiter thread is still alive here and may reap it first.)
-        wait_exit(&new, "p", "cat");
+        wait_drained(&new, "p", "cat");
         assert_eq!(all_output(&new, "p", "cat"), "before\nafter\n");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1815,6 +1825,9 @@ mod tests {
         let (r, _) = registry();
         r.spawn("p", "bg", opts(&["sh", "-c", "sleep 30 & echo $!"], None)).unwrap();
         wait_exit(&r, "p", "bg");
+        // The job holds the output open, so its end never comes: wait for
+        // the line instead.
+        eventually("the job's pid", || all_output(&r, "p", "bg").ends_with('\n'));
         let job: i32 = all_output(&r, "p", "bg").trim().parse().expect("the job's pid");
         let started = Instant::now();
         r.kill_all_blocking(Duration::from_secs(2));
@@ -1835,6 +1848,9 @@ mod tests {
         r.spawn("p", "bg", opts(&["sh", "-c", "sleep 30 & echo $!"], None)).unwrap();
         let info = wait_exit(&r, "p", "bg");
         assert_eq!(info.exit_code, Some(0));
+        // The job holds the output open, so its end never comes: wait for
+        // the line instead.
+        eventually("the job's pid", || all_output(&r, "p", "bg").ends_with('\n'));
         let job: i32 = all_output(&r, "p", "bg").trim().parse().expect("the job's pid");
         // SAFETY: signal 0 only checks that it exists.
         let alive = || unsafe { libc::kill(job, 0) } == 0;
@@ -1853,7 +1869,7 @@ mod tests {
         r.spawn("p", "cat", opts(&["sh", "-c", "cat"], None)).unwrap();
         r.write("p", "cat", b"hello\n").unwrap();
         r.close_stdin("p", "cat");
-        let info = wait_exit(&r, "p", "cat");
+        let info = wait_drained(&r, "p", "cat");
         assert_eq!(info.exit_code, Some(0));
         assert_eq!(all_output(&r, "p", "cat"), "hello\n");
         assert!(r.write("p", "cat", b"more").is_err());
@@ -1877,7 +1893,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(r.is_pty("p", "t"), Some(true));
-        let info = wait_exit(&r, "p", "t");
+        let info = wait_drained(&r, "p", "t");
         assert_eq!(info.exit_code, Some(0));
         let out = all_output(&r, "p", "t");
         assert!(out.contains("tty"), "{out:?}");
@@ -1894,7 +1910,7 @@ mod tests {
         r.spawn("p", "sh", opts(&["sh"], Some((24, 80)))).unwrap();
         r.resize("p", "sh", 40, 120);
         r.write("p", "sh", b"stty size; exit 7\n").unwrap();
-        let info = wait_exit(&r, "p", "sh");
+        let info = wait_drained(&r, "p", "sh");
         assert_eq!(info.exit_code, Some(7));
         assert!(all_output(&r, "p", "sh").contains("40 120"));
     }
@@ -1910,7 +1926,7 @@ mod tests {
              a=$(dd bs=1 count=5 2>/dev/null | od -An -c | tr -d ' \\n'); \
              IFS= read -r -t 1 rest; printf 'got:%s rest:[%s]\\n' \"$a\" \"$rest\"";
         r.spawn("p", "da", opts(&["bash", "-c", script], Some((24, 80)))).unwrap();
-        wait_exit(&r, "p", "da");
+        wait_drained(&r, "p", "da");
         let out = all_output(&r, "p", "da");
         assert!(out.contains("got:033[?6c rest:[]"), "{out:?}");
     }
@@ -2021,7 +2037,7 @@ mod tests {
         assert_eq!(r.pty_size("p", "sh"), Some((40, 120)));
         assert_eq!(r.size_applied("p", "sh"), Some((40, 120)));
         r.write("p", "sh", b"stty size; exit 3\n").unwrap();
-        wait_exit(&r, "p", "sh");
+        wait_drained(&r, "p", "sh");
         assert!(all_output(&r, "p", "sh").contains("40 120"));
     }
 
