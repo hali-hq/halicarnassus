@@ -138,8 +138,10 @@ const IDLE_TIMEOUT: Duration = Duration::from_millis(700);
 /// it's dropped.
 #[cfg(not(test))]
 const NOTIFICATIONS_IDLE_TIMEOUT: Duration = Duration::from_secs(540);
+/// Well past `IDLE_TIMEOUT`: a test stays quiet between the two, and a
+/// sleep can run long on a loaded machine.
 #[cfg(test)]
-const NOTIFICATIONS_IDLE_TIMEOUT: Duration = Duration::from_millis(1400);
+const NOTIFICATIONS_IDLE_TIMEOUT: Duration = Duration::from_secs(3);
 
 fn ping_interval(mode: Mode) -> Duration {
     match mode {

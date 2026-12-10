@@ -30,9 +30,11 @@ struct Fixture {
 
 impl Fixture {
     fn new(name: &str, check_login: bool) -> Self {
-        let dir = std::env::temp_dir().join(format!("hal-remote-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        // A folder no earlier run used: one left by a process that had the
+        // same id could hold anything.
+        let dir =
+            std::env::temp_dir().join(format!("hal-remote-{name}-{}", devices::random_hex(4)));
+        std::fs::create_dir(&dir).unwrap();
         let socket = dir.join("sock").join("r.sock");
         let shared = Arc::new(Shared {
             devices: devices::Store::new(dir.join("devices.json")),
@@ -59,7 +61,17 @@ impl Fixture {
         Fixture { dir, socket, shared, server: Some(server), inbound, tx, tailscale }
     }
 
+    /// A connection on the Tailscale path, once the server has a place for
+    /// it: one a test dropped gives its place back only when its thread
+    /// notices, which can be after the next connection comes.
     fn ws(&self, path: &str, headers: &[(&str, &str)]) -> tungstenite::Result<Socket> {
+        room(&self.shared.unauthenticated_tailnet);
+        self.ws_now(path, headers)
+    }
+
+    /// A connection on the Tailscale path, now, whether there's a place for
+    /// it or not.
+    fn ws_now(&self, path: &str, headers: &[(&str, &str)]) -> tungstenite::Result<Socket> {
         let stream = UnixStream::connect(&self.socket).map_err(tungstenite::Error::Io)?;
         // Fails (EINVAL) if the server hung up already: a refusal too.
         stream.set_read_timeout(Some(Duration::from_secs(5))).map_err(tungstenite::Error::Io)?;
@@ -84,10 +96,10 @@ impl Fixture {
         }
     }
 
+    /// A connection on the local network, once there's a place for it.
     fn ws_lan(&self, addr: SocketAddr, headers: &[(&str, &str)]) -> tungstenite::Result<Socket> {
-        let stream = TcpStream::connect(addr).map_err(tungstenite::Error::Io)?;
-        stream.set_read_timeout(Some(Duration::from_secs(5))).map_err(tungstenite::Error::Io)?;
-        upgrade(Stream::Tcp(stream), WS_PATH, headers)
+        room(&self.shared.unauthenticated_lan);
+        ws_lan_now(addr, headers)
     }
 
     fn code(&self) -> String {
@@ -137,6 +149,37 @@ impl Fixture {
             }
         }
     }
+}
+
+/// A connection on the local network, now, whether there's a place for it
+/// or not.
+fn ws_lan_now(addr: SocketAddr, headers: &[(&str, &str)]) -> tungstenite::Result<Socket> {
+    let stream = TcpStream::connect(addr).map_err(tungstenite::Error::Io)?;
+    stream.set_read_timeout(Some(Duration::from_secs(5))).map_err(tungstenite::Error::Io)?;
+    upgrade(Stream::Tcp(stream), WS_PATH, headers)
+}
+
+/// How long a test waits for something the server does on its own threads.
+const WAIT: Duration = Duration::from_secs(10);
+
+/// Wait (for [`WAIT`] at most) until `cond` holds.
+fn wait_until(what: &str, cond: impl FnMut() -> bool) {
+    wait_within(what, WAIT, cond);
+}
+
+/// Wait (for `limit` at most) until `cond` holds.
+fn wait_within(what: &str, limit: Duration, mut cond: impl FnMut() -> bool) {
+    let deadline = Instant::now() + limit;
+    while !cond() {
+        assert!(Instant::now() < deadline, "waited too long for {what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Wait until a place is free among `taken`, the connections that haven't
+/// proved themselves yet.
+fn room(taken: &AtomicUsize) {
+    wait_until("a free place", || taken.load(Ordering::SeqCst) < MAX_UNAUTHENTICATED);
 }
 
 /// A look at Tailscale that finds what `found` says, counting the looks.
@@ -532,10 +575,11 @@ fn limits_connections_that_havent_proved_themselves() {
     // Some that never say a word.
     let quiet: Vec<_> =
         (0..MAX_UNAUTHENTICATED).map(|_| fixture.ws(WS_PATH, &[]).unwrap()).collect();
-    assert!(fixture.ws(WS_PATH, &[]).is_err(), "one more is turned away");
+    assert!(fixture.ws_now(WS_PATH, &[]).is_err(), "one more is turned away");
     drop(quiet);
-    std::thread::sleep(Duration::from_millis(300));
-    // Their places come back.
+    // Their places come back, quickly.
+    let taken = &fixture.shared.unauthenticated_tailnet;
+    wait_within("the places back", Duration::from_secs(2), || taken.load(Ordering::SeqCst) == 0);
     let mut ws = fixture.ws(WS_PATH, &[]).unwrap();
     // More than an opening in one frame: hung up on.
     let _ = ws.send(Message::binary(vec![0u8; secure::MAX_OPENING + 1]));
@@ -568,7 +612,10 @@ fn the_socket_is_in_a_private_folder_and_goes_with_the_server() {
     assert!(!fixture.socket.exists());
     // A stale socket left behind (a restart in place) is replaced, and a
     // folder others could enter is closed up first.
-    drop(std::os::unix::net::UnixListener::bind(&fixture.socket).unwrap());
+    // A datagram socket: still a socket file, but a stream connect to it
+    // always fails, even while a child another test forked holds a copy of
+    // its descriptor (a listener's copy would answer).
+    drop(std::os::unix::net::UnixDatagram::bind(&fixture.socket).unwrap());
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
     let (tx, _rx) = unbounded();
     let server =
@@ -720,11 +767,11 @@ fn strangers_on_the_local_network_cant_lock_out_tailscale() {
     // Quiet connections on the local network use up its places...
     let quiet: Vec<_> =
         (0..MAX_UNAUTHENTICATED).map(|_| fixture.ws_lan(addr, &[]).unwrap()).collect();
-    assert!(fixture.ws_lan(addr, &[]).is_err());
+    assert!(ws_lan_now(addr, &[]).is_err());
     // ...but not the Tailscale path's.
     let tailnet: Vec<_> =
         (0..MAX_UNAUTHENTICATED).map(|_| fixture.ws(WS_PATH, &[]).unwrap()).collect();
-    assert!(fixture.ws(WS_PATH, &[]).is_err(), "each path has its own places");
+    assert!(fixture.ws_now(WS_PATH, &[]).is_err(), "each path has its own places");
     // The total is the Mac's, whichever path they come by.
     assert_eq!(fixture.shared.open.load(Ordering::SeqCst), 2 * MAX_UNAUTHENTICATED);
     drop((quiet, tailnet));
@@ -759,9 +806,8 @@ fn only_private_network_peers_use_the_local_network() {
 fn a_stopped_local_network_listener_lets_go_of_its_port() {
     let fixture = Fixture::new("lan-stop", false);
     // A port below the ephemeral range (macOS 49152+, Linux 32768+), so no
-    // test running alongside can take it between `stop` and the restart:
-    // their port-0 binds and outgoing connections never get one. (`lan()`'s
-    // port 0 pick could, and did under the full parallel run.)
+    // port-0 bind or outgoing connection can take it between `stop` and the
+    // restart. (`lan()`'s port 0 pick could, and did.)
     let (lan, addr) = (20_000..30_000)
         .find_map(|port| {
             let addr = SocketAddr::from(([127, 0, 0, 1], port));
@@ -771,12 +817,23 @@ fn a_stopped_local_network_listener_lets_go_of_its_port() {
         })
         .expect("a free port below the ephemeral range");
     assert!(fixture.ws_lan(addr, &[]).is_ok());
-    // Joined: the port is free once `stop` returns, so it starts again on
-    // the same port at once (off and on), no waiting.
+    // Joined: the listener is closed once `stop` returns, so it starts again
+    // on the same port (off and on). The bind is retried briefly, on "in
+    // use" only: a child another test forks in this process can hold a copy
+    // of the old listener's descriptor until it execs, and another process's
+    // copy of this test may hold the port for a moment.
     lan.stop();
     let (tx, _rx) = unbounded();
-    let again = Server::start(Listen::Lan(addr), None, fixture.shared.clone(), tx)
-        .expect("the port is free right after stop");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let again = loop {
+        match Server::start(Listen::Lan(addr), None, fixture.shared.clone(), tx.clone()) {
+            Ok(again) => break again,
+            Err(err) if err.contains("Address already in use") && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(err) => panic!("the port should be free after stop: {err}"),
+        }
+    };
     assert!(fixture.ws_lan(addr, &[]).is_ok());
     again.stop();
 }
@@ -1089,11 +1146,7 @@ fn a_phone_that_never_reads_is_dropped_and_frees_its_reader() {
     }
     assert!(started.elapsed() >= WRITE_TIMEOUT, "not before the deadline");
     // Its place on the Mac is given back too.
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while fixture.shared.open.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    assert_eq!(fixture.shared.open.load(Ordering::SeqCst), 0);
+    wait_until("its place back", || fixture.shared.open.load(Ordering::SeqCst) == 0);
     drop((done, out));
     phone.join().unwrap();
 }
@@ -1135,12 +1188,8 @@ fn many_big_image_replies_at_once_all_get_through() {
         })
         .collect();
     drop(write);
-    let deadline = Instant::now() + Duration::from_secs(10);
     for maker in makers {
-        while !maker.is_finished() {
-            assert!(Instant::now() < deadline, "an image reply waits for good");
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        wait_until("an image reply (one waiting for good?)", || maker.is_finished());
         maker.join().unwrap();
     }
     writer.join().unwrap();
@@ -1166,17 +1215,18 @@ fn the_oldest_reply_waiting_goes_first() {
     // A big one waits for room (and once it has it, leaves none for the
     // small one, so the order shows: both fitting at once would race)...
     let big = wait_for("big", MAX_IN_FLIGHT_BYTES - 3);
-    std::thread::sleep(Duration::from_millis(50));
+    wait_until("the big one waiting", || budget.used().waiting.len() == 1);
     // ...and a small one that would fit now waits behind it.
     let small = wait_for("small", 5);
-    assert!(went.recv_timeout(Duration::from_millis(200)).is_err(), "neither goes yet");
+    wait_until("the small one waiting", || budget.used().waiting.len() == 2);
+    assert!(went.try_recv().is_err(), "neither goes yet");
     // The queued reply is written: the oldest goes first...
     drop(queued);
-    assert_eq!(went.recv_timeout(Duration::from_secs(2)).unwrap(), "big");
+    assert_eq!(went.recv_timeout(Duration::from_secs(10)).unwrap(), "big");
     assert!(went.recv_timeout(Duration::from_millis(100)).is_err(), "no room for the small one");
     // ...then the next, once the big one is written.
     drop(big.join().unwrap());
-    assert_eq!(went.recv_timeout(Duration::from_secs(2)).unwrap(), "small");
+    assert_eq!(went.recv_timeout(Duration::from_secs(10)).unwrap(), "small");
     drop(small.join().unwrap());
     assert_eq!(budget.used().bytes, 0);
 }
@@ -1211,19 +1261,40 @@ fn notifications_connections_use_slower_keepalives_and_reset_ping_on_client_ping
     // 1. Pinging faster than NOTIFICATIONS_PING_EVERY (400 ms) but slower than
     //    PING_EVERY (200 ms) keeps the Mac from sending unsolicited Pings,
     //    proving Out::Authenticated switched mode and Out::Raw reset the timer.
+    //    A Ping the Mac sends anyway must come a whole NOTIFICATIONS_PING_EVERY
+    //    after its timer last reset (a sleep that ran long under load), never
+    //    sooner. `reset`: when the timer reset at the earliest. The first Pong
+    //    comes after the switch (the outbox keeps order), so a Ping before it
+    //    may still be the full mode's.
     let step = Duration::from_millis(250);
-    for _ in 0..4 {
-        std::thread::sleep(step);
+    let mut reset: Option<Instant> = None;
+    for round in 0..5 {
+        if round > 0 {
+            std::thread::sleep(step);
+        }
+        let sent = Instant::now();
         client.ws.send(Message::Ping(Default::default())).unwrap();
-        let frame = client.ws.read().unwrap();
-        assert!(
-            matches!(frame, Message::Pong(_)),
-            "expected Pong without unsolicited server Ping, got {frame:?}"
-        );
+        loop {
+            match client.ws.read().unwrap() {
+                Message::Pong(_) => break,
+                Message::Ping(_) => {
+                    if let Some(at) = &mut reset {
+                        let quiet = at.elapsed();
+                        assert!(
+                            quiet >= NOTIFICATIONS_PING_EVERY,
+                            "an unsolicited Ping {quiet:?} after the last reset"
+                        );
+                        *at += NOTIFICATIONS_PING_EVERY;
+                    }
+                }
+                frame => panic!("expected a Pong, got {frame:?}"),
+            }
+        }
+        reset = Some(sent);
     }
 
     // 2. Stay completely silent past IDLE_TIMEOUT (700 ms) but under
-    //    NOTIFICATIONS_IDLE_TIMEOUT (1400 ms): the Mac sends a Ping after
+    //    NOTIFICATIONS_IDLE_TIMEOUT (3 s): the Mac sends a Ping after
     //    NOTIFICATIONS_PING_EVERY (400 ms) and does NOT drop at IDLE_TIMEOUT.
     std::thread::sleep(IDLE_TIMEOUT + Duration::from_millis(150));
     let event = hal_remote_proto::Event::WithdrawNotify { thread: "t1".into() };
@@ -1247,7 +1318,14 @@ fn tcp_server(fixture: &Fixture, prefix: Option<PathSecret>) -> (Server, u16) {
     (server, port)
 }
 
-fn tcp_ws(port: u16, path: &str, headers: &[(&str, &str)]) -> tungstenite::Result<Socket> {
+/// A connection to a TCP listener on `port`, once there's a place for it.
+fn tcp_ws(
+    fixture: &Fixture,
+    port: u16,
+    path: &str,
+    headers: &[(&str, &str)],
+) -> tungstenite::Result<Socket> {
+    room(&fixture.shared.unauthenticated_tailnet);
     let stream = TcpStream::connect(("127.0.0.1", port)).map_err(tungstenite::Error::Io)?;
     stream.set_read_timeout(Some(Duration::from_secs(5))).map_err(tungstenite::Error::Io)?;
     upgrade(Stream::Tcp(stream), path, headers)
@@ -1274,14 +1352,15 @@ fn the_tcp_listener_serves_only_behind_its_secret() {
     let short = format!("/{}{WS_PATH}", &secret.expose()[..31]);
     let glued = format!("/{}x{WS_PATH}", secret.expose());
     for path in [WS_PATH, wrong.as_str(), short.as_str(), glued.as_str(), "/"] {
-        assert_eq!(status_of(tcp_ws(port, path, &me)), 404, "{path}");
+        assert_eq!(status_of(tcp_ws(&fixture, port, path, &me)), 404, "{path}");
     }
     // With it: the usual checks, then the WebSocket.
-    assert_eq!(status_of(tcp_ws(port, &ws, &[])), 403);
-    assert_eq!(status_of(tcp_ws(port, &ws, &me)), 101);
+    assert_eq!(status_of(tcp_ws(&fixture, port, &ws, &[])), 403);
+    assert_eq!(status_of(tcp_ws(&fixture, port, &ws, &me)), 101);
     // The probe answers its nonce, behind the prefix only.
     let nonce = devices::random_hex(16);
     let probe = format!("/{}{PROBE_PATH}", secret.expose());
+    room(&fixture.shared.unauthenticated_tailnet);
     let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
     stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     let mut request = format!("ws://localhost{probe}").into_client_request().unwrap();
@@ -1290,8 +1369,8 @@ fn the_tcp_listener_serves_only_behind_its_secret() {
     assert_eq!(response.headers()[PROBE_HEADER], nonce.as_str());
     // And then it's closed: no handshake, no connection for the main thread.
     assert!(!matches!(ws.read(), Ok(Message::Text(_) | Message::Binary(_))));
-    assert_eq!(status_of(tcp_ws(port, &probe, &[(PROBE_HEADER, "not hex")])), 400);
-    assert_eq!(status_of(tcp_ws(port, PROBE_PATH, &[(PROBE_HEADER, &nonce)])), 404);
+    assert_eq!(status_of(tcp_ws(&fixture, port, &probe, &[(PROBE_HEADER, "not hex")])), 400);
+    assert_eq!(status_of(tcp_ws(&fixture, port, PROBE_PATH, &[(PROBE_HEADER, &nonce)])), 404);
     server.stop();
 }
 
