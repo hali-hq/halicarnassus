@@ -713,6 +713,16 @@ struct TranscriptList: View {
                     model.place.settle(earlier: transcript.earlier)
                     transcript.prependSettled()
                 }
+                // The keyboard came up: less of the list shows, from the bottom. A list
+                // at its end scrolls to keep its end in view, so the next turn is
+                // followed (#387); `.sizeChanges` keeps the top, for a reply growing.
+                .onScrollGeometryChange(for: EndInView.self) { geometry in
+                    EndInView(geometry)
+                } action: { old, new in
+                    if new.shown < old.shown && old.atEnd && !scrolling {
+                        proxy.scrollTo(bottomId, anchor: .bottom)
+                    }
+                }
                 .onScrollPhaseChange { _, phase in
                     if phase == .interacting { following = false }
                     scrolling = phase.isScrolling
@@ -782,6 +792,21 @@ struct TranscriptList: View {
         let transcript = model.transcript
         guard transcript.earlier > 0, !transcript.loadingEarlier else { return }
         model.loadEarlier()
+    }
+}
+
+/// How tall the part of the list that shows is (between the bars, the
+/// composer and the keyboard), and whether its end is in it.
+private struct EndInView: Equatable {
+    var shown: CGFloat
+    var atEnd: Bool
+
+    init(_ geometry: ScrollGeometry) {
+        shown = geometry.containerSize.height
+        // The offset counts from under the top bar (it's -insets.top at the top),
+        // and the container's height leaves out the bars, composer and keyboard.
+        let shownTo = geometry.contentOffset.y + geometry.contentInsets.top + shown
+        atEnd = shownTo >= geometry.contentSize.height - 24
     }
 }
 

@@ -59,6 +59,11 @@
 # run fails, or always with KEEP_LOGS=1. --shots must be outside it.
 # `xcrun simctl delete hal-ios-smoke` removes the template.
 #
+# A class whose log stops growing for $HAL_IOS_STALL_SECONDS (default 480;
+# every UI test step logs a line) has stalled, as XCTest can in teardown: the
+# run saves what its xcodebuild, test runner and app were doing (their
+# processes and stacks) in `$OUT/<pass>-<class>.stall.txt`, stops it and fails.
+#
 # Needs: Xcode with an iOS Simulator runtime, xcodegen, rustup's
 # aarch64-apple-ios and aarch64-apple-ios-sim targets (see README.md).
 
@@ -475,10 +480,59 @@ run_class() {
     -only-testing:"$only" test-without-building > "$OUT/$pass-$class.log" 2>&1 &
   local pid=$!
   started xcodebuild "$pid"
+  local stalled=0
+  watch_progress "$pid" "$OUT/$pass-$class.log" "$OUT/$pass-$class.stall.txt" "$udid" || stalled=1
   wait "$pid" || status=$?
+  [ "$stalled" -eq 0 ] || status=1
   ended xcodebuild "$pid"
   echo $((SECONDS - started)) > "$OUT/$pass-$class.time"
   return $status
+}
+
+# XCTest can stop making progress (a runner stuck in teardown, #444) and
+# xcodebuild then waits forever. Every step of a UI test logs a line, so a
+# log that hasn't grown in $STALL_SECONDS means a stall: save what the
+# device's test processes are doing in $3, stop xcodebuild $1 and fail.
+STALL_SECONDS=${HAL_IOS_STALL_SECONDS:-480}
+watch_progress() {
+  local pid=$1 log=$2 report=$3 udid=$4 size last=-1 quiet=0
+  while kill -0 "$pid" 2>/dev/null; do
+    sleep 10
+    size=$(wc -c < "$log" 2>/dev/null || echo 0)
+    if [ "$size" -ne "$last" ]; then
+      last=$size quiet=0
+      continue
+    fi
+    quiet=$((quiet + 10))
+    [ "$quiet" -ge "$STALL_SECONDS" ] || continue
+    stall_report "$pid" "$log" "$udid" > "$report" 2>&1
+    # xcodebuild waits for a stuck runner after SIGTERM: a minute, then KILL.
+    kill "$pid" 2>/dev/null || true
+    local _
+    for _ in $(seq 1 60); do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
+    kill -9 "$pid" 2>/dev/null || true
+    echo "STALL: no progress for ${STALL_SECONDS}s in $(basename "$log"); what was running: $report" >&2
+    tail -5 "$log" >&2
+    return 1
+  done
+  return 0
+}
+
+# What xcodebuild $1 and the test processes on device $3 are doing.
+stall_report() {
+  local pid=$1 log=$2 udid=$3 p
+  echo "== the log's last lines ($log)"
+  tail -40 "$log"
+  echo "== processes"
+  # xcodebuild's own, and the device's (their paths hold its udid).
+  ps -axo pid=,ppid=,etime=,stat=,command= \
+    | awk -v pid="$pid" -v udid="$udid" '($1 == pid || $2 == pid || index($0, udid)) && !/awk/' \
+    | grep -E 'xcodebuild|Runner|xctest|Hal\.app|testmanagerd' || true
+  # Stacks of the test runner and the app: what holds them.
+  for p in $(ps -axo pid=,command= | awk -v udid="$udid" 'index($0, udid) && /Runner|Hal\.app\/Hal/ && !/awk/ { print $1 }'); do
+    echo "== sample $p"
+    sample "$p" 3 2>&1 | head -200 || true
+  done
 }
 
 # One pass: the classes in $2 in the appearance $1, against fresh fake

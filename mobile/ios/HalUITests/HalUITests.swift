@@ -65,10 +65,11 @@ final class HalUITests: XCTestCase {
 
         // A second Mac, from the drawer's switcher.
         app.buttons["drawer.switcher"].tap()
-        app.buttons["drawer.addMac"].tap()
+        tapSettled(app.buttons["drawer.addMac"], "Add Mac")
+        XCTAssertTrue(app.textFields["pair.link"].waitForExistence(timeout: timeout), "Add Mac didn't open")
         pair(second, codesShot: nil)
         expect(status, contains: "2 computers")
-        XCTAssertTrue(app.buttons["drawer.switcher"].label.contains("Studio Mac"), "the new Mac isn't chosen")
+        XCTAssertTrue(waitUntil { status.label.contains("Studio Mac") }, "the new Mac isn't chosen")
         // Its long project list scrolls, and the drawer stays open.
         let last = project("extra project 14")
         XCTAssertTrue(last.waitForExistence(timeout: timeout), "the second Mac's projects aren't listed")
@@ -79,8 +80,8 @@ final class HalUITests: XCTestCase {
         app.buttons["drawer.switcher"].tap()
         XCTAssertEqual(app.buttons.matching(identifier: "drawer.mac").count, 2)
         shot("drawer-two-macs")
-        mac("Fake Mac").tap()
-        XCTAssertTrue(app.buttons["drawer.switcher"].label.contains("Fake Mac"), "didn't switch Macs")
+        tapSettled(mac("Fake Mac"), "Fake Mac in the switcher")
+        XCTAssertTrue(waitUntil { status.label.contains("Fake Mac") }, "didn't switch Macs")
         expect(status, contains: "Connected")
 
         // The project's hub: the subthread is folded under its parent.
@@ -163,7 +164,7 @@ final class HalUITests: XCTestCase {
         unpair("Studio Mac")
         expect(status, contains: "Connected")
         XCTAssertFalse((status.value as? String ?? "").contains("2 computers"))
-        XCTAssertTrue(app.buttons["drawer.switcher"].label.contains("Fake Mac"))
+        XCTAssertTrue(waitUntil { status.label.contains("Fake Mac") }, "Fake Mac isn't chosen")
         unpair("Fake Mac")
         XCTAssertTrue(field.waitForExistence(timeout: timeout), "no pairing screen after unpairing")
     }
@@ -219,6 +220,22 @@ final class HalUITests: XCTestCase {
         if app.textFields["pair.link"].waitForExistence(timeout: 2) { return }
         let done = app.buttons["settings.done"]
         if done.exists { done.tap() }
+    }
+
+    /// Tap `element` once it's at rest. The switcher's rows slide in, and a
+    /// tap mid-slide lands on whatever is under the row's final place then
+    /// (often the chosen Mac's row, which only closes the switcher: #370).
+    private func tapSettled(_ element: XCUIElement, _ what: String) {
+        XCTAssertTrue(element.waitForExistence(timeout: timeout), "no \(what)")
+        // The same frame on two reads a poll apart (about a second): the slide is over.
+        var last = CGRect.null
+        let settled = waitUntil {
+            let frame = element.frame
+            defer { last = frame }
+            return frame == last && element.isHittable
+        }
+        XCTAssertTrue(settled, "\(what) never came to rest")
+        element.tap()
     }
 
     private func project(_ name: String) -> XCUIElement {

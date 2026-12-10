@@ -94,6 +94,7 @@ final class ThreadUITests: XCTestCase {
         send("Now make it configurable")
         let stop = app.buttons["composer.stop"]
         XCTAssertTrue(stop.waitForExistence(timeout: timeout), "no Stop")
+        shot("thread-stop")
         stop.tap()
         XCTAssertTrue(
             app.staticTexts.containing(NSPredicate(format: "label BEGINSWITH %@", "Interrupted")).firstMatch
