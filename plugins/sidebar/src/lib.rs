@@ -1,5 +1,6 @@
 //! The project/thread sidebar.
 
+mod now;
 mod remote;
 mod scope;
 
@@ -28,14 +29,19 @@ const DEFAULT_LIMIT: usize = 10;
 const LIMITS: [usize; 4] = [5, 10, 20, 50];
 /// `session`: the projects showing all their threads (paths).
 const EXPANDED_KEY: &str = "expanded";
-/// `host::kv_*`: the threads whose subthreads the user folded away, one id
-/// a line. Kept across restarts.
-const FOLDED_KEY: &str = "folded-threads";
+/// `host::kv_*`: the threads whose subthreads the user unfolded, one id a
+/// line. Kept across restarts. Every other thread's subthreads are folded,
+/// but for the ones that work, wait or finished unseen.
+const UNFOLDED_KEY: &str = "unfolded-threads";
+/// What [`UNFOLDED_KEY`] replaced: the threads folded away. Cleared at start.
+const OLD_FOLDED_KEY: &str = "folded-threads";
 /// `host::kv_*`: collapsed remote servers and projects, one opaque key per
 /// line (`s:<server id>`, `p:<server id>:<hash>`). Never stores remote paths.
 const REMOTE_COLLAPSED_KEY: &str = "remote-collapsed";
 /// The thread list's scrolling box, for `scroll_to_child`.
 const LIST: &str = "sidebar-scroll";
+/// The "Now" tab's scrolling box.
+const LIST_NOW: &str = "sidebar-scroll-now";
 /// Where plugins add sections of their own above the projects (`extend`),
 /// each its panel, mounted as tall as its content. A plugin with a section
 /// lists the threads it started there, so they leave the project lists
@@ -141,8 +147,8 @@ struct Sidebar {
     limit: Option<usize>,
     /// Projects showing all their threads past the limit ("Show more").
     expanded: Vec<String>,
-    /// Threads whose subthreads the user folded away ([`FOLDED_KEY`]).
-    folded: Vec<String>,
+    /// Threads whose subthreads the user unfolded ([`UNFOLDED_KEY`]).
+    unfolded: Vec<String>,
     /// The thread whose right-click menu is open.
     menu: Option<String>,
     /// The project whose right-click menu is open.
@@ -180,6 +186,8 @@ struct Sidebar {
     remote_needs_settings: Vec<String>,
     /// What `KEYS` are bound to (read on first render, again once rebound).
     keys: Option<Vec<(&'static str, Vec<String>)>>,
+    /// The list last drew the "Now" tab.
+    now_shown: bool,
     /// Whether `Topic::Catalog` is currently in our declared interests (only
     /// while at least one paired computer is listed, so local catalog changes
     /// don't redraw the sidebar when no computer is paired).
@@ -277,7 +285,11 @@ impl Plugin for Sidebar {
             self.collapsed = collapsed;
         }
         self.limit = parse_limit(host::kv_get(LIMIT_KEY).as_deref());
-        self.folded = host::kv_get(FOLDED_KEY)
+        // Folds were saved the other way round before "unfolded-threads".
+        if host::kv_get(OLD_FOLDED_KEY).is_some() {
+            host::kv_set(OLD_FOLDED_KEY, None);
+        }
+        self.unfolded = host::kv_get(UNFOLDED_KEY)
             .map(|f| f.lines().map(str::to_owned).collect())
             .unwrap_or_default();
         self.remote_collapsed = host::kv_get(REMOTE_COLLAPSED_KEY)
@@ -342,17 +354,16 @@ impl Plugin for Sidebar {
             return self.render_archive(archive);
         }
         let project_scope = self.scope.project();
-        let mut projects = host::projects();
+        // The other projects, in a scoped list (for "Now"'s last row).
+        let (projects, other_projects): (Vec<Project>, Vec<Project>) = host::projects()
+            .into_iter()
+            .partition(|p| project_scope.as_ref().is_none_or(|path| p.path == *path));
         let project_prefs = host::all_project_settings();
         // A plugin section can span projects. In a scoped list, its threads
         // appear under their owning project along with the other rows.
-        let sections = if let Some(path) = &project_scope {
-            projects.retain(|project| project.path == *path);
-            Vec::new()
-        } else {
-            host::extensions(SECTIONS)
-        };
-        let mut threads = host::threads();
+        let sections =
+            if project_scope.is_some() { Vec::new() } else { host::extensions(SECTIONS) };
+        let threads = host::threads();
         // A workspace following a paired computer's project shows only that
         // project, from that computer's share.
         let remote_scope = remote::Scope::of(project_scope.as_deref());
@@ -370,8 +381,9 @@ impl Plugin for Sidebar {
         let activity = hal_sdk::thread_activity(threads.iter().map(|t| t.id.as_str()).chain(
             shares.iter().flatten().flat_map(|s| s.threads.iter().map(|t| t.summary.id.as_str())),
         ));
-        // A section's plugin lists its own threads.
-        threads.retain(|t| !owned_by_section(t, &sections));
+        // A section's plugin lists its own threads ("Now" lists them too).
+        let (threads, section_threads): (Vec<ThreadSummary>, Vec<ThreadSummary>) =
+            threads.into_iter().partition(|t| !owned_by_section(t, &sections));
         let active = host::active_thread();
         let views = host::views();
         let offscreen = host::offscreen();
@@ -411,9 +423,22 @@ impl Plugin for Sidebar {
         // searched, so they step aside while it's on.
         let words: Vec<String> = self.filter.split_whitespace().map(str::to_lowercase).collect();
         let searching = !words.is_empty();
-        let mut list =
-            div().id(LIST).flex_1().min_h_0().scroll_y().px(8.).pb(12.).flex_col().gap(10.);
-        let sections = if searching { Vec::new() } else { sections };
+        let now_tab = !searching && !self.scope.all_threads();
+        // Each tab keeps its own scroll offset.
+        let mut list = div()
+            .id(if now_tab { LIST_NOW } else { LIST })
+            .flex_1()
+            .min_h_0()
+            .scroll_y()
+            .px(8.)
+            .pb(12.)
+            .flex_col()
+            .gap(10.);
+        // The active thread, and any that's working, waiting for you or
+        // finished unseen, stay in sight past the limit and the folds.
+        let keep = |t: &ThreadSummary| in_sight(t, active.as_deref(), activity.get(&t.id));
+        let folded = |id: &str| is_folded(&self.unfolded, searching, id);
+        let sections = if searching || now_tab { Vec::new() } else { sections };
         for section in &sections {
             list = list.child(
                 mount(
@@ -431,8 +456,12 @@ impl Plugin for Sidebar {
         // own: not a folder, so it has no place among the projects' order.
         // A list narrowed to one project leaves it out.
         let projectless = project_scope.is_none().then(host::projectless);
-        let groups =
-            projectless.iter().map(Group::NoProject).chain(projects.iter().map(Group::Project));
+        // "Now" lists its own rows, after these.
+        let groups = projectless
+            .iter()
+            .map(Group::NoProject)
+            .chain(projects.iter().map(Group::Project))
+            .filter(|_| !now_tab);
         for project in groups {
             let key = project.key();
             // Pinned ones first (drag them, or ⌃⌥↑/↓), then by activity.
@@ -519,17 +548,8 @@ impl Plugin for Sidebar {
             };
             if !collapsed {
                 let expanded = self.expanded.iter().any(|p| p == key);
-                // The active thread, and any that's working or waiting for
-                // you, stay in sight past the limit.
-                let keep = |t: &ThreadSummary| {
-                    active.as_deref() == Some(&t.id)
-                        || t.needs_input
-                        || t.status == ThreadStatus::Running
-                };
                 let limit = if expanded || searching { None } else { self.limit };
                 let (nested, pinned) = nest(&rows, project.pinned());
-                // A search shows every match, folded or not.
-                let folded: &[String] = if searching { &[] } else { &self.folded };
                 let (nested, pinned) = fold(nested, pinned, folded, keep);
                 let (shown, hidden) = limit_rows(nested.clone(), pinned, limit, keep);
                 if pinned > 0 {
@@ -581,7 +601,7 @@ impl Plugin for Sidebar {
         // single local workspace project).
         let mut remote_needs_settings = Vec::new();
         {
-            if !servers.is_empty() {
+            if !now_tab && !servers.is_empty() {
                 let computers = host::remote_computers();
                 let mut has_above = group_ix > 0;
                 // Look-alikes told apart by the end of their ids.
@@ -754,16 +774,9 @@ impl Plugin for Sidebar {
                                     let summaries: Vec<&ThreadSummary> =
                                         rows.iter().map(|rt| &rt.summary).collect();
                                     let expanded = self.expanded.contains(&proj_key);
-                                    let keep = |t: &ThreadSummary| {
-                                        active.as_deref() == Some(&t.id)
-                                            || t.needs_input
-                                            || t.status == ThreadStatus::Running
-                                    };
                                     let limit =
                                         if expanded || searching { None } else { self.limit };
                                     let (nested, pinned) = nest(&summaries, &pinned_ids);
-                                    let folded: &[String] =
-                                        if searching { &[] } else { &self.folded };
                                     let (nested, pinned) = fold(nested, pinned, folded, keep);
                                     let (shown_rows, hidden) =
                                         limit_rows(nested.clone(), pinned, limit, keep);
@@ -861,7 +874,46 @@ impl Plugin for Sidebar {
                 }
             }
         }
-        if entries.is_empty() && (searching || project_scope.is_some()) {
+        let mut others_row = None;
+        if now_tab {
+            let (rows, now_entries, others) = now::now_list(
+                list,
+                &now::Now {
+                    candidates: now_candidates(
+                        projectless.as_ref(),
+                        &projects,
+                        threads.iter().chain(&section_threads),
+                        &shares,
+                        remote_scope.as_ref(),
+                    ),
+                    titles: threads
+                        .iter()
+                        .chain(&section_threads)
+                        .chain(
+                            shares
+                                .iter()
+                                .flatten()
+                                .flat_map(|s| s.threads.iter().map(|t| &t.summary)),
+                        )
+                        .filter_map(|t| Some((t.id.as_str(), t.title.as_deref()?)))
+                        .collect(),
+                    activity: &activity,
+                    all_projects: project_scope.is_none(),
+                    others: now::elsewhere(
+                        other_projects.iter().map(|p| (p.name.as_str(), p.threads.as_slice())),
+                        &threads.iter().map(|t| (t.id.as_str(), t)).collect(),
+                        &activity,
+                    ),
+                    highlighted: highlighted_thread,
+                    cursor: cursor.as_ref(),
+                    now,
+                },
+            );
+            list = rows;
+            entries = now_entries;
+            others_row = others;
+        } else if entries.is_empty() && (searching || project_scope.is_some()) {
+            // "Now" says so itself.
             list =
                 list.child(div().px(8.).py(6.).text_sm().text_color("text-faint").child(
                     if searching { "No threads match" } else { "No threads in this project" },
@@ -888,6 +940,7 @@ impl Plugin for Sidebar {
                 .any(|(e, _)| matches!(e, Entry::Thread(t) | Entry::RemoteThread(t) if t == id))
         });
         self.entries = entries;
+        self.now_shown = now_tab;
         self.thread_folds = thread_folds;
         self.remote_needs_settings = remote_needs_settings;
 
@@ -902,7 +955,9 @@ impl Plugin for Sidebar {
                     self.scope.button(view.id, names.as_ref().map(|(_, full)| full.as_str())),
                 ))
             })
+            .when(!searching, |d| d.child(now::tab_switch(!now_tab)))
             .child(list)
+            .children(others_row)
             .when(cursor.is_some(), |d| d.child(self.key_hints()))
             .child(
                 div()
@@ -936,9 +991,8 @@ impl Plugin for Sidebar {
                 if remote::prune_collapse_keys(&mut self.remote_collapsed, &servers) {
                     self.save_remote_collapsed();
                 }
-                if remote::prune_folded_keys(&mut self.folded, &servers) {
-                    let saved = (!self.folded.is_empty()).then(|| self.folded.join("\n"));
-                    host::kv_set(FOLDED_KEY, saved.as_deref());
+                if remote::prune_folded_keys(&mut self.unfolded, &servers) {
+                    self.save_unfolded();
                 }
             }
             _ => {}
@@ -1387,9 +1441,21 @@ impl Plugin for Sidebar {
                 self.project_menu = None;
                 host::remove_project(arg);
             }
+            // Its subthreads (and theirs) go with it.
             "archive" => {
                 self.menu = None;
+                // A paired computer's thread goes alone: that computer
+                // keeps its subthreads.
+                if !hal_sdk::is_remote(arg) {
+                    for id in descendants(arg, &host::threads()) {
+                        host::archive_thread(&id);
+                    }
+                }
                 host::archive_thread(arg);
+            }
+            "tab-now" | "tab-all" => {
+                self.cursor = None;
+                self.scope.set_all_threads(name == "tab-all");
             }
             "archived" => {
                 if self.archive.take().is_none() {
@@ -1801,6 +1867,8 @@ impl Sidebar {
                     None => return,
                 },
             },
+            // "Now" draws no title editor or chooser.
+            ("rename" | "move", _) if self.now_shown => return,
             ("rename", Entry::Thread(id)) => action("rename", id),
             ("fork", Entry::Thread(id)) => action("fork", id),
             ("move", Entry::Thread(id)) => action("move-menu", id),
@@ -1847,6 +1915,12 @@ impl Sidebar {
             Some(Entry::RemotePanel(_)) => vec![
                 format!("{}{} move", key("prev"), key("next")),
                 format!("{} open", key("open")),
+            ],
+            // "Now": only the keys that work there.
+            _ if self.now_shown => vec![
+                format!("{}{} move", key("prev"), key("next")),
+                format!("{} open", key("open")),
+                format!("{} archive", key("archive")),
             ],
             _ => vec![
                 format!("{}{} move", key("prev"), key("next")),
@@ -2134,15 +2208,15 @@ impl Sidebar {
     fn set_folded(&mut self, id: &str, fold: bool) {
         let threads = host::threads();
         if fold {
-            if !self.folded.iter().any(|f| f == id) {
-                self.folded.push(id.to_owned());
-            }
+            self.unfolded.retain(|f| f != id);
         } else {
             let mut at = Some(id);
             // A cycle can't come from the host, but don't loop on one.
             for _ in 0..=threads.len() {
                 let Some(id) = at else { break };
-                self.folded.retain(|f| f != id);
+                if !self.unfolded.iter().any(|f| f == id) {
+                    self.unfolded.push(id.to_owned());
+                }
                 at = threads.iter().find(|t| t.id == id).and_then(|t| match &t.parent {
                     Some(ThreadParent::Thread(parent)) => Some(parent.as_str()),
                     _ => None,
@@ -2150,15 +2224,19 @@ impl Sidebar {
             }
         }
         let live_servers = host::remote_servers();
-        self.folded.retain(|f| {
+        self.unfolded.retain(|f| {
             if let Some(server) = hal_sdk::remote::server_id(f) {
                 live_servers.iter().any(|s| s.id == server)
             } else {
                 threads.iter().any(|t| &t.id == f)
             }
         });
-        let saved = (!self.folded.is_empty()).then(|| self.folded.join("\n"));
-        host::kv_set(FOLDED_KEY, saved.as_deref());
+        self.save_unfolded();
+    }
+
+    fn save_unfolded(&self) {
+        let saved = (!self.unfolded.is_empty()).then(|| self.unfolded.join("\n"));
+        host::kv_set(UNFOLDED_KEY, saved.as_deref());
     }
 
     /// Whether thread `id`'s subthreads are folded away, if it's listed
@@ -2259,6 +2337,9 @@ impl Sidebar {
         let indent = INDENT * place.row.depth.min(MAX_DEPTH) as f32;
         let title = thread.title.clone().unwrap_or_else(|| "New thread".into());
         let running = place.running();
+        let needs_you = place.need().is_some();
+        // Amber and green on the row mean only "needs you" and "finished".
+        let idle = !needs_you && !running && !place.unseen();
         // Idle, with work still going in the background (subagents, commands,
         // monitors): shown as quiet orthogonal chips, never hiding turn state.
         let (bg_agents, bg_commands) =
@@ -2280,6 +2361,8 @@ impl Sidebar {
             .py(5.)
             .rounded(6.)
             .text_sm()
+            .when(needs_you && !active, |d| d.bg("warning-soft"))
+            .when(needs_you, |d| d.child(now::needs_you_bar()))
             .when(active, |d| d.bg("surface-raised").text_color("text"))
             .when(!active && open, |d| d.text_color("text"))
             .when(!active && !open, |d| d.text_color("text-muted"))
@@ -2392,7 +2475,7 @@ impl Sidebar {
                     let branch = l.branch.clone().or_else(|| l.commit.clone())?;
                     Some((branch, l.worktree_status))
                 }),
-                |d, (branch, status)| d.child(branch_chip(branch, status)),
+                |d, (branch, status)| d.child(branch_chip(branch, status, idle)),
             )
             .when_some(started_by.filter(|_| !renaming), |d, name| {
                 d.child(
@@ -2406,7 +2489,7 @@ impl Sidebar {
                         .child(name.to_owned()),
                 )
             })
-            .when(thread.background && !renaming, |d| {
+            .when(thread.background && !renaming && hovered, |d| {
                 d.child(
                     div()
                         .flex_none()
@@ -2519,6 +2602,9 @@ impl Sidebar {
         let renaming = self.renaming.as_ref().is_some_and(|r| r.thread == thread.id);
         let title = thread.title.clone().unwrap_or_else(|| "New thread".into());
         let indent = INDENT * place.row.depth.min(MAX_DEPTH) as f32;
+        let hovered = self.hovered.as_deref() == Some(&thread.id);
+        let needs_you = place.need().is_some();
+        let idle = !needs_you && !place.running() && !place.unseen();
         let tip = if rt.path.is_empty() {
             format!("On {server_name}")
         } else {
@@ -2535,6 +2621,8 @@ impl Sidebar {
             .py(5.)
             .rounded(6.)
             .text_sm()
+            .when(needs_you && !active, |d| d.bg("warning-soft"))
+            .when(needs_you, |d| d.child(now::needs_you_bar()))
             .when(active, |d| d.bg("surface-raised").text_color("text"))
             .when(!active && open, |d| d.text_color("text"))
             .when(!active && !open, |d| d.text_color("text-muted"))
@@ -2597,6 +2685,7 @@ impl Sidebar {
             .on_click(action("select", &thread.id))
             .on_cmd_click(action("open-choosing", &thread.id))
             .on_right_click(action("row-menu", &thread.id))
+            .on_hover(action("hover", &thread.id))
             // Renaming: the editor takes the row, and a drag selects text.
             .when(!renaming, |d| {
                 d.draggable_reference(Ref::thread(thread.id.clone())).tooltip(title.clone())
@@ -2631,9 +2720,9 @@ impl Sidebar {
                 )
             })
             .when_some(rt.branch.clone().filter(|_| !renaming), |d, branch| {
-                d.child(branch_chip(branch, rt.worktree_status))
+                d.child(branch_chip(branch, rt.worktree_status, idle))
             })
-            .when(thread.background && !renaming, |d| {
+            .when(thread.background && !renaming && hovered, |d| {
                 d.child(
                     div()
                         .flex_none()
@@ -2693,9 +2782,11 @@ fn idle_mark(unseen: bool, subthreads: SubthreadRollup) -> Option<El> {
 }
 
 /// A worktree's branch after a thread's title: the name quiet, the icon
-/// colored by how the branch stands against the default branch.
-fn branch_chip(branch: String, status: Option<WorktreeStatus>) -> El {
+/// colored by how the branch stands against the default branch, but faint
+/// on an `idle` row, where amber and green would read as its state.
+fn branch_chip(branch: String, status: Option<WorktreeStatus>, idle: bool) -> El {
     let mark = hal_sdk::worktree::branch_mark(status);
+    let color = if idle { "text-faint" } else { mark.color };
     div()
         .flex_none()
         .max_w(90.)
@@ -2705,7 +2796,7 @@ fn branch_chip(branch: String, status: Option<WorktreeStatus>) -> El {
         .text_xs()
         .text_color("text-faint")
         .tooltip(format!("{branch}: {}", mark.tooltip))
-        .child(icon(mark.icon).size(10.).flex_none().text_color(mark.color))
+        .child(icon(mark.icon).size(10.).flex_none().text_color(color))
         .child(div().min_w_0().truncate().child(branch))
 }
 
@@ -2781,6 +2872,82 @@ fn more_row(node_id: String, project: &str, hidden: usize, cursor: bool) -> El {
         .when(cursor, |d| d.bg("selection").text_color("text"))
         .on_click(action("show-more", project))
         .child(label)
+}
+
+/// The threads "Now" may list, each with its project's name: `threads` in
+/// `projectless` and `projects`, and the paired computers' (in `shares`),
+/// only the one project's when the list follows one of theirs.
+fn now_candidates<'a>(
+    projectless: Option<&'a ProjectlessGroup>,
+    projects: &'a [Project],
+    threads: impl Iterator<Item = &'a ThreadSummary>,
+    shares: &'a [Option<host::RemoteShare>],
+    remote_scope: Option<&remote::Scope<'_>>,
+) -> Vec<now::Candidate<'a>> {
+    let mut project_of: HashMap<&str, &str> = HashMap::new();
+    for id in projectless.iter().flat_map(|g| &g.threads) {
+        project_of.insert(id, NO_PROJECT_NAME);
+    }
+    for p in projects {
+        for id in &p.threads {
+            project_of.insert(id, &p.name);
+        }
+    }
+    let local = threads.filter_map(|t| {
+        Some(now::Candidate { thread: t, project: project_of.get(t.id.as_str())? })
+    });
+    let remote = shares.iter().flatten().flat_map(|share| {
+        share.threads.iter().filter_map(|rt| {
+            let p = share.projects.iter().find(|p| {
+                p.id == rt.project && remote_scope.is_none_or(|scope| scope.project == p.id)
+            })?;
+            let name =
+                if hal_sdk::remote::is_no_project(&p.path) { NO_PROJECT_NAME } else { &p.name };
+            Some(now::Candidate { thread: &rt.summary, project: name })
+        })
+    });
+    local.chain(remote).collect()
+}
+
+/// Whether `thread`, doing `state`, stays in sight past the limit and the
+/// folds: the `active` one, and any that works, waits for the user or
+/// finished a turn they haven't seen.
+fn in_sight(
+    thread: &ThreadSummary,
+    active: Option<&str>,
+    state: Option<&host::ThreadState>,
+) -> bool {
+    active == Some(thread.id.as_str())
+        || thread.needs_input
+        || thread.status == ThreadStatus::Running
+        || state.is_some_and(|s| s.idle_unseen)
+}
+
+/// Whether thread `id`'s subthreads are folded: all are, but the ones the
+/// user `unfolded`; a search shows every match, folded or not.
+fn is_folded(unfolded: &[String], searching: bool, id: &str) -> bool {
+    !searching && !unfolded.iter().any(|u| u == id)
+}
+
+/// The threads under `id` in `threads`: its subthreads, theirs, and so on.
+fn descendants(id: &str, threads: &[ThreadSummary]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut at = 0;
+    let mut parents = vec![id.to_owned()];
+    while at < parents.len() {
+        let parent = parents[at].clone();
+        at += 1;
+        for t in threads {
+            if matches!(&t.parent, Some(ThreadParent::Thread(p)) if *p == parent)
+                && t.id != id
+                && !out.contains(&t.id)
+            {
+                out.push(t.id.clone());
+                parents.push(t.id.clone());
+            }
+        }
+    }
+    out
 }
 
 /// Whether a thread shows in a plugin's section ([`SECTIONS`]) rather than
@@ -3063,15 +3230,15 @@ impl<'a> Row<'a> {
     }
 }
 
-/// `rows` (from [`nest`]) without what's nested under the `folded`
-/// threads, but for threads to `keep` in sight, and the ones they're
+/// `rows` (from [`nest`]) without what's nested under the threads
+/// `folded` says are, but for threads to `keep` in sight, and the ones they're
 /// under. Each row says how many threads are under it and how many of
 /// them went (so a row a fold above it left in sight shows as folded
 /// too). Also how many of the first `pinned` rows are left.
 fn fold<'a>(
     mut rows: Vec<Row<'a>>,
     pinned: usize,
-    folded: &[String],
+    folded: impl Fn(&str) -> bool,
     keep: impl Fn(&ThreadSummary) -> bool,
 ) -> (Vec<Row<'a>>, usize) {
     let n = rows.len();
@@ -3095,7 +3262,7 @@ fn fold<'a>(
     // The fold that hid each row: always one of the threads it's under.
     let mut by = vec![usize::MAX; n];
     for i in 0..n {
-        if show[i] && folded.contains(&rows[i].thread.id) {
+        if show[i] && folded(&rows[i].thread.id) {
             for k in i + 1..ends[i] {
                 let shown = kept[ends[k]] > kept[k];
                 if !shown && show[k] {
@@ -4043,7 +4210,7 @@ mod tests {
         let refs: Vec<&ThreadSummary> = all.iter().collect();
         let (nested, pinned) = nest(&refs, &[]);
         let keep = |t: &ThreadSummary| t.status == ThreadStatus::Running;
-        let (rows, _) = fold(nested, pinned, &["r:o".to_owned()], keep);
+        let (rows, _) = fold(nested, pinned, |id| id == "r:o", keep);
         assert!(rows.iter().any(|r| r.thread.id == "r:g"));
         assert_eq!(tooltips(rollups["r:o"].mark()), ["1 subthread working"]);
     }
@@ -4249,7 +4416,7 @@ mod tests {
         let run = |folded: &[&str], keep: &dyn Fn(&ThreadSummary) -> bool| {
             let folded: Vec<String> = folded.iter().map(|f| (*f).to_owned()).collect();
             let (rows, pinned) = nest(&rows, &["p".to_owned(), "a".to_owned()]);
-            let (rows, pinned) = fold(rows, pinned, &folded, keep);
+            let (rows, pinned) = fold(rows, pinned, |id| folded.iter().any(|f| f == id), keep);
             let rows: Vec<(String, usize, usize)> =
                 rows.iter().map(|r| (r.thread.id.clone(), r.subthreads, r.hidden)).collect();
             (rows, pinned)
@@ -4280,6 +4447,110 @@ mod tests {
                 row("b1", 0, 0)
             ]
         );
+    }
+
+    #[test]
+    fn finished_unseen_threads_stay_past_the_limit_and_the_folds() {
+        let child = |p: &str| Some(ThreadParent::Thread(p.into()));
+        let all = [
+            at("a", 9, None),
+            at("b", 8, None),
+            at("c", 7, None),
+            at("c1", 6, child("c")),
+            at("c2", 5, child("c")),
+            at("d", 4, None),
+        ];
+        let unseen = host::ThreadState {
+            status: None,
+            running: false,
+            waiting: None,
+            idle_unseen: true,
+            subthreads_working: 0,
+            subthreads_waiting: None,
+        };
+        let state = |id: &str| (id == "c2" || id == "d").then_some(&unseen);
+        let keep = |t: &ThreadSummary| in_sight(t, Some("a"), state(&t.id));
+        let rows: Vec<&ThreadSummary> = all.iter().collect();
+        let (nested, pinned) = nest(&rows, &[]);
+        // Nothing unfolded: c's seen idle subthread folds away, its
+        // finished unseen one stays, with the count on c.
+        let (nested, pinned) = fold(nested, pinned, |id| is_folded(&[], false, id), keep);
+        let (shown, hidden) = limit_rows(nested, pinned, Some(1), keep);
+        let ids: Vec<(&str, usize)> =
+            shown.iter().map(|r| (r.thread.id.as_str(), r.hidden)).collect();
+        assert_eq!(ids, [("a", 0), ("c", 1), ("c2", 0), ("d", 0)]);
+        assert_eq!(hidden, 1);
+        // Unfolded by the user: all of them; searching: nothing folded.
+        assert!(!is_folded(&["c".to_owned()], false, "c"));
+        assert!(!is_folded(&[], true, "c"));
+    }
+
+    #[test]
+    fn now_lists_each_thread_with_its_project_and_follows_a_remote_scope() {
+        const APP: &str = "remote:0123456789abcdef:/srv/app";
+        const DOCS: &str = "remote:0123456789abcdef:/srv/docs";
+        let project = |path: &str, name: &str, threads: &[&str]| Project {
+            path: path.into(),
+            name: name.into(),
+            threads: threads.iter().map(|t| (*t).to_owned()).collect(),
+            pinned: Vec::new(),
+            icon: None,
+            icon_picked: false,
+        };
+        let projects = [project("/Users/me/orbit", "orbit", &["o1"])];
+        let projectless = ProjectlessGroup { threads: vec!["chat".into()], pinned: Vec::new() };
+        // "stray" is in no listed project (another scope's): left out.
+        let local = [thread("o1", None), thread("chat", None), thread("stray", None)];
+        let remote_thread = |id: &str, project: &str| RemoteThread {
+            summary: thread(id, None),
+            server: "0123456789abcdef".into(),
+            project: project.into(),
+            path: String::new(),
+            branch: None,
+            worktree_status: None,
+            unseen: false,
+        };
+        let remote_project = |id: &str, name: &str| host::RemoteProject {
+            id: id.into(),
+            path: id.splitn(3, ':').nth(2).unwrap_or_default().into(),
+            name: name.into(),
+            threads: Vec::new(),
+            git: None,
+        };
+        let shares = [Some(host::RemoteShare {
+            synced: true,
+            projects: vec![remote_project(APP, "app"), remote_project(DOCS, "docs")],
+            threads: vec![remote_thread("r1", APP), remote_thread("r2", DOCS)],
+        })];
+        let listed = |scope: Option<&remote::Scope<'_>>| {
+            now_candidates(Some(&projectless), &projects, local.iter(), &shares, scope)
+                .iter()
+                .map(|c| format!("{}@{}", c.thread.id, c.project))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(listed(None), ["o1@orbit", "chat@No project", "r1@app", "r2@docs"]);
+        let scope = remote::Scope::of(Some(APP));
+        assert_eq!(listed(scope.as_ref())[2..], ["r1@app"]);
+    }
+
+    #[test]
+    fn archiving_a_coordinator_takes_its_subthreads_along() {
+        let child = |p: &str| Some(ThreadParent::Thread(p.into()));
+        let all = [
+            thread("coord", None),
+            thread("build", child("coord")),
+            thread("review", child("coord")),
+            thread("fix", child("build")),
+            thread("other", None),
+            // Its parent was archived already: not this one's.
+            thread("orphan", child("gone")),
+        ];
+        assert_eq!(descendants("coord", &all), ["build", "review", "fix"]);
+        assert!(descendants("other", &all).is_empty());
+        assert!(descendants("gone-too", &all).is_empty());
+        // A cycle can't come from the host, but doesn't loop.
+        let cycle = [thread("x", child("y")), thread("y", child("x"))];
+        assert_eq!(descendants("x", &cycle), ["y"]);
     }
 
     #[test]

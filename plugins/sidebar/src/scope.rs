@@ -4,7 +4,7 @@
 //! workspace. Only an explicit workspace project tag narrows the list, so
 //! focusing a thread from another project can't move it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use hal_sdk::*;
 
@@ -13,12 +13,21 @@ pub(super) const FOLLOW: &str = "follow-workspace-project";
 /// Each workspace's own choice: `<id>=on` or `<id>=off`, a line each.
 const BY_WORKSPACE: &str = "follow-workspace-project/by-workspace";
 
+/// The workspaces whose list shows the "All threads" tab, an id a line, and
+/// `shared` for the list outside the tiling layout. The rest show "Now".
+const ALL_TAB: &str = "tab-all-threads";
+
 #[derive(Default)]
 pub(super) struct Scope {
     /// The shared choice: what a workspace that never chose follows.
     shared: bool,
     /// Each workspace's own choice, by its id.
     by_workspace: BTreeMap<u32, bool>,
+    /// The workspaces on the "All threads" tab ([`ALL_TAB`]); a new one
+    /// starts on "Now".
+    all_tab: BTreeSet<u32>,
+    /// The list outside the tiling layout is on "All threads".
+    all_tab_shared: bool,
     /// The workspace on screen, as [`Scope::refresh`] last read it (none
     /// outside the tiling layout, which goes by the shared choice).
     current: Option<u32>,
@@ -80,6 +89,20 @@ fn prune(by_workspace: &mut BTreeMap<u32, bool>, ids: &[u32]) -> bool {
     by_workspace.len() != before
 }
 
+/// [`ALL_TAB`]'s lines: the workspace ids, and whether `shared` is there.
+fn parse_tabs(saved: &str) -> (BTreeSet<u32>, bool) {
+    let shared = saved.lines().any(|l| l.trim() == "shared");
+    (saved.lines().filter_map(|l| l.trim().parse().ok()).collect(), shared)
+}
+
+fn format_tabs(ids: &BTreeSet<u32>, shared: bool) -> String {
+    let mut lines: Vec<String> = ids.iter().map(u32::to_string).collect();
+    if shared {
+        lines.push("shared".to_owned());
+    }
+    lines.join("\n")
+}
+
 fn format_saved(by_workspace: &BTreeMap<u32, bool>) -> String {
     by_workspace
         .iter()
@@ -120,6 +143,8 @@ impl Scope {
         self.shared = host::kv_get(FOLLOW).as_deref() == Some("on");
         self.by_workspace =
             host::kv_get(BY_WORKSPACE).as_deref().map(parse_saved).unwrap_or_default();
+        (self.all_tab, self.all_tab_shared) =
+            host::kv_get(ALL_TAB).as_deref().map(parse_tabs).unwrap_or_default();
         self.refresh();
     }
 
@@ -130,6 +155,7 @@ impl Scope {
     pub fn refresh(&mut self) {
         if self.take_ids(&hal_sdk::workspace::ids()) {
             self.save();
+            self.save_tabs();
         }
         self.publish();
     }
@@ -139,7 +165,37 @@ impl Scope {
     fn take_ids(&mut self, ids: &[u32]) -> bool {
         self.current = ids.first().copied();
         // No ids: another layout, or the layout hasn't said yet.
-        !ids.is_empty() && prune(&mut self.by_workspace, ids)
+        if ids.is_empty() {
+            return false;
+        }
+        let tabs = self.all_tab.len();
+        self.all_tab.retain(|id| ids.contains(id));
+        prune(&mut self.by_workspace, ids) | (self.all_tab.len() != tabs)
+    }
+
+    fn save_tabs(&self) {
+        let saved = format_tabs(&self.all_tab, self.all_tab_shared);
+        host::kv_set(ALL_TAB, (!saved.is_empty()).then_some(saved.as_str()));
+    }
+
+    /// Whether the list on screen shows the "All threads" tab (else "Now").
+    pub fn all_threads(&self) -> bool {
+        match self.current {
+            Some(id) => self.all_tab.contains(&id),
+            None => self.all_tab_shared,
+        }
+    }
+
+    /// The list on screen shows "All threads" (`all`) or "Now" from now on.
+    pub fn set_all_threads(&mut self, all: bool) {
+        let changed = match self.current {
+            Some(id) if all => self.all_tab.insert(id),
+            Some(id) => self.all_tab.remove(&id),
+            None => std::mem::replace(&mut self.all_tab_shared, all) != all,
+        };
+        if changed {
+            self.save_tabs();
+        }
     }
 
     fn save(&self) {
@@ -271,6 +327,26 @@ mod tests {
         assert!(!scope.follows());
         // Its choice stays for when tiling comes back.
         assert_eq!(scope.by_workspace, BTreeMap::from([(2, true)]));
+    }
+
+    #[test]
+    fn each_workspace_remembers_its_tab_and_a_new_one_starts_on_now() {
+        let (ids, shared) = parse_tabs("3\nshared\njunk\n5");
+        assert_eq!((ids.clone(), shared), (BTreeSet::from([3, 5]), true));
+        assert_eq!(format_tabs(&ids, shared), "3\n5\nshared");
+        let mut scope = Scope { all_tab: ids, all_tab_shared: shared, ..Default::default() };
+        scope.current = Some(3);
+        assert!(scope.all_threads());
+        // Never chose: "Now".
+        scope.current = Some(4);
+        assert!(!scope.all_threads());
+        // Outside the tiling layout: the shared choice.
+        scope.current = None;
+        assert!(scope.all_threads());
+        // Workspace 5 closed: a new workspace that gets its id starts on "Now".
+        assert!(scope.take_ids(&[3, 4]));
+        assert_eq!(scope.all_tab, BTreeSet::from([3]));
+        assert!(!scope.take_ids(&[3, 4]));
     }
 
     #[test]
