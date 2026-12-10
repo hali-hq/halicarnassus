@@ -126,7 +126,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 # Installs from Setup.exe and their updates (`src/update_velopack.rs`). The
 # same version as the `vpk` that packs them (`.github/workflows/release.yml`).
 velopack = "=1.2.161"
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
   "Win32_Foundation",
   "Win32_Security",
   "Win32_Security_Cryptography",
