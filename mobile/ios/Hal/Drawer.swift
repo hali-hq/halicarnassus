@@ -217,12 +217,20 @@ private struct MachineProjectsBody: View {
     let onOpenProject: (String) -> Void
     let onOpenPanel: (PanelInfo) -> Void
     let onOpenThread: (_ threadId: String, _ project: String) -> Void
+    /// The held rows' height in the banner: the list starts that much lower,
+    /// so they cover nothing. It changes as messages are held, sent or
+    /// cancelled, not as the connection comes or goes.
+    @State private var heldRoom: CGFloat = 0
 
     var body: some View {
         let projects = machine.projects
         let threads = machine.threads
         let connected = machine.connection.isConnected
         let appPanels = machine.appPanels()
+        // While the banner shows, it lists what waits to send under its own
+        // words: drawn over the top of the list, it would cover a section there.
+        let bannerShows = connectionProblem(machine.connection) != nil
+        let held = bannerShows && !machine.pending.isEmpty
         VStack(spacing: 0) {
             if projects.isEmpty && appPanels.isEmpty && machine.pending.isEmpty {
                 if connected {
@@ -236,7 +244,11 @@ private struct MachineProjectsBody: View {
                 let waiting = needsInputThreads(projects, threads)
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 0) {
-                        pendingSection(threads: threads)
+                        if held {
+                            Color.clear.frame(height: heldRoom)
+                        } else {
+                            pendingSection(threads: threads)
+                        }
                         // Gone entirely (no heading or divider) once nothing waits.
                         if !waiting.isEmpty {
                             DrawerHeading(
@@ -278,7 +290,17 @@ private struct MachineProjectsBody: View {
             }
         }
         // Over the top, taking no room: it never moves what's under a finger (#592).
-        .overlay(alignment: .top) { ConnectionBanner(machine: machine) }
+        .overlay(alignment: .top) {
+            ConnectionBanner(machine: machine) {
+                if !machine.pending.isEmpty {
+                    VStack(alignment: .leading, spacing: 4) { pendingRows(threads: threads) }
+                        .padding(.leading, 16)
+                        .padding(.trailing, 12)
+                        .padding(.bottom, 8)
+                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { heldRoom = $0 }
+                }
+            }
+        }
     }
 }
 
@@ -291,27 +313,32 @@ extension MachineProjectsBody {
                 Text(Strings.pendingHeading)
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(HalColors.accent)
-                ForEach(machine.pending) { item in
-                    let said = item.text.isEmpty ? "📷" : item.text
-                    let text: String =
-                        if let threadId = item.thread {
-                            Strings.pendingInThread(threads[threadId]?.title ?? Strings.untitledThread, said)
-                        } else {
-                            Strings.pendingNewThread(said)
-                        }
-                    let cancellable = machine.canCancel(item)
-                    DrawerPendingRow(
-                        text: text, sent: !cancellable,
-                        onCancel: cancellable
-                            ? {
-                                Haptics.click()
-                                machine.cancel(item)
-                            } : nil)
-                }
+                pendingRows(threads: threads)
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
             HalDivider()
+        }
+    }
+
+    /// One row per held or in-flight send, each with its Cancel while held.
+    @ViewBuilder fileprivate func pendingRows(threads: [String: ThreadInfo]) -> some View {
+        ForEach(machine.pending) { item in
+            let said = item.text.isEmpty ? "📷" : item.text
+            let text: String =
+                if let threadId = item.thread {
+                    Strings.pendingInThread(threads[threadId]?.title ?? Strings.untitledThread, said)
+                } else {
+                    Strings.pendingNewThread(said)
+                }
+            let cancellable = machine.canCancel(item)
+            DrawerPendingRow(
+                text: text, sent: !cancellable,
+                onCancel: cancellable
+                    ? {
+                        Haptics.click()
+                        machine.cancel(item)
+                    } : nil)
         }
     }
 
@@ -338,34 +365,45 @@ private struct DrawerPendingRow: View {
     let text: String
     let sent: Bool
     let onCancel: (() -> Void)?
+    @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
+        // At accessibility sizes Cancel goes under the words: beside them,
+        // neither would have room.
+        let words =
+            typeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 0))
+            : AnyLayout(HStackLayout(spacing: 8))
         HStack(spacing: 8) {
             Image(systemName: sent ? "arrow.up" : "clock")
                 .font(.system(size: 14))
                 .foregroundStyle(HalColors.textFaint)
-            VStack(alignment: .leading, spacing: 1) {
-                Text(text)
-                    .font(.subheadline)
-                    .foregroundStyle(HalColors.text)
-                    .lineLimit(1)
-                Text(sent ? Strings.pendingSending : Strings.pendingWaiting)
-                    .font(.caption2)
-                    .foregroundStyle(HalColors.textMuted)
-                    .lineLimit(1)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            if let onCancel {
-                Button(action: onCancel) {
-                    Text(Strings.cancel)
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(HalColors.accent)
-                        .padding(.horizontal, 6)
-                        .frame(minHeight: 44)
-                        .contentShape(Rectangle())
+            words {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(text)
+                        .font(.subheadline)
+                        .foregroundStyle(HalColors.text)
+                        .lineLimit(1)
+                    Text(sent ? Strings.pendingSending : Strings.pendingWaiting)
+                        .font(.caption2)
+                        .foregroundStyle(HalColors.textMuted)
+                        .lineLimit(1)
                 }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("drawer.pendingCancel")
+                .frame(maxWidth: .infinity, alignment: .leading)
+                if let onCancel {
+                    Button(action: onCancel) {
+                        Text(Strings.cancel)
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(HalColors.accent)
+                            // One line, never broken mid-word.
+                            .fixedSize()
+                            .padding(.horizontal, 6)
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("drawer.pendingCancel")
+                }
             }
         }
         .frame(minHeight: 44)

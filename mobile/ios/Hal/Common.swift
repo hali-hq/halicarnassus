@@ -49,10 +49,13 @@ struct HalDivider: View {
 /// What's wrong with the connection, and what to do about it, under a top
 /// bar. Nothing while connected. Callers lay it over the top of their content
 /// (`.overlay(alignment: .top)`), so it takes no room: coming and going it
-/// never moves a row under a finger about to tap (#592).
-struct ConnectionBanner: View {
+/// never moves a row under a finger about to tap (#592). `below` is drawn in
+/// the banner under its words, while it shows (what waits to send).
+struct ConnectionBanner<Below: View>: View {
     let machine: Machine
+    @ViewBuilder let below: Below
     @State private var confirmUnpair = false
+    @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
         let state = machine.connection
@@ -74,7 +77,7 @@ struct ConnectionBanner: View {
                     .tint(HalColors.accent)
                     .frame(height: 2)
             }
-            if let problem = problem(state) {
+            if let problem = connectionProblem(state) {
                 let severe: Bool =
                     switch state {
                     case .refused: true
@@ -84,51 +87,64 @@ struct ConnectionBanner: View {
                 let tone = severe ? HalColors.danger : HalColors.warning
                 VStack(spacing: 0) {
                     Rectangle().fill(tone.opacity(0.35)).frame(height: 1)
+                    // At accessibility sizes the button goes under the words:
+                    // beside them, neither would have room.
+                    let words =
+                        typeSize.isAccessibilitySize
+                        ? AnyLayout(VStackLayout(alignment: .leading, spacing: 0))
+                        : AnyLayout(HStackLayout(spacing: 12))
                     HStack(spacing: 12) {
                         Image(systemName: "icloud.slash")
                             .foregroundStyle(tone)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(Strings.cantReach(hostName))
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(HalColors.text)
-                            Text(problem)
-                                .font(.footnote)
-                                .foregroundStyle(HalColors.textMuted)
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        // Only on the user's word: a refusal is unauthenticated.
-                        if severe {
-                            Button {
-                                Haptics.click()
-                                confirmUnpair = true
-                            } label: {
-                                Text(Strings.pairAgain)
-                                    .font(.subheadline.weight(.medium))
-                                    .foregroundStyle(tone)
-                                    .padding(.horizontal, 4)
-                                    .frame(minHeight: 44)
-                                    .contentShape(Rectangle())
+                        words {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(Strings.cantReach(hostName))
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(HalColors.text)
+                                Text(problem)
+                                    .font(.footnote)
+                                    .foregroundStyle(HalColors.textMuted)
                             }
-                            .buttonStyle(.plain)
-                        } else {
-                            Button {
-                                Haptics.click()
-                                machine.retry()
-                            } label: {
-                                Text(Strings.tryAgain)
-                                    .font(.subheadline.weight(.medium))
-                                    .foregroundStyle(tone)
-                                    .padding(.horizontal, 4)
-                                    .frame(minHeight: 44)
-                                    .contentShape(Rectangle())
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            // Only on the user's word: a refusal is unauthenticated.
+                            if severe {
+                                Button {
+                                    Haptics.click()
+                                    confirmUnpair = true
+                                } label: {
+                                    Text(Strings.pairAgain)
+                                        .font(.subheadline.weight(.medium))
+                                        .foregroundStyle(tone)
+                                        // One line, never broken mid-word.
+                                        .fixedSize()
+                                        .padding(.horizontal, 4)
+                                        .frame(minHeight: 44)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                            } else {
+                                Button {
+                                    Haptics.click()
+                                    machine.retry()
+                                } label: {
+                                    Text(Strings.tryAgain)
+                                        .font(.subheadline.weight(.medium))
+                                        .foregroundStyle(tone)
+                                        // One line, never broken mid-word.
+                                        .fixedSize()
+                                        .padding(.horizontal, 4)
+                                        .frame(minHeight: 44)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityIdentifier("banner.retry")
                             }
-                            .buttonStyle(.plain)
-                            .accessibilityIdentifier("banner.retry")
                         }
                     }
                     .padding(.leading, 16)
                     .padding(.trailing, 12)
                     .padding(.vertical, 6)
+                    below
                     Rectangle().fill(tone.opacity(0.35)).frame(height: 1)
                 }
                 // Not under the top bar: a strip below it, as on Android.
@@ -139,7 +155,7 @@ struct ConnectionBanner: View {
                 .accessibilitySortPriority(1)
             }
         }
-        .animation(.default, value: problem(state))
+        .animation(.default, value: connectionProblem(state))
         .confirmationDialog(
             Strings.unpairTitle, isPresented: $confirmUnpair, titleVisibility: .visible
         ) {
@@ -148,15 +164,23 @@ struct ConnectionBanner: View {
             Text(Strings.unpairBody(hostName))
         }
     }
+}
 
-    private func problem(_ state: ConnectionState) -> String? {
-        switch state {
-        case .waiting(_, _, let error, _): error
-        case .connecting(let attempt): attempt > 0 ? Strings.statusConnecting : nil
-        case .refused(let message): message
-        case .unreachable(let reason): reason
-        default: nil
-        }
+extension ConnectionBanner where Below == EmptyView {
+    init(machine: Machine) {
+        self.init(machine: machine) { EmptyView() }
+    }
+}
+
+/// What the connection banner says is wrong with `state`: nil while it
+/// doesn't show.
+func connectionProblem(_ state: ConnectionState) -> String? {
+    switch state {
+    case .waiting(_, _, let error, _): error
+    case .connecting(let attempt): attempt > 0 ? Strings.statusConnecting : nil
+    case .refused(let message): message
+    case .unreachable(let reason): reason
+    default: nil
     }
 }
 
