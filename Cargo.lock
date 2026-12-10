@@ -585,6 +585,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "async-tungstenite"
+version = "0.35.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d6ab5b7664abf9ccae07576888c72bc93750c7090c1ff4ffee9317cc05d11618"
+dependencies = [
+ "atomic-waker",
+ "futures-core",
+ "futures-io",
+ "futures-task",
+ "futures-util",
+ "log",
+ "pin-project-lite",
+ "tungstenite 0.30.0",
+]
+
+[[package]]
 name = "atomic"
 version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3642,7 +3658,7 @@ dependencies = [
  "anyhow",
  "async-channel",
  "async-task",
- "async-tungstenite",
+ "async-tungstenite 0.33.0",
  "backtrace",
  "bench_metrics",
  "bitflags 2.13.2",
@@ -4028,7 +4044,7 @@ dependencies = [
  "anyhow",
  "async-io",
  "async-process",
- "async-tungstenite",
+ "async-tungstenite 0.35.0",
  "base64 0.23.1",
  "block2 0.6.2",
  "bytes",
