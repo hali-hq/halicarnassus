@@ -721,6 +721,8 @@ fn git_state(rel: &Path, own: bool, structural: bool) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicBool;
+
     use super::*;
 
     fn scratch(name: &str) -> PathBuf {
@@ -882,7 +884,37 @@ mod tests {
         std::fs::create_dir_all(root.join(".git")).unwrap();
         std::fs::create_dir_all(root.join("target")).unwrap();
         std::fs::write(root.join(".gitignore"), "/target\n").unwrap();
-        let (tx, rx) = mpsc::channel();
+        let (tx, relay_rx) = mpsc::channel::<Msg>();
+        let (relay_tx, rx) = mpsc::channel();
+        // FSEvents hands a burst over in parts, the later ones `LATENCY` or
+        // more after the first, and on a loaded machine the gap can pass
+        // `QUIET`. While `held`, events wait here until the burst's last
+        // write is in, then reach the thread together: the test checks the
+        // thread's debouncing and filtering, not the OS's pace.
+        let held = Arc::new(AtomicBool::new(false));
+        let holding = held.clone();
+        std::thread::spawn(move || {
+            let mut waiting = Vec::new();
+            for msg in relay_rx {
+                if !holding.load(Ordering::Acquire) {
+                    if relay_tx.send(msg).is_err() {
+                        return;
+                    }
+                    continue;
+                }
+                let last = matches!(&msg, Msg::Event(Ok(event))
+                    if event.paths.iter().any(|p| p.ends_with("b.rs")));
+                waiting.push(msg);
+                if last {
+                    holding.store(false, Ordering::Release);
+                    for msg in std::mem::take(&mut waiting) {
+                        if relay_tx.send(msg).is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+        });
         let (out_tx, mut out_rx) = async_mpsc::unbounded();
         let worker = Worker::new(tx.clone(), out_tx);
         std::thread::spawn(move || worker.run(&rx));
@@ -916,6 +948,7 @@ mod tests {
         while next_batch(&mut out_rx, Instant::now() + QUIET * 3).is_some() {
             assert!(Instant::now() < settled, "the setup never settled");
         }
+        held.store(true, Ordering::Release);
         for n in 0..20 {
             std::fs::write(root.join(format!("target/{n}.o")), "x").unwrap();
         }
