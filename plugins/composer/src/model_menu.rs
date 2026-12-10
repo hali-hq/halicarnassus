@@ -76,6 +76,7 @@ struct MenuModel {
 fn menu_models(
     info: &ThreadInfo,
     accounts: &Accounts,
+    local_models: &[ModelInfo],
 ) -> (Option<String>, Vec<MenuModel>, Vec<String>, Option<String>, bool) {
     if hal_sdk::is_remote(&info.id) {
         let fetched = host::remote_models(&info.id);
@@ -87,11 +88,10 @@ fn menu_models(
         let rows = remote_rows(info, fetched.unwrap_or_default(), accounts);
         return (current, rows, levels, effort, loading);
     }
-    let models = all_models();
-    let (current, _) = model_name(info, &models);
-    let levels = effort_levels(info, &models);
-    let effort = pinned_effort(info, &models);
-    let rows = listed(info, &models)
+    let (current, _) = model_name(info, local_models);
+    let levels = effort_levels(info, local_models);
+    let effort = pinned_effort(info, local_models);
+    let rows = listed(info, local_models)
         .into_iter()
         .flat_map(|m| {
             let id = model_id(&m);
@@ -291,8 +291,11 @@ impl Composer {
             return;
         }
         let Some(info) = host::thread(thread) else { return };
+        if !hal_sdk::is_remote(thread) {
+            self.ensure_models();
+        }
         let accounts = self.accounts_of(thread);
-        let (current, listed, _, _, _) = menu_models(&info, &accounts);
+        let (current, listed, _, _, _) = menu_models(&info, &accounts, self.models.get());
         let account = current_account(&info, &accounts);
         drop(accounts);
         let sections = sections(&listed, "");
@@ -341,7 +344,11 @@ impl Composer {
             }
             return;
         }
-        let (_, listed, levels, current_effort, _) = menu_models(&info, &self.accounts_of(thread));
+        if !hal_sdk::is_remote(thread) {
+            self.ensure_models();
+        }
+        let (_, listed, levels, current_effort, _) =
+            menu_models(&info, &self.accounts_of(thread), self.models.get());
         let sections = sections(&listed, self.model_menu.query());
         let rows = flat(&sections);
         // Environment… is a row after the models.
@@ -421,7 +428,8 @@ impl Composer {
         let current = if hal_sdk::is_remote(thread) {
             hal_sdk::remote::resolve_model(info, host::remote_models(thread).as_deref()).id
         } else {
-            model_name(info, &all_models()).0
+            let models = self.ensure_models();
+            model_name(info, models).0
         };
         let now = current_account(info, &self.accounts_of(thread));
         let asked = self.handover_for(thread) == Some(row);
@@ -439,10 +447,11 @@ impl Composer {
         let model_changes = current.as_deref() != Some(id);
         if model_changes {
             if !hal_sdk::is_remote(thread) {
-                pin_effort(thread);
+                self.pin_effort(thread);
             }
             if let Some(info) = host::thread(thread) {
-                notify_model(&info, Some(id));
+                let models = if hal_sdk::is_remote(thread) { &[] } else { self.ensure_models() };
+                notify_model(&info, Some(id), models);
             }
         }
         self.close_model_menu(thread);
@@ -455,7 +464,8 @@ impl Composer {
             return self.env_menu(info);
         }
         let accounts = self.accounts_of(&info.id);
-        let (current, listed, levels, effort, loading) = menu_models(info, &accounts);
+        let (current, listed, levels, effort, loading) =
+            menu_models(info, &accounts, self.models.get());
         if let Some(row) = self.handover_for(&info.id) {
             return self.handover_question(info, &listed, row);
         }
@@ -556,7 +566,7 @@ impl Composer {
     /// The name and variables of the Claude account `info`'s thread starts
     /// on, if it runs Claude and that account has any.
     fn account_env(&self, info: &ThreadInfo) -> Option<(String, Vec<(String, String)>)> {
-        let (current, _) = model_name(info, &all_models());
+        let (current, _) = model_name(info, self.models.get());
         if provider_of(current.as_deref()?) != CLAUDE {
             return None;
         }

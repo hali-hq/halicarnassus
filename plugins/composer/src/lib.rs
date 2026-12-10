@@ -31,8 +31,14 @@ mod worktree;
 const ID: &str = "hal.composer";
 /// The composer itself (the other panels are its settings).
 const COMPOSER_PANEL: &str = "composer";
-/// Session-state key holding the persisted part of [`Composer`].
+/// Legacy session-state key holding the whole persisted [`Composer`]. Kept
+/// for crash recovery from an earlier session; writes go to per-thread
+/// [`DRAFT_KEY_PREFIX`] keys and [`NEXT_IMPORT_KEY`] instead.
 const SESSION_KEY: &str = "composer";
+/// Per-thread session-state key prefix (`draft:<thread-id>`).
+const DRAFT_KEY_PREFIX: &str = "draft:";
+/// Session-state key holding `Composer::next_import`.
+const NEXT_IMPORT_KEY: &str = "next-import";
 /// What the host names a picture held in memory for another computer
 /// (`src/computers/outgoing.rs`).
 const REMOTE_ATTACHMENT: &str = "remote:~:attachment/";
@@ -102,15 +108,96 @@ const MODES: [(PermissionMode, &str, &str); 5] = [
 
 // ---- State ---------------------------------------------------------------------
 
+/// Cached model catalog (`host::models` + `models::Providers`) so renders
+/// triggered by typing, focus, ticks, or unrelated events don't re-fetch every
+/// provider and model across the host boundary.
+///
+/// The WIT has no `ModelsChanged` host event: `Effect::ProvidersChanged` bumps
+/// `Topic::Models`, which re-renders views without invoking `handle`, `call`,
+/// or `on_host_event`. `seen_views` detects that external wake: own/non-model
+/// events clear `seen_views`, so the next render pass across our views reuses
+/// the cache, whereas the same view rendering again without an intervening
+/// event reloads once (and an empty catalog is never frozen, avoiding the
+/// startup race before any provider reports models). Narrow edge case: if a
+/// second provider finishes probing in the exact same frame as an own event,
+/// the refresh waits until the next external wake or `PluginsChanged`.
+#[derive(Default)]
+struct ModelCache {
+    models: Option<Vec<ModelInfo>>,
+    /// Views that have already rendered since the last event that cannot change
+    /// models (`handle`, `call`, or a non-model `on_host_event`).
+    seen_views: HashSet<u64>,
+}
+
+impl ModelCache {
+    /// Ensure models are loaded for `view_id`, refreshing only on cold start,
+    /// while the cached catalog is empty, after invalidation, or when the same
+    /// view renders again without an intervening own/non-model event.
+    fn ensure_for_view(
+        &mut self,
+        view_id: u64,
+        load: impl FnOnce() -> Vec<ModelInfo>,
+    ) -> &[ModelInfo] {
+        let needs_load =
+            self.models.as_ref().is_none_or(Vec::is_empty) || !self.seen_views.insert(view_id);
+        if needs_load {
+            self.models = Some(load());
+            self.seen_views.clear();
+            self.seen_views.insert(view_id);
+        }
+        self.models.as_deref().unwrap_or(&[])
+    }
+
+    /// Ensure models are loaded for an event handler (never reloads if already
+    /// cached).
+    fn ensure(&mut self, load: impl FnOnce() -> Vec<ModelInfo>) -> &[ModelInfo] {
+        self.models.get_or_insert_with(load)
+    }
+
+    fn get(&self) -> &[ModelInfo] {
+        self.models.as_deref().unwrap_or(&[])
+    }
+
+    /// An event that cannot change the model catalog ran; the next render pass
+    /// across our views can reuse the cached catalog.
+    fn note_own_wake(&mut self) {
+        self.seen_views.clear();
+    }
+
+    /// Drop the cached catalog so the next consumer reloads from the host.
+    fn invalidate(&mut self) {
+        self.models = None;
+        self.seen_views.clear();
+    }
+}
+
+/// Tracks which per-thread drafts need saving to session state and which
+/// threads currently have a `draft:<thread>` key stored.
+#[derive(Default)]
+struct DraftPersistence {
+    dirty: HashSet<String>,
+    persisted: HashSet<String>,
+    next_import_dirty: bool,
+}
+
 #[derive(Default)]
 struct Composer {
     /// Claude's accounts as last published (read again when they change).
     accounts: accounts::Accounts,
+    /// Cached `host::models()` + `PROVIDERS`, refreshed on demand.
+    models: ModelCache,
     threads: HashMap<String, ThreadState>,
+    /// Dirty-tracking state for per-thread session saves.
+    persistence: DraftPersistence,
     /// The open toolbar menu, and the thread whose composer it belongs to.
     menu: Option<(String, Menu)>,
-    /// A one-second re-render timer is pending (for the "Working for Ns" line).
-    tick_pending: bool,
+    /// Delay (ms) of the currently armed `"tick"` timer, if any. A render that
+    /// needs a shorter delay (e.g. a turn starts or a compact pane widens)
+    /// arms immediately instead of waiting for a longer one-shot timer.
+    tick_delay: Option<u32>,
+    /// Generation tag of the latest armed `"tick:<gen>"` timer, so an older
+    /// overridden one-shot firing later doesn't clear a newer active timer.
+    tick_gen: u64,
     /// What send, queue and newline are bound to (Settings → Keybindings).
     keys: Keys,
     /// The pane holding the last focused view that was in a pane, by its
@@ -293,6 +380,17 @@ struct ThreadState {
     reads_items: bool,
 }
 persist!(ThreadState { attachments, text, cursor, imports, send_when_imported });
+
+impl ThreadState {
+    /// Whether any persisted field holds non-default data worth saving.
+    fn has_persisted_data(&self) -> bool {
+        !self.text.is_empty()
+            || self.cursor != 0
+            || self.attachments.iter().any(|a| !a.path.starts_with(REMOTE_ATTACHMENT))
+            || !self.imports.is_empty()
+            || self.send_when_imported.is_some()
+    }
+}
 
 /// The `import-attachments` calls made for a draft and not yet attached,
 /// oldest first: each call's id and, once it's back, what it brought.
@@ -492,11 +590,10 @@ impl Plugin for Composer {
     fn init(&mut self, previous: Option<String>) {
         // A clean hot reload hands over `previous`; after a crash only the
         // session copy is left.
-        if let Some(saved) =
-            util::restore::<Composer>(previous).or_else(|| session::load(SESSION_KEY))
-        {
-            *self = saved;
-        }
+        self.restore_from_storage(previous, session::get, session::keys, |k, v| match v {
+            Some(v) => session::set(k, v),
+            None => session::remove(k),
+        });
         self.accounts = accounts::Accounts::load();
         self.worktree.default_new = worktree::load_default();
         self.setup_drafts = util::restore(host::kv_get("setup-drafts")).unwrap_or_default();
@@ -513,6 +610,7 @@ impl Plugin for Composer {
     /// - `mention <path>…`: an `@mention` per file, relative to the thread's
     ///   folder when it's inside it (absolute paths are best).
     fn call(&mut self, method: &str, args: Vec<String>, caller: &Caller) -> Result<String, String> {
+        self.models.note_own_wake();
         // The layout's accent moved to pane `slot` (`call-plugin` from the
         // tiling layout). It knows when that's an empty pane's picker or a
         // header it draws itself, which focus alone can't tell us.
@@ -582,17 +680,21 @@ impl Plugin for Composer {
             }
             let st = self.threads.entry(thread.clone()).or_default();
             let (attachments, _) = attachments.as_chunks::<3>();
-            st.attachments.extend(attachments.iter().map(|[path, media_type, name]| Att {
-                path: path.clone(),
-                media_type: media_type.clone(),
-                name: name.clone(),
-            }));
+            if !attachments.is_empty() {
+                st.attachments.extend(attachments.iter().map(|[path, media_type, name]| Att {
+                    path: path.clone(),
+                    media_type: media_type.clone(),
+                    name: name.clone(),
+                }));
+                self.mark_dirty(thread);
+            }
             if !text.is_empty() {
-                if st.drawn {
+                let drawn = self.threads.get(thread).is_some_and(|st| st.drawn);
+                if drawn {
                     self.insert_at_cursor(thread, text);
                 } else {
                     // Added once its input is there.
-                    st.queued.push(text.clone());
+                    self.threads.entry(thread.clone()).or_default().queued.push(text.clone());
                 }
             }
             let st = self.threads.entry(thread.clone()).or_default();
@@ -601,7 +703,7 @@ impl Plugin for Composer {
             } else {
                 st.focus_pending = true;
             }
-            session::set(SESSION_KEY, &self.saved());
+            self.flush_dirty();
             host::request_render();
             return Ok(format!("Put the message in the composer of thread {thread}."));
         }
@@ -653,13 +755,23 @@ impl Plugin for Composer {
             self.note_views();
         }
         if view.surface == "settings" {
+            let active = host::active_thread();
             self.subscribe(None);
-            return settings_section(highlighted_setting(view).as_deref());
+            subscribe_view_settings(view.id, active.as_deref());
+            self.ensure_models_for_view(view.id);
+            return settings_section(
+                self.models.get(),
+                active.as_deref(),
+                highlighted_setting(view).as_deref(),
+            );
         }
         if view.surface == MODELS_PANEL {
             self.subscribe(None);
+            subscribe_view_models(view.id);
+            self.ensure_models_for_view(view.id);
             let provider = prop(view, "provider").unwrap_or_default();
             return models_section(
+                self.models.get(),
                 &provider,
                 highlighted_setting(view).as_deref() == Some("models"),
             );
@@ -671,11 +783,26 @@ impl Plugin for Composer {
         }
         self.migrate_started_drafts();
         let thread = view_thread(view);
+        let prev_reads =
+            thread.as_deref().and_then(|t| self.threads.get(t)).is_some_and(|st| st.reads_items);
+        // Declare before `host::thread` so the debug read-checker covers a view
+        // that switched threads, then update once `reads_items` is known
+        // (`hal_sdk` deduplicates unchanged calls).
+        subscribe_view_composer(view.id, thread.as_deref(), prev_reads);
         let can_send = thread.as_deref().is_some_and(|t| hal_sdk::remote::supports(t, "send"));
         let info = thread.as_deref().and_then(host::thread).map(quiet_if_stale);
-        if can_send && let (Some(thread), Some(info)) = (&thread, &info) {
-            self.threads.entry(thread.clone()).or_default().reads_items = reads_items(info);
-        }
+        let reads = if can_send && let (Some(thread), Some(info)) = (&thread, &info) {
+            let reads = reads_items(info);
+            if let Some(st) = self.threads.get_mut(thread) {
+                st.reads_items = reads;
+            } else if reads {
+                self.threads.entry(thread.clone()).or_default().reads_items = true;
+            }
+            reads
+        } else {
+            false
+        };
+        subscribe_view_composer(view.id, thread.as_deref(), reads);
         self.subscribe(thread.as_deref().filter(|_| view.surface == COMPOSER_PANEL));
         let Some(thread) = thread else { return div() };
         if !can_send {
@@ -704,9 +831,12 @@ impl Plugin for Composer {
             return div();
         }
         let Some(info) = info else { return div() };
+        if !hal_sdk::is_remote(&thread) {
+            self.ensure_models_for_view(view.id);
+        }
         if !self.focus_loaded {
             self.focus_loaded = true;
-            self.focused_pane = host::focused_view().and_then(pane_of);
+            self.focused_pane = host::focused_view().and_then(|v| self.pane_of(v));
         }
         let pane_focused =
             self.focused_pane.is_some() && self.panes.get(&view.id) == self.focused_pane.as_ref();
@@ -722,23 +852,17 @@ impl Plugin for Composer {
             host::set_timer(50, &format!("focus:{thread}"));
         }
         let running = info.status == ThreadStatus::Running;
-        // Tick while working (the elapsed time) and while the cache counts down.
-        let counting = info.cache_expires_at.is_some_and(|at| at + 1 >= host::now());
-        if (running || counting) && !self.tick_pending {
-            self.tick_pending = true;
-            host::set_timer(1000, "tick");
-        }
-        if let Some((t, which)) = &self.menu
-            && t == &thread
+        let open = self.menu.as_ref().filter(|(t, _)| t == &thread).map(|(_, m)| *m);
+        if let Some(delay) = tick_delay_ms(
+            running,
+            info.cache_expires_at,
+            info.context.is_some(),
+            view.width,
+            open == Some(Menu::Context),
+            host::now(),
+        ) && let Some((delay, token)) = self.arm_tick(delay)
         {
-            match which {
-                Menu::Model => self.model_menu.take_focus(),
-                Menu::Project if can_change_project(&info) => self.project_menu.take_focus(),
-                Menu::Worktree if can_pick_worktree(&info) => {
-                    self.worktree.menu.take_focus();
-                }
-                _ => {}
-            }
+            host::set_timer(delay, &token);
         }
         let remote_sends = if hal_sdk::is_remote(&thread) {
             let sends = host::remote_sends(&thread);
@@ -747,6 +871,22 @@ impl Plugin for Composer {
         } else {
             Vec::new()
         };
+        let fresh = is_fresh_with(&info, Some(&remote_sends));
+        let project_ok = fresh;
+        let location = (fresh && hal_sdk::remote::supports(&info.id, "files"))
+            .then(|| host::thread_location(&info.id))
+            .flatten();
+        let worktree_ok = can_pick_worktree_with(&info, fresh, location.as_ref());
+        if let Some(which) = open {
+            match which {
+                Menu::Model => self.model_menu.take_focus(),
+                Menu::Project if project_ok => self.project_menu.take_focus(),
+                Menu::Worktree if worktree_ok => {
+                    self.worktree.menu.take_focus();
+                }
+                _ => {}
+            }
+        }
         div()
             .w_full()
             .flex_row()
@@ -754,35 +894,48 @@ impl Plugin for Composer {
             .px(side_padding(view.width))
             .pb(20.)
             .pt(4.)
-            .child(self.composer(&thread, &info, &remote_sends, view.width, pane_focused))
+            .child(self.composer(
+                &thread,
+                &info,
+                &remote_sends,
+                &ComposerRender {
+                    width: view.width,
+                    pane_focused,
+                    fresh,
+                    worktree_ok,
+                    location: location.as_ref(),
+                },
+            ))
     }
 
     fn handle(&mut self, view: Option<&ViewInfo>, event: UiEvent) {
-        // Timers only touch transient state; everything else may change what
-        // we persist.
-        let persist = !matches!(event, UiEvent::Timer(_));
+        self.models.note_own_wake();
         // Our input got the keyboard: its pane has focus, even when that came
         // from `focus_input` rather than a click (no `focus-changed` then).
         if let (UiEvent::InputFocus((_, true)), Some(view)) = (&event, view)
-            && let Some(pane) = pane_of(view.id)
+            && let Some(pane) = self.pane_of(view.id)
         {
             self.focused_pane = Some(pane);
             self.focus_loaded = true;
         }
         self.on_event(view, event);
-        if persist {
-            session::set(SESSION_KEY, &self.saved());
-        }
+        self.flush_dirty();
     }
 
     fn on_host_event(&mut self, event: HostEvent) {
+        self.models.note_own_wake();
         match event {
             HostEvent::ChannelChanged(name) if name == accounts::CHANNEL => {
                 self.accounts = accounts::Accounts::load();
+                self.models.invalidate();
             }
-            HostEvent::KeybindingsChanged | HostEvent::PluginsChanged => self.keys.loaded = false,
+            HostEvent::PluginsChanged => {
+                self.keys.loaded = false;
+                self.models.invalidate();
+            }
+            HostEvent::KeybindingsChanged => self.keys.loaded = false,
             HostEvent::FocusChanged(Some(view)) => {
-                if let Some(pane) = pane_of(view) {
+                if let Some(pane) = self.pane_of(view) {
                     self.focused_pane = Some(pane);
                     self.focus_loaded = true;
                 }
@@ -792,8 +945,8 @@ impl Plugin for Composer {
             // (`hal thread new`, a plugin's `start-thread`): shown in a pane
             // with `--pane`, it mustn't pull the keyboard from where the
             // user is (`--focus` goes there through the layout instead).
-            HostEvent::ThreadCreated(id) if host::active_thread().as_ref() == Some(&id) => {
-                self.threads.entry(id).or_default().focus_pending = true
+            HostEvent::ThreadCreated(id) => {
+                self.on_thread_created(id, host::active_thread().as_deref());
             }
             HostEvent::ViewsChanged => self.note_views(),
             // Another computer's files for an `@` being typed came (a
@@ -822,15 +975,8 @@ impl Plugin for Composer {
                 }
             }
             HostEvent::ThreadDeleted(id) => {
-                self.threads.remove(&id);
-                self.sent_images.remove_thread(&id);
-                if self.setup_drafts.remove(&id).is_some() {
-                    self.save_setup_drafts();
-                }
-                if self.menu.as_ref().is_some_and(|(t, _)| *t == id) {
-                    self.close_menus();
-                }
-                session::set(SESSION_KEY, &self.saved());
+                self.delete_thread_state(&id);
+                self.flush_dirty();
             }
             HostEvent::ProcessExited((id, _)) if id.starts_with(worktree::JOB_PREFIX) => {
                 self.worktree_job_exited(&id);
@@ -841,6 +987,146 @@ impl Plugin for Composer {
 }
 
 impl Composer {
+    fn ensure_models_for_view(&mut self, view_id: u64) -> &[ModelInfo] {
+        self.models.ensure_for_view(view_id, load_all_models)
+    }
+
+    pub(crate) fn ensure_models(&mut self) -> &[ModelInfo] {
+        self.models.ensure(load_all_models)
+    }
+
+    /// Cached pane lookup for our own views before falling back to `host::views`.
+    fn pane_of(&self, view: u64) -> Option<String> {
+        self.panes.get(&view).cloned().or_else(|| pane_of(view))
+    }
+
+    fn mark_dirty(&mut self, thread: &str) {
+        self.persistence.dirty.insert(thread.to_owned());
+    }
+
+    fn delete_thread_state(&mut self, id: &str) {
+        self.threads.remove(id);
+        self.sent_images.remove_thread(id);
+        if self.setup_drafts.remove(id).is_some() {
+            self.save_setup_drafts();
+        }
+        if self.menu.as_ref().is_some_and(|(t, _)| t == id) {
+            self.close_menus();
+        }
+        if self.persistence.persisted.contains(id) {
+            self.persistence.dirty.insert(id.to_owned());
+        }
+    }
+
+    /// Record a new or shorter `"tick"` timer, returning `(delay, token)` when
+    /// the host should schedule it.
+    fn arm_tick(&mut self, delay: u32) -> Option<(u32, String)> {
+        if !self.tick_delay.is_none_or(|armed| delay < armed) {
+            return None;
+        }
+        self.tick_delay = Some(delay);
+        self.tick_gen = self.tick_gen.wrapping_add(1);
+        Some((delay, format!("tick:{}", self.tick_gen)))
+    }
+
+    fn on_thread_created(&mut self, id: String, active: Option<&str>) {
+        if active == Some(id.as_str()) {
+            self.threads.entry(id).or_default().focus_pending = true;
+        }
+    }
+
+    /// Restore persisted drafts from clean hot-reload `previous` or session
+    /// storage (migrating and removing any legacy `SESSION_KEY` blob so a
+    /// future crash cannot resurrect sent or deleted drafts).
+    fn restore_from_storage(
+        &mut self,
+        previous: Option<String>,
+        mut get: impl FnMut(&str) -> Option<String>,
+        mut keys: impl FnMut() -> Vec<String>,
+        mut write: impl FnMut(&str, Option<&str>),
+    ) {
+        use hal_sdk::json::Persist as _;
+        let legacy = get(SESSION_KEY);
+        if let Some(saved) = util::restore::<Composer>(previous) {
+            *self = saved;
+            self.persistence.persisted = self
+                .threads
+                .iter()
+                .filter(|(_, st)| st.has_persisted_data())
+                .map(|(id, _)| id.clone())
+                .collect();
+            if legacy.is_some() {
+                self.persistence.dirty = self.persistence.persisted.clone();
+                self.persistence.next_import_dirty = self.next_import != 0;
+                self.flush_dirty_with(&mut write);
+                write(SESSION_KEY, None);
+            }
+            return;
+        }
+        if let Some(raw) = &legacy
+            && let Some(saved) = util::restore::<Composer>(Some(raw.clone()))
+        {
+            *self = saved;
+            for (id, st) in &self.threads {
+                if st.has_persisted_data() {
+                    self.persistence.dirty.insert(id.clone());
+                }
+            }
+            if self.next_import != 0 {
+                self.persistence.next_import_dirty = true;
+            }
+        }
+        if let Some(next) = get(NEXT_IMPORT_KEY).and_then(|s| s.parse::<u64>().ok()) {
+            self.next_import = next;
+            self.persistence.next_import_dirty = false;
+        }
+        for key in keys() {
+            if let Some(thread) = key.strip_prefix(DRAFT_KEY_PREFIX)
+                && let Some(raw) = get(&key)
+                && let Some(val) = json::Value::parse(&raw)
+                && let Some(st) = ThreadState::from_json(&val)
+                && st.has_persisted_data()
+            {
+                self.threads.insert(thread.to_owned(), st);
+                self.persistence.persisted.insert(thread.to_owned());
+                self.persistence.dirty.remove(thread);
+            }
+        }
+        self.flush_dirty_with(&mut write);
+        if legacy.is_some() {
+            write(SESSION_KEY, None);
+        }
+    }
+
+    fn flush_dirty(&mut self) {
+        self.flush_dirty_with(|k, v| match v {
+            Some(v) => session::set(k, v),
+            None => session::remove(k),
+        });
+    }
+
+    fn flush_dirty_with(&mut self, mut write: impl FnMut(&str, Option<&str>)) {
+        if self.persistence.next_import_dirty {
+            self.persistence.next_import_dirty = false;
+            write(NEXT_IMPORT_KEY, Some(&self.next_import.to_string()));
+        }
+        if self.persistence.dirty.is_empty() {
+            return;
+        }
+        let dirty = std::mem::take(&mut self.persistence.dirty);
+        for thread in dirty {
+            let key = draft_key(&thread);
+            if let Some(st) = self.threads.get(&thread)
+                && st.has_persisted_data()
+            {
+                write(&key, Some(&saved_thread_state(st)));
+                self.persistence.persisted.insert(thread);
+            } else if self.persistence.persisted.remove(&thread) {
+                write(&key, None);
+            }
+        }
+    }
+
     /// Move any text or attachments typed into a remote draft while its first
     /// message was starting over to the real thread once the draft resolves, so
     /// nothing the user typed is lost on hand-off.
@@ -853,9 +1139,14 @@ impl Composer {
                 hal_sdk::remote::draft_thread(draft).map(|real| (draft.clone(), real))
             })
             .collect();
+        let mut migrated = false;
         for (draft, real) in started {
             let Some(old) = self.threads.remove(&draft) else { continue };
             self.sent_images.remove_thread(&draft);
+            if self.persistence.persisted.contains(&draft) {
+                self.persistence.dirty.insert(draft.clone());
+                migrated = true;
+            }
             if self.menu.as_ref().is_some_and(|(t, _)| *t == draft) {
                 self.close_menus();
             }
@@ -867,6 +1158,8 @@ impl Composer {
             let dst = self.threads.entry(real.clone()).or_default();
             if !old.attachments.is_empty() {
                 dst.attachments.extend(old.attachments);
+                self.persistence.dirty.insert(real.clone());
+                migrated = true;
             }
             if has_text {
                 if drawn {
@@ -878,6 +1171,9 @@ impl Composer {
             } else if old.focus_pending {
                 dst.focus_pending = true;
             }
+        }
+        if migrated {
+            self.flush_dirty();
         }
     }
 
@@ -899,30 +1195,39 @@ impl Composer {
         if on_screen != self.on_screen || panes != self.panes {
             self.on_screen = on_screen;
             self.panes = panes;
+            // Drop empty off-screen thread entries so `self.threads` and
+            // `subscribe` don't grow with every thread ever visited.
+            self.threads.retain(|id, st| {
+                self.on_screen.contains(id)
+                    || st.has_persisted_data()
+                    || st.focus_pending
+                    || !st.queued.is_empty()
+            });
             // What we subscribe to, and which card has the outline.
             host::request_render();
         }
     }
 
-    /// Say what our views draw from (`interests`), so a composer doesn't
-    /// render again on every word another thread streams. On every render:
-    /// it costs nothing when it's the same, and a view that now shows
-    /// another thread says so as it renders. `rendering` is the thread of the
-    /// composer rendering, if it is one.
+    /// Plugin-level interests for host-event delivery (`on_host_event`).
+    ///
+    /// Keeps `Interest::all(Topic::Threads)` so `ThreadCreated` (for newly
+    /// forked/restored threads), `ThreadDeleted`, and `ActiveThreadChanged`
+    /// always reach `on_host_event`. Per-view `subscribe_view_*` overrides this
+    /// declaration for rendering, so each composer view still re-renders only
+    /// for its own thread.
     fn subscribe(&self, rendering: Option<&str>) {
         // The threads our composers show: this one (a view that just mounted
         // isn't in `on_screen` yet) and the others on screen. Of those, the
         // ones whose transcript the composer reads ([`reads_items`], as of
-        // each one's last render: a change to it is a `threads` change, which
-        // renders that composer again and says so here).
+        // each one's last render).
         let shows: BTreeSet<&str> =
             self.on_screen.iter().map(String::as_str).chain(rendering).collect();
         let reads_items =
             shows.into_iter().filter(|t| self.threads.get(*t).is_some_and(|st| st.reads_items));
         interests::subscribe(&[
-            // Every thread, not just those shown: a new thread's composer takes
-            // the keyboard (`thread-created`), a deleted one's draft goes. And the
-            // shown thread's model, mode, status, outbox and project.
+            // Every thread for `on_host_event` (`ThreadCreated` / `ThreadDeleted`
+            // / `ActiveThreadChanged`); individual composer views narrow their
+            // own rendering via `subscribe_view_composer`.
             Interest::all(Topic::Threads),
             Interest::threads(Topic::ThreadItems, reads_items),
             // Which pane has the focus (the card's outline).
@@ -954,6 +1259,107 @@ impl Composer {
             host::active_thread,
         )
     }
+}
+
+/// What one composer view draws from: its own thread (unless it is a remote
+/// draft, whose placeholder and project menu read `remote-threads` across the
+/// server's share), so another conversation changing never re-renders this one.
+fn subscribe_view_composer(view_id: u64, thread: Option<&str>, reads_items: bool) {
+    let mut list = vec![
+        if thread.is_some_and(hal_sdk::remote::is_draft) {
+            Interest::all(Topic::Threads)
+        } else {
+            Interest::threads(Topic::Threads, thread)
+        },
+        Interest::all(Topic::Views),
+        Interest::all(Topic::Keybindings),
+        Interest::all(Topic::Plugins),
+        Interest::all(Topic::Models),
+        Interest::channels([hal_sdk::remote::SERVERS_CHANNEL, accounts::CHANNEL]),
+    ];
+    if reads_items && let Some(thread) = thread {
+        list.push(Interest::threads(Topic::ThreadItems, [thread]));
+    }
+    interests::subscribe_view(view_id, &list);
+}
+
+/// What the Settings → Composer panel draws from.
+fn subscribe_view_settings(view_id: u64, active_thread: Option<&str>) {
+    interests::subscribe_view(
+        view_id,
+        &[
+            Interest::threads(Topic::Threads, active_thread),
+            Interest::all(Topic::Views),
+            Interest::all(Topic::Models),
+            Interest::all(Topic::Settings),
+            Interest::all(Topic::Mentionables),
+        ],
+    );
+}
+
+/// What Settings › Providers › Models draws from.
+fn subscribe_view_models(view_id: u64) {
+    interests::subscribe_view(
+        view_id,
+        &[Interest::all(Topic::Views), Interest::all(Topic::Models)],
+    );
+}
+
+/// Next delay (in ms) for the `"tick"` timer, or `None` when idle:
+/// - `Some(1000)` while a turn is running (for `"Working for Ns"`) or while the
+///   ticking prompt-cache countdown label is visible on screen (wide composer,
+///   no context chip, or open context popover).
+/// - A single one-shot delay to the next visible cache-dot transition (amber at
+///   `<= 60s`, dim at expiry) when folded into the compact context chip.
+/// - `None` once expired or when no countdown is active.
+fn tick_delay_ms(
+    running: bool,
+    cache_expires_at: Option<u64>,
+    has_context: bool,
+    width: f32,
+    context_menu_open: bool,
+    now: u64,
+) -> Option<u32> {
+    if running {
+        return Some(1000);
+    }
+    let expires_at = cache_expires_at?;
+    if expires_at <= now {
+        return None;
+    }
+    let inner = (width - 2. * side_padding(width)).min(CONTENT_MAX_W) - 26.;
+    let compact = width > 0. && inner < COMPACT_BELOW;
+    if !compact || !has_context || context_menu_open {
+        return Some(1000);
+    }
+    let left = expires_at - now;
+    let secs = if left > 60 { left - 60 } else { left };
+    let ms = secs.max(1).saturating_mul(1000);
+    Some(u32::try_from(ms).unwrap_or(u32::MAX))
+}
+
+fn draft_key(thread: &str) -> String {
+    format!("{DRAFT_KEY_PREFIX}{thread}")
+}
+
+/// Serialize one thread's persisted state, omitting in-memory remote image
+/// handles (`REMOTE_ATTACHMENT`) that cannot survive a restart.
+fn thread_state_json(st: &ThreadState) -> json::Value {
+    let mut val = json::Persist::to_json(st);
+    if let json::Value::Object(obj) = &mut val
+        && let Some(json::Value::Array(atts)) = obj.get_mut("attachments")
+    {
+        atts.retain(|a| {
+            !a.get("path")
+                .and_then(json::Value::as_str)
+                .is_some_and(|p| p.starts_with(REMOTE_ATTACHMENT))
+        });
+    }
+    val
+}
+
+fn saved_thread_state(st: &ThreadState) -> String {
+    thread_state_json(st).to_string()
 }
 
 /// Whether `thread` is still alive: remote threads stay alive unless confirmed
@@ -1114,15 +1520,22 @@ impl Composer {
             UiEvent::InputChanged(state) => {
                 let Some(thread) = state.id.strip_prefix("composer:") else { return };
                 let st = self.threads.entry(thread.to_owned()).or_default();
+                let cursor = state.cursor as usize;
+                let text_changed = st.text != state.text;
+                let persisted_changed = text_changed || st.cursor != cursor;
                 // An edit takes back a send waiting for images: it would
                 // send something else than what Enter was pressed on.
-                if st.text != state.text {
+                if text_changed {
                     st.send_when_imported = None;
                 }
                 st.text = state.text;
-                st.cursor = state.cursor as usize;
+                st.cursor = cursor;
                 st.span_retries = 0;
+                if persisted_changed {
+                    self.mark_dirty(thread);
+                }
                 if let Some(draft) = self.setup_drafts.get_mut(thread)
+                    && let Some(st) = self.threads.get(thread)
                     && *draft != st.text
                 {
                     draft.clone_from(&st.text);
@@ -1134,8 +1547,12 @@ impl Composer {
             UiEvent::InputSubmit(state) => {
                 if let Some(thread) = state.id.strip_prefix("composer:") {
                     let st = self.threads.entry(thread.to_owned()).or_default();
-                    st.text = state.text;
-                    st.cursor = state.cursor as usize;
+                    let cursor = state.cursor as usize;
+                    if st.text != state.text || st.cursor != cursor {
+                        st.text = state.text;
+                        st.cursor = cursor;
+                        self.mark_dirty(thread);
+                    }
                     self.submit(thread, false);
                 }
             }
@@ -1161,7 +1578,6 @@ impl Composer {
                     } else {
                         None
                     };
-                    let st = self.threads.entry(thread.to_owned()).or_default();
                     match action {
                         Some("newline") => {
                             // Insert it ourselves: the input hands these keys over.
@@ -1171,12 +1587,23 @@ impl Composer {
                             host::replace_input_range(&state.id, at, at, "\n");
                         }
                         Some(how) => {
-                            st.text = state.text;
-                            st.cursor = state.cursor as usize;
+                            let st = self.threads.entry(thread.to_owned()).or_default();
+                            let cursor = state.cursor as usize;
+                            if st.text != state.text || st.cursor != cursor {
+                                st.text = state.text;
+                                st.cursor = cursor;
+                                self.mark_dirty(thread);
+                            }
                             self.submit(thread, how == "queue");
                         }
                         // Up in an empty input: bring back the last message.
-                        None if key == "up" && state.text.is_empty() && st.completion.is_none() => {
+                        None if key == "up"
+                            && state.text.is_empty()
+                            && self
+                                .threads
+                                .get(thread)
+                                .is_none_or(|st| st.completion.is_none()) =>
+                        {
                             if let Some(text) = last_sent(thread) {
                                 host::set_input_text(&state.id, &text);
                             }
@@ -1195,16 +1622,19 @@ impl Composer {
                     let ready =
                         st.imports.finish(n, attachments.into_iter().map(Att::from).collect());
                     st.attachments.extend(ready);
-                    if st.imports.is_empty()
-                        && let Some(queue) = st.send_when_imported.take()
-                    {
+                    let send =
+                        if st.imports.is_empty() { st.send_when_imported.take() } else { None };
+                    self.mark_dirty(thread);
+                    if let Some(queue) = send {
                         self.submit(thread, queue);
                     }
                 } else if let Some(thread) = id.strip_prefix("composer:")
                     && (!hal_sdk::is_remote(thread) || hal_sdk::remote::supports(thread, "attach"))
+                    && !attachments.is_empty()
                 {
                     let st = self.threads.entry(thread.to_owned()).or_default();
                     st.attachments.extend(attachments.into_iter().map(Att::from));
+                    self.mark_dirty(thread);
                 }
             }
             UiEvent::InputPaths((id, paths)) => {
@@ -1215,7 +1645,11 @@ impl Composer {
             }
             UiEvent::InputFocus((id, focused)) => {
                 if let Some(thread) = id.strip_prefix("composer:") {
-                    self.threads.entry(thread.to_owned()).or_default().focused = focused;
+                    if focused {
+                        self.threads.entry(thread.to_owned()).or_default().focused = true;
+                    } else if let Some(st) = self.threads.get_mut(thread) {
+                        st.focused = false;
+                    }
                 }
             }
             UiEvent::FilesPicked((token, paths)) => {
@@ -1250,8 +1684,10 @@ impl Composer {
                 }
             }
             UiEvent::Timer(token) => {
-                if token == "tick" {
-                    self.tick_pending = false;
+                if let Some(id) = token.strip_prefix("tick:") {
+                    if id.parse::<u64>().ok() == Some(self.tick_gen) {
+                        self.tick_delay = None;
+                    }
                 } else if let Some(thread) = token.strip_prefix("setup-draft:") {
                     if let Some(text) = self.setup_drafts.get(thread) {
                         host::set_input_text(&input_id(thread), text);
@@ -1354,7 +1790,10 @@ impl Composer {
                     } else {
                         format!("{text}\n\n{}", st.text)
                     };
-                    st.attachments.extend(attachments.into_iter().map(Into::into));
+                    if !attachments.is_empty() {
+                        st.attachments.extend(attachments.into_iter().map(Into::into));
+                        self.mark_dirty(thread);
+                    }
                     host::set_input_text(&input_id(thread), &joined);
                     host::focus_input(&input_id(thread));
                 }
@@ -1409,7 +1848,10 @@ impl Composer {
                             };
                             host::set_input_text(&input_id(thread), &joined);
                         }
-                        st.attachments.extend(restored);
+                        if !restored.is_empty() {
+                            st.attachments.extend(restored);
+                            self.mark_dirty(thread);
+                        }
                         host::focus_input(&input_id(thread));
                     }
                     _ => {}
@@ -1508,6 +1950,7 @@ impl Composer {
                 {
                     st.attachments.remove(ix);
                     st.hovered_attachment = None;
+                    self.mark_dirty(thread);
                 }
             }
             // "preview-attachment:<ix>:<thread>": the draft's images full
@@ -1528,11 +1971,12 @@ impl Composer {
                 let Some((rest, edge)) = arg.rsplit_once(':') else { return };
                 let Some((ix, thread)) = rest.split_once(':') else { return };
                 let Ok(ix) = ix.parse::<usize>() else { return };
-                let st = self.threads.entry(thread.to_owned()).or_default();
-                if edge == "in" {
-                    st.hovered_attachment = Some(ix);
-                } else if st.hovered_attachment == Some(ix) {
-                    st.hovered_attachment = None;
+                if let Some(st) = self.threads.get_mut(thread) {
+                    if edge == "in" {
+                        st.hovered_attachment = Some(ix);
+                    } else if st.hovered_attachment == Some(ix) {
+                        st.hovered_attachment = None;
+                    }
                 }
             }
             _ => {}
@@ -1571,7 +2015,12 @@ impl Composer {
     }
 
     fn on_key(&mut self, thread: &str, key: &str) {
-        let st = self.threads.entry(thread.to_owned()).or_default();
+        let Some(st) = self.threads.get_mut(thread) else {
+            if key == "escape" {
+                self.close_menus();
+            }
+            return;
+        };
         let Some(c) = st.completion.as_mut() else {
             // Escape with a menu open (and no popup): close the menu.
             if key == "escape" {
@@ -1603,29 +2052,22 @@ impl Composer {
         host::kv_set("setup-drafts", util::save(&kept).as_deref());
     }
 
-    /// What's kept of it (over a reload, and in the session store): every
-    /// thread's draft, another computer's (by qualified id) too. Not a
-    /// picture for another computer (`remote:~:attachment/…`): it's held in
-    /// the host's memory, so a restart would leave a handle that can't send.
+    /// What's kept of it (over a reload): every thread with a non-empty draft,
+    /// another computer's (by qualified id) too. Empty/default threads and
+    /// pictures held in memory for another computer (`remote:~:attachment/…`)
+    /// are omitted.
     fn saved(&self) -> String {
         use hal_sdk::json::Value;
-        let mut saved = hal_sdk::json::Persist::to_json(self);
-        if let Value::Object(map) = &mut saved
-            && let Some(Value::Object(threads)) = map.get_mut("threads")
-        {
-            for thread in threads.values_mut() {
-                if let Value::Object(st) = thread
-                    && let Some(Value::Array(atts)) = st.get_mut("attachments")
-                {
-                    atts.retain(|a| {
-                        !a.get("path")
-                            .and_then(Value::as_str)
-                            .is_some_and(|p| p.starts_with(REMOTE_ATTACHMENT))
-                    });
-                }
-            }
-        }
-        saved.to_string()
+        let threads: BTreeMap<String, Value> = self
+            .threads
+            .iter()
+            .filter(|(_, st)| st.has_persisted_data())
+            .map(|(id, st)| (id.clone(), thread_state_json(st)))
+            .collect();
+        let mut map = BTreeMap::new();
+        map.insert("threads".to_owned(), Value::Object(threads));
+        map.insert("next_import".to_owned(), json::Persist::to_json(&self.next_import));
+        Value::Object(map).to_string()
     }
 
     /// Send the input, steer a running turn, or queue for the next turn.
@@ -1656,6 +2098,7 @@ impl Composer {
         // takes it back; see `InputChanged`).
         if !st.imports.is_empty() {
             st.send_when_imported = Some(queue);
+            self.mark_dirty(thread);
             return;
         }
         if st.text.trim().is_empty() && st.attachments.is_empty() {
@@ -1699,10 +2142,11 @@ impl Composer {
         st.completion = None;
         st.dismissed = None;
         st.hovered_attachment = None;
+        self.mark_dirty(thread);
         if remote {
             self.sent_images.record(thread, text.clone(), queue, sent_atts);
         } else {
-            pin_effort(thread);
+            self.pin_effort(thread);
         }
         if queue {
             host::queue_message(thread, &text, &attachments);
@@ -1738,7 +2182,9 @@ impl Composer {
         if !images.is_empty() {
             let n = self.next_import;
             self.next_import += 1;
+            self.persistence.next_import_dirty = true;
             self.threads.entry(thread.to_owned()).or_default().imports.start(n);
+            self.mark_dirty(thread);
             // For another computer's thread, held in memory only.
             host::import_attachments_for(thread, &format!("import:{n}:{thread}"), &images);
         }
@@ -2599,17 +3045,31 @@ fn is_image(path: &str) -> bool {
 
 // ---- Rendering ---------------------------------------------------------------------------
 
+/// Precomputed per-render composer layout and fresh-thread state.
+struct ComposerRender<'a> {
+    width: f32,
+    pane_focused: bool,
+    fresh: bool,
+    worktree_ok: bool,
+    location: Option<&'a WorkLocation>,
+}
+
 impl Composer {
-    /// `width`: the view's width (0 before the first layout). `pane_focused`:
+    /// `ctx.width`: the view's width (0 before the first layout). `ctx.pane_focused`:
     /// the pane it's in has focus (the card is outlined in the accent).
+    #[expect(
+        clippy::too_many_lines,
+        reason = "single UI builder assembling the composer card, toolbar, and overlays"
+    )]
     fn composer(
         &self,
         thread: &str,
         info: &ThreadInfo,
         remote_sends: &[host::RemoteSend],
-        width: f32,
-        pane_focused: bool,
+        ctx: &ComposerRender<'_>,
     ) -> El {
+        let &ComposerRender { width, pane_focused, fresh, worktree_ok, location } = ctx;
+        let project_ok = fresh;
         let empty = ThreadState::default();
         let st = self.threads.get(thread).unwrap_or(&empty);
         let open = self.menu.as_ref().filter(|(t, _)| t == thread).map(|(_, m)| *m);
@@ -2625,9 +3085,6 @@ impl Composer {
         let has_content =
             !st.text.trim().is_empty() || !st.attachments.is_empty() || !st.imports.is_empty();
         let can_submit = has_content && !draft_starting;
-        let fresh = is_fresh(info);
-        let project_ok = can_change_project(info);
-        let worktree_ok = can_pick_worktree(info);
         let show_hints = fresh || is_remote_draft;
         // The first message of a thread waiting for its worktree shows in the
         // transcript already (the conversation draws it), not as queued.
@@ -2656,9 +3113,9 @@ impl Composer {
                 hal_sdk::remote::effort(info, &choice.effort_levels).map(|e| effort_label(&e));
             (choice.id, choice.name, eff)
         } else {
-            let models = all_models();
-            let (id, label) = model_name(info, &models);
-            let eff = pinned_effort(info, &models).map(|e| effort_label(&e));
+            let models = self.models.get();
+            let (id, label) = model_name(info, models);
+            let eff = pinned_effort(info, models).map(|e| effort_label(&e));
             (id, label, eff)
         };
         let model = match &effort {
@@ -2905,6 +3362,7 @@ impl Composer {
                         )
                     })
                     .when(worktree_ok && open == Some(Menu::Worktree), |d| {
+                        let Some(loc) = location else { return d };
                         d.child(
                             div().w_full().h(0.).flex_row().justify_center().child(
                                 div()
@@ -2912,7 +3370,7 @@ impl Composer {
                                     .max_w(360.)
                                     .h(0.)
                                     .relative()
-                                    .child(self.worktree_menu(thread, menu_w)),
+                                    .child(self.worktree_menu(thread, loc, menu_w)),
                             ),
                         )
                     }),
@@ -3810,10 +4268,16 @@ fn pinned_effort(info: &ThreadInfo, models: &[ModelInfo]) -> Option<String> {
 /// A thread that hasn't started: nothing sent, nothing waiting. On another
 /// computer, a new thread's draft whose first message hasn't gone.
 fn is_fresh(info: &ThreadInfo) -> bool {
+    is_fresh_with(info, None)
+}
+
+/// [`is_fresh`], optionally reusing already-fetched `remote_sends`.
+fn is_fresh_with(info: &ThreadInfo, remote_sends: Option<&[host::RemoteSend]>) -> bool {
     if hal_sdk::is_remote(&info.id) {
         return hal_sdk::remote::is_draft(&info.id)
             && host::remote_draft(&info.id).is_some_and(|d| d.thread.is_none())
-            && host::remote_sends(&info.id).is_empty();
+            && remote_sends
+                .map_or_else(|| host::remote_sends(&info.id).is_empty(), |s| s.is_empty());
     }
     info.session_id.is_none() && info.outbox.is_empty() && host::thread_item_count(&info.id) == 0
 }
@@ -3838,10 +4302,10 @@ fn is_starting(thread: &str, info: &ThreadInfo) -> bool {
 /// The thread can open the worktree selector: it hasn't started and it's in
 /// a local git repository (main checkout or an existing linked worktree).
 /// Never a chat with no project, even if its folder became a repository.
-fn can_pick_worktree(info: &ThreadInfo) -> bool {
-    is_fresh(info)
+fn can_pick_worktree_with(info: &ThreadInfo, fresh: bool, loc: Option<&WorkLocation>) -> bool {
+    fresh
         && hal_sdk::remote::supports(&info.id, "files")
-        && host::thread_location(&info.id).is_some_and(|l| l.checkout.is_some())
+        && loc.is_some_and(|l| l.checkout.is_some())
         && !project::is_projectless(&info.id)
 }
 
@@ -3853,22 +4317,24 @@ fn can_start_new_worktree(info: &ThreadInfo) -> bool {
         && !project::is_projectless(&info.id)
 }
 
-/// Store the pinned effort on the thread, so the CLI never picks its own.
-fn pin_effort(thread: &str) {
-    let Some(info) = host::thread(thread) else { return };
-    let effort = pinned_effort(&info, &all_models());
-    if effort != info.effort {
-        host::set_effort(thread, effort.as_deref());
+impl Composer {
+    /// Store the pinned effort on the thread, so the CLI never picks its own.
+    pub(crate) fn pin_effort(&mut self, thread: &str) {
+        let Some(info) = host::thread(thread) else { return };
+        let models = self.ensure_models();
+        let effort = pinned_effort(&info, models);
+        if effort != info.effort {
+            host::set_effort(thread, effort.as_deref());
+        }
     }
 }
 
 /// Settings → Composer: what new threads start with.
-fn settings_section(hl: Option<&str>) -> El {
+fn settings_section(models: &[ModelInfo], active_thread: Option<&str>, hl: Option<&str>) -> El {
     let defaults = host::new_thread_defaults();
-    let models = all_models();
     let model_options: Vec<(String, String)> =
         std::iter::once((String::new(), "Same as the current thread".to_owned()))
-            .chain(latest_models(&models, defaults.model.as_deref()).into_iter().map(|m| {
+            .chain(latest_models(models, defaults.model.as_deref()).into_iter().map(|m| {
                 let id = model_id(m);
                 let label = models::pretty_model_id(&id);
                 (id, label)
@@ -3931,7 +4397,7 @@ fn settings_section(hl: Option<&str>) -> El {
         .child(group("Effort", "default-effort", effort_options, defaults.effort.as_deref().unwrap_or_default()))
         .child(group("Permission mode", "default-mode", mode_options, &mode_value))
         .child(div().h(1.).bg("border"))
-        .child(menu_sources_section(hl == Some("at-menu")))
+        .child(menu_sources_section(active_thread, hl == Some("at-menu")))
         .child(div().h(1.).bg("border"))
         .child(
             div()
@@ -3963,8 +4429,8 @@ fn settings_section(hl: Option<&str>) -> El {
 /// Settings → Composer: what a bare `@` lists, each source a chip to show
 /// or hide it. Plugins' sources are those offered in the active thread's
 /// project.
-fn menu_sources_section(highlighted: bool) -> El {
-    let cwd = host::active_thread().and_then(|id| host::thread(&id)).map(|t| t.cwd);
+fn menu_sources_section(active_thread: Option<&str>, highlighted: bool) -> El {
+    let cwd = active_thread.and_then(host::thread).map(|t| t.cwd);
     let mut sources = vec![
         (THREADS_SOURCE.to_owned(), "Threads".to_owned()),
         (FILES_SOURCE.to_owned(), "Files".to_owned()),
@@ -4631,6 +5097,383 @@ mod tests {
             Some("t1".into())
         );
     }
+
+    #[test]
+    fn model_cache_reuses_across_own_events_and_refreshes_on_invalidation_or_external_wake() {
+        let mut cache = ModelCache::default();
+        let mut loads = 0usize;
+        let sample = |tag: &str| ModelInfo {
+            value: format!("hal.claude:{tag}"),
+            display_name: tag.to_owned(),
+            description: String::new(),
+            effort_levels: Vec::new(),
+        };
+
+        // Cold start returning empty catalog is never frozen (startup race before providers load).
+        assert!(
+            cache
+                .ensure_for_view(1, || {
+                    loads += 1;
+                    Vec::new()
+                })
+                .is_empty()
+        );
+        assert_eq!(loads, 1);
+        cache.note_own_wake();
+        assert_eq!(
+            cache.ensure_for_view(1, || {
+                loads += 1;
+                vec![sample("v1")]
+            })[0]
+                .display_name,
+            "v1"
+        );
+        assert_eq!(loads, 2);
+
+        // 99 renders driven by own events (keystrokes / ticks / focus) across 2 views: 0 reloads.
+        for _ in 0..99 {
+            cache.note_own_wake();
+            let _ = cache.ensure_for_view(1, || {
+                loads += 1;
+                vec![sample("unexpected")]
+            });
+            let _ = cache.ensure_for_view(2, || {
+                loads += 1;
+                vec![sample("unexpected")]
+            });
+        }
+        assert_eq!(loads, 2);
+
+        // External wake (e.g. Topic::Models from ProvidersChanged) renders view 1 again
+        // without an intervening own event: reloads once, and view 2 reuses the fresh result.
+        assert_eq!(
+            cache.ensure_for_view(1, || {
+                loads += 1;
+                vec![sample("v2")]
+            })[0]
+                .display_name,
+            "v2"
+        );
+        assert_eq!(loads, 3);
+        assert_eq!(
+            cache.ensure_for_view(2, || {
+                loads += 1;
+                vec![sample("unexpected")]
+            })[0]
+                .display_name,
+            "v2"
+        );
+        assert_eq!(loads, 3);
+
+        // Explicit invalidation (PluginsChanged / accounts channel) reloads on next render.
+        cache.invalidate();
+        assert_eq!(
+            cache.ensure_for_view(1, || {
+                loads += 1;
+                vec![sample("v3")]
+            })[0]
+                .display_name,
+            "v3"
+        );
+        assert_eq!(loads, 4);
+    }
+
+    #[test]
+    fn tick_timer_uses_one_shot_transitions_in_compact_mode_and_stops_when_expired() {
+        let now = 1_000;
+        let active_5m = Some(now + 300);
+        let active_45s = Some(now + 45);
+        let expired = Some(now);
+
+        // Wide composer with active cache countdown: ticks at 1 Hz.
+        assert_eq!(tick_delay_ms(false, active_5m, true, 700., false, now), Some(1000));
+        // Expired cache: no timer in wide or compact mode.
+        assert_eq!(tick_delay_ms(false, expired, true, 700., false, now), None);
+        assert_eq!(tick_delay_ms(false, Some(now - 5), true, 400., false, now), None);
+        // Compact/icons_only idle composer with context chip and closed popover:
+        // one-shot to the amber transition (left == 60s), then one-shot to expiry.
+        assert_eq!(tick_delay_ms(false, active_5m, true, 400., false, now), Some(240_000));
+        assert_eq!(tick_delay_ms(false, active_5m, true, 260., false, now), Some(240_000));
+        assert_eq!(tick_delay_ms(false, Some(now + 60), true, 400., false, now), Some(60_000));
+        assert_eq!(tick_delay_ms(false, active_45s, true, 400., false, now), Some(45_000));
+        // Compact composer with context popover open: countdown is visible, ticks at 1 Hz.
+        assert_eq!(tick_delay_ms(false, active_5m, true, 400., true, now), Some(1000));
+        // Compact composer without context chip: indicator renders in toolbar, ticks at 1 Hz.
+        assert_eq!(tick_delay_ms(false, active_5m, false, 400., false, now), Some(1000));
+        // Running turn always ticks at 1 Hz (for "Working for Ns") even when compact.
+        assert_eq!(tick_delay_ms(true, None, true, 260., false, now), Some(1000));
+        assert_eq!(tick_delay_ms(true, expired, true, 260., false, now), Some(1000));
+        // Idle with no cache expiry: no timer.
+        assert_eq!(tick_delay_ms(false, None, true, 700., false, now), None);
+    }
+
+    #[test]
+    fn stale_tick_timer_does_not_clear_newer_shorter_timer() {
+        let mut composer = Composer::default();
+        assert_eq!(composer.arm_tick(240_000), Some((240_000, "tick:1".into())));
+        // Same or longer delay while armed: no duplicate timer.
+        assert_eq!(composer.arm_tick(240_000), None);
+        // Shorter delay overrides with a new generation.
+        assert_eq!(composer.arm_tick(1_000), Some((1_000, "tick:2".into())));
+        assert_eq!(composer.tick_delay, Some(1_000));
+        // Stale gen-1 timer firing must not clear the active gen-2 timer.
+        composer.on_event(None, UiEvent::Timer("tick:1".into()));
+        assert_eq!(composer.tick_delay, Some(1_000));
+        // Current gen-2 timer firing clears `tick_delay`.
+        composer.on_event(None, UiEvent::Timer("tick:2".into()));
+        assert_eq!(composer.tick_delay, None);
+    }
+
+    #[test]
+    fn thread_created_sets_focus_pending_only_for_active_thread() {
+        let mut composer = Composer::default();
+        // Background thread creation does not steal keyboard focus.
+        composer.on_thread_created("bg-worker".into(), Some("active-thread"));
+        assert!(!composer.threads.contains_key("bg-worker"));
+        // Forked or restored thread that becomes active gets `focus_pending`.
+        composer.on_thread_created("forked-1".into(), Some("forked-1"));
+        assert!(composer.threads.get("forked-1").is_some_and(|st| st.focus_pending));
+    }
+
+    #[test]
+    fn restore_from_storage_recovers_drafts_migrates_and_removes_legacy_blob() {
+        let mut store: BTreeMap<String, String> = BTreeMap::new();
+        let mut legacy = Composer { next_import: 4, ..Composer::default() };
+        legacy.threads.entry("legacy-only".into()).or_default().text = "from legacy".into();
+        legacy.threads.entry("overridden".into()).or_default().text = "stale legacy".into();
+        store.insert(SESSION_KEY.into(), legacy.saved());
+
+        let newer =
+            ThreadState { text: "fresh per-thread".into(), cursor: 16, ..ThreadState::default() };
+        store.insert(draft_key("overridden"), saved_thread_state(&newer));
+        store.insert(NEXT_IMPORT_KEY.into(), "9".into());
+
+        // 1. Crash recovery (`previous = None`): `draft:*` and `next-import` win over legacy,
+        //    legacy-only drafts migrate to `draft:*`, and `SESSION_KEY` is removed.
+        let mut recovered = Composer::default();
+        let snapshot = store.clone();
+        recovered.restore_from_storage(
+            None,
+            |k| snapshot.get(k).cloned(),
+            || snapshot.keys().cloned().collect(),
+            |k, v| match v {
+                Some(v) => {
+                    store.insert(k.to_owned(), v.to_owned());
+                }
+                None => {
+                    store.remove(k);
+                }
+            },
+        );
+        assert_eq!(recovered.next_import, 9);
+        assert_eq!(recovered.threads["legacy-only"].text, "from legacy");
+        assert_eq!(recovered.threads["overridden"].text, "fresh per-thread");
+        assert!(store.contains_key("draft:legacy-only"));
+        assert!(store.contains_key("draft:overridden"));
+        assert!(!store.contains_key(SESSION_KEY), "legacy blob must be removed after migration");
+
+        // 2. Clean hot reload (`previous = Some(...)`) also removes any leftover `SESSION_KEY`
+        //    so a later crash cannot resurrect sent/deleted drafts.
+        let mut clean_store: BTreeMap<String, String> = BTreeMap::new();
+        clean_store.insert(SESSION_KEY.into(), legacy.saved());
+        let mut live = Composer { next_import: 12, ..Composer::default() };
+        live.threads.entry("live-1".into()).or_default().text = "still typing".into();
+        let handoff = live.saved();
+
+        let mut reloaded = Composer::default();
+        let clean_snapshot = clean_store.clone();
+        reloaded.restore_from_storage(
+            Some(handoff),
+            |k| clean_snapshot.get(k).cloned(),
+            || clean_snapshot.keys().cloned().collect(),
+            |k, v| match v {
+                Some(v) => {
+                    clean_store.insert(k.to_owned(), v.to_owned());
+                }
+                None => {
+                    clean_store.remove(k);
+                }
+            },
+        );
+        assert_eq!(reloaded.next_import, 12);
+        assert_eq!(reloaded.threads.len(), 1);
+        assert_eq!(reloaded.threads["live-1"].text, "still typing");
+        assert!(clean_store.contains_key("draft:live-1"));
+        assert_eq!(clean_store.get(NEXT_IMPORT_KEY).map(String::as_str), Some("12"));
+        assert!(!clean_store.contains_key(SESSION_KEY));
+    }
+
+    #[test]
+    fn saved_omits_empty_threads_and_preserves_drafts_across_reload() {
+        let mut composer = Composer::default();
+        // Empty/default entries (e.g. from drawn/focused/reads_items) should not bloat saved state.
+        composer.threads.entry("empty-1".into()).or_default().drawn = true;
+        composer.threads.entry("empty-2".into()).or_default().focused = true;
+        composer.threads.entry("remote-only-att".into()).or_default().attachments.push(Att {
+            path: format!("{REMOTE_ATTACHMENT}1.png"),
+            media_type: "image/png".into(),
+            name: "1.png".into(),
+        });
+        // Non-empty draft with attachment survives save_state -> restore.
+        let draft = composer.threads.entry("t-draft".into()).or_default();
+        draft.text = "hello world".into();
+        draft.cursor = 11;
+        draft.attachments.push(att("shot.png"));
+        composer.next_import = 7;
+
+        let saved = composer.saved();
+        let restored = util::restore::<Composer>(Some(saved)).expect("restores saved composer");
+        assert_eq!(restored.next_import, 7);
+        assert_eq!(restored.threads.len(), 1);
+        assert!(restored.threads.contains_key("t-draft"));
+        assert_eq!(restored.threads["t-draft"].text, "hello world");
+        assert_eq!(restored.threads["t-draft"].cursor, 11);
+        assert_eq!(restored.threads["t-draft"].attachments.len(), 1);
+    }
+
+    #[test]
+    fn focus_arrows_and_menus_produce_zero_session_saves_and_delete_cleans_draft_key() {
+        let mut composer = Composer::default();
+        let mut store: BTreeMap<String, String> = BTreeMap::new();
+        let mut set_calls = 0usize;
+        let mut remove_calls = 0usize;
+
+        fn apply(
+            composer: &mut Composer,
+            store: &mut BTreeMap<String, String>,
+            set_calls: &mut usize,
+            remove_calls: &mut usize,
+        ) {
+            composer.flush_dirty_with(|k, v| match v {
+                Some(v) => {
+                    *set_calls += 1;
+                    store.insert(k.to_owned(), v.to_owned());
+                }
+                None => {
+                    *remove_calls += 1;
+                    store.remove(k);
+                }
+            });
+        }
+
+        // Populate a draft and flush it.
+        {
+            let st = composer.threads.entry("t1".into()).or_default();
+            st.text = "draft text".into();
+            st.cursor = 10;
+            composer.mark_dirty("t1");
+        }
+        apply(&mut composer, &mut store, &mut set_calls, &mut remove_calls);
+        assert_eq!(set_calls, 1);
+        assert_eq!(remove_calls, 0);
+        assert!(store.contains_key("draft:t1"));
+
+        // Non-mutating events: focus, blur, menu close, hover, escape key, untouched thread delete.
+        composer.on_event(None, UiEvent::InputFocus(("composer:t1".into(), true)));
+        composer.on_event(None, UiEvent::InputFocus(("composer:t1".into(), false)));
+        composer.on_event(None, UiEvent::InputFocus(("composer:t-new".into(), false)));
+        composer.on_event(None, UiEvent::Action("close-menu".into()));
+        composer.on_event(None, UiEvent::Action("hover-attachment:0:t1:in".into()));
+        composer.on_event(None, UiEvent::Action("hover-attachment:0:t1:out".into()));
+        composer.on_key("t1", "escape");
+        composer.delete_thread_state("never-persisted");
+        apply(&mut composer, &mut store, &mut set_calls, &mut remove_calls);
+        assert_eq!(set_calls, 1, "non-mutating events must not trigger session::set");
+        assert_eq!(remove_calls, 0);
+        assert!(!composer.threads.contains_key("t-new"), "blur must not insert empty thread");
+
+        // Deleting a thread with a persisted draft removes its thread state and draft key.
+        composer.delete_thread_state("t1");
+        apply(&mut composer, &mut store, &mut set_calls, &mut remove_calls);
+        assert!(!composer.threads.contains_key("t1"));
+        assert!(!store.contains_key("draft:t1"));
+        assert_eq!(set_calls, 1);
+        assert_eq!(remove_calls, 1);
+    }
+
+    /// Deterministic regression test for #641:
+    /// - 50 threads in `self.threads`, 500 mixed keystroke/focus/menu events
+    /// - 100 renders with model caching
+    #[test]
+    fn perf_641_before_vs_after_hotpath() {
+        let make_composer = || {
+            let mut c = Composer::default();
+            for i in 0..50 {
+                let st = c.threads.entry(format!("thread-{i:02}")).or_default();
+                if i < 20 {
+                    st.text = format!("Working draft for thread {i} with some context text");
+                    st.cursor = st.text.len();
+                    c.persistence.persisted.insert(format!("thread-{i:02}"));
+                } else {
+                    st.drawn = true;
+                }
+            }
+            c
+        };
+
+        // Baseline: full `to_json` on every one of 500 events (250 keystrokes + 250 focus/menu).
+        let mut before = make_composer();
+        let mut before_sets = 0usize;
+        let mut before_bytes = 0usize;
+        for step in 0..500usize {
+            if step % 2 == 0 {
+                let st = before.threads.entry("thread-00".into()).or_default();
+                st.text.push('a');
+                st.cursor = st.text.len();
+            } else if step % 4 == 1 {
+                before.on_event(None, UiEvent::InputFocus(("composer:thread-00".into(), true)));
+            } else {
+                before.on_event(None, UiEvent::Action("close-menu".into()));
+            }
+            let payload = json::Persist::to_json(&before).to_string();
+            before_sets += 1;
+            before_bytes += payload.len();
+        }
+
+        // Optimized: dirty-tracked per-thread `flush_dirty_with`.
+        let mut after = make_composer();
+        let mut after_sets = 0usize;
+        let mut after_bytes = 0usize;
+        for step in 0..500usize {
+            if step % 2 == 0 {
+                let st = after.threads.entry("thread-00".into()).or_default();
+                st.text.push('a');
+                st.cursor = st.text.len();
+                after.mark_dirty("thread-00");
+            } else if step % 4 == 1 {
+                after.on_event(None, UiEvent::InputFocus(("composer:thread-00".into(), true)));
+            } else {
+                after.on_event(None, UiEvent::Action("close-menu".into()));
+            }
+            after.flush_dirty_with(|_k, v| {
+                if let Some(v) = v {
+                    after_sets += 1;
+                    after_bytes += v.len();
+                }
+            });
+        }
+
+        // 100 renders: model catalog rebuilds drop from 100 to 1.
+        let mut model_cache = ModelCache::default();
+        let mut after_model_loads = 0usize;
+        for _ in 0..100 {
+            model_cache.note_own_wake();
+            let _ = model_cache.ensure_for_view(1, || {
+                after_model_loads += 1;
+                vec![ModelInfo {
+                    value: "hal.claude:claude-opus-5-5".into(),
+                    display_name: "Opus 5.5".into(),
+                    description: String::new(),
+                    effort_levels: vec!["high".into()],
+                }]
+            });
+        }
+
+        assert_eq!(before_sets, 500);
+        assert_eq!(after_sets, 250);
+        assert!(after_bytes * 10 < before_bytes, "expected >10x reduction in serialized bytes");
+        assert_eq!(after_model_loads, 1);
+    }
 }
 
 thread_local! {
@@ -4648,7 +5491,7 @@ fn starting(send: &hal_sdk::host::RemoteSend) -> bool {
 
 /// Every provider's models (see `host::models`), noting who provides what.
 /// Models seen for the first time are announced.
-fn all_models() -> Vec<ModelInfo> {
+fn load_all_models() -> Vec<ModelInfo> {
     PROVIDERS.with(|p| *p.borrow_mut() = models::Providers::load());
     let models = host::models();
     announce_new_models(&models);
@@ -4732,7 +5575,7 @@ fn save_known(known: &Known) {
 
 /// A running thread's model changed: say so, since a stray change can go
 /// unnoticed for a long time. A new thread shows its choice by the prompt.
-fn notify_model(info: &ThreadInfo, model: Option<&str>) {
+fn notify_model(info: &ThreadInfo, model: Option<&str>, models: &[ModelInfo]) {
     if info.model.as_deref() == model {
         return;
     }
@@ -4741,7 +5584,7 @@ fn notify_model(info: &ThreadInfo, model: Option<&str>) {
         updated.model = model.map(str::to_owned);
         hal_sdk::remote::resolve_model(&updated, host::remote_models(&info.id).as_deref()).name
     } else {
-        PROVIDERS.with(|p| models::selected_model_name(model, &all_models(), &p.borrow()).1)
+        PROVIDERS.with(|p| models::selected_model_name(model, models, &p.borrow()).1)
     };
     notify_switch(info, format!("Model: {name}"));
 }
@@ -4864,10 +5707,9 @@ fn filter_hidden<'a>(
 
 /// Settings › Providers › `provider`: its models, each ticked if the picker
 /// lists it. The last one ticked can't be unticked.
-fn models_section(provider: &str, highlighted: bool) -> El {
-    let models = all_models();
+fn models_section(models: &[ModelInfo], provider: &str, highlighted: bool) -> El {
     let mine: Vec<&ModelInfo> =
-        PROVIDERS.with(|p| models::picker_models(&models, provider, &p.borrow()));
+        PROVIDERS.with(|p| models::picker_models(models, provider, &p.borrow()));
     if mine.is_empty() {
         return div();
     }

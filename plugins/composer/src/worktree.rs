@@ -285,10 +285,12 @@ impl Composer {
             return;
         }
         let Some(info) = host::thread(thread) else { return };
-        if !can_pick_worktree(&info) {
+        let fresh = is_fresh(&info);
+        let loc = fresh.then(|| host::thread_location(thread)).flatten();
+        if !can_pick_worktree_with(&info, fresh, loc.as_ref()) {
             return;
         }
-        let Some(loc) = host::thread_location(thread) else { return };
+        let Some(loc) = loc else { return };
         let list = self.worktrees_for(thread, &loc);
         let initial_rows = rows(&list, "");
         let initial = self.current_worktree_row(&initial_rows, &loc).unwrap_or(0);
@@ -423,9 +425,8 @@ impl Composer {
 
     /// The menu itself, anchored above the composer card when open, `width`
     /// wide (the card's room, up to 360).
-    pub(crate) fn worktree_menu(&self, thread: &str, width: f32) -> El {
-        let Some(loc) = host::thread_location(thread) else { return div() };
-        let worktrees = self.worktrees_for(thread, &loc);
+    pub(crate) fn worktree_menu(&self, thread: &str, loc: &WorkLocation, width: f32) -> El {
+        let worktrees = self.worktrees_for(thread, loc);
         let main_path = worktrees.iter().find(|w| w.main).map(|w| w.path.as_str());
         let current_rows = rows(&worktrees, self.worktree.menu.query());
         let loading = self.worktree.job.as_ref().is_some_and(|(_, t, _)| t == thread)
@@ -433,7 +434,7 @@ impl Composer {
         let picked = self.worktree.menu.picked();
 
         let items = current_rows.iter().enumerate().map(|(ix, row)| {
-            let selected = self.is_worktree_row_selected(row, &loc);
+            let selected = self.is_worktree_row_selected(row, loc);
             let (glyph, label, detail, tip) = match row {
                 Row::NewWorktree => (
                     "plus",
