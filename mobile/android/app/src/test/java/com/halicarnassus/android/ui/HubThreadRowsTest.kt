@@ -406,4 +406,13 @@ class ShortAgeTest {
         // Out-of-range saturated epoch seconds never throw.
         assertEquals("", formatTranscriptTime(Long.MAX_VALUE, now, utc, is24Hour = true, locale = Locale.US))
     }
+
+    @Test
+    fun newThreadButtonExpandsAtTopAndCollapsesOnceScrolledPastThreshold() {
+        assertTrue(isNewThreadButtonExpanded(firstVisibleItemIndex = 0, firstVisibleItemScrollOffsetPx = 0, thresholdPx = 96))
+        assertTrue(isNewThreadButtonExpanded(firstVisibleItemIndex = 0, firstVisibleItemScrollOffsetPx = 95, thresholdPx = 96))
+        assertFalse(isNewThreadButtonExpanded(firstVisibleItemIndex = 0, firstVisibleItemScrollOffsetPx = 96, thresholdPx = 96))
+        assertFalse(isNewThreadButtonExpanded(firstVisibleItemIndex = 1, firstVisibleItemScrollOffsetPx = 0, thresholdPx = 96))
+        assertFalse(isNewThreadButtonExpanded(firstVisibleItemIndex = 3, firstVisibleItemScrollOffsetPx = 12, thresholdPx = 96))
+    }
 }

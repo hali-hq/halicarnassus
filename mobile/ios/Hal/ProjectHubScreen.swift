@@ -32,6 +32,8 @@ struct ProjectHubScreen: View {
     @State private var pickedTab: String?
     /// The Threads tab shows the project's archived threads.
     @State private var showArchived = false
+    /// Whether the floating `+ New thread` button shows its label (top of the list) or just `+`.
+    @State private var newThreadExpanded = true
     @State private var showCustomize = false
     @State private var showCommands = false
 
@@ -61,6 +63,7 @@ struct ProjectHubScreen: View {
                             machine: machine, project: info, tabPrefs: tabPrefs,
                             activeThreadId: activeThreadId, bottomRoom: barVisible ? 150 : 96,
                             showArchived: $showArchived,
+                            newThreadExpanded: $newThreadExpanded,
                             onOpenThread: onOpenThread, onOpenDraft: onOpenDraft, onOpenArchived: onOpenArchived,
                             onThreadArchived: onThreadArchived)
                     } else if projects.isEmpty && !machine.connection.isConnected {
@@ -85,7 +88,7 @@ struct ProjectHubScreen: View {
                     VStack(alignment: .trailing, spacing: 12) {
                         ArchiveUndoBar(machine: machine, project: project)
                         if selectedPanel == nil && info != nil && !(showArchived && machine.supportsArchive) {
-                            NewThreadButton {
+                            NewThreadButton(expanded: newThreadExpanded) {
                                 Haptics.click()
                                 onNewThread()
                             }
@@ -207,6 +210,7 @@ private struct ThreadsTab: View {
     /// Room under the list for the floating controls.
     let bottomRoom: CGFloat
     @Binding var showArchived: Bool
+    @Binding var newThreadExpanded: Bool
     let onOpenThread: (String) -> Void
     let onOpenDraft: (String) -> Void
     let onOpenArchived: (ThreadInfo) -> Void
@@ -239,6 +243,13 @@ private struct ThreadsTab: View {
             }
             .padding(.bottom, bottomRoom)
         }
+        .onScrollGeometryChange(for: Bool.self) { geometry in
+            isNewThreadButtonExpanded(scrollOffsetY: geometry.contentOffset.y + geometry.contentInsets.top)
+        } action: { _, expanded in
+            newThreadExpanded = expanded
+        }
+        .onAppear { newThreadExpanded = true }
+        .accessibilityIdentifier("hub.threads")
         .scrollDismissesKeyboard(.immediately)
         .archivedListAlerts(machine: machine, model: archivedList)
         .archiveAction(machine: machine, request: $archiveRequest, onDone: onThreadArchived)
@@ -631,23 +642,49 @@ private struct ThreadMeta: View {
     }
 }
 
-/// The floating `+ New thread` button.
+/// Scroll distance before the floating `+ New thread` pill collapses to a `+` circle.
+let newThreadCollapseThreshold: CGFloat = 48
+
+/// Show the full `+ New thread` label near the top of the list; collapse to `+` once scrolled down.
+func isNewThreadButtonExpanded(
+    scrollOffsetY: CGFloat,
+    threshold: CGFloat = newThreadCollapseThreshold
+) -> Bool {
+    scrollOffsetY < threshold
+}
+
+/// The floating `+ New thread` button: full pill at the top of the list, a `+` circle once scrolled.
 private struct NewThreadButton: View {
+    let expanded: Bool
     let action: () -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         Button(action: action) {
-            Label(Strings.newThread, systemImage: "plus")
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(HalColors.onAccent)
-                .padding(.leading, 18)
-                .padding(.trailing, 22)
-                .padding(.vertical, 10)
-                .frame(minHeight: 52)
-                .background(HalColors.accent, in: Capsule())
-                .shadow(color: .black.opacity(0.2), radius: 8, y: 3)
+            HStack(spacing: expanded ? 6 : 0) {
+                Image(systemName: "plus")
+                    .font(.subheadline.weight(.semibold))
+                if expanded {
+                    Text(Strings.newThread)
+                        .font(.subheadline.weight(.semibold))
+                        .lineLimit(1)
+                        .fixedSize()
+                        .transition(.opacity)
+                }
+            }
+            .foregroundStyle(HalColors.onAccent)
+            .padding(.leading, expanded ? 18 : 10)
+            .padding(.trailing, expanded ? 22 : 10)
+            .padding(.vertical, 10)
+            .frame(minWidth: 52, minHeight: 52)
+            .background(HalColors.accent, in: Capsule())
+            .clipShape(Capsule())
+            .shadow(color: .black.opacity(0.2), radius: 8, y: 3)
         }
         .buttonStyle(.plain)
+        .animation(reduceMotion ? nil : .snappy(duration: 0.24, extraBounce: 0), value: expanded)
+        .accessibilityLabel(Strings.newThread)
+        .uiTestValue(expanded ? "expanded" : "collapsed")
         .accessibilityIdentifier("hub.newThread")
     }
 }

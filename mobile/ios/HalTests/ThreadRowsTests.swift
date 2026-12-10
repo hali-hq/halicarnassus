@@ -245,6 +245,14 @@ final class ThreadRowsTests: XCTestCase {
         XCTAssertTrue((0..<7).contains(projectSeriesIndex("halicarnassus")))
         XCTAssertEqual(projectSeriesIndex("halicarnassus"), projectSeriesIndex("halicarnassus"))
     }
+
+    func testNewThreadButtonExpandsAtTopAndCollapsesOnceScrolledPastThreshold() {
+        XCTAssertTrue(isNewThreadButtonExpanded(scrollOffsetY: -20))
+        XCTAssertTrue(isNewThreadButtonExpanded(scrollOffsetY: 0))
+        XCTAssertTrue(isNewThreadButtonExpanded(scrollOffsetY: newThreadCollapseThreshold - 1))
+        XCTAssertFalse(isNewThreadButtonExpanded(scrollOffsetY: newThreadCollapseThreshold))
+        XCTAssertFalse(isNewThreadButtonExpanded(scrollOffsetY: 200))
+    }
 }
 
 /// What each thread's live subthreads are doing, as the desktop's sidebar rolls them up.

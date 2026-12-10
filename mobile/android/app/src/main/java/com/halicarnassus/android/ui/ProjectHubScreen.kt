@@ -2,6 +2,13 @@ package com.halicarnassus.android.ui
 
 import android.os.SystemClock
 import android.view.HapticFeedbackConstants
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandHorizontally
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -20,7 +27,6 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.navigationBars
@@ -126,6 +132,16 @@ import kotlinx.coroutines.launch
 /** Room under the thread list for the New thread button (and the bar, when it shows). */
 private val ThreadsBottomRoomWithBar = 148.dp
 private val ThreadsBottomRoom = 88.dp
+
+/** Scroll distance before the floating `+ New thread` pill collapses to a `+` circle. */
+private val NewThreadCollapseThreshold = 48.dp
+
+/** Show the full `+ New thread` label near the top of the list; collapse to `+` once scrolled down. */
+internal fun isNewThreadButtonExpanded(
+    firstVisibleItemIndex: Int,
+    firstVisibleItemScrollOffsetPx: Int,
+    thresholdPx: Int,
+): Boolean = firstVisibleItemIndex == 0 && firstVisibleItemScrollOffsetPx < thresholdPx
 
 /**
  * A project's home: its threads (searchable, sortable, with unsent drafts) and
@@ -345,6 +361,16 @@ fun ProjectHubScreen(
         }
     }
     val listState = rememberLazyListState()
+    val collapseThresholdPx = with(density) { NewThreadCollapseThreshold.roundToPx() }
+    val newThreadExpanded by remember(listState, collapseThresholdPx) {
+        derivedStateOf {
+            isNewThreadButtonExpanded(
+                firstVisibleItemIndex = listState.firstVisibleItemIndex,
+                firstVisibleItemScrollOffsetPx = listState.firstVisibleItemScrollOffset,
+                thresholdPx = collapseThresholdPx,
+            )
+        }
+    }
     val threadsAttention = remember(projectInfo, threads) {
         val mine = projectInfo?.let { threadRows(it, threads) }.orEmpty()
         when {
@@ -502,6 +528,7 @@ fun ProjectHubScreen(
                             // The Archived view starts nothing: no New thread over it.
                             if (selectedPanel == null && projectInfo != null && !showArchived) {
                                 NewThreadButton(
+                                    expanded = newThreadExpanded,
                                     onClick = {
                                         HalHaptics.click(view)
                                         onNewThread()
@@ -1266,29 +1293,62 @@ private fun HubThreadMeta(thread: ThreadInfo, subthreads: SubthreadCounts = Subt
     }
 }
 
-/** The floating stadium `+ New thread` button. */
+/** The floating `+ New thread` button: full pill at the top of the list, a `+` circle once scrolled. */
 @Composable
-private fun NewThreadButton(onClick: () -> Unit, modifier: Modifier = Modifier) {
+private fun NewThreadButton(
+    expanded: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
     val colors = HalTheme.colors
     val shape = HalTheme.shapes.pill
+    val label = stringResource(R.string.hub_new_thread)
+    val startPadding by animateDpAsState(
+        targetValue = if (expanded) 18.dp else 17.dp,
+        animationSpec = tween(durationMillis = 200),
+        label = "newThreadStartPadding",
+    )
+    val endPadding by animateDpAsState(
+        targetValue = if (expanded) 22.dp else 17.dp,
+        animationSpec = tween(durationMillis = 200),
+        label = "newThreadEndPadding",
+    )
     Row(
         modifier
             .shadow(elevation = 10.dp, shape = shape)
             .clip(shape)
             .background(colors.accent)
             .clickable(role = Role.Button, onClick = onClick)
-            .height(56.dp)
-            .padding(start = 18.dp, end = 22.dp),
+            .widthIn(min = 56.dp)
+            .heightIn(min = 56.dp)
+            .padding(start = startPadding, end = endPadding, top = 8.dp, bottom = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        Icon(Icons.Filled.Add, contentDescription = null, tint = colors.appBg, modifier = Modifier.size(22.dp))
-        Text(
-            stringResource(R.string.hub_new_thread),
-            style = MaterialTheme.typography.titleSmall,
-            fontWeight = FontWeight.SemiBold,
-            color = colors.appBg,
+        Icon(
+            Icons.Filled.Add,
+            contentDescription = if (expanded) null else label,
+            tint = colors.appBg,
+            modifier = Modifier.size(22.dp),
         )
+        AnimatedVisibility(
+            visible = expanded,
+            enter = fadeIn(animationSpec = tween(durationMillis = 150, delayMillis = 50)) +
+                expandHorizontally(animationSpec = tween(durationMillis = 200), expandFrom = Alignment.Start),
+            exit = fadeOut(animationSpec = tween(durationMillis = 100)) +
+                shrinkHorizontally(animationSpec = tween(durationMillis = 200), shrinkTowards = Alignment.Start),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    label,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = colors.appBg,
+                    maxLines = 1,
+                    softWrap = false,
+                )
+            }
+        }
     }
 }
 

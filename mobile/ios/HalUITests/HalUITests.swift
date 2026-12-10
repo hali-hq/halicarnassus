@@ -95,6 +95,23 @@ final class HalUITests: XCTestCase {
         XCTAssertTrue(thread("Test the dark theme").waitForExistence(timeout: 5), "unfolding showed nothing")
         shot("hub-unfolded")
 
+        // The floating New thread pill collapses to a `+` circle when scrolled down, and expands back at the top.
+        let newThread = app.buttons["hub.newThread"]
+        XCTAssertEqual(newThread.value as? String, "expanded", "New thread isn't expanded at the top")
+        let expandedWidth = newThread.frame.width
+        let threadList = app.scrollViews["hub.threads"]
+        XCTAssertTrue(threadList.waitForExistence(timeout: 5), "no thread list")
+        threadList.swipeUp()
+        XCTAssertTrue(
+            waitUntil { (newThread.value as? String) == "collapsed" },
+            "New thread didn't collapse when scrolled down")
+        XCTAssertLessThan(newThread.frame.width, expandedWidth - 30, "collapsed New thread didn't shrink")
+        shot("hub-scrolled")
+        threadList.swipeDown()
+        XCTAssertTrue(
+            waitUntil { (newThread.value as? String) == "expanded" },
+            "New thread didn't expand back at the top")
+
         // A thread slides over the hub; dragged right, it goes back.
         thread("Fix the reconnect backoff").tap()
         let back = app.buttons["thread.back"]
