@@ -823,7 +823,9 @@ mod tests {
             .spawn()
             .unwrap();
 
-        let deadline = Instant::now() + Duration::from_secs(5);
+        // A hang never ends. The scan takes about 0.2 s, but under load its
+        // dozen processes took more than 5 s, so the deadline is generous.
+        let deadline = Instant::now() + Duration::from_secs(60);
         let exited = loop {
             if let Some(status) = child.try_wait().unwrap() {
                 break Some(status);

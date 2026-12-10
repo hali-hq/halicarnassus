@@ -1253,11 +1253,14 @@ mod tests {
     fn a_timeout_during_a_lookup_counts_until_the_lookup_returns() {
         let gate = Arc::new(Gate::default());
         let (reg, _pokes) = registry_with(gate.lookup(None), 1);
+        // ureq checks the timeout before it looks up, so it must last until
+        // the lookup starts: 1 ms ran out first on a busy machine.
         let mut quick = spec("GET", "http://slow.lan/");
-        quick.timeout_ms = Some(1);
+        quick.timeout_ms = Some(1000);
         reg.start(PLUGIN, quick, "x".into()).unwrap();
+        // ureq's clock started before the lookup did: past this, it ran out.
         gate.wait_entered(1);
-        thread::sleep(Duration::from_millis(20));
+        thread::sleep(Duration::from_millis(1100));
         assert_eq!(live(&reg, PLUGIN), 1, "the lookup's thread is the worker, still counted");
         gate.open();
         wait_idle(&reg, PLUGIN);

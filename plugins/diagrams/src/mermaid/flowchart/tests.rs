@@ -309,6 +309,29 @@ fn random_clusters_stay_boxes() {
     }
 }
 
+/// The CPU time this thread has used: what drawing costs, without the time a
+/// busy machine kept the thread waiting. Timed by the clock, a run beside
+/// other test processes took 4 s for what takes 0.6 s alone.
+fn thread_cpu() -> std::time::Duration {
+    #[cfg(unix)]
+    {
+        let mut now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: `now` is a valid timespec for the call to write.
+        let read = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut now) };
+        assert_eq!(read, 0, "no thread CPU clock: {}", std::io::Error::last_os_error());
+        std::time::Duration::new(
+            u64::try_from(now.tv_sec).unwrap_or(0),
+            u32::try_from(now.tv_nsec).unwrap_or(0),
+        )
+    }
+    // No thread CPU clock here: the time since the first call stands in.
+    #[cfg(not(unix))]
+    {
+        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        START.get_or_init(std::time::Instant::now).elapsed()
+    }
+}
+
 #[test]
 fn many_ranks_stay_quick() {
     // Long edges (`-------->` spans 8 ranks) down a 300-node chain: about
@@ -318,11 +341,12 @@ fn many_ranks_stay_quick() {
     for src in
         [format!("graph TD\n{chain}"), format!("graph LR\nsubgraph S\n{chain}\nend\nx --> n5")]
     {
-        let started = std::time::Instant::now();
+        let started = thread_cpu();
         let drawn = draw(&src, &mut Estimate);
-        println!("many ranks: {:?}, drawn: {}", started.elapsed(), drawn.is_ok());
+        let took = thread_cpu() - started;
+        println!("many ranks: {took:?}, drawn: {}", drawn.is_ok());
         let limit = if cfg!(debug_assertions) { 3. } else { 0.3 };
-        assert!(started.elapsed().as_secs_f32() < limit, "{:?}", started.elapsed());
+        assert!(took.as_secs_f32() < limit, "{took:?}");
     }
 }
 
@@ -511,13 +535,14 @@ fn biggest_allowed_stays_quick() {
         ("ladder", format!("graph LR\n{ladder}")),
         ("fan", format!("graph TD\n{fan}")),
     ] {
-        let started = std::time::Instant::now();
+        let started = thread_cpu();
         let drawn = draw(&src, &mut Estimate);
-        println!("{name}: {:?}, drawn: {}", started.elapsed(), drawn.is_ok());
+        let took = thread_cpu() - started;
+        println!("{name}: {took:?}, drawn: {}", drawn.is_ok());
         // Natively these take tens of ms; the plugin's main thread can't
         // wait a second. Debug builds are some 20 times slower.
         let limit = if cfg!(debug_assertions) { 3. } else { 0.3 };
-        assert!(started.elapsed().as_secs_f32() < limit, "{name}: {:?}", started.elapsed());
+        assert!(took.as_secs_f32() < limit, "{name}: {took:?}");
     }
 }
 

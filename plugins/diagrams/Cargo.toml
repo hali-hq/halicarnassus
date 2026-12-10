@@ -12,5 +12,9 @@ crate-type = ["cdylib"]
 hal-sdk = { path = "../sdk" }
 pulldown-cmark = { version = "0.13", default-features = false }
 
+# The speed tests time this thread's CPU work (`clock_gettime`), not the clock.
+[target.'cfg(unix)'.dev-dependencies]
+libc = "0.2"
+
 [lints]
 workspace = true

@@ -98,17 +98,55 @@ pub fn data_dir() -> PathBuf {
         Some(dir) => PathBuf::from(dir),
         // Unit tests never touch the user's data: a test that saved the UI
         // config once replaced the running app's grants and trust.
-        None if cfg!(test) => {
-            let dir =
-                std::env::temp_dir().join(format!("halicarnassus-test-{}", std::process::id()));
-            // Left by an earlier run that had the same pid: tests expect an
-            // empty folder (a file left where one wants a folder failed it).
-            std::fs::remove_dir_all(&dir).ok();
-            dir
-        }
+        None if cfg!(test) => test_data_dir(),
         None => data_choice().folder(),
     })
     .clone()
+}
+
+/// Unit tests' data dir: `halicarnassus-test-<pid>` in the temp folder, empty.
+/// A test run can't remove its own when it ends (libtest exits without running
+/// destructors), so each run removes the ones whose process is gone (#624).
+fn test_data_dir() -> PathBuf {
+    let temp = std::env::temp_dir();
+    // On a thread of its own: the first sweep, of 2,000 dirs, took 20 s, and
+    // three tests waiting on `data_dir` meanwhile failed.
+    // A refused thread only skips this cleanup.
+    #[cfg(unix)]
+    std::thread::Builder::new()
+        .spawn({
+            let temp = temp.clone();
+            move || remove_gone_test_dirs(&temp)
+        })
+        .ok();
+    let dir = temp.join(format!("halicarnassus-test-{}", std::process::id()));
+    // Left by an earlier run that had the same pid: tests expect an empty
+    // folder (a file left where one wants a folder failed it).
+    std::fs::remove_dir_all(&dir).ok();
+    dir
+}
+
+/// Removes the `halicarnassus-test-<pid>` dirs in `temp` whose process is gone.
+#[cfg(unix)]
+fn remove_gone_test_dirs(temp: &Path) {
+    for entry in std::fs::read_dir(temp).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let Some(pid) = name
+            .to_str()
+            .and_then(|name| name.strip_prefix("halicarnassus-test-"))
+            .and_then(|pid| pid.parse::<libc::pid_t>().ok())
+            .filter(|&pid| pid > 0)
+        else {
+            continue;
+        };
+        // SAFETY: signal 0 sends nothing; it only checks that `pid` exists.
+        // `pid` is positive, so it names one process, never a group.
+        let gone = unsafe { libc::kill(pid, 0) } != 0
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+        if gone {
+            std::fs::remove_dir_all(entry.path()).ok();
+        }
+    }
 }
 
 /// The app's socket for a data dir: `hal.sock` inside it, unless that path is
@@ -127,4 +165,47 @@ pub fn socket_path(data_dir: &Path) -> PathBuf {
     }
     let tmp = if cfg!(windows) { std::env::temp_dir() } else { PathBuf::from("/tmp") };
     tmp.join(format!("halicarnassus-{hash:016x}.sock"))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_dirs_of_gone_processes_are_removed() {
+        // A folder of its own, never the temp folder other runs use.
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.subsec_nanos());
+        let temp = std::env::temp_dir()
+            .join(format!("hal-locations-sweep-{}-{nanos}", std::process::id()));
+        std::fs::create_dir(&temp).unwrap();
+        // No process has the largest pid.
+        let gone = temp.join(format!("halicarnassus-test-{}", libc::pid_t::MAX));
+        let ours = temp.join(format!("halicarnassus-test-{}", std::process::id()));
+        let not_pids = ["halicarnassus-test-abc", "halicarnassus-test-0", "halicarnassus-test--1"];
+        for dir in [&gone, &ours] {
+            std::fs::create_dir_all(dir.join("inside")).unwrap();
+        }
+        for name in not_pids {
+            std::fs::create_dir(temp.join(name)).unwrap();
+        }
+        // A link with a gone pid's name goes; what it points to stays.
+        let canary = temp.join("canary");
+        std::fs::create_dir(&canary).unwrap();
+        std::fs::write(canary.join("kept"), "x").unwrap();
+        let link = temp.join(format!("halicarnassus-test-{}", libc::pid_t::MAX - 1));
+        std::os::unix::fs::symlink(&canary, &link).unwrap();
+
+        remove_gone_test_dirs(&temp);
+
+        assert!(!gone.exists(), "a gone process's dir stays");
+        assert!(link.symlink_metadata().is_err(), "the link stays");
+        assert!(ours.join("inside").is_dir(), "our own dir went");
+        for name in not_pids {
+            assert!(temp.join(name).is_dir(), "{name} went");
+        }
+        assert!(canary.join("kept").is_file(), "the link's target went");
+        std::fs::remove_dir_all(&temp).unwrap();
+    }
 }
