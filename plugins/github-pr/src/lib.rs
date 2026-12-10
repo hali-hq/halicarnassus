@@ -35,7 +35,7 @@ use std::collections::{HashMap, HashSet};
 
 use hal_sdk::{
     interests::{self, Interest, Topic},
-    panes::Panes,
+    panes::{self, Panes},
     process::{self, Output, Spawn},
     util::ago,
     *,
@@ -392,6 +392,11 @@ struct Prs {
     /// Views showing a pull request by its link that were asked once to
     /// show it by its name instead.
     redirected: HashSet<u64>,
+    /// Pane views a paired computer mounted (`host::phone_views`, drawn in
+    /// the desktop layout). They have no slot in this Mac's window, and
+    /// `hal.layouts` can't swap what they show: they open what they'd swap
+    /// to instead, which reaches that computer's window.
+    elsewhere: HashSet<u64>,
     /// Lists, by their search.
     lists: HashMap<String, List>,
     /// Repositories offered in the scope picker (remembered in `kv`).
@@ -461,13 +466,6 @@ impl Plugin for Prs {
             .panel(issues::PHONE_PANEL, "Issues")
             .phone_only(issues::PHONE_PANEL)
             .panel_icon(issues::PHONE_PANEL, "circle-dashed")
-            // Not in a paired computer's views yet: they reach this plugin
-            // as phone views (`phone_views`), so it would draw its phone
-            // layout there. A computer shows its own pull requests panels.
-            .not_on_computers(PANE)
-            .not_on_computers(drawer::SECTION)
-            .not_on_computers(drawer::SUMMARY)
-            .not_on_computers(issues::PANEL)
             // Drawn in the conversation's drawer, for its thread.
             .embedded(drawer::SECTION)
             .settings(SETTINGS, "Pull requests", "git-branch")
@@ -559,9 +557,10 @@ impl Plugin for Prs {
             return view::message("Nothing to show.", None);
         };
         self.panes.learn(view.id);
+        self.note_elsewhere(view);
         if shows == LAUNCHER || shows == LIST {
             self.list_views.insert(view.id);
-            let slot_bound = self.panes.slot(view.id).is_some();
+            let slot_bound = self.bound(view.id);
             // Fresh desktop panes start in Auto mode with no scope (never
             // pre-seeded from global kv "scope") so repo discovery scopes them
             // to this workspace first.
@@ -970,9 +969,9 @@ fn focus_input_soon(id: &str) {
     host::set_timer(0, &format!("{FOCUS_INPUT_TIMER}{id}"));
 }
 
-/// What view `view` shows now.
+/// What view `view` shows now (in this window or mounted by another device).
 fn reference_of(view: u64) -> String {
-    host::views().into_iter().find(|v| v.id == view).map(|v| v.reference).unwrap_or_default()
+    panes::all_views().into_iter().find(|v| v.id == view).map(|v| v.reference).unwrap_or_default()
 }
 
 /// A pull request as stored the last time GitHub's answer changed
@@ -1289,7 +1288,7 @@ impl Prs {
     /// being read already are read again when that ends). Off-screen tabs
     /// only fetch on `review.submitted` or `state.changed` events.
     fn read_stale(&mut self) {
-        let shown = shown_names(host::views().iter().map(|v| v.reference.as_str()));
+        let shown = shown_names(panes::all_views().iter().map(|v| v.reference.as_str()));
         let due: Vec<String> = self
             .prs
             .iter()
@@ -1358,7 +1357,7 @@ impl Prs {
             self.list_focused(view);
             return;
         }
-        let Some(shown) = host::views().into_iter().find(|v| v.id == view) else { return };
+        let Some(shown) = panes::all_views().into_iter().find(|v| v.id == view) else { return };
         let Some(key) = Ref::parse(&shown.reference).and_then(|r| r.id_of(ID).and_then(Key::parse))
         else {
             return;
@@ -1902,14 +1901,44 @@ impl Prs {
         }
     }
 
-    /// Show a pull request in the pane that shows `shown` now.
-    fn show_instead(&mut self, shown: &str, key: &Key, focus: bool) {
+    /// Show a pull request in view `view`'s pane, which shows `shown` now.
+    fn show_instead(&mut self, view: u64, shown: &str, key: &Key, focus: bool) {
         if focus {
             self.focus_next = Some(key.to_string());
         }
-        let new = Ref::new(ID, key.to_string()).as_string();
-        host::call_plugin("hal.layouts", "show-instead", &[shown.to_owned(), new]);
+        self.swap(view, shown, &Ref::new(ID, key.to_string()).as_string());
         host::request_render();
+    }
+
+    /// Show `new` in view `view`'s pane instead of `shown`. A view a
+    /// paired computer mounted opens `new` there instead: this Mac's layout
+    /// doesn't place it.
+    pub(crate) fn swap(&self, view: u64, shown: &str, new: &str) {
+        // An action, not a render: asking the host covers views that never
+        // went through `note_elsewhere` (the issues pane).
+        if self.elsewhere.contains(&view) || host::phone_views().iter().any(|v| v.id == view) {
+            host::open(new, Placement::Auto);
+        } else {
+            host::call_plugin("hal.layouts", "show-instead", &[shown.to_owned(), new.to_owned()]);
+        }
+    }
+
+    /// Remember whether `view` is a pane another computer mounted. Asks the
+    /// host only while the view has no slot here (a local pane's first
+    /// render), and keeps the answer.
+    fn note_elsewhere(&mut self, view: &ViewInfo) {
+        if self.panes.slot(view.id).is_none()
+            && !self.elsewhere.contains(&view.id)
+            && hal_sdk::remote::mounted_elsewhere(view)
+        {
+            self.elsewhere.insert(view.id);
+        }
+    }
+
+    /// Whether `view` knows where it is: its slot in this window is
+    /// learned, or another computer mounted it (it never gets a slot).
+    pub(crate) fn bound(&self, view: u64) -> bool {
+        self.panes.slot(view).is_some() || self.elsewhere.contains(&view)
     }
 
     /// Replace `shown` with `new_ref` inside the exact layout `slot` (even if
@@ -2018,7 +2047,7 @@ impl Prs {
         let back = self.ask(view).and_then(|a| a.back.as_deref()).and_then(Key::parse);
         let (true, Some(key)) = (is_list, back) else { return };
         self.leave_list(view);
-        self.show_instead(&Ref::new(ID, LIST).as_string(), &key, true);
+        self.show_instead(view, &Ref::new(ID, LIST).as_string(), &key, true);
     }
 
     /// The list state of view `view`'s pane.
@@ -2134,14 +2163,20 @@ impl Prs {
     /// watched open PRs behind tabs/workspaces, and evict excess closed PRs.
     fn forget_closed(&mut self) {
         let views = host::views();
-        self.panes.sync_views(&views, ID);
+        // This window's views and those another device mounted: a paired
+        // computer's panes and drawer sections are drawn here too.
+        let remote = host::phone_views();
+        let all: Vec<ViewEntry> = views.iter().chain(&remote).cloned().collect();
+        let live = |id: &u64| all.iter().any(|v| v.id == *id);
+        self.panes.sync_views(&all, ID);
         self.forget_phone_views();
-        self.list_views.retain(|id| views.iter().any(|v| v.id == *id));
+        self.list_views.retain(live);
         if !self.any_list() {
             self.list_scanned = false;
         }
-        self.redirected.retain(|id| views.iter().any(|v| v.id == *id));
-        let next_drawer: HashSet<String> = views
+        self.redirected.retain(live);
+        self.elsewhere.retain(|id| remote.iter().any(|v| v.id == *id));
+        let next_drawer: HashSet<String> = all
             .iter()
             .filter(|v| {
                 v.plugin == ID && (v.surface == drawer::SECTION || v.surface == drawer::SUMMARY)
@@ -2157,8 +2192,10 @@ impl Prs {
             self.declare();
         }
         let shown = shown_names(views.iter().map(|v| v.reference.as_str()));
-        // On screen counts the phone's; in a pane (the catalog) only the Mac's.
-        let on_phone = self.phone_shown();
+        // On screen counts the phone's and a paired computer's; in a pane
+        // (the catalog) only the Mac's.
+        let mut on_phone = self.phone_shown();
+        on_phone.extend(shown_names(remote.iter().map(|v| v.reference.as_str())));
         let offscreen = host::offscreen();
         let behind = shown_names(offscreen.iter().map(String::as_str));
         // Panes behind tabs aren't drawn, but the catalog names them (their
@@ -2449,10 +2486,16 @@ impl Prs {
             // From a pull request: the pane's list in its place, Esc comes
             // back, and the list takes the keyboard.
             let Some(name) = name else { return };
+            let list = Ref::new(ID, LIST).as_string();
+            if self.elsewhere.contains(&view_id) {
+                // Another computer's pane: that computer's layout places the
+                // list (in this tab), with nothing to go back to.
+                host::open(&list, Placement::Auto);
+                return;
+            }
             self.prepare_other_list(view_id, name, || {
                 workspace::here().or_active_thread().folder()
             });
-            let list = Ref::new(ID, LIST).as_string();
             host::call_plugin("hal.layouts", "show-instead", &[reference_of(view_id), list]);
             return;
         }

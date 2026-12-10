@@ -320,7 +320,7 @@ impl Prs {
     /// Resolve whether view `view`'s pane is ready to query and display a list,
     /// or is still waiting on slot binding or workspace repo discovery.
     pub(crate) fn scope_resolution(&self, view: u64) -> ScopeResolution<'_> {
-        if self.panes.slot(view).is_none() {
+        if !self.bound(view) {
             return ScopeResolution::Pending;
         }
         let Some(ask) = self.ask(view) else {
@@ -631,7 +631,9 @@ impl Prs {
         if retry == ProbeRetry::Never {
             return None;
         }
-        self.panes.slot(view)?;
+        if !self.bound(view) {
+            return None;
+        }
         let folder = self
             .ask(view)
             .filter(|a| a.scope_mode == ScopeMode::Auto && a.scope.is_none())
@@ -687,7 +689,7 @@ impl Prs {
     /// before `/`, if any.
     pub(crate) fn render_list(&mut self, view: &ViewInfo, showing: Option<&str>) -> El {
         self.expire_repo_probes(host::now());
-        if self.panes.slot(view.id).is_some() {
+        if self.bound(view.id) {
             if let Some(folder) = self.ask(view.id).and_then(|a| a.folder.to_option()) {
                 self.probe_repo(&folder, ProbeRetry::Never);
             }
@@ -859,8 +861,14 @@ impl Prs {
             return;
         }
         let shown = reference_of(view);
+        if self.elsewhere.contains(&view) {
+            // Another computer's list: that computer's layout places the
+            // pull request.
+            self.open(&row.key, true);
+            return;
+        }
         self.leave_list(view);
-        self.show_instead(&shown, &row.key, true);
+        self.show_instead(view, &shown, &row.key, true);
     }
 
     /// Open the highlighted PR's linked thread, or start a review worktree thread.
@@ -1715,6 +1723,26 @@ mod tests {
         assert_eq!(ask.scope_mode, ScopeMode::Manual);
         assert_eq!(ask.scope, None);
         assert_eq!(ask.back.as_deref(), Some("acme/repo-d#9"));
+    }
+
+    #[test]
+    fn a_pane_another_computer_mounted_resolves_without_a_slot() {
+        let mut plugin = Prs::default();
+        let (local, remote) = (40, 41);
+        for view in [local, remote] {
+            plugin.panes.get_or_default(view).ask =
+                Some(Ask { folder: FolderState::Some("/src/app".into()), ..Ask::default() });
+        }
+        plugin.repo_probes.insert("/src/app".into(), RepoProbe::Found("o/app".into()));
+        // A local pane waits for its slot; a paired computer's never gets one.
+        plugin.elsewhere.insert(remote);
+        assert_eq!(plugin.scope_resolution(local), ScopeResolution::Pending);
+        assert_eq!(
+            plugin.scope_resolution(remote),
+            ScopeResolution::Ready { scope: Some("o/app"), probe_error: None }
+        );
+        assert!(!plugin.bound(local));
+        assert!(plugin.bound(remote));
     }
 
     #[test]

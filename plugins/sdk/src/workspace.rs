@@ -250,8 +250,13 @@ fn pane_slot(slot: &str) -> Option<String> {
 /// `view` (a drawer section or summary view) first so the exact pane wins when
 /// the same thread is open twice, then falls back to matching `thread:<id>`.
 /// When another layout is active (or the thread pane isn't found), delegates to
-/// [`host::open_in_tab`].
+/// [`host::open_in_tab`]. So does a view another device mounted (a paired
+/// computer's drawer): its tab opens in that computer's window, beside it.
 pub fn open_in_thread_tab(view: Option<u64>, thread: &str, reference: &str) {
+    if view.is_some_and(|id| host::phone_views().iter().any(|v| v.id == id)) {
+        host::open_in_tab(reference);
+        return;
+    }
     if host::current_layout() == "hal.layouts/tiling" {
         let views = host::views();
         let pane_from_view = view.and_then(|mut id| {

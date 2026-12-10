@@ -226,13 +226,11 @@ impl Prs {
     pub(crate) fn issues_action(&mut self, view: u64, verb: &str, arg: &str) -> bool {
         match verb {
             "show-issues" => {
-                let shown = crate::reference_of(view);
-                host::call_plugin("hal.layouts", "show-instead", &[shown, reference()]);
+                self.swap(view, &crate::reference_of(view), &reference());
                 return true;
             }
             "show-prs" => {
-                let list = Ref::new(ID, crate::LIST).as_string();
-                host::call_plugin("hal.layouts", "show-instead", &[reference(), list]);
+                self.swap(view, &reference(), &Ref::new(ID, crate::LIST).as_string());
                 return true;
             }
             _ if !verb.starts_with("iss-") => return false,
