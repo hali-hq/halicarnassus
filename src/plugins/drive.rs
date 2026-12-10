@@ -472,6 +472,8 @@ pub fn click(action: &str, plugin: Option<&str>, cx: &mut App) -> Result<String,
     let mut exact: Vec<(Entity<PluginView>, String, String)> = Vec::new();
     let mut prefix: Vec<(Entity<PluginView>, String, String)> = Vec::new();
     let mut partial: Vec<(Entity<PluginView>, String, String)> = Vec::new();
+    // Every action on screen, for a "did you mean" when nothing matches.
+    let mut shown: Vec<String> = Vec::new();
     for view in all_views(cx) {
         let (owner, trees) = {
             let v = view.read(cx);
@@ -486,6 +488,7 @@ pub fn click(action: &str, plugin: Option<&str>, cx: &mut App) -> Result<String,
                 Target::Outside { action } => (action, "click outside".to_owned()),
                 _ => continue,
             };
+            shown.push(a.clone());
             if a == action {
                 exact.push((view.clone(), a, label));
             } else if a.strip_prefix(action).is_some_and(|rest| rest.starts_with(':')) {
@@ -506,9 +509,18 @@ pub fn click(action: &str, plugin: Option<&str>, cx: &mut App) -> Result<String,
         }
     }
     match distinct.as_slice() {
-        [] => Err(format!(
-            "Nothing on screen has the action `{action}`. `hal ui` lists what can be clicked."
-        )),
+        [] => {
+            let near = nearest(action, shown);
+            let hint = if near.is_empty() {
+                String::new()
+            } else {
+                format!(" Closest: {}.", near.join(", "))
+            };
+            Err(format!(
+                "Nothing on screen has the action `{action}`.{hint} `hal ui` lists what can be \
+                 clicked."
+            ))
+        }
         [(view, a, label)] => {
             let (view, a, label) = (view.clone(), a.clone(), label.clone());
             let name = view_name(view.read(cx));
@@ -526,6 +538,27 @@ pub fn click(action: &str, plugin: Option<&str>, cx: &mut App) -> Result<String,
             Err(format!("`{action}` matches several actions; pick one:\n{}", list.join("\n")))
         }
     }
+}
+
+/// Up to five of `actions` that share the most words with `guess` (words
+/// split at anything but letters and digits), best first.
+fn nearest(guess: &str, mut actions: Vec<String>) -> Vec<String> {
+    let words = |s: &str| -> Vec<String> {
+        s.split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .map(str::to_lowercase)
+            .collect()
+    };
+    let wanted = words(guess);
+    actions.sort();
+    actions.dedup();
+    let mut scored: Vec<(usize, String)> = actions
+        .into_iter()
+        .map(|a| (words(&a).iter().filter(|w| wanted.contains(w)).count(), a))
+        .filter(|(score, _)| *score > 0)
+        .collect();
+    scored.sort_by(|x, y| y.0.cmp(&x.0).then_with(|| x.1.cmp(&y.1)));
+    scored.into_iter().take(5).map(|(_, a)| format!("`{a}`")).collect()
 }
 
 /// `hal keys <spec>`: type into whatever has focus. Same syntax as `HAL_KEYS`:
@@ -694,6 +727,19 @@ mod tests {
     use gpui::AppContext as _;
 
     use super::*;
+
+    #[test]
+    fn a_missing_action_names_the_closest_ones() {
+        let shown =
+            ["c-settings:4c63", "section:hal.settings/providers", "close", "c-settings:4c63"]
+                .map(str::to_owned)
+                .to_vec();
+        assert_eq!(
+            nearest("section:hal.remote/settings", shown.clone()),
+            ["`section:hal.settings/providers`", "`c-settings:4c63`"]
+        );
+        assert!(nearest("pair-allow", shown).is_empty());
+    }
 
     #[test]
     fn a_refused_command_with_nothing_to_say_says_only_why() {

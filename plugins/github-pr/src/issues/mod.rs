@@ -869,13 +869,8 @@ impl Issues {
                         comment: text,
                         reason: reason.into(),
                     };
-                    if let Some(c) = self.claims.get(&key).filter(|c| c.thread != thread) {
-                        return Err(format!(
-                            "Refused: #{n} is claimed by thread:{}, not this thread, so this \
-                             thread can't record it as finished. Nothing was recorded.",
-                            c.thread
-                        ));
-                    }
+                    // Another thread's claim doesn't stop this: a coordinator
+                    // records its worker's issue, and the claim stays the worker's.
                     self.claims_mut().finish(&key, &thread, done, now);
                     self.save_claims();
                     let words = format!(

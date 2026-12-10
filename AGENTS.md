@@ -215,7 +215,9 @@ How to use it:
   branch that only records it as finished there; the issue stays open until the branch is on
   `main`. After the squash-merge, close it from the main checkout with
   `issue-close <n> --op <new id>` (coordinators do this for their workers' branches). Write
-  it up in today's history file too.
+  it up in today's history file too. A coordinator can record its worker's issue from the
+  worker's worktree although the worker holds the claim, or give the comment in the close
+  from the main checkout; it never needs the worker to unclaim.
 - **Screenshots** go on an issue with `issue-comment <n> "<text>" --file <png> --op <id>`;
   nothing is committed.
 
@@ -271,6 +273,9 @@ The user usually has several threads working on this repo at once.
   - File the issues first, so each brief can name its issue.
   - Have every worker's branch reviewed by an agent that didn't write it, as "Coordinating
     workers and reviewers" below describes, and merge only once the review signs off.
+  - Workers and reviewers send results, questions, blockers, findings and sign-offs, not
+    progress-only notes ("still reading…"): each message costs the receiver a turn. On a task
+    that runs long, one short progress note about every 10 minutes is fine.
   - Workers and reviewers send reports, findings and sign-offs with a plain `hal thread send
     <thread>`, never `--queue`: it steers the receiver's running turn, so a thread that waits
     on background tasks still gets it. While the receiver waits on a prompt to the user, the
@@ -548,7 +553,12 @@ Restarting in place keeps every conversation and terminal running, so it needs n
    quit the app yourself: other threads may be running in it. Run it from the main checkout on
    `main`, after merging; it refuses from a worktree or another branch, because the installed
    app keeps building plugins from the tree it came from.
-6. Stop the test instances you started. Before removing a merged worktree, check whether any
+6. Stop the test instances you started, and the emulators, simulators and VMs you booted.
+   Coordinators also clean up after their workers once a branch is merged: archive its
+   finished subthreads (builder and reviewers, `hal thread archive <id>`), check that their
+   test devices are stopped, and remove their worktrees as below. **Why:** on 2026-12-07 to 10
+   the user asked for this cleanup again and again, and leftover emulators and VMs slowed the
+   Mac down. Before removing a merged worktree, check whether any
    active (not archived) thread still uses it. Use `hal query` on `threads` joined to
    `thread_stats` (`threads` has `id` and `metadata`; `thread_stats` has the title and
    `archived`): among threads with `archived = 0`, check both

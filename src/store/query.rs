@@ -104,7 +104,26 @@ pub async fn run(args: &[String]) -> Result<String> {
         _ => bail!("Usage: hal query [--format json|csv] '<SELECT ...>'"),
     };
     ensure!(matches!(format, "json" | "csv"), "Choose --format json or csv");
-    execute(&*shared_reader(&QUERY).await?, sql, format).await
+    execute(&*shared_reader(&QUERY).await?, sql, format).await.map_err(with_schema)
+}
+
+/// Added to an error that names a missing table or column: guessed names are
+/// the commonest `hal query` mistake.
+const SCHEMA_HINT: &str = "The main tables and views:
+  thread_stats: id, title, provider, cwd, project, archived, created_at, updated_at
+  threads: id, metadata (JSON: $.title, $.cwd, $.work_dir, $.provider, $.model, $.parent.thread)
+  items: thread_id, position, item_id, payload (JSON: $.at, $.kind.User.text,
+    $.kind.Assistant.text, $.kind.Tool.name, .input, .output.content, .output.is_error)
+  turn_usage: per-turn usage and cost (`hal query --help` lists its columns)
+They join on thread_stats.id = threads.id = items.thread_id.";
+
+fn with_schema(error: anyhow::Error) -> anyhow::Error {
+    let text = error.to_string();
+    if text.contains("no such column") || text.contains("no such table") {
+        anyhow::anyhow!("{text}\n\n{SCHEMA_HINT}")
+    } else {
+        error
+    }
 }
 
 /// A read-only connection to `db` with the `thread_stats` and `turn_usage`
@@ -328,6 +347,17 @@ fn csv_record(fields: &[String]) -> String {
 mod tests {
     use super::*;
     use crate::store::{ThreadWrite, database};
+
+    #[test]
+    fn a_missing_column_or_table_shows_what_can_be_read() {
+        for missing in ["no such column: s.thread_id", "no such table: kv"] {
+            let text = with_schema(anyhow::anyhow!("{missing}")).to_string();
+            assert!(text.starts_with(missing), "{text}");
+            assert!(text.contains("thread_stats: id, title"), "{text}");
+        }
+        let other = with_schema(anyhow::anyhow!("database is locked")).to_string();
+        assert_eq!(other, "database is locked");
+    }
 
     /// A save holding the write lock: a query on a reader made before it reads
     /// what was committed; a reader made during it waits for the save.

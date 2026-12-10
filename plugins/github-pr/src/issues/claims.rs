@@ -113,7 +113,8 @@ impl Claims {
         self.labels.iter().map(|(k, v)| (k.clone(), *v)).collect()
     }
 
-    /// The claim `thread` holds on `issue`, marked finished on a branch.
+    /// Marks the claim on `issue` finished on a branch. An existing claim keeps
+    /// its holder; with none, `thread` takes it.
     pub(crate) fn finish(&mut self, issue: &str, thread: &str, done: Finished, now: u64) {
         let claim = self.claims.entry(issue.to_owned()).or_insert_with(|| Claim {
             thread: thread.to_owned(),
@@ -158,6 +159,22 @@ mod tests {
         assert_eq!(c.label_work(), [("o/r#1".to_owned(), false)]);
         c.label_done("o/r#1", false);
         assert!(c.label_work().is_empty());
+    }
+
+    #[test]
+    fn another_thread_records_it_finished_and_the_claim_stays() {
+        let mut c = Claims::default();
+        c.claim("o/r#1", "worker", 1).unwrap();
+        let done = Finished {
+            branch: "b".into(),
+            at: 2,
+            comment: "done".into(),
+            reason: "completed".into(),
+        };
+        c.finish("o/r#1", "coordinator", done.clone(), 2);
+        let claim = c.get("o/r#1").unwrap();
+        assert_eq!(claim.thread, "worker");
+        assert_eq!(claim.finished, Some(done));
     }
 
     #[test]
