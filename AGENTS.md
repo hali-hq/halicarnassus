@@ -423,6 +423,15 @@ So waste turns into lag, not just into heat.
   change whose tests only cover success. **Why:** on 2026-12-08 the first round of #519
   (resume a thread whose worktree was removed) tested only its two buttons succeeding; a
   failed recreate left the user without the buttons, which only came out by asking.
+- **Flaky tests: prove the fix with a forced repro, not with load.** Find the race first,
+  then make it happen on purpose (a delay or a held reply put in the code or the fake host for
+  a while) and show the old test failing and the fixed one passing with it. That takes
+  minutes. Load runs come after, at moderate load only (a few CPU hogs, or two or three
+  parallel test processes): at extreme load unrelated steps fail and the runs prove nothing.
+  Rerun only the affected test classes, not the whole suite. **Why:** on 2026-12-10 #629 took
+  two hours, 111 minutes of them waiting on simulator runs. 42 were at load 80-190, where other
+  steps failed and every run had to be done again; the forced repro showed the bug and the fix
+  in 12.
 - **Plugins:** `hal build <id>` builds and hot-swaps the plugin into the running app.
 - **Test instances stay behind the user's work.** Launch one only when a change can't be
   checked any other way: unit tests first, and for plugin-only work, tests and `hal build`.
