@@ -68,6 +68,10 @@ const EDITORS: [&str; 4] = ["Edit", "Write", "MultiEdit", "NotebookEdit"];
 const SETTLE_MS: u32 = 1200;
 /// Lines of one diff shown at most.
 const MAX_DIFF_LINES: usize = 20_000;
+/// Off-screen thread subjects kept at most (mounted threads are always kept).
+const MAX_OFFSCREEN_SUBJECTS: usize = 16;
+/// Parsed diffs kept in memory at most.
+const MAX_DIFFS: usize = 16;
 /// Where the group-by-folder choice is kept (set when on).
 const GROUPED_KEY: &str = "group-by-folder";
 /// Where the tree choice is kept (set when on); grouped only.
@@ -95,6 +99,7 @@ const KEYS: [(&str, &str, &[&str]); 15] = [
     ("prev-worktree", "Changes pane: Show the previous worktree", &["shift-w"]),
 ];
 
+#[derive(PartialEq)]
 enum Scanned {
     NoGit,
     Failed(String),
@@ -112,15 +117,40 @@ struct Subject {
     running: bool,
     /// Something changed since the running (or last) scan started.
     dirty: bool,
+    /// Monotonic touch counter for evicting old off-screen thread subjects.
+    last_seen: u64,
     /// Files a thread's edit tools wrote (absolute), and the items already read.
     edited: BTreeSet<String>,
     read: HashSet<u64>,
+    /// Tool items already inspected: item id → last seen revision.
+    seen_tools: HashMap<u64, u64>,
     /// The file picked (in the section, or the pane), whose diff is shown.
     selected: Option<String>,
     /// The tree's folders folded (paths from the top).
     collapsed: HashSet<String>,
     /// The tree folder the highlight is on, rather than the picked file.
     cursor: Option<String>,
+}
+
+impl Subject {
+    /// Update `seen_tools` from `keys`, returning `true` if any new or
+    /// updated tool item is completed according to `is_completed`.
+    fn record_tool_keys(
+        &mut self,
+        keys: &[ItemKey],
+        mut is_completed: impl FnMut(u64) -> bool,
+    ) -> bool {
+        let mut completed = false;
+        for key in keys {
+            if self.seen_tools.insert(key.id, key.rev) == Some(key.rev) {
+                continue;
+            }
+            if is_completed(key.id) {
+                completed = true;
+            }
+        }
+        completed
+    }
 }
 
 /// Whether a view is (or stands in for) the Changes pane. The drawer's
@@ -138,6 +168,20 @@ fn thread_of(view: &ViewInfo) -> Option<String> {
         DIFF => Ref::of(view).and_then(|r| r.id_of(ID).map(str::to_owned)),
         _ => prop(view, "thread"),
     }
+}
+
+/// The local thread a mounted `ViewEntry` shows (section, summary or diff).
+fn thread_of_entry(view: &ViewEntry) -> Option<String> {
+    if view.plugin != ID {
+        return None;
+    }
+    let thread = match view.surface.as_str() {
+        DIFF => Ref::parse(&view.reference).and_then(|r| r.id_of(ID).map(str::to_owned)),
+        SECTION | SUMMARY => json::Value::parse(&view.props)
+            .and_then(|val| val.get("thread")?.as_str().map(str::to_owned)),
+        _ => None,
+    };
+    thread.filter(|t| !t.is_empty() && !hal_sdk::is_remote(t))
 }
 
 /// Whether a subject is a checkout (a pane's), not a thread.
@@ -158,6 +202,10 @@ enum Job {
 }
 
 #[derive(Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "pre-existing independent plugin flags (timer, waiting, grouped, tree, focus_next)"
+)]
 struct Changes {
     /// Each pane's file list (by its list id, [`pane::rows_id`]): the rows
     /// as it last drew them, for `render_item`, their keys, and what they
@@ -165,8 +213,12 @@ struct Changes {
     /// nothing new (a thread elsewhere streaming) reuses them.
     pane_rows: HashMap<String, (u64, Vec<String>, Vec<El>)>,
     subjects: HashMap<String, Subject>,
+    /// Local threads currently mounted in a `SECTION`, `SUMMARY` or `DIFF` view.
+    mounted_threads: HashSet<String>,
     /// (subject, path) → its diff.
     diffs: HashMap<(String, String), DiffState>,
+    /// Touch sequence per cached diff, for evicting the oldest unselected ones.
+    diff_seen: HashMap<(String, String), u64>,
     /// A ready diff's rows are keyed by its revision: rev → (subject, path).
     revs: HashMap<u64, (String, String)>,
     jobs: HashMap<String, Job>,
@@ -422,21 +474,29 @@ impl Plugin for Changes {
     fn on_host_event(&mut self, event: HostEvent) {
         match event {
             HostEvent::ProcessExited((id, _)) => self.finished(&id),
-            HostEvent::ThreadItemsChanged((thread, _)) | HostEvent::TurnFinished(thread) => {
-                let mut changed = false;
-                if let Some(state) = self.subjects.get_mut(&thread) {
-                    state.dirty = true;
-                    changed = true;
+            HostEvent::ThreadDeleted(thread) => {
+                if self.subjects.contains_key(&thread) || self.mounted_threads.contains(&thread) {
+                    self.remove_subject(&thread);
+                    self.publish();
+                    self.declare(None);
                 }
-                // A pane showing the checkout it works in.
-                if self.subjects.keys().any(|s| is_checkout(s))
-                    && let Some(top) = checkout_of(&thread)
-                    && let Some(state) = self.subjects.get_mut(&top)
-                {
-                    state.dirty = true;
-                    changed = true;
+            }
+            HostEvent::ThreadItemsChanged((thread, _)) => {
+                if !self.mounted_threads.contains(&thread) {
+                    return;
                 }
-                if changed {
+                let keys = host::thread_items_of(&thread, &[ItemKind::Tool], &[]);
+                if self.on_thread_items_changed(&thread, keys.as_deref(), |id| {
+                    matches!(
+                        host::thread_item(&thread, id),
+                        Some(Item::Tool(tool)) if tool.output.is_some()
+                    )
+                }) {
+                    self.settle();
+                }
+            }
+            HostEvent::TurnFinished(thread) => {
+                if self.mark_thread_dirty(&thread) {
                     self.settle();
                 }
             }
@@ -475,16 +535,22 @@ impl Plugin for Changes {
                 let live: HashSet<String> =
                     self.panes.live_keys().iter().map(|k| pane::rows_id(k)).collect();
                 self.pane_rows.retain(|list, _| live.contains(list));
+                let need_settle = self.sync_mounted_threads(&views);
+                if need_settle && !self.waiting {
+                    self.settle_in(0);
+                }
                 self.forget_checkouts();
                 self.publish();
-                // The last pane closed: back to the threads followed.
+                // The last pane closed, or mounted threads changed.
                 self.declare(None);
             }
             // The user answered whether we may run programs.
             HostEvent::PluginsChanged if self.waiting => {
                 self.waiting = false;
-                for state in self.subjects.values_mut() {
-                    state.dirty = true;
+                for (subject, state) in &mut self.subjects {
+                    if is_checkout(subject) || self.mounted_threads.contains(subject) {
+                        state.dirty = true;
+                    }
                 }
                 self.settle();
             }
@@ -506,18 +572,11 @@ impl Changes {
             return div();
         };
         // A drawer's views show one thread: they render for it alone, not
-        // while another thread streams. (A pane follows any thread working
-        // in its checkout, so it goes by `declare`.)
-        interests::subscribe_view(
-            view.id,
-            &[
-                Interest::all(Topic::Views),
-                Interest::all(Topic::Keybindings),
-                Interest::all(Topic::Plugins),
-                Interest::threads(Topic::Threads, [thread.as_str()]),
-                Interest::threads(Topic::ThreadItems, [thread.as_str()]),
-            ],
-        );
+        // while another thread streams. `SUMMARY` reads only `self.subjects`
+        // and redraws because the host bumps `Change::plugin(hal.changes)`
+        // after delivering `ProcessExited`.
+        let view_interests = Self::view_interests(view.surface.as_str(), &thread);
+        interests::subscribe_view(view.id, &view_interests);
         self.track(&thread);
         match view.surface.as_str() {
             SUMMARY => self.summary(&thread),
@@ -526,9 +585,27 @@ impl Changes {
         }
     }
 
+    fn view_interests(surface: &str, thread: &str) -> Vec<Interest> {
+        if surface == SUMMARY {
+            return Vec::new();
+        }
+        vec![
+            Interest::all(Topic::Views),
+            Interest::all(Topic::Keybindings),
+            Interest::all(Topic::Plugins),
+            Interest::threads(Topic::Threads, [thread]),
+            Interest::threads(Topic::ThreadItems, [thread]),
+        ]
+    }
+
     /// Say what we care about (`subscribe`); cheap when it's the same as
     /// last time. `view`: the one about to be drawn, which may be new.
     fn declare(&self, view: Option<&ViewInfo>) {
+        let wanted = self.wanted_interests(view);
+        interests::subscribe(&wanted);
+    }
+
+    fn wanted_interests(&self, view: Option<&ViewInfo>) -> Vec<Interest> {
         let mut wanted = vec![
             // Panes opened and closed (`ViewsChanged`), and the workspace a pane follows.
             Interest::all(Topic::Views),
@@ -541,25 +618,35 @@ impl Changes {
         if !self.indexed.is_empty() {
             wanted.push(Interest::all(Topic::Files));
         }
-        // A tool run or a turn's end in a thread we follow scans it again.
-        // While a pane is open, any thread may work in its checkout, and the
-        // pane reads the workspace, the project list and threads' folders:
-        // every thread then. Otherwise only the threads followed, which are
-        // the ones on screen and the ones shown before (kept fresh, so they
-        // aren't stale when shown again).
+        // Only mounted threads subscribe to `Topic::ThreadItems`. `Topic::Threads`
+        // covers `TurnFinished` and `ThreadDeleted` for tracked threads (or every
+        // thread while a Changes pane is open).
+        let mut mounted: Vec<String> = self.mounted_threads.iter().cloned().collect();
+        if let Some(t) =
+            view.and_then(thread_of).filter(|t| !t.is_empty() && !hal_sdk::is_remote(t))
+            && !self.mounted_threads.contains(&t)
+        {
+            mounted.push(t);
+        }
         let pane = view.is_some_and(acts_as_pane);
         if pane || self.panes.has_live_views() || self.subjects.keys().any(|s| is_checkout(s)) {
-            wanted.extend([Interest::all(Topic::Threads), Interest::all(Topic::ThreadItems)]);
+            wanted.push(Interest::all(Topic::Threads));
         } else {
             let mut threads: Vec<String> =
                 self.subjects.keys().filter(|s| !is_checkout(s)).cloned().collect();
-            threads.extend(view.and_then(thread_of).filter(|t| !t.is_empty()));
-            wanted.extend([
-                Interest::threads(Topic::Threads, threads.iter().cloned()),
-                Interest::threads(Topic::ThreadItems, threads),
-            ]);
+            for t in &mounted {
+                if !self.subjects.contains_key(t) {
+                    threads.push(t.clone());
+                }
+            }
+            if !threads.is_empty() {
+                wanted.push(Interest::threads(Topic::Threads, threads));
+            }
         }
-        interests::subscribe(&wanted);
+        if !mounted.is_empty() {
+            wanted.push(Interest::threads(Topic::ThreadItems, mounted));
+        }
+        wanted
     }
 }
 
@@ -568,20 +655,229 @@ impl Changes {
 impl Changes {
     /// Follow this thread or checkout: scan it soon if it hasn't been.
     fn track(&mut self, subject: &str) {
+        if self.track_subject(subject) && !self.waiting {
+            self.settle_in(0);
+        }
+    }
+
+    /// Record `subject` as active/mounted; returns `true` if a scan should be
+    /// scheduled now.
+    fn track_subject(&mut self, subject: &str) -> bool {
         // Another computer's thread has no checkout here: nothing to scan.
         // (Its scan would drop it, and the next render track it again.)
         if hal_sdk::is_remote(subject) {
-            return;
+            return false;
         }
+        let newly_mounted =
+            !is_checkout(subject) && self.mounted_threads.insert(subject.to_owned());
+        self.next += 1;
+        let seq = self.next;
         let state = self.subjects.entry(subject.to_owned()).or_default();
-        if state.scan.is_none() && !state.running && !state.dirty {
+        state.last_seen = seq;
+        if (state.scan.is_none() || newly_mounted) && !state.dirty {
             state.dirty = true;
-            // Waiting for the user to let us run git: scanned once they
-            // answer (`PluginsChanged`), not tried again on every render.
-            if !self.waiting {
-                self.settle_in(0);
+            return !state.running;
+        }
+        false
+    }
+
+    /// Mark a mounted thread (and any tracked pane checkout it works in) dirty;
+    /// returns `true` when a settle timer should be scheduled.
+    fn mark_thread_dirty(&mut self, thread: &str) -> bool {
+        let mut changed = false;
+        if self.mounted_threads.contains(thread)
+            && let Some(state) = self.subjects.get_mut(thread)
+        {
+            state.dirty = true;
+            changed = true;
+        }
+        // A pane showing the checkout it works in.
+        if self.subjects.keys().any(|s| is_checkout(s))
+            && let Some(top) = checkout_of(thread)
+            && let Some(state) = self.subjects.get_mut(&top)
+        {
+            state.dirty = true;
+            changed = true;
+        }
+        changed
+    }
+
+    /// Gate `ThreadItemsChanged` for `thread` on newly completed tool items;
+    /// returns `true` when a settle timer should be scheduled.
+    fn on_thread_items_changed(
+        &mut self,
+        thread: &str,
+        keys: Option<&[ItemKey]>,
+        is_completed: impl FnMut(u64) -> bool,
+    ) -> bool {
+        if !self.mounted_threads.contains(thread) {
+            return false;
+        }
+        let Some(keys) = keys else {
+            return false;
+        };
+        let Some(state) = self.subjects.get_mut(thread) else {
+            return false;
+        };
+        if !state.record_tool_keys(keys, is_completed) {
+            return false;
+        }
+        self.mark_thread_dirty(thread)
+    }
+
+    /// Snapshot `thread`'s current tool revisions so pre-existing tools do not
+    /// trigger a redundant scan on the next prose delta.
+    fn seed_tools(&mut self, thread: &str) {
+        let Some(keys) = host::thread_items_of(thread, &[ItemKind::Tool], &[]) else {
+            return;
+        };
+        if let Some(state) = self.subjects.get_mut(thread) {
+            for key in keys {
+                state.seen_tools.insert(key.id, key.rev);
             }
         }
+    }
+
+    /// Update `mounted_threads` from `views`, lazily mark re-mounted threads
+    /// dirty, drop off-screen thread diffs, and evict excess off-screen subjects.
+    fn sync_mounted_threads(&mut self, views: &[ViewEntry]) -> bool {
+        let next: HashSet<String> = views.iter().filter_map(thread_of_entry).collect();
+        let mut need_settle = false;
+        for thread in &next {
+            if !self.mounted_threads.contains(thread) {
+                self.next += 1;
+                let seq = self.next;
+                if let Some(state) = self.subjects.get_mut(thread) {
+                    state.last_seen = seq;
+                    if state.scan.is_some() && !state.dirty {
+                        state.dirty = true;
+                        if !state.running {
+                            need_settle = true;
+                        }
+                    }
+                }
+            }
+        }
+        self.mounted_threads = next;
+        // Drop cached diffs for threads that are no longer mounted.
+        let drop_diffs: Vec<(String, String)> = self
+            .diffs
+            .keys()
+            .filter(|(s, _)| !is_checkout(s) && !self.mounted_threads.contains(s))
+            .cloned()
+            .collect();
+        for key in drop_diffs {
+            self.remove_diff(&key);
+        }
+        // Evict oldest off-screen thread subjects past the cap.
+        let mut offscreen: Vec<(u64, String)> = self
+            .subjects
+            .iter()
+            .filter(|(s, _)| !is_checkout(s) && !self.mounted_threads.contains(*s))
+            .map(|(s, st)| (st.last_seen, s.clone()))
+            .collect();
+        if offscreen.len() > MAX_OFFSCREEN_SUBJECTS {
+            offscreen.sort_unstable_by_key(|(seen, _)| *seen);
+            let excess = offscreen.len() - MAX_OFFSCREEN_SUBJECTS;
+            for (_, subject) in offscreen.into_iter().take(excess) {
+                self.remove_subject(&subject);
+            }
+        }
+        need_settle
+    }
+
+    /// Remove `subject` from `subjects`, `mounted_threads`, `diffs`, and `revs`.
+    fn remove_subject(&mut self, subject: &str) {
+        self.subjects.remove(subject);
+        self.mounted_threads.remove(subject);
+        let drop_keys: Vec<(String, String)> =
+            self.diffs.keys().filter(|(s, _)| s == subject).cloned().collect();
+        for key in drop_keys {
+            self.remove_diff(&key);
+        }
+        self.revs.retain(|_, (s, _)| s != subject);
+    }
+
+    /// Whether `(subject, path)` is the currently selected file in a mounted
+    /// thread or any live Changes pane (local or mounted by another device).
+    fn is_active_diff(&self, subject: &str, path: &str) -> bool {
+        if is_checkout(subject) {
+            let paths = self.paths(subject);
+            let files = self.files(subject);
+            return self.panes.values().any(|p| {
+                if p.folder.as_deref() != Some(subject) {
+                    return false;
+                }
+                if let Some(sel) = p.selected.as_deref()
+                    && files.iter().any(|f| f.path == sel)
+                {
+                    return sel == path;
+                }
+                let layout = match (p.grouped, p.tree) {
+                    (false, _) => Layout::Flat,
+                    (true, false) => Layout::Grouped,
+                    (true, true) => Layout::Tree,
+                };
+                rows::order(&paths, layout)
+                    .first()
+                    .and_then(|&ix| files.get(ix))
+                    .is_some_and(|f| f.path == path)
+            });
+        }
+        if !self.mounted_threads.contains(subject) {
+            return false;
+        }
+        self.selected(subject, None)
+            .and_then(|ix| self.files(subject).get(ix))
+            .is_some_and(|f| f.path == path)
+    }
+
+    /// Remove `key` from `diffs`, `diff_seen`, and its `revs` entry if ready.
+    fn remove_diff(&mut self, key: &(String, String)) {
+        self.diff_seen.remove(key);
+        if let Some(DiffState::Ready { rev, .. }) = self.diffs.remove(key) {
+            self.revs.remove(&rev);
+        }
+    }
+
+    /// Insert or replace `key` in `diffs`, removing any replaced `rev` and
+    /// pruning excess cached diffs.
+    fn set_diff(&mut self, key: (String, String), state: DiffState) {
+        self.next += 1;
+        self.diff_seen.insert(key.clone(), self.next);
+        if let Some(DiffState::Ready { rev: old, .. }) = self.diffs.insert(key, state) {
+            self.revs.remove(&old);
+        }
+        self.prune_diffs();
+    }
+
+    /// Evict the oldest unselected cached diffs until `diffs.len() <= MAX_DIFFS`.
+    fn prune_diffs(&mut self) {
+        while self.diffs.len() > MAX_DIFFS {
+            let victim = self
+                .diffs
+                .keys()
+                .filter(|(s, p)| !self.is_active_diff(s, p))
+                .min_by_key(|k| self.diff_seen.get(*k).copied().unwrap_or(0))
+                .cloned()
+                .or_else(|| {
+                    self.diffs
+                        .keys()
+                        .min_by_key(|k| self.diff_seen.get(*k).copied().unwrap_or(0))
+                        .cloned()
+                });
+            let Some(victim) = victim else { break };
+            self.remove_diff(&victim);
+        }
+    }
+
+    /// Store a parsed diff under a fresh revision and register it in `revs`.
+    fn finish_diff(&mut self, thread: String, path: String, lines: Vec<DiffLine>, cut: bool) {
+        self.next += 1;
+        let rev = self.next;
+        let key = (thread, path);
+        self.revs.insert(rev, key.clone());
+        self.set_diff(key, DiffState::Ready { lines, rev, cut });
     }
 
     fn settle(&mut self) {
@@ -651,8 +947,9 @@ impl Changes {
             subject.to_owned()
         } else {
             self.read_edits(subject);
+            self.seed_tools(subject);
             let Some(location) = host::thread_location(subject) else {
-                self.subjects.remove(subject);
+                self.remove_subject(subject);
                 return;
             };
             location.dir
@@ -731,8 +1028,74 @@ impl Changes {
         if let Err(err) = self.spawn(args, &top, Job::Diff(key.0.clone(), key.1.clone()))
             && !self.waiting
         {
-            self.diffs.insert(key, DiffState::Failed(err));
+            self.set_diff(key, DiffState::Failed(err));
         }
+    }
+
+    /// Apply a completed `Job::Scan` output to `subject`.
+    /// Returns `(changed, need_delayed_settle, need_immediate_settle)`.
+    fn apply_scan_result(&mut self, subject: &str, out: &str) -> (bool, bool, bool) {
+        let next = match git::parse_scan(out) {
+            Ok(Some(scan)) => Scanned::Ready(scan),
+            Ok(None) => Scanned::NoGit,
+            Err(err) => Scanned::Failed(err),
+        };
+        let Some(state) = self.subjects.get_mut(subject) else {
+            return (false, false, false);
+        };
+        state.running = false;
+        let again = state.dirty;
+        if state.scan.as_ref() == Some(&next) {
+            return (false, again, false);
+        }
+        let prev = state.scan.replace(next);
+        state.scans += 1;
+
+        let mut need_immediate = false;
+        match state.scan.as_ref() {
+            Some(Scanned::Ready(scan)) => {
+                let before_files: HashSet<&git::FileChange> = match &prev {
+                    Some(Scanned::Ready(b)) => b.files.iter().collect(),
+                    _ => HashSet::new(),
+                };
+                let current_paths: HashSet<&str> =
+                    scan.files.iter().map(|f| f.path.as_str()).collect();
+                let stale: Vec<String> = scan
+                    .files
+                    .iter()
+                    .filter(|f| !before_files.contains(f))
+                    .map(|f| f.path.clone())
+                    .collect();
+                let removed: Vec<(String, String)> = self
+                    .diffs
+                    .keys()
+                    .filter(|(s, p)| s == subject && !current_paths.contains(p.as_str()))
+                    .cloned()
+                    .collect();
+                for key in removed {
+                    self.remove_diff(&key);
+                }
+                for path in stale {
+                    let key = (subject.to_owned(), path);
+                    if self.diffs.contains_key(&key) {
+                        if self.is_active_diff(&key.0, &key.1) {
+                            self.set_diff(key, DiffState::Loading);
+                            need_immediate = true;
+                        } else {
+                            self.remove_diff(&key);
+                        }
+                    }
+                }
+            }
+            _ => {
+                let drop_keys: Vec<(String, String)> =
+                    self.diffs.keys().filter(|(s, _)| s == subject).cloned().collect();
+                for key in drop_keys {
+                    self.remove_diff(&key);
+                }
+            }
+        }
+        (true, again, need_immediate)
     }
 
     /// One of our processes exited: read what it said.
@@ -743,43 +1106,20 @@ impl Changes {
         process::forget(id);
         match job {
             Job::Scan(thread) => {
-                let Some(state) = self.subjects.get_mut(&thread) else { return };
-                state.running = false;
-                let before = match &state.scan {
-                    Some(Scanned::Ready(scan)) => Some(scan.clone()),
-                    _ => None,
-                };
-                state.scan = Some(match git::parse_scan(&out) {
-                    Ok(Some(scan)) => Scanned::Ready(scan),
-                    Ok(None) => Scanned::NoGit,
-                    Err(err) => Scanned::Failed(err),
-                });
-                state.scans += 1;
-                let again = state.dirty;
-                // Diffs of files whose numbers moved are stale: load them again.
-                let stale: Vec<String> = match &state.scan {
-                    Some(Scanned::Ready(scan)) => scan
-                        .files
-                        .iter()
-                        .filter(|f| before.as_ref().is_none_or(|b| !b.files.contains(f)))
-                        .map(|f| f.path.clone())
-                        .collect(),
-                    _ => Vec::new(),
-                };
+                let (changed, again, immediate) = self.apply_scan_result(&thread, &out);
                 if again {
                     self.settle();
                 }
-                for path in stale {
-                    if let Some(diff) = self.diffs.get_mut(&(thread.clone(), path)) {
-                        *diff = DiffState::Loading;
-                        self.settle_in(0);
+                if immediate {
+                    self.settle_in(0);
+                }
+                if changed {
+                    // A pane's title names its branch.
+                    if is_checkout(&thread) {
+                        self.publish();
                     }
+                    host::request_render();
                 }
-                // A pane's title names its branch.
-                if is_checkout(&thread) {
-                    self.publish();
-                }
-                host::request_render();
             }
             // Its subject may have been forgotten meanwhile.
             Job::Diff(thread, _) if !self.subjects.contains_key(&thread) => {}
@@ -791,15 +1131,7 @@ impl Changes {
                     || output.offset >= git::DIFF_BYTES as u64
                     || output.missed > 0;
                 lines.truncate(MAX_DIFF_LINES);
-                self.next += 1;
-                let rev = self.next;
-                let key = (thread, path);
-                self.revs.insert(rev, key.clone());
-                if let Some(DiffState::Ready { rev: old, .. }) =
-                    self.diffs.insert(key, DiffState::Ready { lines, rev, cut })
-                {
-                    self.revs.remove(&old);
-                }
+                self.finish_diff(thread, path, lines, cut);
                 host::request_render();
             }
         }
@@ -811,20 +1143,27 @@ impl Changes {
     fn forget_checkouts(&mut self) {
         let shown: HashSet<String> =
             pane::shown_sources().iter().filter_map(|s| s.folder().ok()).collect();
-        self.subjects.retain(|subject, _| !is_checkout(subject) || shown.contains(subject));
+        let drop_checkouts: Vec<String> = self
+            .subjects
+            .keys()
+            .filter(|subject| is_checkout(subject) && !shown.contains(*subject))
+            .cloned()
+            .collect();
+        for subject in drop_checkouts {
+            self.remove_subject(&subject);
+        }
         self.indexed.retain(|folder| shown.contains(folder));
-        let subjects = &self.subjects;
-        self.diffs.retain(|(subject, _), _| subjects.contains_key(subject));
-        self.revs.retain(|_, (subject, _)| subjects.contains_key(subject));
     }
 
     /// Ask for a file's diff (loaded on the next timer, if it isn't).
     fn want_diff(&mut self, thread: &str, path: &str) {
-        if let std::collections::hash_map::Entry::Vacant(entry) =
-            self.diffs.entry((thread.to_owned(), path.to_owned()))
-        {
-            entry.insert(DiffState::Loading);
+        let key = (thread.to_owned(), path.to_owned());
+        if let Entry::Vacant(_) = self.diffs.entry(key.clone()) {
+            self.set_diff(key, DiffState::Loading);
             self.settle_in(0);
+        } else {
+            self.next += 1;
+            self.diff_seen.insert(key, self.next);
         }
     }
 
@@ -1165,9 +1504,11 @@ impl Changes {
         if loading {
             return;
         }
-        let slot = self.diffs.entry(key);
-        if !matches!(&slot, Entry::Occupied(d) if matches!(d.get(), DiffState::Ready { .. })) {
-            slot.insert_entry(DiffState::Loading);
+        if matches!(self.diffs.get(&key), Some(DiffState::Ready { .. })) {
+            self.next += 1;
+            self.diff_seen.insert(key, self.next);
+        } else {
+            self.set_diff(key, DiffState::Loading);
             self.load_diff(subject, &path);
         }
     }
@@ -1208,6 +1549,7 @@ impl Changes {
         let rel = relative_to(&top, path)
             .ok_or_else(|| format!("{path} isn't in the thread's checkout ({top})."))?;
         self.track(thread);
+        self.declare(None);
         let scanned = matches!(
             self.subjects.get(thread).and_then(|s| s.scan.as_ref()),
             Some(Scanned::Ready(_))
@@ -1245,9 +1587,13 @@ impl Changes {
             "refresh" => {
                 if let Some(state) = self.subjects.get_mut(arg) {
                     state.dirty = true;
-                    for (key, diff) in &mut self.diffs {
-                        if key.0 == arg {
-                            *diff = DiffState::Loading;
+                    let keys: Vec<(String, String)> =
+                        self.diffs.keys().filter(|(s, _)| s == arg).cloned().collect();
+                    for key in keys {
+                        if self.is_active_diff(&key.0, &key.1) {
+                            self.set_diff(key, DiffState::Loading);
+                        } else {
+                            self.remove_diff(&key);
                         }
                     }
                     self.settle_in(0);
@@ -1952,5 +2298,269 @@ mod tests {
         assert_eq!(relative_to("C:/r/wt", &edited), Some("src/a.rs"));
         assert_eq!(relative_to("C:/r/wt", "C:/r/wt2/a.rs"), None);
         assert!(is_checkout("C:/r/wt") && is_checkout("/r/wt") && !is_checkout("t-1"));
+    }
+
+    fn sample_scan_output(files: &[(&str, char, u32, u32)]) -> String {
+        use std::fmt::Write as _;
+        let mut out = String::from("HEAD topic\nMODE branch\nBASE abc123 main\nTOP /repo\n");
+        if !files.is_empty() {
+            out.push_str("@@NUMSTAT\n");
+            for (path, _, added, removed) in files {
+                writeln!(out, "{added}\t{removed}\t{path}").unwrap();
+            }
+            out.push_str("@@STATUS\n");
+            for (path, status, _, _) in files {
+                writeln!(out, "{status}\t{path}").unwrap();
+            }
+        }
+        out
+    }
+
+    fn view_entry(surface: &str, thread: &str) -> ViewEntry {
+        let (reference, props) = if surface == DIFF {
+            (Ref::new(ID, thread).as_string(), String::new())
+        } else {
+            (String::new(), format!(r#"{{"thread":"{thread}"}}"#))
+        };
+        ViewEntry {
+            id: 1,
+            plugin: ID.into(),
+            surface: surface.into(),
+            reference,
+            props,
+            slot: "slot-1".into(),
+            parent: None,
+        }
+    }
+
+    #[test]
+    fn prose_streaming_triggers_zero_scans_while_completed_tool_and_turn_end_scan() {
+        let mut changes = Changes::default();
+        assert!(changes.track_subject("t-1"));
+        let out = sample_scan_output(&[("src/a.rs", 'M', 2, 1)]);
+        changes.apply_scan_result("t-1", &out);
+        changes.subjects.get_mut("t-1").unwrap().dirty = false;
+
+        // Seed an already-completed tool from earlier in the turn.
+        let initial_keys = [ItemKey { id: 1, rev: 2 }];
+        changes.subjects.get_mut("t-1").unwrap().seen_tools.insert(1, 2);
+
+        // Prose-only deltas keep the exact same tool keys → no scan, no item reads.
+        let mut item_reads = 0usize;
+        for _ in 0..50 {
+            let settle = changes.on_thread_items_changed("t-1", Some(&initial_keys), |_| {
+                item_reads += 1;
+                true
+            });
+            assert!(!settle);
+        }
+        assert_eq!(item_reads, 0);
+        assert!(!changes.subjects["t-1"].dirty);
+
+        // An in-progress tool (output is None) does not trigger a scan yet.
+        let streaming_tool = [ItemKey { id: 1, rev: 2 }, ItemKey { id: 2, rev: 1 }];
+        assert!(!changes.on_thread_items_changed("t-1", Some(&streaming_tool), |_| false));
+        assert!(!changes.subjects["t-1"].dirty);
+
+        // Once that tool completes (rev bumps and output is Some), it triggers a scan.
+        let completed_tool = [ItemKey { id: 1, rev: 2 }, ItemKey { id: 2, rev: 2 }];
+        assert!(changes.on_thread_items_changed("t-1", Some(&completed_tool), |id| id == 2));
+        assert!(changes.subjects["t-1"].dirty);
+
+        // Repeating the same completed tool keys does not trigger again.
+        changes.subjects.get_mut("t-1").unwrap().dirty = false;
+        assert!(!changes.on_thread_items_changed("t-1", Some(&completed_tool), |_| true));
+        assert!(!changes.subjects["t-1"].dirty);
+
+        // Off-screen threads are ignored by both ThreadItemsChanged and TurnFinished.
+        changes.subjects.insert("t-off".into(), Subject::default());
+        assert!(!changes.on_thread_items_changed("t-off", Some(&completed_tool), |_| true));
+        assert!(!changes.mark_thread_dirty("t-off"));
+        assert!(!changes.subjects["t-off"].dirty);
+
+        // TurnFinished marks a mounted thread dirty via mark_thread_dirty.
+        assert!(changes.mark_thread_dirty("t-1"));
+        assert!(changes.subjects["t-1"].dirty);
+    }
+
+    #[test]
+    fn offscreen_threads_excluded_from_item_subscriptions_and_rescan_when_shown() {
+        let mut changes = Changes::default();
+        for i in 0..5 {
+            let id = format!("t-{i}");
+            assert!(changes.track_subject(&id));
+            let out = sample_scan_output(&[("src/a.rs", 'M', 1, 0)]);
+            changes.apply_scan_result(&id, &out);
+            changes.subjects.get_mut(&id).unwrap().dirty = false;
+            changes.finish_diff(id, "src/a.rs".into(), Vec::new(), false);
+        }
+
+        // Only t-0 stays mounted.
+        let need_settle = changes.sync_mounted_threads(&[view_entry(SECTION, "t-0")]);
+        assert!(!need_settle);
+        assert_eq!(changes.mounted_threads.len(), 1);
+        assert!(changes.mounted_threads.contains("t-0"));
+        // Non-mounted threads' cached diffs and revs were pruned immediately.
+        assert_eq!(changes.diffs.len(), 1);
+        assert_eq!(changes.revs.len(), 1);
+        assert!(changes.diffs.contains_key(&("t-0".into(), "src/a.rs".into())));
+
+        // Topic::ThreadItems is subscribed ONLY for mounted t-0.
+        let interests = changes.wanted_interests(None);
+        let item_interest = interests.iter().find(|i| i.topic == Topic::ThreadItems).unwrap();
+        assert_eq!(item_interest.threads.as_deref(), Some(&["t-0".to_owned()][..]));
+
+        // When t-2 is mounted again, it lazily marks itself dirty to re-scan.
+        let need_settle = changes.sync_mounted_threads(&[view_entry(SUMMARY, "t-2")]);
+        assert!(need_settle);
+        assert!(changes.subjects["t-2"].dirty);
+    }
+
+    #[test]
+    fn offscreen_subjects_are_evicted_past_cap() {
+        let mut changes = Changes::default();
+        let total = MAX_OFFSCREEN_SUBJECTS + 8;
+        for i in 0..total {
+            changes.track_subject(&format!("t-{i}"));
+        }
+        // Keep only the last thread mounted; evict oldest off-screen subjects.
+        let last = format!("t-{}", total - 1);
+        changes.sync_mounted_threads(&[view_entry(SECTION, &last)]);
+        assert_eq!(changes.subjects.len(), MAX_OFFSCREEN_SUBJECTS + 1);
+        assert!(changes.subjects.contains_key(&last));
+        assert!(!changes.subjects.contains_key("t-0"));
+    }
+
+    #[test]
+    fn thread_deleted_cleans_up_subjects_diffs_and_revs() {
+        let mut changes = Changes::default();
+        changes.track_subject("t-del");
+        changes.finish_diff("t-del".into(), "src/a.rs".into(), Vec::new(), false);
+        assert!(changes.subjects.contains_key("t-del"));
+        assert!(changes.mounted_threads.contains("t-del"));
+        assert_eq!(changes.diffs.len(), 1);
+        assert_eq!(changes.revs.len(), 1);
+
+        changes.remove_subject("t-del");
+        assert!(!changes.subjects.contains_key("t-del"));
+        assert!(!changes.mounted_threads.contains("t-del"));
+        assert!(changes.diffs.is_empty());
+        assert!(changes.diff_seen.is_empty());
+        assert!(changes.revs.is_empty());
+    }
+
+    #[test]
+    fn diff_reload_evicts_old_revs_drops_unselected_stale_and_detects_unchanged_scan() {
+        let mut changes = Changes::default();
+        changes.track_subject("t-1");
+        let out1 = sample_scan_output(&[("src/a.rs", 'M', 1, 0), ("src/b.rs", 'M', 2, 0)]);
+        let (changed, _, _) = changes.apply_scan_result("t-1", &out1);
+        assert!(changed);
+        changes.subjects.get_mut("t-1").unwrap().selected = Some("src/a.rs".into());
+        changes.finish_diff("t-1".into(), "src/a.rs".into(), Vec::new(), false);
+        changes.finish_diff("t-1".into(), "src/b.rs".into(), Vec::new(), false);
+        assert_eq!(changes.diffs.len(), 2);
+        assert_eq!(changes.revs.len(), 2);
+
+        // Identical scan: unchanged → no scan bump, no diff reload.
+        let (changed, _, immediate) = changes.apply_scan_result("t-1", &out1);
+        assert!(!changed);
+        assert!(!immediate);
+        assert_eq!(changes.revs.len(), 2);
+
+        // Both files change: selected `src/a.rs` transitions to Loading (old rev removed),
+        // unselected `src/b.rs` is evicted instead of re-spawned.
+        let out2 = sample_scan_output(&[("src/a.rs", 'M', 5, 0), ("src/b.rs", 'M', 9, 0)]);
+        let (changed, _, immediate) = changes.apply_scan_result("t-1", &out2);
+        assert!(changed);
+        assert!(immediate);
+        assert!(matches!(
+            changes.diffs.get(&("t-1".into(), "src/a.rs".into())),
+            Some(DiffState::Loading)
+        ));
+        assert!(!changes.diffs.contains_key(&("t-1".into(), "src/b.rs".into())));
+        assert!(changes.revs.is_empty());
+
+        // Remote/interim pane active diff is preserved as active on checkout rescan.
+        changes.track_subject("/repo");
+        changes.apply_scan_result("/repo", &out1);
+        let pane = changes.panes.get_or_default(99);
+        pane.folder = Some("/repo".into());
+        pane.selected = Some("src/b.rs".into());
+        assert!(changes.is_active_diff("/repo", "src/b.rs"));
+        assert!(!changes.is_active_diff("/repo", "src/a.rs"));
+    }
+
+    #[test]
+    fn diffs_and_revs_stay_bounded_across_many_files_and_reloads() {
+        let mut changes = Changes::default();
+        changes.track_subject("t-0");
+        let files: Vec<(String, char, u32, u32)> =
+            (0..50).map(|i| (format!("src/f{i}.rs"), 'M', 1, 0)).collect();
+        let refs: Vec<(&str, char, u32, u32)> =
+            files.iter().map(|(p, s, a, r)| (p.as_str(), *s, *a, *r)).collect();
+        changes.apply_scan_result("t-0", &sample_scan_output(&refs));
+        changes.subjects.get_mut("t-0").unwrap().selected = Some("src/f0.rs".into());
+
+        for i in 0..50 {
+            changes.finish_diff("t-0".into(), format!("src/f{i}.rs"), Vec::new(), false);
+        }
+        assert_eq!(changes.diffs.len(), MAX_DIFFS);
+        assert_eq!(changes.revs.len(), MAX_DIFFS);
+
+        for round in 1..=20u32 {
+            let changed_refs: Vec<(&str, char, u32, u32)> =
+                files.iter().map(|(p, s, _, r)| (p.as_str(), *s, round + 1, *r)).collect();
+            changes.apply_scan_result("t-0", &sample_scan_output(&changed_refs));
+            changes.finish_diff("t-0".into(), "src/f0.rs".into(), Vec::new(), false);
+        }
+        assert_eq!(changes.diffs.len(), 1);
+        assert_eq!(changes.revs.len(), 1);
+    }
+
+    #[test]
+    fn summary_view_subscriptions_are_narrow_and_summary_renders_after_scan() {
+        assert!(Changes::view_interests(SUMMARY, "t-1").is_empty());
+        assert!(!Changes::view_interests(SECTION, "t-1").is_empty());
+
+        let mut changes = Changes::default();
+        assert!(changes.track_subject("t-1"));
+        let out = sample_scan_output(&[("src/a.rs", 'M', 3, 1)]);
+        let (changed, _, _) = changes.apply_scan_result("t-1", &out);
+        assert!(changed);
+        // Summary renders a populated badge once the scan is Ready.
+        let el = changes.summary("t-1");
+        assert!(format!("{el:?}").contains("1 file"));
+    }
+
+    #[test]
+    fn failure_and_nogit_scans_transition_cleanly_without_looping() {
+        let mut changes = Changes::default();
+        changes.track_subject("t-1");
+        changes.subjects.get_mut("t-1").unwrap().dirty = false;
+        changes.finish_diff("t-1".into(), "src/a.rs".into(), Vec::new(), false);
+
+        // First NoGit transitions state, clears cached diffs/revs, and does not loop.
+        let (changed, again, immediate) = changes.apply_scan_result("t-1", "NOGIT\n");
+        assert!(changed);
+        assert!(!again);
+        assert!(!immediate);
+        assert!(matches!(changes.subjects["t-1"].scan, Some(Scanned::NoGit)));
+        assert!(changes.diffs.is_empty());
+        assert!(changes.revs.is_empty());
+
+        // Repeated NoGit does not trigger another render.
+        let (changed, again, _) = changes.apply_scan_result("t-1", "NOGIT\n");
+        assert!(!changed);
+        assert!(!again);
+
+        // Git error transitions to Failed and does not loop; repeated identical error is quiet.
+        let (changed, again, _) = changes.apply_scan_result("t-1", "fatal: bad repo\n");
+        assert!(changed);
+        assert!(!again);
+        assert!(matches!(changes.subjects["t-1"].scan, Some(Scanned::Failed(_))));
+        let (changed, again, _) = changes.apply_scan_result("t-1", "fatal: bad repo\n");
+        assert!(!changed);
+        assert!(!again);
     }
 }

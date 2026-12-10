@@ -235,7 +235,7 @@ pub fn parse_scan(out: &str) -> Result<Option<Scan>, String> {
     let mut worktrees: Vec<Worktree> = Vec::new();
     let mut section = "";
     let mut numstat: Vec<(String, Option<u32>, Option<u32>)> = Vec::new();
-    let mut statuses: Vec<(String, char)> = Vec::new();
+    let mut statuses: std::collections::HashMap<String, char> = std::collections::HashMap::new();
     let mut files = Vec::new();
     for line in out.lines() {
         if let Some(name) = line.strip_prefix("@@") {
@@ -275,7 +275,7 @@ pub fn parse_scan(out: &str) -> Result<Option<Scan>, String> {
                 if let Some((s, path)) = line.split_once('\t')
                     && let Some(c) = s.chars().next()
                 {
-                    statuses.push((path.to_owned(), c));
+                    statuses.entry(path.to_owned()).or_insert(c);
                 }
             }
             "untracked" => {
@@ -310,7 +310,7 @@ pub fn parse_scan(out: &str) -> Result<Option<Scan>, String> {
     let mut tracked: Vec<FileChange> = numstat
         .into_iter()
         .map(|(path, added, removed)| {
-            let status = statuses.iter().find(|(p, _)| *p == path).map_or('M', |(_, c)| *c);
+            let status = statuses.get(&path).copied().unwrap_or('M');
             FileChange { path, status, added, removed }
         })
         .collect();
