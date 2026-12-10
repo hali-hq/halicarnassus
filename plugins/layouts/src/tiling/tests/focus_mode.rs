@@ -139,3 +139,16 @@ fn focus_mode_mounts_the_same_picker_slot_for_an_empty_pane() {
     assert_eq!(spec.id, "pane-11");
     assert_eq!(spec.props, r#"{"pane":"11"}"#);
 }
+
+#[test]
+fn focus_mode_makes_room_for_a_wider_conversation() {
+    use crate::tiling::focus_mode::focus_max_w;
+    // Nothing published, or a conversation narrower than the pane: as before.
+    assert_eq!(focus_max_w(0.), 960.);
+    assert_eq!(focus_max_w(760.), 960.);
+    // Wider: the column and its padding (Medium, too, gets its padding now).
+    assert_eq!(focus_max_w(960.), 1008.);
+    assert_eq!(focus_max_w(1200.), 1248.);
+    // Full: wider than any window, so the pane takes the window's width.
+    assert!(focus_max_w(100_000.) > 10_000.);
+}

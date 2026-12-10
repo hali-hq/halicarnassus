@@ -8,8 +8,36 @@
 
 use super::*;
 
-/// The widest the pane gets (px); a narrower window gives it all its width.
+/// The widest the pane gets (px), unless the conversation's column is wider
+/// ([`focus_max_w`]); a narrower window gives it all its width.
 const FOCUS_MAX_W: f32 = 960.;
+/// What `hal.conversation` publishes, as `column`: the widest its column
+/// gets (px; `CHANNEL` in its `width.rs`).
+pub(crate) const CONVERSATION_WIDTH: &str = "hal.conversation.width/v1";
+/// The conversation's room beside its column (24 px each side).
+const COLUMN_PADDING: f32 = 48.;
+
+thread_local! {
+    /// The conversation column's widest, as `render` last read it (0: none).
+    static COLUMN_W: std::cell::Cell<f32> = const { std::cell::Cell::new(0.) };
+}
+
+/// Read how wide the conversation's column gets, for focus mode. From the
+/// layout's `render`, which listens to [`CONVERSATION_WIDTH`].
+pub(crate) fn read_conversation_width() {
+    let column = hal_sdk::channels::published(CONVERSATION_WIDTH, None)
+        .into_iter()
+        .find(|v| v.plugin == "hal.conversation" && v.key == "column")
+        .and_then(|v| v.value.parse::<f32>().ok())
+        .unwrap_or(0.);
+    COLUMN_W.set(column);
+}
+
+/// The widest the pane gets: [`FOCUS_MAX_W`], or room for a wider
+/// conversation column of `column` px.
+pub(super) fn focus_max_w(column: f32) -> f32 {
+    FOCUS_MAX_W.max(column + COLUMN_PADDING)
+}
 
 impl Tiling {
     pub fn in_focus_mode(&self) -> bool {
@@ -57,10 +85,11 @@ impl Tiling {
     /// pane in a centred column, its tab strip in the title bar's row.
     pub(super) fn focus_mode_view(&self, pane: &Pane, width: f32, cx: &mut Ctx) -> El {
         let id = pane.id;
-        let w = if width > 0. { width.min(FOCUS_MAX_W) } else { FOCUS_MAX_W };
+        let max_w = focus_max_w(COLUMN_W.get());
+        let w = if width > 0. { width.min(max_w) } else { max_w };
         // Only a column as wide as the window runs beside the window's controls
         // (the traffic lights, or the buttons at the right off the Mac).
-        let left = width <= FOCUS_MAX_W;
+        let left = width <= max_w;
         // The buttons' room, less the margin beside the centred column.
         let right = (title_row_right(0.) - ((width - w) / 2.).max(0.)).max(0.);
         cx.panes = 1;

@@ -40,6 +40,7 @@ mod drag;
 mod events;
 mod focus;
 mod focus_mode;
+pub(crate) use focus_mode::{CONVERSATION_WIDTH, read_conversation_width};
 mod ghost;
 mod hand_over;
 mod open;

@@ -12,6 +12,9 @@ pub const SETTING: &str = "conversation-width";
 pub const ACTION: &str = "width";
 pub const WIDER: &str = "conversation-wider";
 pub const NARROWER: &str = "conversation-narrower";
+/// Where the column's widest (px) is published, as `column`: focus mode
+/// (`hal.layouts`) makes room for it.
+const CHANNEL: &str = "hal.conversation.width/v1";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Width {
@@ -33,6 +36,13 @@ impl Width {
 
     pub fn save(self) {
         host::kv_set(SETTING, Some(self.as_str()));
+    }
+
+    /// Tell other plugins how wide the column gets (see [`CHANNEL`]).
+    pub fn publish(self) {
+        if let Err(err) = channels::publish(CHANNEL, "column", &self.max_w().to_string()) {
+            host::log(&format!("conversation width: {err}"));
+        }
     }
 
     pub fn parse(value: &str) -> Option<Self> {

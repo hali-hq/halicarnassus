@@ -257,6 +257,7 @@ impl Plugin for Conversation {
         // shown): kept until it says the question is settled.
         self.drafts.retain(|slot, _| keep_on_load(slot));
         self.width = width::Width::load();
+        self.width.publish();
         // A file or terminal tab can have focus while the last conversation
         // is still the active thread. Its shortcuts belong to its views.
         host::scope_commands(&["interrupt", "drawer", "fork", "fork-last-turn"].map(str::to_owned));
@@ -1448,6 +1449,7 @@ impl Conversation {
         if self.width != next {
             self.width = next;
             next.save();
+            next.publish();
             host::request_render();
         }
     }

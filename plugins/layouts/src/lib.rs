@@ -333,6 +333,8 @@ impl Layouts {
             Interest::all(Topic::Settings),
             // Remote server state and names (remote pane/tab titles and repair).
             Interest::channels([hal_sdk::remote::SERVERS_CHANNEL]),
+            // How wide focus mode's pane gets.
+            Interest::channels([tiling::CONVERSATION_WIDTH]),
         ];
         if self.ws.tiling().searches_files() {
             // The picker's Files tab (`search_files`).
@@ -1201,6 +1203,7 @@ impl Plugin for Layouts {
                 .child(div().flex_1().min_h_0().child(panes));
             (layout, cards)
         } else {
+            tiling::read_conversation_width();
             self.ws.tiling().render(size, true, self.numbered, self.ws.active_id())
         };
         self.publish_drag_cards(&cards);
