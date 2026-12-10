@@ -99,7 +99,12 @@ pub fn data_dir() -> PathBuf {
         // Unit tests never touch the user's data: a test that saved the UI
         // config once replaced the running app's grants and trust.
         None if cfg!(test) => {
-            std::env::temp_dir().join(format!("halicarnassus-test-{}", std::process::id()))
+            let dir =
+                std::env::temp_dir().join(format!("halicarnassus-test-{}", std::process::id()));
+            // Left by an earlier run that had the same pid: tests expect an
+            // empty folder (a file left where one wants a folder failed it).
+            std::fs::remove_dir_all(&dir).ok();
+            dir
         }
         None => data_choice().folder(),
     })

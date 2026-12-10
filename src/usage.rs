@@ -476,12 +476,16 @@ mod sys {
     }
 
     pub(super) fn descendants(root: u32) -> Vec<ProcSample> {
-        #[cfg_attr(windows, expect(unused_mut, reason = "Linux renames them"))]
-        let mut out = tree(root, os::list(), os::measure);
+        let out = tree(root, os::list(), os::measure);
+        // Linux cuts names short in its process list: look up the full ones.
         #[cfg(target_os = "linux")]
-        for p in &mut out {
-            os::full_name(p);
-        }
+        let out = {
+            let mut out = out;
+            for p in &mut out {
+                os::full_name(p);
+            }
+            out
+        };
         out
     }
 
@@ -877,7 +881,21 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("dir");
         let exe = dir.join("a-sleeper-with-a-long-name");
         std::fs::copy("/bin/sleep", &exe).expect("copy sleep");
-        let mut child = std::process::Command::new(&exe).arg("30").spawn().expect("spawn");
+        // Another test forking while the copy was open for writing leaves the
+        // child holding it open until it execs: running it fails with "text
+        // file busy" until then. Try again for a while.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut child = loop {
+            match std::process::Command::new(&exe).arg("30").spawn() {
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::ExecutableFileBusy
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                spawned => break spawned.expect("spawn"),
+            }
+        };
         let found = sample().processes.into_iter().find(|p| p.pid == child.id());
         child.kill().ok();
         child.wait().ok();

@@ -578,9 +578,12 @@ mod tests {
         std::fs::create_dir_all(path.join("in-the-way")).unwrap();
         queue_committing(&id, kv(&[("a", "1")]), commits(&["saved:1"]));
         assert!(matches!(answered(&id, "saved:1"), Some(Err(why)) if !why.is_empty()));
-        // The copy stays queued for the writer to try again.
+        // The copy stays queued for the writer to try again. Looked at while
+        // no write is under way: a retry takes it off the queue while it tries.
+        let writing = writing();
         assert_eq!(queued(&id), Some(kv(&[("a", "1")])));
         std::fs::remove_dir_all(&path).unwrap();
+        drop(writing);
         flush(&id, None).unwrap();
         // A later write doesn't turn the failed commit into a success.
         assert!(matches!(answer(&id, "saved:1"), Some(Err(_))));

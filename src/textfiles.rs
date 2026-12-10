@@ -112,6 +112,10 @@ pub struct TextFile {
     generation: AtomicU64,
     /// Times the file was opened again (replaced or truncated).
     reopens: AtomicU64,
+    /// Looks that found no change, so tests can wait for the index thread
+    /// to stop looking.
+    #[cfg(test)]
+    quiet_looks: AtomicU64,
     /// A line `file-find-next` moved the views' cursor to, until they've
     /// moved it (effects apply after the plugin call, so a second call in
     /// the same frame would otherwise start from the old cursor). This
@@ -272,6 +276,8 @@ impl TextFile {
             find: Mutex::new(None),
             generation: AtomicU64::new(0),
             reopens: AtomicU64::new(0),
+            #[cfg(test)]
+            quiet_looks: AtomicU64::new(0),
             pending_cursor: Mutex::new(None),
             remote_cursors: Mutex::new(HashMap::new()),
         });
@@ -565,7 +571,11 @@ impl TextFile {
                     return;
                 }
                 match self.check() {
-                    Change::Same => settling = false,
+                    Change::Same => {
+                        settling = false;
+                        #[cfg(test)]
+                        self.quiet_looks.fetch_add(1, Ordering::Relaxed);
+                    }
                     change => break change,
                 }
             };
@@ -1325,15 +1335,12 @@ mod tests {
         assert_eq!((file.remote_cursor((9, 9, 2)), file.remote_cursor((9, 9, 3))), (Some(2), None));
     }
 
+    /// Opens `path` and waits until it's indexed and the index thread has
+    /// bumped the version for it (it marks the index done a moment before).
     fn indexed(path: &Path) -> Arc<TextFile> {
         let file = TextFile::open(path).unwrap();
-        for _ in 0..500 {
-            if file.is_indexed() {
-                return file;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        panic!("indexing didn't finish");
+        eventually("indexing", || file.is_indexed() && file.version() > 0);
+        file
     }
 
     fn searched(file: &Arc<TextFile>, query: &str, case_sensitive: bool) -> Arc<Find> {
@@ -1381,13 +1388,11 @@ mod tests {
 
     /// Wait until `ok` holds (the watch checks every half second).
     fn eventually(what: &str, mut ok: impl FnMut() -> bool) {
-        for _ in 0..400 {
-            if ok() {
-                return;
-            }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !ok() {
+            assert!(Instant::now() < deadline, "{what} didn't happen");
             std::thread::sleep(Duration::from_millis(10));
         }
-        panic!("{what} didn't happen");
     }
 
     #[test]
@@ -1462,7 +1467,9 @@ mod tests {
         append(&path, b"three\n");
         eventually("settling", || file.line_count() == 3 && file.is_indexed());
         // That look found a change too; the one after finds none and stops.
-        std::thread::sleep(SETTLE * 3);
+        // (Any look that found none before "three" was indexed would have
+        // stopped it, and "settling" above would have failed.)
+        eventually("a quiet look", || file.quiet_looks.load(Ordering::Relaxed) > 0);
         append(&path, b"four\n");
         std::thread::sleep(SETTLE * 2);
         assert_eq!(file.line_count(), 3);

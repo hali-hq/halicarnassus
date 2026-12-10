@@ -448,10 +448,11 @@ mod tests {
         kill(pid, SIGKILL, false).expect("ended");
         let status = child.wait().expect("waited");
         assert_eq!(status.code().map(i32::cast_unsigned), Some(KILLED));
-        // Once nothing holds it, the pid is gone.
-        drop(child);
+        // Exited: not found, though `child` still holds it. Asked after
+        // `child` lets go, the pid could already be another process's.
         let err = kill(pid, SIGKILL, false).expect_err("gone");
         assert_eq!(err.kind(), std::io::ErrorKind::NotFound, "{err}");
+        drop(child);
     }
 
     #[test]
