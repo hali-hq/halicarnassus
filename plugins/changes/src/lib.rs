@@ -106,6 +106,46 @@ enum Scanned {
     Ready(Scan),
 }
 
+/// Inspection state for one tool item in `Subject::seen_tools`.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+struct SeenTool {
+    /// Last seen `ItemKey::rev`.
+    rev: u64,
+    /// Whether the tool's own `output` was already seen as `Some(_)`.
+    completed: bool,
+    /// Number of finished (`Done | Failed`) subagent tool steps already seen.
+    finished_substeps: usize,
+}
+
+/// Completion progress observed on a single tool item.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+struct ToolProgress {
+    /// The tool itself has finished (`tool.output.is_some()`).
+    completed: bool,
+    /// Number of subagent tool steps in `SubStatus::Done | SubStatus::Failed`.
+    finished_substeps: usize,
+}
+
+fn tool_progress(item: Option<Item>) -> ToolProgress {
+    match item {
+        Some(Item::Tool(tool)) => {
+            let finished_substeps = tool
+                .subagent
+                .iter()
+                .filter(|step| {
+                    matches!(
+                        step,
+                        SubStep::Tool(sub)
+                            if matches!(sub.status, SubStatus::Done | SubStatus::Failed)
+                    )
+                })
+                .count();
+            ToolProgress { completed: tool.output.is_some(), finished_substeps }
+        }
+        _ => ToolProgress::default(),
+    }
+}
+
 /// A thread's changes, or a checkout's (its key starts with `/`, see
 /// [`is_checkout`]).
 #[derive(Default)]
@@ -122,10 +162,8 @@ struct Subject {
     /// Files a thread's edit tools wrote (absolute), and the items already read.
     edited: BTreeSet<String>,
     read: HashSet<u64>,
-    /// Tool items already inspected: item id → last seen revision.
-    seen_tools: HashMap<u64, u64>,
-    /// The file picked (in the section, or the pane), whose diff is shown.
-    selected: Option<String>,
+    /// Tool items already inspected: item id → last seen revision and completion state.
+    seen_tools: HashMap<u64, SeenTool>,
     /// The tree's folders folded (paths from the top).
     collapsed: HashSet<String>,
     /// The tree folder the highlight is on, rather than the picked file.
@@ -133,23 +171,55 @@ struct Subject {
 }
 
 impl Subject {
-    /// Update `seen_tools` from `keys`, returning `true` if any new or
-    /// updated tool item is completed according to `is_completed`.
+    /// Update `seen_tools` from `keys`, returning `true` if any tool item newly
+    /// completed or gained a newly finished (`Done | Failed`) subagent step.
     fn record_tool_keys(
         &mut self,
         keys: &[ItemKey],
-        mut is_completed: impl FnMut(u64) -> bool,
+        mut inspect: impl FnMut(u64) -> ToolProgress,
     ) -> bool {
         let mut completed = false;
         for key in keys {
-            if self.seen_tools.insert(key.id, key.rev) == Some(key.rev) {
-                continue;
-            }
-            if is_completed(key.id) {
-                completed = true;
+            match self.seen_tools.entry(key.id) {
+                Entry::Occupied(mut slot) => {
+                    if slot.get().rev == key.rev {
+                        continue;
+                    }
+                    let progress = inspect(key.id);
+                    let prev = *slot.get();
+                    let newly_completed = progress.completed && !prev.completed;
+                    let new_substep = progress.finished_substeps > prev.finished_substeps;
+                    *slot.get_mut() = SeenTool {
+                        rev: key.rev,
+                        completed: prev.completed || progress.completed,
+                        finished_substeps: prev.finished_substeps.max(progress.finished_substeps),
+                    };
+                    if newly_completed || new_substep {
+                        completed = true;
+                    }
+                }
+                Entry::Vacant(slot) => {
+                    let progress = inspect(key.id);
+                    slot.insert(SeenTool {
+                        rev: key.rev,
+                        completed: progress.completed,
+                        finished_substeps: progress.finished_substeps,
+                    });
+                    if progress.completed || progress.finished_substeps > 0 {
+                        completed = true;
+                    }
+                }
             }
         }
         completed
+    }
+
+    /// Snapshot current tool revisions without resetting already-observed
+    /// completion or finished sub-step progress.
+    fn seed_tool_keys(&mut self, keys: &[ItemKey]) {
+        for key in keys {
+            self.seen_tools.entry(key.id).or_default().rev = key.rev;
+        }
     }
 }
 
@@ -170,13 +240,20 @@ fn thread_of(view: &ViewInfo) -> Option<String> {
     }
 }
 
+/// The local thread referenced by a `hal.changes:<thread>` pane reference.
+fn thread_of_reference(reference: &str) -> Option<String> {
+    Ref::parse(reference)
+        .and_then(|r| r.id_of(ID).map(str::to_owned))
+        .filter(|t| !t.is_empty() && !hal_sdk::is_remote(t))
+}
+
 /// The local thread a mounted `ViewEntry` shows (section, summary or diff).
 fn thread_of_entry(view: &ViewEntry) -> Option<String> {
     if view.plugin != ID {
         return None;
     }
     let thread = match view.surface.as_str() {
-        DIFF => Ref::parse(&view.reference).and_then(|r| r.id_of(ID).map(str::to_owned)),
+        DIFF => return thread_of_reference(&view.reference),
         SECTION | SUMMARY => json::Value::parse(&view.props)
             .and_then(|val| val.get("thread")?.as_str().map(str::to_owned)),
         _ => None,
@@ -213,6 +290,10 @@ struct Changes {
     /// nothing new (a thread elsewhere streaming) reuses them.
     pane_rows: HashMap<String, (u64, Vec<String>, Vec<El>)>,
     subjects: HashMap<String, Subject>,
+    /// Picked file per thread subject (kept across off-screen subject eviction
+    /// so Diff pane titles and selections survive past `MAX_OFFSCREEN_SUBJECTS`
+    /// and across `hal restart`; cleaned up on `ThreadDeleted`).
+    selected_files: HashMap<String, String>,
     /// Local threads currently mounted in a `SECTION`, `SUMMARY` or `DIFF` view.
     mounted_threads: HashSet<String>,
     /// (subject, path) → its diff.
@@ -275,65 +356,7 @@ impl Plugin for Changes {
     fn init(&mut self, previous: Option<String>) {
         // Remote views going (`PhoneViewsChanged`) prune their state.
         hal_sdk::panes::hear_remote_views();
-        // Restore drawer selected files per thread and per-slot Changes pane
-        // state, accepting both the structured format and the legacy flat
-        // `{ "<thread>": "<path>" }` object.
-        if let Some(json::Value::Object(map)) = previous.as_deref().and_then(json::Value::parse) {
-            if map.get("subjects").and_then(json::Value::as_object).is_some()
-                || map.get("panes").and_then(json::Value::as_object).is_some()
-            {
-                if let Some(subjects) = map.get("subjects").and_then(json::Value::as_object) {
-                    for (thread, path) in subjects {
-                        if let Some(path) = path.as_str() {
-                            self.subjects.entry(thread.clone()).or_default().selected =
-                                Some(path.to_owned());
-                        }
-                    }
-                }
-                if let Some(panes) = map.get("panes").and_then(json::Value::as_object) {
-                    for (slot, val) in panes {
-                        let Some(obj) = val.as_object() else { continue };
-                        let split: Vec<f32> = obj
-                            .get("split")
-                            .and_then(json::Value::as_array)
-                            .map(|arr| {
-                                arr.iter()
-                                    .filter_map(json::Value::as_f64)
-                                    .map(|f| f as f32)
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        let collapsed: HashSet<String> = obj
-                            .get("collapsed")
-                            .and_then(json::Value::as_array)
-                            .map(|arr| {
-                                arr.iter()
-                                    .filter_map(json::Value::as_str)
-                                    .map(str::to_owned)
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        let mut pane = PaneView::default();
-                        pane.folder =
-                            obj.get("folder").and_then(json::Value::as_str).map(str::to_owned);
-                        pane.selected =
-                            obj.get("selected").and_then(json::Value::as_str).map(str::to_owned);
-                        pane.grouped =
-                            obj.get("grouped").and_then(json::Value::as_bool).unwrap_or(false);
-                        pane.tree = obj.get("tree").and_then(json::Value::as_bool).unwrap_or(false);
-                        pane.split = split;
-                        pane.collapsed = collapsed;
-                        self.panes.insert_slot(slot.clone(), pane);
-                    }
-                }
-            } else {
-                for (thread, path) in map {
-                    if let Some(path) = path.as_str() {
-                        self.subjects.entry(thread).or_default().selected = Some(path.to_owned());
-                    }
-                }
-            }
-        }
+        self.restore_state(previous.as_deref());
         self.grouped = host::kv_get(GROUPED_KEY).is_some();
         self.tree = host::kv_get(TREE_KEY).is_some();
         host::extend(&[Extension {
@@ -371,10 +394,8 @@ impl Plugin for Changes {
 
     fn save_state(&self) -> Option<String> {
         let mut subjects = std::collections::BTreeMap::new();
-        for (t, s) in &self.subjects {
-            if let Some(path) = &s.selected {
-                subjects.insert(t.clone(), json::Value::String(path.clone()));
-            }
+        for (t, path) in &self.selected_files {
+            subjects.insert(t.clone(), json::Value::String(path.clone()));
         }
         let mut panes = std::collections::BTreeMap::new();
         for (slot, p) in self.panes.iter_slots() {
@@ -475,8 +496,7 @@ impl Plugin for Changes {
         match event {
             HostEvent::ProcessExited((id, _)) => self.finished(&id),
             HostEvent::ThreadDeleted(thread) => {
-                if self.subjects.contains_key(&thread) || self.mounted_threads.contains(&thread) {
-                    self.remove_subject(&thread);
+                if self.delete_thread(&thread) {
                     self.publish();
                     self.declare(None);
                 }
@@ -487,10 +507,7 @@ impl Plugin for Changes {
                 }
                 let keys = host::thread_items_of(&thread, &[ItemKind::Tool], &[]);
                 if self.on_thread_items_changed(&thread, keys.as_deref(), |id| {
-                    matches!(
-                        host::thread_item(&thread, id),
-                        Some(Item::Tool(tool)) if tool.output.is_some()
-                    )
+                    tool_progress(host::thread_item(&thread, id))
                 }) {
                     self.settle();
                 }
@@ -535,7 +552,8 @@ impl Plugin for Changes {
                 let live: HashSet<String> =
                     self.panes.live_keys().iter().map(|k| pane::rows_id(k)).collect();
                 self.pane_rows.retain(|list, _| live.contains(list));
-                let need_settle = self.sync_mounted_threads(&views);
+                let offscreen = host::offscreen();
+                let need_settle = self.sync_mounted_threads(&views, &offscreen);
                 if need_settle && !self.waiting {
                     self.settle_in(0);
                 }
@@ -564,6 +582,71 @@ impl Plugin for Changes {
 }
 
 impl Changes {
+    /// Restore drawer selected files per thread and per-slot Changes pane
+    /// state, accepting both the structured format and the legacy flat
+    /// `{ "<thread>": "<path>" }` object.
+    fn restore_state(&mut self, previous: Option<&str>) {
+        if let Some(json::Value::Object(map)) = previous.and_then(json::Value::parse) {
+            if map.get("subjects").and_then(json::Value::as_object).is_some()
+                || map.get("panes").and_then(json::Value::as_object).is_some()
+            {
+                if let Some(subjects) = map.get("subjects").and_then(json::Value::as_object) {
+                    for (thread, path) in subjects {
+                        if let Some(path) = path.as_str() {
+                            self.selected_files.insert(thread.clone(), path.to_owned());
+                        }
+                    }
+                }
+                if let Some(panes) = map.get("panes").and_then(json::Value::as_object) {
+                    for (slot, val) in panes {
+                        let Some(obj) = val.as_object() else { continue };
+                        #[expect(
+                            clippy::cast_possible_truncation,
+                            reason = "JSON split ratio (0..1) fits in f32"
+                        )]
+                        let split: Vec<f32> = obj
+                            .get("split")
+                            .and_then(json::Value::as_array)
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(json::Value::as_f64)
+                                    .map(|f| f as f32)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let collapsed: HashSet<String> = obj
+                            .get("collapsed")
+                            .and_then(json::Value::as_array)
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(json::Value::as_str)
+                                    .map(str::to_owned)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let mut pane = PaneView::default();
+                        pane.folder =
+                            obj.get("folder").and_then(json::Value::as_str).map(str::to_owned);
+                        pane.selected =
+                            obj.get("selected").and_then(json::Value::as_str).map(str::to_owned);
+                        pane.grouped =
+                            obj.get("grouped").and_then(json::Value::as_bool).unwrap_or(false);
+                        pane.tree = obj.get("tree").and_then(json::Value::as_bool).unwrap_or(false);
+                        pane.split = split;
+                        pane.collapsed = collapsed;
+                        self.panes.insert_slot(slot.clone(), pane);
+                    }
+                }
+            } else {
+                for (thread, path) in map {
+                    if let Some(path) = path.as_str() {
+                        self.selected_files.insert(thread, path.to_owned());
+                    }
+                }
+            }
+        }
+    }
+
     fn render_view(&mut self, view: &ViewInfo) -> El {
         if acts_as_pane(view) {
             return self.pane(view);
@@ -702,13 +785,14 @@ impl Changes {
         changed
     }
 
-    /// Gate `ThreadItemsChanged` for `thread` on newly completed tool items;
-    /// returns `true` when a settle timer should be scheduled.
+    /// Gate `ThreadItemsChanged` for `thread` on newly completed tool items or
+    /// newly finished subagent steps; returns `true` when a settle timer should
+    /// be scheduled.
     fn on_thread_items_changed(
         &mut self,
         thread: &str,
         keys: Option<&[ItemKey]>,
-        is_completed: impl FnMut(u64) -> bool,
+        inspect: impl FnMut(u64) -> ToolProgress,
     ) -> bool {
         if !self.mounted_threads.contains(thread) {
             return false;
@@ -719,7 +803,7 @@ impl Changes {
         let Some(state) = self.subjects.get_mut(thread) else {
             return false;
         };
-        if !state.record_tool_keys(keys, is_completed) {
+        if !state.record_tool_keys(keys, inspect) {
             return false;
         }
         self.mark_thread_dirty(thread)
@@ -732,16 +816,18 @@ impl Changes {
             return;
         };
         if let Some(state) = self.subjects.get_mut(thread) {
-            for key in keys {
-                state.seen_tools.insert(key.id, key.rev);
-            }
+            state.seed_tool_keys(&keys);
         }
     }
 
     /// Update `mounted_threads` from `views`, lazily mark re-mounted threads
-    /// dirty, drop off-screen thread diffs, and evict excess off-screen subjects.
-    fn sync_mounted_threads(&mut self, views: &[ViewEntry]) -> bool {
+    /// dirty, drop off-screen thread diffs, and evict excess off-screen subjects
+    /// (respecting `offscreen_refs` from `host::offscreen()` and preserving
+    /// `selected_files`).
+    fn sync_mounted_threads(&mut self, views: &[ViewEntry], offscreen_refs: &[String]) -> bool {
         let next: HashSet<String> = views.iter().filter_map(thread_of_entry).collect();
+        let kept_offscreen: HashSet<String> =
+            offscreen_refs.iter().filter_map(|r| thread_of_reference(r)).collect();
         let mut need_settle = false;
         for thread in &next {
             if !self.mounted_threads.contains(thread) {
@@ -769,11 +855,16 @@ impl Changes {
         for key in drop_diffs {
             self.remove_diff(&key);
         }
-        // Evict oldest off-screen thread subjects past the cap.
+        // Evict oldest off-screen thread subjects past the cap (keeping
+        // off-screen `hal.changes:<thread>` references and `selected_files`).
         let mut offscreen: Vec<(u64, String)> = self
             .subjects
             .iter()
-            .filter(|(s, _)| !is_checkout(s) && !self.mounted_threads.contains(*s))
+            .filter(|(s, _)| {
+                !is_checkout(s)
+                    && !self.mounted_threads.contains(*s)
+                    && !kept_offscreen.contains(*s)
+            })
             .map(|(s, st)| (st.last_seen, s.clone()))
             .collect();
         if offscreen.len() > MAX_OFFSCREEN_SUBJECTS {
@@ -784,6 +875,18 @@ impl Changes {
             }
         }
         need_settle
+    }
+
+    /// Clean up all state for a deleted thread, including its persisted
+    /// `selected_files` entry. Returns `true` if anything was removed.
+    fn delete_thread(&mut self, thread: &str) -> bool {
+        let had_subject = self.subjects.contains_key(thread);
+        let had_mounted = self.mounted_threads.contains(thread);
+        let had_selected = self.selected_files.remove(thread).is_some();
+        if had_subject || had_mounted {
+            self.remove_subject(thread);
+        }
+        had_subject || had_mounted || had_selected
     }
 
     /// Remove `subject` from `subjects`, `mounted_threads`, `diffs`, and `revs`.
@@ -949,7 +1052,7 @@ impl Changes {
             self.read_edits(subject);
             self.seed_tools(subject);
             let Some(location) = host::thread_location(subject) else {
-                self.remove_subject(subject);
+                self.delete_thread(subject);
                 return;
             };
             location.dir
@@ -1170,12 +1273,8 @@ impl Changes {
     /// List the pane's launcher in the catalog, and name the open diff
     /// views and panes (their panes' titles).
     fn publish(&mut self) {
-        let mut diffs: Vec<(&String, &String)> = self
-            .subjects
-            .iter()
-            .filter(|(subject, _)| !is_checkout(subject))
-            .filter_map(|(thread, s)| Some((thread, s.selected.as_ref()?)))
-            .collect();
+        let mut diffs: Vec<(&String, &String)> =
+            self.selected_files.iter().filter(|(subject, _)| !is_checkout(subject)).collect();
         diffs.sort();
         let mut shown: Vec<(String, String, Option<String>)> = vec![(
             Source::Launcher.reference(),
@@ -1284,7 +1383,7 @@ impl Changes {
         let files = self.files(subject);
         let picked = match pane.and_then(|v| self.panes.get(v)) {
             Some(p) => p.selected.as_ref(),
-            None => self.subjects.get(subject).and_then(|s| s.selected.as_ref()),
+            None => self.selected_files.get(subject),
         };
         picked
             .and_then(|p| files.iter().position(|f| &f.path == p))
@@ -1440,7 +1539,7 @@ impl Changes {
                         p.cursor = None;
                     }
                 } else if let Some(state) = self.subjects.get_mut(subject) {
-                    state.selected = Some(path);
+                    self.selected_files.insert(subject.to_owned(), path);
                     state.cursor = None;
                 }
             }
@@ -1494,7 +1593,7 @@ impl Changes {
                 p.collapsed.retain(|folder| !rows::holds(folder, &path));
             }
         } else if let Some(state) = self.subjects.get_mut(subject) {
-            state.selected = Some(path.clone());
+            self.selected_files.insert(subject.to_owned(), path.clone());
             state.cursor = None;
             state.collapsed.retain(|folder| !rows::holds(folder, &path));
         }
@@ -1558,8 +1657,8 @@ impl Changes {
             Some(ix) => self.select(thread, None, ix),
             None if scanned => return Err(format!("{rel} has no changes in this thread.")),
             None => {
-                if let Some(state) = self.subjects.get_mut(thread) {
-                    state.selected = Some(rel.to_owned());
+                if self.subjects.contains_key(thread) {
+                    self.selected_files.insert(thread.to_owned(), rel.to_owned());
                 }
             }
         }
@@ -2343,14 +2442,19 @@ mod tests {
 
         // Seed an already-completed tool from earlier in the turn.
         let initial_keys = [ItemKey { id: 1, rev: 2 }];
-        changes.subjects.get_mut("t-1").unwrap().seen_tools.insert(1, 2);
+        changes
+            .subjects
+            .get_mut("t-1")
+            .unwrap()
+            .seen_tools
+            .insert(1, SeenTool { rev: 2, completed: true, finished_substeps: 0 });
 
         // Prose-only deltas keep the exact same tool keys → no scan, no item reads.
         let mut item_reads = 0usize;
         for _ in 0..50 {
             let settle = changes.on_thread_items_changed("t-1", Some(&initial_keys), |_| {
                 item_reads += 1;
-                true
+                ToolProgress { completed: true, finished_substeps: 0 }
             });
             assert!(!settle);
         }
@@ -2359,27 +2463,127 @@ mod tests {
 
         // An in-progress tool (output is None) does not trigger a scan yet.
         let streaming_tool = [ItemKey { id: 1, rev: 2 }, ItemKey { id: 2, rev: 1 }];
-        assert!(!changes.on_thread_items_changed("t-1", Some(&streaming_tool), |_| false));
+        assert!(!changes.on_thread_items_changed("t-1", Some(&streaming_tool), |_| {
+            ToolProgress::default()
+        }));
         assert!(!changes.subjects["t-1"].dirty);
 
         // Once that tool completes (rev bumps and output is Some), it triggers a scan.
         let completed_tool = [ItemKey { id: 1, rev: 2 }, ItemKey { id: 2, rev: 2 }];
-        assert!(changes.on_thread_items_changed("t-1", Some(&completed_tool), |id| id == 2));
+        assert!(changes.on_thread_items_changed("t-1", Some(&completed_tool), |id| {
+            ToolProgress { completed: id == 2, finished_substeps: 0 }
+        }));
         assert!(changes.subjects["t-1"].dirty);
 
         // Repeating the same completed tool keys does not trigger again.
         changes.subjects.get_mut("t-1").unwrap().dirty = false;
-        assert!(!changes.on_thread_items_changed("t-1", Some(&completed_tool), |_| true));
+        assert!(!changes.on_thread_items_changed("t-1", Some(&completed_tool), |_| {
+            ToolProgress { completed: true, finished_substeps: 0 }
+        }));
         assert!(!changes.subjects["t-1"].dirty);
 
         // Off-screen threads are ignored by both ThreadItemsChanged and TurnFinished.
         changes.subjects.insert("t-off".into(), Subject::default());
-        assert!(!changes.on_thread_items_changed("t-off", Some(&completed_tool), |_| true));
+        assert!(!changes.on_thread_items_changed("t-off", Some(&completed_tool), |_| {
+            ToolProgress { completed: true, finished_substeps: 0 }
+        }));
         assert!(!changes.mark_thread_dirty("t-off"));
         assert!(!changes.subjects["t-off"].dirty);
 
         // TurnFinished marks a mounted thread dirty via mark_thread_dirty.
         assert!(changes.mark_thread_dirty("t-1"));
+        assert!(changes.subjects["t-1"].dirty);
+    }
+
+    #[test]
+    fn running_subagent_tool_triggers_scan_on_newly_finished_substep_only() {
+        let mut changes = Changes::default();
+        assert!(changes.track_subject("t-1"));
+        let out = sample_scan_output(&[("src/a.rs", 'M', 1, 0)]);
+        changes.apply_scan_result("t-1", &out);
+        changes.subjects.get_mut("t-1").unwrap().dirty = false;
+
+        let make_agent = |steps: Vec<SubStep>| {
+            Item::Tool(ToolItem {
+                id: "agent-1".into(),
+                name: "Agent".into(),
+                input: "{}".into(),
+                summary: "subagent".into(),
+                output: None,
+                permission: PermissionState::None,
+                permission_detail: None,
+                can_always_allow: false,
+                subagent: steps,
+                answers: None,
+                expanded: false,
+            })
+        };
+        let sub_tool = |id: &str, status: SubStatus| {
+            SubStep::Tool(SubTool {
+                id: id.into(),
+                name: "Edit".into(),
+                summary: "src/a.rs".into(),
+                status,
+            })
+        };
+
+        // Running subagent with prose and a Running sub-step: 0 scans.
+        let running_item = make_agent(vec![
+            SubStep::Text("working...".into()),
+            sub_tool("s1", SubStatus::Running),
+        ]);
+        assert!(!changes.on_thread_items_changed(
+            "t-1",
+            Some(&[ItemKey { id: 10, rev: 1 }]),
+            |_| { tool_progress(Some(running_item.clone())) }
+        ));
+        assert!(!changes.subjects["t-1"].dirty);
+
+        // Sub-step finishes (Done) while parent Agent output is still None: triggers a scan!
+        let done_item =
+            make_agent(vec![SubStep::Text("working...".into()), sub_tool("s1", SubStatus::Done)]);
+        assert!(changes.on_thread_items_changed(
+            "t-1",
+            Some(&[ItemKey { id: 10, rev: 2 }]),
+            |_| { tool_progress(Some(done_item.clone())) }
+        ));
+        assert!(changes.subjects["t-1"].dirty);
+
+        // Starting the scan calls `seed_tool_keys`, which must preserve `finished_substeps`
+        // so subsequent prose or Running sub-step rev bumps do not trigger redundant scans.
+        changes.subjects.get_mut("t-1").unwrap().seed_tool_keys(&[ItemKey { id: 10, rev: 2 }]);
+
+        // Repeated call with same rev or more prose/Running sub-steps: 0 scans.
+        changes.subjects.get_mut("t-1").unwrap().dirty = false;
+        assert!(!changes.on_thread_items_changed(
+            "t-1",
+            Some(&[ItemKey { id: 10, rev: 2 }]),
+            |_| { tool_progress(Some(done_item.clone())) }
+        ));
+        let more_prose_item = make_agent(vec![
+            SubStep::Text("working...".into()),
+            sub_tool("s1", SubStatus::Done),
+            SubStep::Text("next step...".into()),
+            sub_tool("s2", SubStatus::Running),
+        ]);
+        assert!(!changes.on_thread_items_changed(
+            "t-1",
+            Some(&[ItemKey { id: 10, rev: 3 }]),
+            |_| { tool_progress(Some(more_prose_item.clone())) }
+        ));
+        assert!(!changes.subjects["t-1"].dirty);
+
+        // Second sub-step finishes (Failed): triggers another scan.
+        let failed_item = make_agent(vec![
+            SubStep::Text("working...".into()),
+            sub_tool("s1", SubStatus::Done),
+            sub_tool("s2", SubStatus::Failed),
+        ]);
+        assert!(changes.on_thread_items_changed(
+            "t-1",
+            Some(&[ItemKey { id: 10, rev: 4 }]),
+            |_| { tool_progress(Some(failed_item.clone())) }
+        ));
         assert!(changes.subjects["t-1"].dirty);
     }
 
@@ -2396,7 +2600,7 @@ mod tests {
         }
 
         // Only t-0 stays mounted.
-        let need_settle = changes.sync_mounted_threads(&[view_entry(SECTION, "t-0")]);
+        let need_settle = changes.sync_mounted_threads(&[view_entry(SECTION, "t-0")], &[]);
         assert!(!need_settle);
         assert_eq!(changes.mounted_threads.len(), 1);
         assert!(changes.mounted_threads.contains("t-0"));
@@ -2411,7 +2615,7 @@ mod tests {
         assert_eq!(item_interest.threads.as_deref(), Some(&["t-0".to_owned()][..]));
 
         // When t-2 is mounted again, it lazily marks itself dirty to re-scan.
-        let need_settle = changes.sync_mounted_threads(&[view_entry(SUMMARY, "t-2")]);
+        let need_settle = changes.sync_mounted_threads(&[view_entry(SUMMARY, "t-2")], &[]);
         assert!(need_settle);
         assert!(changes.subjects["t-2"].dirty);
     }
@@ -2425,10 +2629,46 @@ mod tests {
         }
         // Keep only the last thread mounted; evict oldest off-screen subjects.
         let last = format!("t-{}", total - 1);
-        changes.sync_mounted_threads(&[view_entry(SECTION, &last)]);
+        changes.sync_mounted_threads(&[view_entry(SECTION, &last)], &[]);
         assert_eq!(changes.subjects.len(), MAX_OFFSCREEN_SUBJECTS + 1);
         assert!(changes.subjects.contains_key(&last));
         assert!(!changes.subjects.contains_key("t-0"));
+    }
+
+    #[test]
+    fn selected_survives_eviction_offscreen_refs_and_reload_until_thread_deleted() {
+        let mut changes = Changes::default();
+        let total = MAX_OFFSCREEN_SUBJECTS + 8;
+        for i in 0..total {
+            let id = format!("t-{i}");
+            changes.track_subject(&id);
+            changes.selected_files.insert(id, format!("src/f{i}.rs"));
+        }
+        let last = format!("t-{}", total - 1);
+        // `t-0` is referenced off-screen (e.g. a diff tab in another workspace),
+        // while `t-1` is evicted from `subjects` past `MAX_OFFSCREEN_SUBJECTS`.
+        let offscreen_refs = vec![Ref::new(ID, "t-0".to_owned()).as_string()];
+        changes.sync_mounted_threads(&[view_entry(SECTION, &last)], &offscreen_refs);
+
+        // `t-0` subject was protected by `offscreen_refs`; `t-1` subject was evicted.
+        assert!(changes.subjects.contains_key("t-0"));
+        assert!(!changes.subjects.contains_key("t-1"));
+        // Both `t-0` and evicted `t-1` keep their `selected` picks.
+        assert_eq!(changes.selected_files.get("t-0").map(String::as_str), Some("src/f0.rs"));
+        assert_eq!(changes.selected_files.get("t-1").map(String::as_str), Some("src/f1.rs"));
+
+        // Picks survive `save_state` -> `init` (`restore_state`) -> `ViewsChanged` (`sync_mounted_threads`).
+        let saved = changes.save_state().expect("save_state preserves selected picks");
+        let mut reloaded = Changes::default();
+        reloaded.restore_state(Some(&saved));
+        reloaded.sync_mounted_threads(&[], &[]);
+        assert_eq!(reloaded.selected_files.get("t-0").map(String::as_str), Some("src/f0.rs"));
+        assert_eq!(reloaded.selected_files.get("t-1").map(String::as_str), Some("src/f1.rs"));
+
+        // `ThreadDeleted` removes the persisted pick even when its `Subject` was evicted.
+        assert!(reloaded.delete_thread("t-1"));
+        assert!(!reloaded.selected_files.contains_key("t-1"));
+        assert_eq!(reloaded.selected_files.get("t-0").map(String::as_str), Some("src/f0.rs"));
     }
 
     #[test]
@@ -2456,7 +2696,7 @@ mod tests {
         let out1 = sample_scan_output(&[("src/a.rs", 'M', 1, 0), ("src/b.rs", 'M', 2, 0)]);
         let (changed, _, _) = changes.apply_scan_result("t-1", &out1);
         assert!(changed);
-        changes.subjects.get_mut("t-1").unwrap().selected = Some("src/a.rs".into());
+        changes.selected_files.insert("t-1".into(), "src/a.rs".into());
         changes.finish_diff("t-1".into(), "src/a.rs".into(), Vec::new(), false);
         changes.finish_diff("t-1".into(), "src/b.rs".into(), Vec::new(), false);
         assert_eq!(changes.diffs.len(), 2);
@@ -2500,7 +2740,7 @@ mod tests {
         let refs: Vec<(&str, char, u32, u32)> =
             files.iter().map(|(p, s, a, r)| (p.as_str(), *s, *a, *r)).collect();
         changes.apply_scan_result("t-0", &sample_scan_output(&refs));
-        changes.subjects.get_mut("t-0").unwrap().selected = Some("src/f0.rs".into());
+        changes.selected_files.insert("t-0".into(), "src/f0.rs".into());
 
         for i in 0..50 {
             changes.finish_diff("t-0".into(), format!("src/f{i}.rs"), Vec::new(), false);

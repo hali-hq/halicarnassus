@@ -155,6 +155,7 @@ struct Open {
     /// What streamed so far.
     text: String,
 }
+persist!(Open { message_id, thinking, text });
 
 /// A startup JSON-RPC request waiting for the previous step to answer.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -1114,6 +1115,32 @@ impl Antigravity {
         for (id, sess) in &mut self.sessions {
             if let Some(offset) = state::load_offset(id) {
                 sess.offset = offset;
+            }
+        }
+    }
+
+    /// Serialize in-progress streaming messages (`open`) across hot-swap / `hal restart`.
+    /// Kept out of `Sess` persistence so streaming chunks never serialize `open`.
+    fn save_open(&self) -> Option<String> {
+        let open: BTreeMap<String, Open> = self
+            .sessions
+            .iter()
+            .filter_map(|(id, sess)| sess.open.clone().map(|o| (id.clone(), o)))
+            .collect();
+        (!open.is_empty()).then(|| json::Persist::to_json(&open).to_string())
+    }
+
+    /// Restore in-progress streaming messages carried across hot-swap / `hal restart`.
+    fn restore_open(&mut self, previous: Option<&str>) {
+        let Some(raw) = previous else { return };
+        let Some(open) = Value::parse(raw)
+            .and_then(|v| <BTreeMap<String, Open> as json::Persist>::from_json(&v))
+        else {
+            return;
+        };
+        for (id, open) in open {
+            if let Some(sess) = self.sessions.get_mut(&id) {
+                sess.open = Some(open);
             }
         }
     }
@@ -3209,11 +3236,12 @@ impl Plugin for Antigravity {
             .build()
     }
 
-    fn init(&mut self, _previous: Option<String>) {
+    fn init(&mut self, previous: Option<String>) {
         // Nothing of the app's: its settings draw only what it knows, and it
         // hears about its own processes whatever it lists.
         interests::subscribe(&[interests::Interest::all(interests::Topic::Plugins)]);
         self.load_sessions();
+        self.restore_open(previous.as_deref());
         self.package_prefix =
             timer_token("p").rsplit(':').next().unwrap_or_default().chars().take(8).collect();
         host::extend(&[settings_subsection(
@@ -3286,6 +3314,10 @@ impl Plugin for Antigravity {
         self.save();
         // The last reading (or a stub), so readers list it before it's read.
         self.publish_allowance();
+    }
+
+    fn save_state(&self) -> Option<String> {
+        self.save_open()
     }
 
     fn render(&mut self, view: &ViewInfo) -> El {
@@ -4755,5 +4787,65 @@ mod tests {
         let mut reloaded = Antigravity::default();
         reloaded.load_sessions();
         assert_eq!(reloaded.sessions["s0"].queued.len(), 1);
+    }
+
+    #[test]
+    fn open_message_survives_save_state_and_init_without_splitting_or_session_writes() {
+        state::reset();
+        let mut plugin = Antigravity::default();
+        let mut s = sess();
+        s.session = Some("acp-session-0".into());
+        s.cwd = "/Users/me/example-app".into();
+        s.prompting = true;
+        plugin.sessions.insert("s0".into(), s);
+        plugin.save();
+
+        // Stream 500 chunks of one text message.
+        let chunk_text = "x".repeat(64);
+        let line = format!(
+            r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-session-0","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"{chunk_text}"}}}}}}}}"#
+        );
+        let (saves_before, _, _) = state::stats();
+        let mut offset = 0u64;
+        for _ in 0..500 {
+            offset += line.len() as u64 + 1;
+            let _ = plugin.process_lines("s0", std::slice::from_ref(&line), offset);
+        }
+        // Only the initial MessageStart bumped `messages` and saved `sessions`,
+        // and `open` is never written into `session::save`.
+        assert_eq!(state::stats().0 - saves_before, 1);
+        let raw_sessions = state::get(SESSIONS).unwrap_or_default();
+        assert!(!raw_sessions.contains("\"open\""), "open must not be persisted in sessions");
+
+        let open_before = plugin.sessions["s0"].open.clone().expect("open message active");
+        let saved = plugin.save_state().expect("save_state carries active open message");
+
+        // Hot-swap / hal restart: load_sessions + restore_open(Some(saved)) restores
+        // `open` so the next chunk continues the same message without splitting.
+        let mut reloaded = Antigravity::default();
+        reloaded.load_sessions();
+        reloaded.restore_open(Some(&saved));
+        assert_eq!(reloaded.sessions["s0"].open.as_ref(), Some(&open_before));
+        let next_line = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-session-0","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":" after reload"}}}}"#.to_owned();
+        let resumed = reloaded.process_lines("s0", &[next_line], offset + 100);
+        assert_eq!(
+            resumed,
+            vec![Event::BlockDelta { index: 0, delta: Delta::Text(" after reload".into()) }],
+        );
+        assert_eq!(
+            reloaded.sessions["s0"].open.as_ref().map(|o| o.message_id.as_str()),
+            Some(open_before.message_id.as_str()),
+        );
+        reloaded.save();
+        assert!(
+            !state::get(SESSIONS).unwrap_or_default().contains("\"open\""),
+            "save after reload must still keep open out of sessions"
+        );
+
+        // Absent or malformed previous state is ignored cleanly.
+        let mut malformed = Antigravity::default();
+        malformed.load_sessions();
+        malformed.restore_open(Some("{not json"));
+        assert!(malformed.sessions["s0"].open.is_none());
     }
 }

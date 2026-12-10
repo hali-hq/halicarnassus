@@ -853,14 +853,8 @@ impl Plugin for Composer {
         }
         let running = info.status == ThreadStatus::Running;
         let open = self.menu.as_ref().filter(|(t, _)| t == &thread).map(|(_, m)| *m);
-        if let Some(delay) = tick_delay_ms(
-            running,
-            info.cache_expires_at,
-            info.context.is_some(),
-            view.width,
-            open == Some(Menu::Context),
-            host::now(),
-        ) && let Some((delay, token)) = self.arm_tick(delay)
+        if let Some(delay) = tick_delay_ms(running, info.cache_expires_at, host::now())
+            && let Some((delay, token)) = self.arm_tick(delay)
         {
             host::set_timer(delay, &token);
         }
@@ -1184,6 +1178,13 @@ impl Composer {
     fn note_views(&mut self) {
         self.views_loaded = true;
         let views = host::views();
+        if self.apply_views(&views) {
+            // What we subscribe to, and which card has the outline.
+            host::request_render();
+        }
+    }
+
+    fn apply_views(&mut self, views: &[ViewEntry]) -> bool {
         let ours = || views.iter().filter(|v| v.plugin == ID);
         let on_screen: BTreeSet<String> = ours()
             .filter(|v| v.surface == COMPOSER_PANEL)
@@ -1191,21 +1192,24 @@ impl Composer {
             .filter_map(entry_thread)
             .collect();
         let panes: HashMap<u64, String> =
-            ours().filter_map(|v| Some((v.id, pane_in(&views, v.id)?))).collect();
-        if on_screen != self.on_screen || panes != self.panes {
-            self.on_screen = on_screen;
-            self.panes = panes;
-            // Drop empty off-screen thread entries so `self.threads` and
-            // `subscribe` don't grow with every thread ever visited.
-            self.threads.retain(|id, st| {
-                self.on_screen.contains(id)
-                    || st.has_persisted_data()
-                    || st.focus_pending
-                    || !st.queued.is_empty()
-            });
-            // What we subscribe to, and which card has the outline.
-            host::request_render();
+            ours().filter_map(|v| Some((v.id, pane_in(views, v.id)?))).collect();
+        if on_screen == self.on_screen && panes == self.panes {
+            return false;
         }
+        self.on_screen = on_screen;
+        self.panes = panes;
+        // Drop empty off-screen thread entries so `self.threads` and
+        // `subscribe` don't grow with every thread ever visited.
+        // Keep threads with unsent attachments (including in-memory
+        // `remote:~:attachment/…` pictures excluded from disk persistence).
+        self.threads.retain(|id, st| {
+            self.on_screen.contains(id)
+                || st.has_persisted_data()
+                || !st.attachments.is_empty()
+                || st.focus_pending
+                || !st.queued.is_empty()
+        });
+        true
     }
 
     /// Plugin-level interests for host-event delivery (`on_host_event`).
@@ -1307,35 +1311,15 @@ fn subscribe_view_models(view_id: u64) {
 
 /// Next delay (in ms) for the `"tick"` timer, or `None` when idle:
 /// - `Some(1000)` while a turn is running (for `"Working for Ns"`) or while the
-///   ticking prompt-cache countdown label is visible on screen (wide composer,
-///   no context chip, or open context popover).
-/// - A single one-shot delay to the next visible cache-dot transition (amber at
-///   `<= 60s`, dim at expiry) when folded into the compact context chip.
+///   prompt cache is live (`expires_at > now`) so both the toolbar countdown
+///   and the compact context-chip `"Cache m:ss"` hover tooltip stay accurate.
 /// - `None` once expired or when no countdown is active.
-fn tick_delay_ms(
-    running: bool,
-    cache_expires_at: Option<u64>,
-    has_context: bool,
-    width: f32,
-    context_menu_open: bool,
-    now: u64,
-) -> Option<u32> {
-    if running {
-        return Some(1000);
+fn tick_delay_ms(running: bool, cache_expires_at: Option<u64>, now: u64) -> Option<u32> {
+    if running || cache_expires_at.is_some_and(|expires_at| expires_at > now) {
+        Some(1000)
+    } else {
+        None
     }
-    let expires_at = cache_expires_at?;
-    if expires_at <= now {
-        return None;
-    }
-    let inner = (width - 2. * side_padding(width)).min(CONTENT_MAX_W) - 26.;
-    let compact = width > 0. && inner < COMPACT_BELOW;
-    if !compact || !has_context || context_menu_open {
-        return Some(1000);
-    }
-    let left = expires_at - now;
-    let secs = if left > 60 { left - 60 } else { left };
-    let ms = secs.max(1).saturating_mul(1000);
-    Some(u32::try_from(ms).unwrap_or(u32::MAX))
 }
 
 fn draft_key(thread: &str) -> String {
@@ -5179,32 +5163,46 @@ mod tests {
     }
 
     #[test]
-    fn tick_timer_uses_one_shot_transitions_in_compact_mode_and_stops_when_expired() {
+    fn tick_timer_runs_at_one_hz_while_live_and_stops_when_expired() {
         let now = 1_000;
         let active_5m = Some(now + 300);
         let active_45s = Some(now + 45);
         let expired = Some(now);
 
-        // Wide composer with active cache countdown: ticks at 1 Hz.
-        assert_eq!(tick_delay_ms(false, active_5m, true, 700., false, now), Some(1000));
-        // Expired cache: no timer in wide or compact mode.
-        assert_eq!(tick_delay_ms(false, expired, true, 700., false, now), None);
-        assert_eq!(tick_delay_ms(false, Some(now - 5), true, 400., false, now), None);
-        // Compact/icons_only idle composer with context chip and closed popover:
-        // one-shot to the amber transition (left == 60s), then one-shot to expiry.
-        assert_eq!(tick_delay_ms(false, active_5m, true, 400., false, now), Some(240_000));
-        assert_eq!(tick_delay_ms(false, active_5m, true, 260., false, now), Some(240_000));
-        assert_eq!(tick_delay_ms(false, Some(now + 60), true, 400., false, now), Some(60_000));
-        assert_eq!(tick_delay_ms(false, active_45s, true, 400., false, now), Some(45_000));
-        // Compact composer with context popover open: countdown is visible, ticks at 1 Hz.
-        assert_eq!(tick_delay_ms(false, active_5m, true, 400., true, now), Some(1000));
-        // Compact composer without context chip: indicator renders in toolbar, ticks at 1 Hz.
-        assert_eq!(tick_delay_ms(false, active_5m, false, 400., false, now), Some(1000));
-        // Running turn always ticks at 1 Hz (for "Working for Ns") even when compact.
-        assert_eq!(tick_delay_ms(true, None, true, 260., false, now), Some(1000));
-        assert_eq!(tick_delay_ms(true, expired, true, 260., false, now), Some(1000));
+        // Live prompt cache ticks at 1 Hz (including narrow/compact panes so
+        // the context chip hover tooltip "Cache m:ss" stays accurate).
+        assert_eq!(tick_delay_ms(false, active_5m, now), Some(1000));
+        assert_eq!(tick_delay_ms(false, active_45s, now), Some(1000));
+        // Expired cache: no timer.
+        assert_eq!(tick_delay_ms(false, expired, now), None);
+        assert_eq!(tick_delay_ms(false, Some(now - 5), now), None);
+        // Running turn always ticks at 1 Hz (for "Working for Ns").
+        assert_eq!(tick_delay_ms(true, None, now), Some(1000));
+        assert_eq!(tick_delay_ms(true, expired, now), Some(1000));
         // Idle with no cache expiry: no timer.
-        assert_eq!(tick_delay_ms(false, None, true, 700., false, now), None);
+        assert_eq!(tick_delay_ms(false, None, now), None);
+    }
+
+    #[test]
+    fn note_views_retains_offscreen_remote_picture_only_draft() {
+        let mut composer = Composer::default();
+        let remote_id = "remote:srv:thread-1".to_string();
+        composer.on_screen.insert(remote_id.clone());
+        composer.threads.entry(remote_id.clone()).or_default().attachments.push(Att {
+            path: format!("{REMOTE_ATTACHMENT}1.png"),
+            media_type: "image/png".into(),
+            name: "1.png".into(),
+        });
+        // An empty off-screen thread should still be evicted.
+        composer.threads.entry("empty-offscreen".into()).or_default().drawn = true;
+
+        // Switching away leaves `remote_id` off-screen.
+        assert!(composer.apply_views(&[]));
+
+        assert!(!composer.on_screen.contains(&remote_id));
+        assert!(composer.threads.contains_key(&remote_id));
+        assert_eq!(composer.threads[&remote_id].attachments.len(), 1);
+        assert!(!composer.threads.contains_key("empty-offscreen"));
     }
 
     #[test]
