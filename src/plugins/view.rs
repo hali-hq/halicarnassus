@@ -29,7 +29,7 @@ use super::{
     runtime::{HostState, t},
     screen::{self, ViewRecord},
     scrolls::{self, ScrollAt, ScrollHandoff},
-    slider,
+    slider, storm,
 };
 use crate::computers::panels;
 use crate::ui::{
@@ -3774,6 +3774,7 @@ impl PluginView {
                 let info = self.info();
                 let list = list_id.to_owned();
                 let check = interests::render_check(&self.plugin, self.view_id, cx);
+                let _called_for = storm::CalledFor::new("render-item");
                 let result = registry::call(&self.plugin, cx, |p, s| {
                     with_read_check(s, check, info.id, |s| {
                         p.call_render_item(s, &info, &list, &key)
@@ -4246,6 +4247,7 @@ pub(crate) fn render_view(
     let rebuilt = rendered.is_some_and(|(_, g, _)| g != generation);
     *rendered = Some((epoch, generation, size));
     let check = interests::render_check(plugin, info.id, cx);
+    let _called_for = storm::CalledFor::new("render");
     let rendered = registry::call(plugin, cx, |p, s| {
         // Only this render's: a row's render may have called it too.
         s.data_mut().list_marks.clear();
@@ -4272,6 +4274,7 @@ pub(crate) fn render_item(
     cx: &mut App,
 ) -> Result<Vec<t::Node>, String> {
     let check = interests::render_check(plugin, info.id, cx);
+    let _called_for = storm::CalledFor::new("render-item");
     registry::call(plugin, cx, |p, s| {
         with_read_check(s, check, info.id, |s| p.call_render_item(s, info, list, key))
     })

@@ -159,10 +159,32 @@ impl Drop for CalledFor {
 /// where it was called from when nothing set [`CalledFor`].
 pub fn slow(plugin: &str, took: Duration, caller: &std::panic::Location<'_>) {
     let (threshold, every) = slow_threshold();
+    slow_with_threshold(plugin, took, caller, threshold, every);
+}
+
+#[inline]
+fn slow_with_threshold(
+    plugin: &str,
+    took: Duration,
+    caller: &std::panic::Location<'_>,
+    threshold: Duration,
+    every: Duration,
+) {
     if took < threshold {
         return;
     }
-    let now = Instant::now();
+    slow_at(plugin, took, caller, Instant::now(), every);
+}
+
+/// Rate-limited slow-call logger, split out so [`slow`]'s fast path stays tiny and tests can pass `now`.
+#[cold]
+fn slow_at(
+    plugin: &str,
+    took: Duration,
+    caller: &std::panic::Location<'_>,
+    now: Instant,
+    every: Duration,
+) {
     let unlogged = SLOW_LOGGED.with_borrow_mut(|logged| match logged.get_mut(plugin) {
         Some((at, unlogged)) if now.duration_since(*at) < every => {
             *unlogged += 1;
@@ -176,7 +198,7 @@ pub fn slow(plugin: &str, took: Duration, caller: &std::panic::Location<'_>) {
     let what =
         CALLED_FOR.get().map_or_else(|| format!("from {caller}"), |what| format!("for {what}"));
     let since = if unlogged > 0 { format!(" ({unlogged} more since)") } else { String::new() };
-    plugin_log!(plugin, "[plugins] a call {what} took {} ms{since}", took.as_millis());
+    plugin_log!(plugin, "[plugins] {plugin}: a call {what} took {} ms{since}", took.as_millis());
 }
 
 /// How long a call must take to be logged, and how often per plugin at
@@ -253,5 +275,84 @@ mod tests {
     fn tally_puts_the_most_first() {
         let counts = BTreeMap::from([("a", 1), ("b", 3), ("c", 2)]);
         assert_eq!(tally(&counts), "b ×3, c ×2, a ×1");
+    }
+
+    #[test]
+    fn slow_logs_plugin_and_called_for_label() {
+        let caller = std::panic::Location::caller();
+        for (plugin, label) in [
+            ("test.storm.render", "render"),
+            ("test.storm.handle", "handle"),
+            ("test.storm.process", "process-output"),
+        ] {
+            let _guard = CalledFor::new(label);
+            slow_with_threshold(plugin, SLOW, caller, SLOW, SLOW_EVERY);
+            let lines = crate::log::lines(Some(plugin), 0, 10);
+            assert_eq!(lines.len(), 1);
+            assert_eq!(
+                lines[0].text,
+                format!("[plugins] {plugin}: a call for {label} took {} ms", SLOW.as_millis())
+            );
+        }
+    }
+
+    #[test]
+    fn slow_falls_back_to_caller_without_called_for() {
+        let plugin = "test.storm.fallback";
+        let caller = std::panic::Location::caller();
+        assert_eq!(CALLED_FOR.get(), None);
+        slow_with_threshold(plugin, Duration::from_millis(75), caller, SLOW, SLOW_EVERY);
+        let lines = crate::log::lines(Some(plugin), 0, 10);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].text, format!("[plugins] {plugin}: a call from {caller} took 75 ms"));
+    }
+
+    #[test]
+    fn slow_rate_limits_and_skips_fast_calls() {
+        let plugin = "test.storm.ratelimit";
+        let caller = std::panic::Location::caller();
+        let _guard = CalledFor::new("render");
+
+        // Fast calls below threshold log nothing.
+        slow_with_threshold(
+            plugin,
+            SLOW.saturating_sub(Duration::from_millis(1)),
+            caller,
+            SLOW,
+            SLOW_EVERY,
+        );
+        assert!(crate::log::lines(Some(plugin), 0, 10).is_empty());
+
+        let t0 = Instant::now();
+        slow_at(plugin, Duration::from_millis(60), caller, t0, SLOW_EVERY);
+        // Two more within SLOW_EVERY are coalesced.
+        slow_at(plugin, Duration::from_millis(65), caller, t0 + Duration::from_secs(1), SLOW_EVERY);
+        slow_at(plugin, Duration::from_millis(70), caller, t0 + Duration::from_secs(5), SLOW_EVERY);
+        assert_eq!(crate::log::lines(Some(plugin), 0, 10).len(), 1);
+
+        // Once SLOW_EVERY elapses, the next slow call logs and reports the two skipped calls.
+        slow_at(plugin, Duration::from_millis(80), caller, t0 + SLOW_EVERY, SLOW_EVERY);
+        let lines = crate::log::lines(Some(plugin), 0, 10);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].text, format!("[plugins] {plugin}: a call for render took 60 ms"));
+        assert_eq!(
+            lines[1].text,
+            format!("[plugins] {plugin}: a call for render took 80 ms (2 more since)")
+        );
+    }
+
+    #[test]
+    fn called_for_restores_outer_label_on_drop() {
+        assert_eq!(CALLED_FOR.get(), None);
+        {
+            let _outer = CalledFor::new("handle");
+            assert_eq!(CALLED_FOR.get(), Some("handle"));
+            {
+                let _inner = CalledFor::new("render");
+                assert_eq!(CALLED_FOR.get(), Some("render"));
+            }
+            assert_eq!(CALLED_FOR.get(), Some("handle"));
+        }
+        assert_eq!(CALLED_FOR.get(), None);
     }
 }

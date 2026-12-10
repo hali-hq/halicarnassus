@@ -1768,7 +1768,7 @@ pub fn open_navigate(reference: String, from: &str, cx: &mut App) {
 /// that's a window opens over everything.
 fn open_through_layout(
     reference: String,
-    method: &str,
+    method: &'static str,
     fallback: t::Placement,
     from: &str,
     cx: &mut App,
@@ -1787,6 +1787,7 @@ fn open_through_layout(
     };
     let caller = host_caller();
     let args = [reference.clone()];
+    let _called_for = super::storm::CalledFor::new(method);
     let answer = call(&plugin, cx, |p, s| p.call_call(s, method, &args, &caller));
     match answer {
         Ok(Ok(_)) => bump_epoch(cx),
@@ -1805,6 +1806,7 @@ fn open_through_layout(
 pub fn call_layout(method: &str, args: &[String], cx: &mut App) -> Result<String, String> {
     let (plugin, _) = layout_surface(cx).ok_or("There's no layout.")?;
     let caller = host_caller();
+    let _called_for = super::storm::CalledFor::new("call");
     call(&plugin, cx, |p, s| p.call_call(s, method, args, &caller))?
 }
 
@@ -2100,6 +2102,7 @@ pub fn show_instead(old: String, new: String, from: &str, cx: &mut App) {
     let Some((plugin, _)) = layout_surface(cx) else { return };
     let caller = t::Caller { plugin: None, thread: None, cwd: String::new() };
     let args = [old, new.clone()];
+    let _called_for = super::storm::CalledFor::new("show-instead");
     match call(&plugin, cx, |p, s| p.call_call(s, "show-instead", &args, &caller)) {
         Ok(Ok(_)) => bump_epoch(cx),
         _ => open(new, t::Placement::Beside, from, cx),
@@ -2114,6 +2117,7 @@ pub fn replace_in_pane(slot: &str, old: &str, new: &str, cx: &mut App) -> bool {
     let Some((plugin, _)) = layout_surface(cx) else { return false };
     let caller = t::Caller { plugin: None, thread: None, cwd: String::new() };
     let args = [slot.to_owned(), old.to_owned(), new.to_owned()];
+    let _called_for = super::storm::CalledFor::new("replace-in-pane");
     let done = matches!(
         call(&plugin, cx, |p, s| p.call_call(s, "replace-in-pane", &args, &caller)),
         Ok(Ok(_))
@@ -2132,6 +2136,7 @@ pub fn terminal_created(slot: &str, old: &str, new: &str, cx: &mut App) -> bool 
     let Some((plugin, _)) = layout_surface(cx) else { return false };
     let caller = host_caller();
     let args = [slot.to_owned(), old.to_owned(), new.to_owned()];
+    let _called_for = super::storm::CalledFor::new(TERMINAL_CREATED);
     let done = matches!(
         call(&plugin, cx, |p, s| p.call_call(s, TERMINAL_CREATED, &args, &caller)),
         Ok(Ok(_))
@@ -2153,6 +2158,7 @@ pub fn shell_pending(slot: &str, create: &str, cx: &mut App) -> Option<String> {
     let (plugin, _) = split_qualified(&layout)?;
     let caller = host_caller();
     let args = [slot.to_owned(), create.to_owned()];
+    let _called_for = super::storm::CalledFor::new(SHELL_PENDING);
     let taken =
         matches!(call(plugin, cx, |p, s| p.call_call(s, SHELL_PENDING, &args, &caller)), Ok(Ok(_)));
     taken.then_some(layout)
@@ -2415,6 +2421,7 @@ pub fn call_as_host(
     cx: &mut App,
 ) -> Result<String, String> {
     let caller = host_caller();
+    let _called_for = super::storm::CalledFor::new("call");
     let result = call(plugin, cx, |p, s| p.call_call(s, method, args, &caller))?;
     interests::bump(Change::plugin(plugin.to_owned()), cx);
     result
@@ -2429,6 +2436,7 @@ pub fn call_as_host_quiet(
     cx: &mut App,
 ) -> Result<String, String> {
     let caller = host_caller();
+    let _called_for = super::storm::CalledFor::new("call");
     call(plugin, cx, |p, s| p.call_call(s, method, args, &caller))?
 }
 
@@ -2454,6 +2462,7 @@ pub fn call_method(
         ));
     }
     let outer = CALLING_THREAD.replace(caller.thread.clone());
+    let _called_for = super::storm::CalledFor::new("call");
     let result = call(&id, cx, |p, s| p.call_call(s, method, args, caller));
     CALLING_THREAD.set(outer);
     let result = result?;
@@ -2473,6 +2482,7 @@ pub fn dispatch(plugin_id: &str, view: Option<&t::ViewInfo>, event: t::UiEvent, 
     if trace_epoch() {
         eprintln!("[epoch] event for {plugin_id}: {event:?}");
     }
+    let _called_for = super::storm::CalledFor::new("handle");
     if let Err(err) = call(plugin_id, cx, |p, s| p.call_handle(s, view, &event)) {
         plugin_log!(plugin_id, "[plugins] {plugin_id} failed handling an event: {err}");
     }
@@ -2519,6 +2529,7 @@ pub fn broadcast(event: t::HostEvent, cx: &mut App) {
 /// processes, the paths it watches). Doesn't move the render epoch: bump
 /// once after a batch, with [`Change::plugin`] for each that heard one.
 pub fn deliver(plugin: &str, event: &t::HostEvent, cx: &mut App) -> Result<(), String> {
+    let _called_for = super::storm::CalledFor::new(super::storm::name(event));
     call(plugin, cx, |p, s| p.call_on_host_event(s, event))
 }
 
