@@ -195,6 +195,16 @@ fn thread_folder(home: &str, at: Option<(&str, Option<&str>, bool)>) -> String {
     }
 }
 
+/// Whether two folder paths are the same or one is inside the other.
+fn paths_overlap(a: &str, b: &str) -> bool {
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    let a = hal_sdk::path::normalize(a);
+    let b = hal_sdk::path::normalize(b);
+    hal_sdk::path::is_within(&a, &b) || hal_sdk::path::is_within(&b, &a)
+}
+
 /// The key of the pane view `id` is mounted in: the plugin that mounted it
 /// and the slot, which the tiling layout names after the pane
 /// (`hal.layouts/pane-3`), so it outlives the view across restarts. `None`
@@ -337,6 +347,19 @@ impl Pane {
     /// the folder passed to `search_files`).
     pub fn shows(&self, folder: &str) -> bool {
         self.root.as_deref() == Some(folder)
+    }
+
+    /// Whether this pane's shown folder overlaps `location` (its working
+    /// folder or its git checkout).
+    pub fn overlaps_location(&self, location: &host::WorkLocation) -> bool {
+        let Some(root) = self.root.as_deref() else { return false };
+        paths_overlap(root, &location.dir)
+            || location.checkout.as_deref().is_some_and(|top| paths_overlap(root, top))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_root(&mut self, root: Option<String>) {
+        self.root = root;
     }
 
     /// Still waiting for the host to index the folder: ask again soon.

@@ -568,11 +568,21 @@ impl Project {
         }
     }
 
-    fn is_ignore_file(&self, path: &Path) -> bool {
+    fn is_ignore_file(&mut self, path: &Path) -> bool {
+        if self.common_dir.as_ref().is_some_and(|c| path == c.join("info/exclude")) {
+            return true;
+        }
         let name = path.file_name();
-        name == Some(OsStr::new(".gitignore"))
-            || name == Some(OsStr::new(".ignore"))
-            || self.common_dir.as_ref().is_some_and(|c| path == c.join("info/exclude"))
+        if name != Some(OsStr::new(".gitignore")) && name != Some(OsStr::new(".ignore")) {
+            return false;
+        }
+        let Ok(rel) = path.strip_prefix(&self.top) else {
+            return false;
+        };
+        if rel.components().any(|c| c.as_os_str() == ".git") {
+            return false;
+        }
+        !path.parent().is_some_and(|dir| self.dir_ignored(dir))
     }
 
     fn classify(&mut self, path: &Path, structural: bool) -> Kind {
@@ -972,5 +982,44 @@ mod tests {
         assert_eq!(paths, [root.join("a.rs"), root.join("b.rs")]);
         assert_eq!(batches, 1, "one burst, one change");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ignore_file_rescans_only_for_active_rules_in_this_project() {
+        let proj_a = scratch("ignore-scope-a");
+        let proj_b = scratch("ignore-scope-b");
+        std::fs::create_dir_all(proj_a.join(".git/info")).unwrap();
+        std::fs::create_dir_all(proj_a.join("src")).unwrap();
+        std::fs::create_dir_all(proj_a.join("target/debug")).unwrap();
+        std::fs::write(proj_a.join(".gitignore"), "/target\n").unwrap();
+        std::fs::create_dir_all(proj_b.join(".git")).unwrap();
+
+        let mut sub_a = Sub::new(&proj_a, Scope::Project).unwrap();
+        let rescans = |sub: &mut Sub, path: PathBuf| sub.filter(&pending(&[(&path, false)])).rescan;
+
+        assert!(rescans(&mut sub_a, proj_a.join(".gitignore")), "root .gitignore");
+        assert!(rescans(&mut sub_a, proj_a.join("src/.gitignore")), "tracked subdir .gitignore");
+        assert!(rescans(&mut sub_a, proj_a.join("src/.ignore")), "tracked subdir .ignore");
+        assert!(rescans(&mut sub_a, proj_a.join(".git/info/exclude")), "repo info/exclude");
+
+        assert!(
+            !rescans(&mut sub_a, proj_b.join(".gitignore")),
+            "unrelated project .gitignore must not rescan proj_a"
+        );
+        assert!(
+            !rescans(&mut sub_a, proj_a.join("target/.gitignore")),
+            "ignored dir .gitignore must not rescan proj_a"
+        );
+        assert!(
+            !rescans(&mut sub_a, proj_a.join("target/debug/.gitignore")),
+            "nested ignored dir .gitignore must not rescan proj_a"
+        );
+        assert!(
+            !rescans(&mut sub_a, proj_a.join(".git/.gitignore")),
+            ".git internal .gitignore must not rescan proj_a"
+        );
+
+        std::fs::remove_dir_all(&proj_a).unwrap();
+        std::fs::remove_dir_all(&proj_b).unwrap();
     }
 }

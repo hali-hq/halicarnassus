@@ -6,20 +6,15 @@
 //! All git inspection runs in-process through `gix` (no `git` process, so it
 //! works without Xcode Command Line Tools installed and never takes index
 //! locks). The uncommitted status walk runs once per checkout, and only when
-//! the checkout or the source changed (or once a minute, for what file times
-//! miss, like a deleted file).
+//! the checkout or a source changed.
 
 use std::{
     collections::{HashMap, HashSet},
     path::{Component, Path, PathBuf},
-    time::{Duration, Instant, SystemTime},
+    time::SystemTime,
 };
 
 use gix::bstr::ByteSlice as _;
-
-/// Run the status walk for a checkout at least this often, even when nothing
-/// we watch changed.
-const GIT_REFRESH: Duration = Duration::from_secs(60);
 
 /// One plugin's source: its crate folder, and the SDK it builds against.
 pub struct Source {
@@ -175,12 +170,15 @@ fn changed_files(repo: &gix::Repository, root: &Path, paths: &[PathBuf]) -> Opti
     Some(files.into_iter().collect())
 }
 
-/// A checkout's `git status` from the last probe, and what it depended on.
+/// A checkout's `git status` and HEAD info from the last probe, and what it
+/// depended on.
 struct GitStatus {
     /// The checkout's fingerprint, the newest source time and the paths asked about.
     key: ([Option<SystemTime>; 3], Option<SystemTime>, Vec<PathBuf>),
-    at: Instant,
     changed: Option<Vec<PathBuf>>,
+    branch: Option<String>,
+    commit: String,
+    default_branch: bool,
 }
 
 /// Probes sources, remembering what it found between calls so that git
@@ -191,18 +189,35 @@ pub struct Prober {
     checkouts: HashMap<PathBuf, Option<Checkout>>,
     /// By checkout root.
     statuses: HashMap<PathBuf, GitStatus>,
+    #[cfg(test)]
+    status_scans: usize,
 }
 
 impl Prober {
-    /// Each source's info, in order. `newest` gives a folder's newest file
-    /// time (the same walk that decides rebuilds).
+    /// Each source's info, in order. `newest` gives a folder's newest
+    /// `(file, file_or_dir)` modification times (the same walk that decides
+    /// rebuilds). `SourceInfo.modified` uses the newest file time, while
+    /// `GitStatus` keys on `file_or_dir` so deleted files invalidate it.
+    /// Shared SDK folders are walked once per probe.
     pub fn probe(
         &mut self,
         sources: &[Source],
-        newest: impl Fn(&Path, Option<&Path>) -> Option<SystemTime>,
+        newest: impl Fn(&Path) -> (Option<SystemTime>, Option<SystemTime>),
     ) -> Vec<SourceInfo> {
-        let modified: Vec<Option<SystemTime>> =
-            sources.iter().map(|s| newest(&s.dir, s.sdk.as_deref())).collect();
+        let mut sdk_mtimes: HashMap<&Path, (Option<SystemTime>, Option<SystemTime>)> =
+            HashMap::new();
+        let mtimes: Vec<(Option<SystemTime>, Option<SystemTime>)> = sources
+            .iter()
+            .map(|s| {
+                let (dir_file, dir_any) = newest(&s.dir);
+                let (sdk_file, sdk_any) = s
+                    .sdk
+                    .as_deref()
+                    .map(|p| *sdk_mtimes.entry(p).or_insert_with(|| newest(p)))
+                    .unwrap_or((None, None));
+                (dir_file.max(sdk_file), dir_any.max(sdk_any))
+            })
+            .collect();
         let checkouts: Vec<Option<Checkout>> = sources
             .iter()
             .map(|s| {
@@ -222,7 +237,7 @@ impl Prober {
             }
         }
         let mut out: Vec<SourceInfo> =
-            modified.iter().map(|&modified| SourceInfo { modified, git: None }).collect();
+            mtimes.iter().map(|&(modified, _)| SourceInfo { modified, git: None }).collect();
         for (checkout, members) in by_root {
             let mut paths: Vec<PathBuf> = members
                 .iter()
@@ -231,23 +246,27 @@ impl Prober {
                 .collect();
             paths.sort();
             paths.dedup();
-            let newest = members.iter().filter_map(|&i| modified[i]).max();
+            let newest = members.iter().filter_map(|&i| mtimes[i].1).max();
             let key = (checkout.fingerprint(), newest, paths);
-            let fresh = self
-                .statuses
-                .get(&checkout.root)
-                .is_some_and(|s| s.key == key && s.at.elapsed() < GIT_REFRESH);
-            let repo = crate::git::open_repo(&checkout.root);
+            let fresh = self.statuses.get(&checkout.root).is_some_and(|s| s.key == key);
             if !fresh {
+                #[cfg(test)]
+                {
+                    self.status_scans += 1;
+                }
+                let repo = crate::git::open_repo(&checkout.root);
                 let changed = repo.as_ref().and_then(|r| changed_files(r, &checkout.root, &key.2));
-                self.statuses
-                    .insert(checkout.root.clone(), GitStatus { key, at: Instant::now(), changed });
+                let (branch, commit) = repo.as_ref().and_then(repo_head).unwrap_or_default();
+                let default_branch = repo.as_ref().is_some_and(|r| {
+                    branch.as_deref().is_some_and(|b| b == crate::git::default_branch_name(r))
+                });
+                self.statuses.insert(
+                    checkout.root.clone(),
+                    GitStatus { key, changed, branch, commit, default_branch },
+                );
             }
-            let changed = self.statuses.get(&checkout.root).and_then(|s| s.changed.as_ref());
-            let (branch, commit) = repo.as_ref().and_then(repo_head).unwrap_or_default();
-            let default_branch = repo.as_ref().is_some_and(|r| {
-                branch.as_deref().is_some_and(|b| b == crate::git::default_branch_name(r))
-            });
+            let Some(status) = self.statuses.get(&checkout.root) else { continue };
+            let changed = status.changed.as_ref();
             let main_checkout = checkout.main_checkout();
             for &i in &members {
                 let source = &sources[i];
@@ -261,9 +280,9 @@ impl Prober {
                 out[i].git = Some(GitInfo {
                     root: checkout.root.clone(),
                     main_checkout: main_checkout.clone(),
-                    branch: branch.clone(),
-                    default_branch,
-                    commit: commit.get(..7).unwrap_or(&commit).to_owned(),
+                    branch: status.branch.clone(),
+                    default_branch: status.default_branch,
+                    commit: status.commit.get(..7).unwrap_or(&status.commit).to_owned(),
                     uncommitted,
                 });
             }
@@ -297,8 +316,8 @@ mod tests {
         dirs.iter().map(|d| Source { dir: d.to_path_buf(), sdk: None }).collect()
     }
 
-    fn newest(dir: &Path, _sdk: Option<&Path>) -> Option<SystemTime> {
-        mtime(dir)
+    fn newest(dir: &Path) -> (Option<SystemTime>, Option<SystemTime>) {
+        super::super::manager::walk_newest_mtime(dir)
     }
 
     #[test]
@@ -482,5 +501,155 @@ mod tests {
         let g = info[0].git.as_ref().unwrap();
         assert_eq!(g.branch.as_deref(), Some("main"));
         assert!(!g.default_branch);
+    }
+
+    #[test]
+    fn caches_shared_sdk_walk_and_skips_idle_gix_scans() {
+        use std::{
+            sync::atomic::{AtomicUsize, Ordering},
+            time::Duration,
+        };
+
+        let tmp = crate::git::tests::tmp();
+        let main = tmp.0.join("repo");
+        let sdk_root = main.join("plugins/sdk");
+        std::fs::create_dir_all(sdk_root.join("src")).unwrap();
+        std::fs::write(sdk_root.join("src/lib.rs"), "pub const V: u32 = 1;\n").unwrap();
+
+        let mut srcs = Vec::with_capacity(37);
+        for p in 0..37 {
+            let pdir = main.join(format!("plugins/p{p:02}"));
+            std::fs::create_dir_all(pdir.join("src")).unwrap();
+            std::fs::write(pdir.join("src/lib.rs"), "pub fn f() {}\n").unwrap();
+            srcs.push(Source { dir: pdir, sdk: Some(sdk_root.clone()) });
+        }
+        git(&main, &["init", "-q", "-b", "main"]);
+        git(&main, &["add", "."]);
+        git(&main, &["commit", "-q", "-m", "init"]);
+
+        let sdk_walks = AtomicUsize::new(0);
+        let newest_fn = |dir: &Path| {
+            if dir == sdk_root {
+                sdk_walks.fetch_add(1, Ordering::Relaxed);
+            }
+            newest(dir)
+        };
+
+        let mut prober = Prober::default();
+        let info = prober.probe(&srcs, newest_fn);
+        assert_eq!(sdk_walks.swap(0, Ordering::Relaxed), 1, "shared SDK walked once per probe");
+        assert_eq!(prober.status_scans, 1);
+        assert_eq!(info[0].git.as_ref().unwrap().uncommitted, Some(0));
+
+        // Repeated idle probes walk the shared SDK once each and skip gix completely.
+        for _ in 0..5 {
+            let idle = prober.probe(&srcs, newest_fn);
+            assert_eq!(idle[0].git.as_ref().unwrap().uncommitted, Some(0));
+        }
+        assert_eq!(sdk_walks.swap(0, Ordering::Relaxed), 5);
+        assert_eq!(prober.status_scans, 1, "idle re-probes must skip gix");
+
+        // Editing a plugin source invalidates GitStatus and reports uncommitted work.
+        let p00_lib = main.join("plugins/p00/src/lib.rs");
+        std::fs::write(&p00_lib, "pub fn f() { /* edited */ }\n").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&p00_lib)
+            .unwrap()
+            .set_modified(SystemTime::now() + Duration::from_secs(2))
+            .unwrap();
+        let edited = prober.probe(&srcs, newest_fn);
+        assert_eq!(prober.status_scans, 2);
+        assert_eq!(edited[0].git.as_ref().unwrap().uncommitted, Some(1));
+        assert_eq!(edited[1].git.as_ref().unwrap().uncommitted, Some(0));
+
+        // Committing updates via checkout.fingerprint() even without touching source mtimes.
+        let prev_commit = edited[0].git.as_ref().unwrap().commit.clone();
+        git(&main, &["add", "."]);
+        git(&main, &["commit", "-q", "-m", "edit p00"]);
+        let committed = prober.probe(&srcs, newest_fn);
+        assert_eq!(prober.status_scans, 3);
+        let g = committed[0].git.as_ref().unwrap();
+        assert_eq!(g.uncommitted, Some(0));
+        assert_ne!(g.commit, prev_commit);
+    }
+
+    #[test]
+    fn deleting_older_tracked_file_invalidates_git_status() {
+        use std::time::Duration;
+
+        let tmp = crate::git::tests::tmp();
+        let main = tmp.0.join("repo");
+        let plugin = main.join("plugins/a");
+        std::fs::create_dir_all(&plugin).unwrap();
+        let older = plugin.join("older.rs");
+        let newer = plugin.join("newer.rs");
+        std::fs::write(&older, "1\n").unwrap();
+        std::fs::write(&newer, "2\n").unwrap();
+
+        let now = SystemTime::now();
+        let older_time = now - Duration::from_secs(60);
+        let newer_time = now - Duration::from_secs(10);
+        std::fs::File::options()
+            .write(true)
+            .open(&older)
+            .unwrap()
+            .set_modified(older_time)
+            .unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&newer)
+            .unwrap()
+            .set_modified(newer_time)
+            .unwrap();
+        std::fs::File::open(&plugin).unwrap().set_modified(newer_time).unwrap();
+
+        git(&main, &["init", "-q", "-b", "main"]);
+        git(&main, &["add", "."]);
+        git(&main, &["commit", "-q", "-m", "init"]);
+
+        let mut prober = Prober::default();
+        let first = prober.probe(&sources(&[&plugin]), newest);
+        assert_eq!(first[0].git.as_ref().unwrap().uncommitted, Some(0));
+        assert_eq!(prober.status_scans, 1);
+
+        // Deleting the older file leaves newest_file unchanged, but bumps the folder mtime.
+        std::fs::remove_file(&older).unwrap();
+        let second = prober.probe(&sources(&[&plugin]), newest);
+        assert_eq!(second[0].modified, first[0].modified, "newest file mtime did not move");
+        assert_eq!(prober.status_scans, 2);
+        assert_eq!(second[0].git.as_ref().unwrap().uncommitted, Some(1));
+    }
+
+    #[test]
+    fn deleting_untracked_file_invalidates_git_status() {
+        use std::time::Duration;
+
+        let tmp = crate::git::tests::tmp();
+        let main = tmp.0.join("repo");
+        let plugin = main.join("plugins/a");
+        std::fs::create_dir_all(&plugin).unwrap();
+        let keep = plugin.join("keep.rs");
+        std::fs::write(&keep, "1\n").unwrap();
+        git(&main, &["init", "-q", "-b", "main"]);
+        git(&main, &["add", "."]);
+        git(&main, &["commit", "-q", "-m", "init"]);
+
+        let scratch = plugin.join("scratch.rs");
+        std::fs::write(&scratch, "tmp\n").unwrap();
+        let past = SystemTime::now() - Duration::from_secs(10);
+        std::fs::File::options().write(true).open(&keep).unwrap().set_modified(past).unwrap();
+        std::fs::File::options().write(true).open(&scratch).unwrap().set_modified(past).unwrap();
+        std::fs::File::open(&plugin).unwrap().set_modified(past).unwrap();
+
+        let mut prober = Prober::default();
+        let with_untracked = prober.probe(&sources(&[&plugin]), newest);
+        assert_eq!(with_untracked[0].git.as_ref().unwrap().uncommitted, Some(1));
+        assert_eq!(prober.status_scans, 1);
+
+        std::fs::remove_file(&scratch).unwrap();
+        let after_delete = prober.probe(&sources(&[&plugin]), newest);
+        assert_eq!(prober.status_scans, 2);
+        assert_eq!(after_delete[0].git.as_ref().unwrap().uncommitted, Some(0));
     }
 }

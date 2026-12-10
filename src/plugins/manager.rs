@@ -496,9 +496,15 @@ fn combine_mtimes(a: Option<SystemTime>, b: Option<SystemTime>) -> Option<System
     }
 }
 
-/// Newest modification time of any non-hidden file under `dir` (skipping `target`).
-fn walk_newest_mtime(dir: &Path) -> Option<SystemTime> {
-    fn walk(dir: &Path, newest: &mut Option<SystemTime>) {
+/// Newest modification time under `dir` (skipping `target` and hidden entries):
+/// `(newest_file, newest_file_or_dir)`. Reading directory mtimes in the same
+/// walk lets `build_info::Prober` notice deleted files without extra scans,
+/// while rebuild staleness still keys on `newest_file`.
+pub(super) fn walk_newest_mtime(dir: &Path) -> (Option<SystemTime>, Option<SystemTime>) {
+    fn walk(dir: &Path, newest_file: &mut Option<SystemTime>, newest_any: &mut Option<SystemTime>) {
+        if let Ok(modified) = std::fs::metadata(dir).and_then(|m| m.modified()) {
+            *newest_any = (*newest_any).max(Some(modified));
+        }
         let Ok(entries) = std::fs::read_dir(dir) else { return };
         for entry in entries.flatten() {
             let path = entry.path();
@@ -507,21 +513,17 @@ fn walk_newest_mtime(dir: &Path) -> Option<SystemTime> {
                 continue;
             }
             if path.is_dir() {
-                walk(&path, newest);
+                walk(&path, newest_file, newest_any);
             } else if let Ok(modified) = entry.metadata().and_then(|m| m.modified()) {
-                *newest = Some(newest.map_or(modified, |n: SystemTime| n.max(modified)));
+                *newest_file = (*newest_file).max(Some(modified));
+                *newest_any = (*newest_any).max(Some(modified));
             }
         }
     }
-    let mut newest = None;
-    walk(dir, &mut newest);
-    newest
-}
-
-/// Newest modification time of a crate's sources (and the SDK's, which every
-/// plugin builds against).
-fn newest_source_mtime(dir: &Path, sdk: Option<&Path>) -> Option<SystemTime> {
-    combine_mtimes(walk_newest_mtime(dir), sdk.and_then(walk_newest_mtime))
+    let mut newest_file = None;
+    let mut newest_any = None;
+    walk(dir, &mut newest_file, &mut newest_any);
+    (newest_file, newest_any)
 }
 
 fn mtime(path: &Path) -> Option<SystemTime> {
@@ -541,7 +543,7 @@ fn sdk_for(origin: Origin) -> Option<PathBuf> {
 
 /// How often [`probe_sources`] looks even when nothing woke it: the folders
 /// watched don't cover the git state of every plugin's checkout (a user's or
-/// a project's plugin), and `git status` is redone this often anyway.
+/// a project's plugin), and `Prober` skips `git status` when nothing changed.
 const PROBE_BACKSTOP: Duration = Duration::from_secs(60);
 
 /// Keep each plugin's source info (newest file, git checkout) current for
@@ -568,7 +570,7 @@ async fn probe_sources(mut wake: UnboundedReceiver<()>, cx: &mut AsyncApp) {
                     .into_iter()
                     .map(|(origin, dir)| build_info::Source { dir, sdk: sdk_for(origin) })
                     .collect();
-                let infos = prober.probe(&sources, newest_source_mtime);
+                let infos = prober.probe(&sources, walk_newest_mtime);
                 (prober, infos)
             })
             .await;
@@ -1095,10 +1097,10 @@ fn find_stale_candidates_with_sdk(
     candidates
         .into_iter()
         .filter_map(|StaleCandidate { key, origin, dir, wasm, built }| {
-            let sdk_mtime = *sdk_mtimes
-                .entry(origin)
-                .or_insert_with(|| sdk_path_for(origin).as_deref().and_then(walk_newest_mtime));
-            let newest = combine_mtimes(walk_newest_mtime(&dir), sdk_mtime);
+            let sdk_mtime = *sdk_mtimes.entry(origin).or_insert_with(|| {
+                sdk_path_for(origin).as_deref().and_then(|p| walk_newest_mtime(p).0)
+            });
+            let newest = combine_mtimes(walk_newest_mtime(&dir).0, sdk_mtime);
             let wasm_time = mtime(&wasm);
             // Never rebuild sources we already tried (a failed
             // first build would otherwise retry on every tick).

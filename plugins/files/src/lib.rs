@@ -64,8 +64,9 @@ const ID: &str = "hal.files";
 /// The panel, as a reference.
 const PANEL: &str = "panel:hal.files/files";
 /// Every pane's [`Saved`], and the thread you were last in: all of it in
-/// session state (reloads, crashes, restarts in place), and what lasts
-/// ([`Saved::lasting`]) in the plugin's storage on disk too, for after quitting.
+/// session state (reloads, crashes, restarts in place), and each pane's
+/// lasting state ([`Saved::lasting`]) in the plugin's storage on disk too,
+/// for after quitting.
 const STATE_KEY: &str = "panes";
 /// Session state from before panes had their own: one [`Saved`].
 const LEGACY_KEY: &str = "view";
@@ -122,7 +123,7 @@ impl State {
     fn lasting(&self) -> State {
         State {
             panes: self.panes.iter().map(|(key, saved)| (key.clone(), saved.lasting())).collect(),
-            last_thread: self.last_thread.clone(),
+            last_thread: None,
         }
     }
 }
@@ -301,12 +302,10 @@ impl Plugin for Files {
 
     fn on_host_event(&mut self, event: HostEvent) {
         match event {
-            // Claude just finished changing things: look again soon.
-            HostEvent::TurnFinished(_) => {
-                for pane in self.panes.values_mut() {
-                    pane.stale = true;
-                    pane.relist = true;
-                    pane.marks_stale = true;
+            // A turn just finished: look again soon in panes showing its folder.
+            HostEvent::TurnFinished(thread) => {
+                if let Some(location) = host::thread_location(&thread) {
+                    self.invalidate_for_location(&location);
                 }
             }
             // Files changed in a folder a pane shows, or its repository's
@@ -424,13 +423,29 @@ impl Files {
         }
     }
 
+    fn invalidate_for_location(&mut self, location: &host::WorkLocation) {
+        for pane in self.panes.values_mut().filter(|p| p.overlaps_location(location)) {
+            pane.stale = true;
+            pane.relist = true;
+            pane.marks_stale = true;
+        }
+    }
+
+    /// Disk KV payload to write for `state`, or `None` when disk is already up to date.
+    fn disk_payload(&self, state: &State) -> Option<String> {
+        if self.on_disk.is_none() && state.panes.is_empty() {
+            return None;
+        }
+        let lasting = util::save(&state.lasting())?;
+        (self.on_disk.as_deref() != Some(lasting.as_str())).then_some(lasting)
+    }
+
     fn save(&mut self) {
         let state = self.saved_state();
         session::save(STATE_KEY, &state);
-        let lasting = util::save(&state.lasting());
-        if lasting.is_some() && self.on_disk != lasting {
-            host::kv_set(STATE_KEY, lasting.as_deref());
-            self.on_disk = lasting;
+        if let Some(lasting) = self.disk_payload(&state) {
+            host::kv_set(STATE_KEY, Some(&lasting));
+            self.on_disk = Some(lasting);
         }
     }
 
@@ -1034,5 +1049,130 @@ mod tests {
     #[test]
     fn fingerprint_sees_boundaries() {
         assert_ne!(fingerprint(&paths(&["ab", "c"])), fingerprint(&paths(&["a", "bc"])));
+    }
+
+    #[test]
+    fn thread_switches_stay_in_session_state_and_skip_disk_kv() {
+        let mut files = Files::default();
+        // Empty initial state with nothing on disk skips disk KV even after thread switches.
+        files.sh.last_thread = Some("thread-init".into());
+        assert_eq!(files.disk_payload(&files.saved_state()), None);
+
+        let saved = Saved { pinned: Some("/tmp/repo-a".into()), ..Saved::default() };
+        files.panes.insert(
+            "hal.layouts/pane-1".into(),
+            Pane::restored("hal.layouts/pane-1".into(), saved),
+        );
+        let initial = files.disk_payload(&files.saved_state());
+        assert!(initial.is_some(), "opening the first pane writes disk KV");
+        files.on_disk = initial;
+
+        let mut kv_writes = 0usize;
+        for i in 0..50 {
+            files.sh.last_thread = Some(format!("thread-{i}"));
+            if let Some(payload) = files.disk_payload(&files.saved_state()) {
+                kv_writes += 1;
+                files.on_disk = Some(payload);
+            }
+        }
+        assert_eq!(kv_writes, 0, "thread switches must not rewrite disk KV");
+
+        // Hot-reload (`save_state`) and session state (`saved_state`) keep `last_thread`.
+        let hot = util::restore::<State>(files.save_state()).unwrap();
+        assert_eq!(hot.last_thread.as_deref(), Some("thread-49"));
+        assert_eq!(files.saved_state().last_thread.as_deref(), Some("thread-49"));
+
+        // Expanding a folder, opening a pane, or closing a pane still changes disk KV.
+        files
+            .panes
+            .get_mut("hal.layouts/pane-1")
+            .unwrap()
+            .saved
+            .expanded
+            .entry("/tmp/repo-a".into())
+            .or_default()
+            .insert("src".into());
+        let after_expand = files.disk_payload(&files.saved_state());
+        assert!(after_expand.is_some());
+        files.on_disk = after_expand;
+
+        files.panes.insert(
+            "hal.layouts/pane-2".into(),
+            Pane::restored("hal.layouts/pane-2".into(), Saved::default()),
+        );
+        let after_open = files.disk_payload(&files.saved_state());
+        assert!(after_open.is_some());
+        files.on_disk = after_open;
+
+        files.panes.remove("hal.layouts/pane-2");
+        assert!(files.disk_payload(&files.saved_state()).is_some());
+    }
+
+    #[test]
+    fn turn_finished_invalidates_only_overlapping_panes() {
+        let make_pane = |key: &str, root: &str| {
+            let mut pane = Pane::restored(key.into(), Saved::default());
+            pane.set_root(Some(root.into()));
+            pane.stale = false;
+            pane.relist = false;
+            pane.marks_stale = false;
+            pane
+        };
+        let reset = |files: &mut Files| {
+            for pane in files.panes.values_mut() {
+                pane.stale = false;
+                pane.relist = false;
+                pane.marks_stale = false;
+            }
+        };
+        let invalidated = |files: &Files, key: &str| {
+            let p = &files.panes[key];
+            p.stale && p.relist && p.marks_stale
+        };
+
+        let loc = |dir: &str, checkout: Option<&str>, worktree: bool| host::WorkLocation {
+            dir: dir.into(),
+            checkout: checkout.map(str::to_owned),
+            branch: None,
+            commit: None,
+            worktree,
+            worktree_status: None,
+        };
+
+        let mut files = Files::default();
+        files.panes.insert("a".into(), make_pane("a", "/repo-a"));
+        files.panes.insert("a-sub".into(), make_pane("a-sub", "/repo-a/crates/app"));
+        files.panes.insert("b".into(), make_pane("b", "/repo-b"));
+
+        // TurnFinished in repo B leaves repo A panes untouched.
+        files.invalidate_for_location(&loc("/repo-b", Some("/repo-b"), false));
+        assert!(!invalidated(&files, "a"));
+        assert!(!invalidated(&files, "a-sub"));
+        assert!(invalidated(&files, "b"));
+
+        // TurnFinished in a worktree inside repo A invalidates repo A's pane only.
+        reset(&mut files);
+        files.invalidate_for_location(&loc(
+            "/repo-a/.hal/worktrees/feat/src",
+            Some("/repo-a/.hal/worktrees/feat"),
+            true,
+        ));
+        assert!(invalidated(&files, "a"));
+        assert!(!invalidated(&files, "a-sub"));
+        assert!(!invalidated(&files, "b"));
+
+        // TurnFinished in a subfolder inside pane a-sub invalidates both a and a-sub.
+        reset(&mut files);
+        files.invalidate_for_location(&loc("/repo-a/crates/app/src", Some("/repo-a"), false));
+        assert!(invalidated(&files, "a"));
+        assert!(invalidated(&files, "a-sub"));
+        assert!(!invalidated(&files, "b"));
+
+        // Similar prefix folder does not match.
+        reset(&mut files);
+        files.invalidate_for_location(&loc("/repo-a-extra", Some("/repo-a-extra"), false));
+        assert!(!invalidated(&files, "a"));
+        assert!(!invalidated(&files, "a-sub"));
+        assert!(!invalidated(&files, "b"));
     }
 }
