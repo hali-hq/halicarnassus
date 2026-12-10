@@ -299,13 +299,32 @@ fun connectionLine(state: ConnectionState): String = when (state) {
  * finger about to tap (#592).
  */
 @Composable
-fun ConnectionBanner(machine: Machine, modifier: Modifier = Modifier) {
+fun ConnectionBanner(
+    machine: Machine,
+    modifier: Modifier = Modifier,
+    /** Drawn in the banner under its words, while it shows (what waits to send). */
+    below: (@Composable () -> Unit)? = null,
+) {
     // One column: callers draw it in a Box over the top of their content.
-    Column(modifier.fillMaxWidth()) { ConnectionBannerRows(machine) }
+    Column(modifier.fillMaxWidth()) { ConnectionBannerRows(machine, below) }
+}
+
+/** What the connection banner says is wrong with [state]: null while it doesn't show. */
+@Composable
+fun connectionProblem(state: ConnectionState): String? = when (state) {
+    is ConnectionState.Waiting -> state.error
+    is ConnectionState.Connecting -> if (state.attempt > 0u) stringResource(R.string.status_connecting) else null
+    is ConnectionState.Refused -> state.message
+    is ConnectionState.Unreachable -> state.reason
+    else -> null
 }
 
 @Composable
-private fun ConnectionBannerRows(machine: Machine, modifier: Modifier = Modifier) {
+private fun ConnectionBannerRows(
+    machine: Machine,
+    below: (@Composable () -> Unit)?,
+    modifier: Modifier = Modifier,
+) {
     val colors = HalTheme.colors
     val state by machine.connection.collectAsStateWithLifecycle()
     val tailscaleOn by machine.tailscaleOn.collectAsStateWithLifecycle()
@@ -354,13 +373,7 @@ private fun ConnectionBannerRows(machine: Machine, modifier: Modifier = Modifier
             trackColor = colors.border,
         )
     }
-    val problem = when (val s = state) {
-        is ConnectionState.Waiting -> s.error
-        is ConnectionState.Connecting -> if (s.attempt > 0u) stringResource(R.string.status_connecting) else null
-        is ConnectionState.Refused -> s.message
-        is ConnectionState.Unreachable -> s.reason
-        else -> null
-    }
+    val problem = connectionProblem(state)
     AnimatedVisibility(problem != null, enter = expandVertically(), exit = shrinkVertically()) {
         val unknownDevice = (state as? ConnectionState.Waiting)?.unknownDevice == true
         val severe = state is ConnectionState.Refused || unknownDevice
@@ -406,6 +419,7 @@ private fun ConnectionBannerRows(machine: Machine, modifier: Modifier = Modifier
                         }
                     }
                 }
+                below?.invoke()
                 HorizontalDivider(color = tone.copy(alpha = 0.35f))
             }
         }

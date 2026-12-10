@@ -200,6 +200,7 @@ emulator). It refuses anything that isn't an emulator. Then it drives the app:
 - stop a running turn
 
 Each step checks what's on screen and that the app is still running. It
-prints `PASS` and leaves nothing running. On failure it saves a screenshot and
-the crash log in `/tmp/hal-smoke`. A run takes a few minutes, most of it the
+prints `PASS` and leaves nothing running. On failure it saves a screenshot, the
+screen's views, the crash and not-responding log and the fake hosts' logs in
+`/tmp/hal-smoke`. A run takes a few minutes, most of it the
 emulator's boot.

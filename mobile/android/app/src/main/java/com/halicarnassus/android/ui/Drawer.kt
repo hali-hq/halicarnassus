@@ -17,6 +17,8 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.navigationBars
@@ -54,6 +56,7 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -789,34 +792,47 @@ private fun MachineProjectsBody(
     val rows = remember(projects, threads) { projects.associate { it.path to threadRows(it, threads) } }
     val waiting = remember(projects, threads) { needsInputThreads(projects, threads) }
     val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+    // While the banner shows, it lists what waits to send under its own
+    // words: drawn over the top of the list, it would cover a section there.
+    val bannerShows = connectionProblem(connection) != null
+    // The held rows' height in the banner: the list starts that much lower, so
+    // they cover nothing. It changes as messages are held, sent or cancelled.
+    // When the banner comes or goes with messages held, it takes the place of
+    // the list's own "Waiting to send" section (a little shorter: no heading).
+    var heldRoomPx by remember { mutableIntStateOf(0) }
+    val heldRoom = if (bannerShows && pending.isNotEmpty()) with(LocalDensity.current) { heldRoomPx.toDp() } else 0.dp
+    val pendingRows: @Composable () -> Unit = {
+        pending.forEach { item ->
+            // A photo sent on its own has no text.
+            val said = item.text.ifEmpty { "\uD83D\uDCF7" }
+            val text = if (item.thread == null) {
+                stringResource(R.string.pending_new_thread, said)
+            } else {
+                val title = threads[item.thread]?.title ?: stringResource(R.string.untitled_thread)
+                stringResource(R.string.pending_in_thread, title, said)
+            }
+            val cancellable = com.halicarnassus.android.data.isHeldUnsent(heldOps, item.op)
+            PendingRow(
+                text,
+                onCancel = if (cancellable) ({ machine.cancel(item) }) else null,
+                subtitle = stringResource(
+                    if (cancellable) R.string.pending_waiting else R.string.pending_sending,
+                ),
+                icon = if (cancellable) Icons.Outlined.Schedule else Icons.Rounded.ArrowUpward,
+            )
+        }
+    }
     Box(Modifier.fillMaxSize()) {
         Column(Modifier.fillMaxSize()) {
-            if (pending.isNotEmpty()) {
+            Spacer(Modifier.height(heldRoom))
+            if (pending.isNotEmpty() && !bannerShows) {
                 Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
                     Text(
                         stringResource(R.string.pending_heading),
                         style = MaterialTheme.typography.labelLarge,
                         color = colors.accent,
                     )
-                    pending.forEach { item ->
-                        // A photo sent on its own has no text.
-                        val said = item.text.ifEmpty { "\uD83D\uDCF7" }
-                        val text = if (item.thread == null) {
-                            stringResource(R.string.pending_new_thread, said)
-                        } else {
-                            val title = threads[item.thread]?.title ?: stringResource(R.string.untitled_thread)
-                            stringResource(R.string.pending_in_thread, title, said)
-                        }
-                        val cancellable = com.halicarnassus.android.data.isHeldUnsent(heldOps, item.op)
-                        PendingRow(
-                            text,
-                            onCancel = if (cancellable) ({ machine.cancel(item) }) else null,
-                            subtitle = stringResource(
-                                if (cancellable) R.string.pending_waiting else R.string.pending_sending,
-                            ),
-                            icon = if (cancellable) Icons.Outlined.Schedule else Icons.Rounded.ArrowUpward,
-                        )
-                    }
+                    pendingRows()
                 }
                 HorizontalDivider(color = colors.border)
             }
@@ -858,7 +874,20 @@ private fun MachineProjectsBody(
             }
         }
         // Over the top, taking no room: it never moves what's under a finger (#592).
-        ConnectionBanner(machine)
+        ConnectionBanner(
+            machine,
+            below = if (pending.isEmpty()) {
+                null
+            } else {
+                {
+                    Column(
+                        Modifier
+                            .onSizeChanged { heldRoomPx = it.height }
+                            .padding(start = 17.dp, end = 8.dp, bottom = 8.dp),
+                    ) { pendingRows() }
+                }
+            },
+        )
     }
 }
 
