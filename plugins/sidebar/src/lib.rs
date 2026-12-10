@@ -876,6 +876,30 @@ impl Plugin for Sidebar {
         }
         let mut others_row = None;
         if now_tab {
+            let remote_rows: HashMap<&str, &RemoteThread> = shares
+                .iter()
+                .flatten()
+                .flat_map(|s| s.threads.iter().map(|rt| (rt.summary.id.as_str(), rt)))
+                .collect();
+            let decorate = |t: &ThreadSummary, key: &str| {
+                let id = t.id.as_str();
+                // Its pin and group matter only to its hover info and menu.
+                let looked_at =
+                    [&self.hovered, &self.menu].iter().any(|s| s.as_deref() == Some(key));
+                let in_group = |pinned: &[String], threads: &[String]| {
+                    threads.iter().any(|x| x == id) && pinned.iter().any(|x| x == id)
+                };
+                let place = Place {
+                    row: Row::new(t, 0, t.updated_at),
+                    pinned: looked_at
+                        && (projectless.iter().any(|g| in_group(&g.pinned, &g.threads))
+                            || projects.iter().any(|p| in_group(&p.pinned, &p.threads))),
+                    projectless: looked_at
+                        && projectless.iter().any(|g| g.threads.iter().any(|x| x == id)),
+                    activity: activity.get(id),
+                };
+                self.now_decor(t, place, remote_rows.get(id).copied(), key)
+            };
             let (rows, now_entries, others) = now::now_list(
                 list,
                 &now::Now {
@@ -907,6 +931,7 @@ impl Plugin for Sidebar {
                     highlighted: highlighted_thread,
                     cursor: cursor.as_ref(),
                     now,
+                    decorate: &decorate,
                 },
             );
             list = rows;
@@ -934,7 +959,9 @@ impl Plugin for Sidebar {
                 matches!(e, Entry::Thread(t) | Entry::RemoteThread(t) if *t == moving.thread)
             })
         });
-        self.menu.take_if(|id| {
+        self.menu.take_if(|key| {
+            // A waiting worker's copy on "Now" opens its own.
+            let id = key.strip_prefix(now::NESTED).unwrap_or(key);
             !entries
                 .iter()
                 .any(|(e, _)| matches!(e, Entry::Thread(t) | Entry::RemoteThread(t) if t == id))
@@ -1455,6 +1482,9 @@ impl Plugin for Sidebar {
             }
             "tab-now" | "tab-all" => {
                 self.cursor = None;
+                // The rows under the pointer and with a menu are gone.
+                self.hovered = None;
+                self.menu = None;
                 self.scope.set_all_threads(name == "tab-all");
             }
             "archived" => {
@@ -1867,8 +1897,6 @@ impl Sidebar {
                     None => return,
                 },
             },
-            // "Now" draws no title editor or chooser.
-            ("rename" | "move", _) if self.now_shown => return,
             ("rename", Entry::Thread(id)) => action("rename", id),
             ("fork", Entry::Thread(id)) => action("fork", id),
             ("move", Entry::Thread(id)) => action("move-menu", id),
@@ -1916,21 +1944,12 @@ impl Sidebar {
                 format!("{}{} move", key("prev"), key("next")),
                 format!("{} open", key("open")),
             ],
-            // "Now": only the keys that work there.
-            _ if self.now_shown => vec![
-                format!("{}{} move", key("prev"), key("next")),
-                format!("{} open", key("open")),
-                format!("{} archive", key("archive")),
-            ],
-            _ => vec![
-                format!("{}{} move", key("prev"), key("next")),
-                format!("{} open", key("open")),
-                format!("{}{} fold", key("fold"), key("unfold")),
-                format!("{} rename", key("rename")),
-                format!("{} move to project", key("move")),
-                format!("{} archive", key("archive")),
-                format!("{} new", key("new-in")),
-            ],
+            _ => thread_hint_keys(self.now_shown)
+                .into_iter()
+                .map(|(keys, what)| {
+                    format!("{} {what}", keys.iter().map(|k| key(k)).collect::<String>())
+                })
+                .collect(),
         };
         div()
             .flex_none()
@@ -1948,6 +1967,25 @@ impl Sidebar {
             self.scroll_to_cursor();
         }
     }
+}
+
+/// The keys a local thread's hint line names, with what they do. "Now" has
+/// no folds and no projects to start a thread in.
+fn thread_hint_keys(now: bool) -> Vec<(&'static [&'static str], &'static str)> {
+    let mut hints: Vec<(&'static [&'static str], &'static str)> =
+        vec![(&["prev", "next"], "move"), (&["open"], "open")];
+    if !now {
+        hints.push((&["fold", "unfold"], "fold"));
+    }
+    hints.extend([
+        (&["rename"][..], "rename"),
+        (&["move"][..], "move to project"),
+        (&["archive"][..], "archive"),
+    ]);
+    if !now {
+        hints.push((&["new-in"], "new"));
+    }
+    hints
 }
 
 /// Hand the keyboard back to the workspace's thread pane (if shown on screen).
@@ -2434,7 +2472,8 @@ impl Sidebar {
                         ),
                 )
             })
-            .hover(|s| s.bg("surface-hover").text_color("text"))
+            // Only the background: a text color would override the marks'.
+            .hover(|s| s.bg("surface-hover"))
             .when(cursor, |d| d.bg("selection").text_color("text"))
             .on_click(action("select", &thread.id))
             .on_cmd_click(action("open-choosing", &thread.id))
@@ -2477,28 +2516,8 @@ impl Sidebar {
                 }),
                 |d, (branch, status)| d.child(branch_chip(branch, status, idle)),
             )
-            .when_some(started_by.filter(|_| !renaming), |d, name| {
-                d.child(
-                    div()
-                        .flex_none()
-                        .max_w(80.)
-                        .truncate()
-                        .text_xs()
-                        .text_color("text-faint")
-                        .tooltip(format!("Started by the {name} plugin"))
-                        .child(name.to_owned()),
-                )
-            })
-            .when(thread.background && !renaming && hovered, |d| {
-                d.child(
-                    div()
-                        .flex_none()
-                        .flex_row()
-                        .items_center()
-                        .tooltip("Background thread (finished alerts and unseen badges muted)")
-                        .child(icon("bell-off").size(11.).text_color("text-faint")),
-                )
-            })
+            .when_some(started_by.filter(|_| !renaming), |d, name| d.child(started_by_label(name)))
+            .when(thread.background && !renaming && hovered, |d| d.child(background_bell()))
             // Folded: how many subthreads it hides.
             .when(place.row.hidden > 0 && !renaming, |d| {
                 let hidden = place.row.hidden;
@@ -2535,31 +2554,7 @@ impl Sidebar {
             } else if !hovered && let Some(mark) = idle_mark(place.unseen(), place.subthreads()) {
                 mark
             } else if hovered {
-                div()
-                    .flex_row()
-                    .gap(2.)
-                    .when(thread.title.is_some(), |d| {
-                        d.child(
-                            icon_button("fork")
-                                .size(18.)
-                                .tooltip("Fork: a new thread from this conversation so far")
-                                .on_click(action("fork", &thread.id)),
-                        )
-                    })
-                    .when(thread.title.is_some(), |d| {
-                        d.child(
-                            icon_button("pencil")
-                                .size(18.)
-                                .tooltip("Rename")
-                                .on_click(action("rename", &thread.id)),
-                        )
-                    })
-                    .child(
-                        icon_button("archive")
-                            .size(18.)
-                            .tooltip("Archive (find it again under Archived)")
-                            .on_click(action("archive", &thread.id)),
-                    )
+                hover_buttons(thread)
             } else {
                 // Its subthreads' activity counts, as for its place.
                 text(util::short_age(now.saturating_sub(place.row.latest)))
@@ -2572,6 +2567,64 @@ impl Sidebar {
             .when_some(self.moving.as_ref().filter(|m| m.thread == thread.id), |d, m| {
                 d.child(move_menu(m))
             })
+    }
+
+    /// A "Now" row's [`now::Decor`]: what its tree row would show on hover,
+    /// and its menus. `remote`: its paired computer's record, for a thread
+    /// there. `key`: what its hover and menu go by ([`now::Now::decorate`]).
+    /// Reads its location and tasks only while hovered.
+    fn now_decor(
+        &self,
+        thread: &ThreadSummary,
+        place: Place,
+        remote: Option<&RemoteThread>,
+        key: &str,
+    ) -> now::Decor {
+        let id = thread.id.as_str();
+        // A waiting worker's copy (its key isn't its id) leaves the editors
+        // to its own row.
+        let own = key == id;
+        let hovered = self.hovered.as_deref() == Some(key);
+        let renaming = own && self.renaming.as_ref().is_some_and(|r| r.thread == id);
+        let mut info = Vec::new();
+        if hovered && !renaming {
+            let idle = place.need().is_none() && !place.running() && !place.unseen();
+            let branch = match remote {
+                Some(rt) => rt.branch.clone().map(|b| (b, rt.worktree_status)),
+                None => host::thread_location(id)
+                    .filter(|l| l.worktree && !place.projectless)
+                    .and_then(|l| Some((l.branch.or(l.commit)?, l.worktree_status))),
+            };
+            info.extend(branch.map(|(b, status)| branch_chip(b, status, idle)));
+            if let Some(ThreadParent::Plugin(p)) = &thread.parent {
+                info.push(started_by_label(plugin_name(&self.plugin_names, p)));
+            }
+            if remote.is_none() && !place.running() {
+                let (agents, commands) = count_background_tasks(&host::thread_tasks(id));
+                info.extend((agents > 0).then(|| background_agent_chip(agents)));
+                info.extend((commands > 0).then(|| background_command_chip(commands)));
+            }
+            info.extend(thread.background.then(background_bell));
+        }
+        let menu = (self.menu.as_deref() == Some(key)).then(|| match remote {
+            Some(rt) => remote::row_menu(
+                thread,
+                false,
+                host::remote_pinned(&rt.project).iter().any(|p| p == id),
+                0,
+                false,
+                remote::MenuCaps::for_thread(id),
+            ),
+            None => row_menu(thread, place),
+        });
+        let moving = self.moving.as_ref().filter(|m| own && m.thread == id).map(move_menu);
+        now::Decor {
+            hovered,
+            renaming,
+            info,
+            buttons: remote.is_none().then(|| hover_buttons(thread)),
+            overlay: menu.or(moving),
+        }
     }
 
     fn save_remote_collapsed(&self) {
@@ -2680,7 +2733,8 @@ impl Sidebar {
                         ),
                 )
             })
-            .hover(|s| s.bg("surface-hover").text_color("text"))
+            // Only the background: a text color would override the marks'.
+            .hover(|s| s.bg("surface-hover"))
             .when(cursor, |d| d.bg("selection").text_color("text"))
             .on_click(action("select", &thread.id))
             .on_cmd_click(action("open-choosing", &thread.id))
@@ -2760,6 +2814,57 @@ impl Sidebar {
                 d.child(move_menu(m))
             })
     }
+}
+
+/// A thread row's buttons on hover, in place of its age.
+fn hover_buttons(thread: &ThreadSummary) -> El {
+    div()
+        .flex_row()
+        .gap(2.)
+        .when(thread.title.is_some(), |d| {
+            d.child(
+                icon_button("fork")
+                    .size(18.)
+                    .tooltip("Fork: a new thread from this conversation so far")
+                    .on_click(action("fork", &thread.id)),
+            )
+        })
+        .when(thread.title.is_some(), |d| {
+            d.child(
+                icon_button("pencil")
+                    .size(18.)
+                    .tooltip("Rename")
+                    .on_click(action("rename", &thread.id)),
+            )
+        })
+        .child(
+            icon_button("archive")
+                .size(18.)
+                .tooltip("Archive (find it again under Archived)")
+                .on_click(action("archive", &thread.id)),
+        )
+}
+
+/// The plugin that started a thread, quietly after its title.
+fn started_by_label(name: &str) -> El {
+    div()
+        .flex_none()
+        .max_w(80.)
+        .truncate()
+        .text_xs()
+        .text_color("text-faint")
+        .tooltip(format!("Started by the {name} plugin"))
+        .child(name.to_owned())
+}
+
+/// A background thread's muted bell, on hover.
+fn background_bell() -> El {
+    div()
+        .flex_none()
+        .flex_row()
+        .items_center()
+        .tooltip("Background thread (finished alerts and unseen badges muted)")
+        .child(icon("bell-off").size(11.).text_color("text-faint"))
 }
 
 /// The mark for an idle thread's row: its subthreads' mark (see
@@ -4281,6 +4386,16 @@ mod tests {
         assert_eq!(pinned, 4);
         // o's activity is its own once w is pinned away.
         assert_eq!(rows[6].2, 3);
+    }
+
+    #[test]
+    fn now_hints_name_rename_and_move_but_no_folds() {
+        let what = |now| thread_hint_keys(now).into_iter().map(|(_, w)| w).collect::<Vec<_>>();
+        assert_eq!(what(true), ["move", "open", "rename", "move to project", "archive"]);
+        assert_eq!(
+            what(false),
+            ["move", "open", "fold", "rename", "move to project", "archive", "new"]
+        );
     }
 
     #[test]

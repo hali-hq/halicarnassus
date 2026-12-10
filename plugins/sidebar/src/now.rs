@@ -65,16 +65,85 @@ pub(super) fn start_of_today(now: u64, offset: i32) -> u64 {
     (local - local.rem_euclid(86_400) - i64::from(offset)).max(0).cast_unsigned()
 }
 
-/// The listed buckets' threads, each most recent first, and how many are older.
+/// The thread a background subthread's work shows under: its nearest
+/// ancestor among `by_id` that isn't a background subthread, or the top one
+/// it reaches when a parent is archived or not known. None for a thread that
+/// isn't a background subthread, or whose own parent isn't in `by_id`: that
+/// one keeps its own row.
+fn rolls_up_to<'a>(
+    thread: &ThreadSummary,
+    by_id: &HashMap<&str, &'a ThreadSummary>,
+) -> Option<&'a str> {
+    let background_parent = |t: &ThreadSummary| match &t.parent {
+        Some(ThreadParent::Thread(p)) if t.background => Some(p.clone()),
+        _ => None,
+    };
+    let mut parent = background_parent(thread)?;
+    let mut reached: Option<&'a ThreadSummary> = None;
+    // Bounded, in case the parents ever loop.
+    for _ in 0..by_id.len() {
+        let Some(up) = by_id.get(parent.as_str()).copied() else {
+            return reached.map(|t| t.id.as_str());
+        };
+        reached = Some(up);
+        match background_parent(up) {
+            Some(next) => parent = next,
+            None => return Some(up.id.as_str()),
+        }
+    }
+    None
+}
+
+/// The tab's rows: the listed buckets' threads, each most recent first, how
+/// many are older, and the live (working or waiting) background workers each
+/// row stands for, most recent first.
+pub(super) struct Grouped<'a, 'b> {
+    pub groups: [Vec<&'b Candidate<'a>>; 4],
+    pub older: usize,
+    pub workers: HashMap<&'a str, Vec<&'a ThreadSummary>>,
+}
+
+/// Sorts `candidates` into the tab's buckets. A background subthread gets
+/// no row of its own unless it needs the user: while it runs, it puts its
+/// coordinator (see [`rolls_up_to`]) in "Working" with a count.
 pub(super) fn group<'a, 'b>(
     candidates: &'b [Candidate<'a>],
     activity: &HashMap<String, host::ThreadState>,
     today: u64,
-) -> ([Vec<&'b Candidate<'a>>; 4], usize) {
+) -> Grouped<'a, 'b> {
+    let by_id: HashMap<&str, &'a ThreadSummary> =
+        candidates.iter().map(|c| (c.thread.id.as_str(), c.thread)).collect();
+    let mut workers: HashMap<&'a str, Vec<&'a ThreadSummary>> = HashMap::new();
+    let mut rolled = std::collections::HashSet::new();
+    for c in candidates {
+        let Some(to) = rolls_up_to(c.thread, &by_id) else { continue };
+        let state = activity.get(&c.thread.id);
+        // One that waits keeps its own row in "Needs you" too.
+        let waits = state.is_some_and(|s| s.need().is_some());
+        if !waits {
+            rolled.insert(c.thread.id.as_str());
+        }
+        if waits || state.is_some_and(|s| s.running) {
+            workers.entry(to).or_default().push(c.thread);
+        }
+    }
+    for w in workers.values_mut() {
+        w.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
+    }
+    let runs = |t: &&ThreadSummary| works(activity.get(&t.id));
     let mut groups: [Vec<&Candidate>; 4] = Default::default();
     let mut older = 0;
     for c in candidates {
-        match bucket(c.thread, activity.get(&c.thread.id), today) {
+        if rolled.contains(c.thread.id.as_str()) {
+            continue;
+        }
+        let mut place = bucket(c.thread, activity.get(&c.thread.id), today);
+        if workers.get(c.thread.id.as_str()).is_some_and(|w| w.iter().any(runs))
+            && matches!(place, Bucket::Finished | Bucket::Today | Bucket::Older)
+        {
+            place = Bucket::Working;
+        }
+        match place {
             Bucket::Older => older += 1,
             Bucket::NeedsYou => groups[0].push(c),
             Bucket::Finished => groups[1].push(c),
@@ -85,7 +154,7 @@ pub(super) fn group<'a, 'b>(
     for g in &mut groups {
         g.sort_by_key(|c| std::cmp::Reverse(c.thread.updated_at));
     }
-    (groups, older)
+    Grouped { groups, older, workers }
 }
 
 /// A row's second line: its place (its project with all projects, the
@@ -174,6 +243,21 @@ pub(super) fn elsewhere_text(others: &[Elsewhere]) -> String {
         .join("; ")
 }
 
+/// What the list adds to a row, as it does to the thread's tree row.
+#[derive(Default)]
+pub(super) struct Decor {
+    pub hovered: bool,
+    /// Its title editor takes the title's place.
+    pub renaming: bool,
+    /// Shown on hover only: its branch, the plugin that started it, its
+    /// background chips.
+    pub info: Vec<El>,
+    /// Shown on hover in place of its age: fork, rename, archive.
+    pub buttons: Option<El>,
+    /// Its right-click menu, or the move-to-project chooser.
+    pub overlay: Option<El>,
+}
+
 /// What the tab draws from.
 pub(super) struct Now<'a> {
     pub candidates: Vec<Candidate<'a>>,
@@ -186,13 +270,16 @@ pub(super) struct Now<'a> {
     pub highlighted: Option<&'a str>,
     pub cursor: Option<&'a Entry>,
     pub now: u64,
+    /// Each row's [`Decor`], by the key its hover and menu go by (its id,
+    /// or [`nested_key`] for a waiting worker's copy under its coordinator).
+    pub decorate: &'a dyn Fn(&ThreadSummary, &str) -> Decor,
 }
 
 /// The tab's rows, in `list`, the keyboard's entries, and the row for the
 /// other projects, which stays below the list.
 pub(super) fn now_list(mut list: El, now: &Now<'_>) -> (El, Vec<(Entry, usize)>, Option<El>) {
     let today = start_of_today(now.now, host::utc_offset());
-    let (groups, older) = group(&now.candidates, now.activity, today);
+    let Grouped { groups, older, workers } = group(&now.candidates, now.activity, today);
     let mut entries = Vec::new();
     let empty = groups.iter().all(Vec::is_empty);
     for ((bucket, heading, color), rows) in Bucket::LISTED.iter().zip(&groups) {
@@ -202,8 +289,27 @@ pub(super) fn now_list(mut list: El, now: &Now<'_>) -> (El, Vec<(Entry, usize)>,
         let mut section = div().flex_col().gap(1.).child(group_heading(heading, color, rows.len()));
         for c in rows {
             let entry = Entry::thread_entry(c.thread.id.clone());
-            section = section.child(now_row(c, *bucket, now, now.cursor == Some(&entry)));
+            let live = workers.get(c.thread.id.as_str()).map_or(&[][..], Vec::as_slice);
+            let running: Vec<&ThreadSummary> =
+                live.iter().copied().filter(|t| works(now.activity.get(&t.id))).collect();
+            section = section.child(now_row(c, *bucket, &running, now, now.cursor == Some(&entry)));
             entries.push((entry, 0));
+            if *bucket != Bucket::Working || live.is_empty() {
+                continue;
+            }
+            // Its workers, one level under it, on a thin line.
+            let mut nested = div().ml(15.).pl(8.).border_l(1.).border_color("border").flex_col();
+            for w in live {
+                let entry = Entry::thread_entry(w.id.clone());
+                // A waiting one's own row (in "Needs you") takes the keys and menus.
+                let waits = !running.iter().any(|r| r.id == w.id);
+                nested =
+                    nested.child(worker_row(w, now, !waits && now.cursor == Some(&entry), waits));
+                if !waits {
+                    entries.push((entry, 0));
+                }
+            }
+            section = section.child(nested);
         }
         list = list.child(section);
     }
@@ -250,7 +356,8 @@ pub(super) fn now_list(mut list: El, now: &Now<'_>) -> (El, Vec<(Entry, usize)>,
             .border_color("border")
             .text_xs()
             .text_color("text-muted")
-            .hover(|s| s.bg("surface-hover").text_color("text"))
+            // Text color left alone: it would override the marks' colors.
+            .hover(|s| s.bg("surface-hover"))
             .tooltip(format!(
                 "Other projects: {summary}. A click opens the thread that needs you most."
             ))
@@ -273,7 +380,14 @@ pub(super) fn now_list(mut list: El, now: &Now<'_>) -> (El, Vec<(Entry, usize)>,
     (list, entries, others)
 }
 
-fn now_row(c: &Candidate<'_>, bucket: Bucket, now: &Now<'_>, cursor: bool) -> El {
+/// `workers`: the running background workers it stands for.
+fn now_row(
+    c: &Candidate<'_>,
+    bucket: Bucket,
+    workers: &[&ThreadSummary],
+    now: &Now<'_>,
+    cursor: bool,
+) -> El {
     let thread = c.thread;
     let state = now.activity.get(&thread.id);
     let need = state.and_then(host::ThreadState::need);
@@ -286,10 +400,14 @@ fn now_row(c: &Candidate<'_>, bucket: Bucket, now: &Now<'_>, cursor: bool) -> El
     let mark = match (bucket, need) {
         (Bucket::NeedsYou, Some(need)) => Some(thread_need_mark(need)),
         (Bucket::Finished, _) => Some(thread_done_mark()),
+        // Its own turn ended unseen, its workers still run.
+        (Bucket::Working, _) if state.is_some_and(|s| s.idle_unseen) => Some(thread_done_mark()),
         (Bucket::Working, _) => Some(thread_working_mark()),
         _ => None,
     };
     let title = thread.title.clone().unwrap_or_else(|| "New thread".into());
+    let Decor { hovered, renaming, info, buttons, overlay } = (now.decorate)(thread, &thread.id);
+    let buttons = buttons.filter(|_| hovered && !renaming);
     div()
         .id(Entry::thread_entry(thread.id.clone()).node_id())
         .relative()
@@ -303,26 +421,34 @@ fn now_row(c: &Candidate<'_>, bucket: Bucket, now: &Now<'_>, cursor: bool) -> El
         .when(need.is_some() && !active && !cursor, |d| d.bg("warning-soft"))
         .when(need.is_some(), |d| d.child(needs_you_bar()))
         .when(active, |d| d.bg("surface-hover"))
-        .hover(|s| s.bg("surface-hover").text_color("text"))
+        // Text color left alone: it would override the marks' colors.
+        .hover(|s| s.bg("surface-hover"))
         .when(cursor, |d| d.bg("selection").text_color("text"))
         .on_click(super::action("select", &thread.id))
         .on_cmd_click(super::action("open-choosing", &thread.id))
-        .draggable_reference(Ref::thread(thread.id.clone()))
-        .tooltip(title.clone())
+        .on_right_click(super::action("row-menu", &thread.id))
+        .on_hover(super::action("hover", &thread.id))
+        // Renaming: the editor takes the row, and a drag selects text.
+        .when(!renaming, |d| {
+            d.draggable_reference(Ref::thread(thread.id.clone())).tooltip(title.clone())
+        })
         .child(
             div()
                 .flex_row()
                 .items_center()
                 .gap(8.)
                 .child(div().flex_none().w(14.).flex_row().items_center().children(mark))
-                .child(div().flex_1().min_w_0().truncate().child(title))
-                .child(
-                    div()
-                        .flex_none()
-                        .text_xs()
-                        .text_color("text-faint")
-                        .child(util::short_age(now.now.saturating_sub(thread.updated_at))),
-                ),
+                .child(if renaming {
+                    rename_editor(&thread.id)
+                } else {
+                    div().flex_1().min_w_0().truncate().child(title)
+                })
+                .when(hovered && !renaming, |d| d.children(info))
+                .when(!workers.is_empty() && !renaming, |d| d.child(worker_chip(workers)))
+                .child(match buttons {
+                    Some(buttons) => buttons,
+                    None => age(now.now, thread.updated_at),
+                }),
         )
         .when(place.is_some() || need_text.is_some(), |d| {
             d.child(
@@ -339,6 +465,93 @@ fn now_row(c: &Candidate<'_>, bucket: Bucket, now: &Now<'_>, cursor: bool) -> El
                     }),
             )
         })
+        .children(overlay)
+}
+
+/// A coordinator's live background worker, nested under its row. `waits`:
+/// it has its own row in "Needs you", which keeps its editor and menus.
+fn worker_row(thread: &ThreadSummary, now: &Now<'_>, cursor: bool, waits: bool) -> El {
+    let need = now.activity.get(&thread.id).and_then(host::ThreadState::need);
+    // A waiting one's copy hovers and opens its menu on its own key.
+    let key = if waits { nested_key(&thread.id) } else { thread.id.clone() };
+    let Decor { hovered, renaming, info, buttons, overlay } = (now.decorate)(thread, &key);
+    let title = thread.title.clone().unwrap_or_else(|| "New thread".into());
+    div()
+        // A waiting one's own row has its usual id.
+        .id(if waits { key.clone() } else { Entry::thread_entry(thread.id.clone()).node_id() })
+        .relative()
+        .flex_row()
+        .items_center()
+        .gap(8.)
+        .pl(6.)
+        .pr(6.)
+        .py(2.)
+        // As tall as with its hover buttons, so hovering moves nothing.
+        .min_h(22.)
+        .rounded(6.)
+        .text_xs()
+        .text_color("text-muted")
+        .when(now.highlighted == Some(thread.id.as_str()), |d| d.bg("surface-hover"))
+        // Text color left alone: it would override the marks' colors.
+        .hover(|s| s.bg("surface-hover"))
+        .when(cursor, |d| d.bg("selection").text_color("text"))
+        .on_click(super::action("select", &thread.id))
+        .on_cmd_click(super::action("open-choosing", &thread.id))
+        .on_right_click(super::action("row-menu", &key))
+        .on_hover(super::action("hover", &key))
+        .when(!renaming, |d| {
+            d.draggable_reference(Ref::thread(thread.id.clone())).tooltip(title.clone())
+        })
+        .child(need.map_or_else(thread_working_mark, thread_need_mark))
+        .child(if renaming {
+            rename_editor(&thread.id)
+        } else {
+            div().flex_1().min_w_0().truncate().child(title)
+        })
+        .when(hovered && !renaming, |d| d.children(info))
+        .child(match buttons.filter(|_| hovered && !renaming) {
+            Some(buttons) => buttons,
+            None => age(now.now, thread.updated_at),
+        })
+        .children(overlay)
+}
+
+/// The key a waiting worker's copy under its coordinator hovers and opens
+/// its menu by, apart from its own row in "Needs you".
+pub(super) fn nested_key(id: &str) -> String {
+    format!("{NESTED}{id}")
+}
+
+/// What starts a [`nested_key`].
+pub(super) const NESTED: &str = "now-worker-";
+
+/// A row's title editor, while it's renamed.
+fn rename_editor(id: &str) -> El {
+    div()
+        .flex_1()
+        .min_w_0()
+        .on_click_outside(super::action("rename-done", id))
+        .child(text_input(super::RENAME, "Thread title").max_lines(1).intercept(&["escape"]))
+}
+
+fn age(now: u64, at: u64) -> El {
+    div()
+        .flex_none()
+        .text_xs()
+        .text_color("text-faint")
+        .child(util::short_age(now.saturating_sub(at)))
+}
+
+/// Its turn runs and doesn't wait on the user (one that waits runs too).
+fn works(state: Option<&host::ThreadState>) -> bool {
+    state.is_some_and(|s| s.running && s.need().is_none())
+}
+
+/// The tree's background-agent chip, its tooltip naming the workers.
+fn worker_chip(workers: &[&ThreadSummary]) -> El {
+    let names: Vec<&str> =
+        workers.iter().map(|t| t.title.as_deref().unwrap_or("New thread")).collect();
+    background_agent_chip(workers.len()).tooltip(format!("Working: {}", names.join(", ")))
 }
 
 /// The thin amber bar on the left of a row that needs the user.
@@ -460,15 +673,210 @@ mod tests {
         .collect();
         let candidates: Vec<Candidate> =
             threads.iter().map(|t| Candidate { thread: t, project: "orbit" }).collect();
-        let (groups, older) = group(&candidates, &activity, today);
+        let Grouped { groups, older, workers } = group(&candidates, &activity, today);
         let ids = |ix: usize| groups[ix].iter().map(|c| c.thread.id.as_str()).collect::<Vec<_>>();
         // A background subthread waiting still needs you.
         assert_eq!(ids(0), ["waits"]);
         assert_eq!(ids(1), ["done"]);
-        assert_eq!(ids(2), ["build", "coord"]);
+        // The background builder shows under its coordinator, and so does
+        // the waiting one (its own row is in "Needs you").
+        assert_eq!(ids(2), ["coord"]);
+        assert_eq!(workers["coord"].len(), 2);
         assert_eq!(ids(3), ["today-later", "today"]);
         // Not known (a computer not fresh yet) and old: counted, not listed.
         assert_eq!(older, 2);
+    }
+
+    /// The ids in each listed bucket, and the worker counts, for `threads`
+    /// doing `states` (id, running, waiting, unseen), all of them today.
+    fn rolled(
+        threads: &[ThreadSummary],
+        states: &[(&str, bool, bool, bool)],
+    ) -> (Vec<Vec<String>>, HashMap<String, usize>) {
+        let activity: HashMap<String, host::ThreadState> =
+            states.iter().map(|&(id, r, w, u)| (id.to_owned(), state(r, w, u))).collect();
+        let candidates: Vec<Candidate> =
+            threads.iter().map(|t| Candidate { thread: t, project: "orbit" }).collect();
+        let g = group(&candidates, &activity, 0);
+        let ids = g
+            .groups
+            .iter()
+            .map(|rows| rows.iter().map(|c| c.thread.id.clone()).collect())
+            .collect();
+        (ids, g.workers.iter().map(|(k, v)| ((*k).to_owned(), v.len())).collect())
+    }
+
+    #[test]
+    fn background_workers_roll_up_into_their_coordinator() {
+        let threads = [
+            thread("coord", 10, None, false),
+            thread("w1", 11, Some("coord"), true),
+            thread("w2", 12, Some("coord"), true),
+            thread("nested", 13, Some("w2"), true),
+            thread("mine", 14, Some("coord"), false),
+            thread("quiet", 15, Some("coord"), true),
+        ];
+        // Two workers and one of theirs run; the coordinator itself is idle.
+        let (ids, workers) = rolled(
+            &threads,
+            &[
+                ("w1", true, false, false),
+                ("nested", true, false, false),
+                ("mine", true, false, false),
+                ("quiet", false, false, false),
+            ],
+        );
+        // The subthread the user started keeps its own row.
+        assert_eq!(ids[2], ["mine", "coord"]);
+        assert_eq!(workers["coord"], 2);
+        // No background subthread in Earlier today.
+        assert_eq!(ids[3], Vec::<String>::new());
+        // One worker: a count of 1.
+        let (ids, workers) = rolled(&threads, &[("w2", true, false, false)]);
+        assert_eq!(ids[2], ["coord"]);
+        assert_eq!(workers["coord"], 1);
+        // Nothing runs: the coordinator is in Earlier today, alone.
+        let (ids, workers) = rolled(&threads, &[]);
+        assert_eq!(ids[3], ["mine", "coord"]);
+        assert!(workers.is_empty());
+    }
+
+    #[test]
+    fn a_coordinator_finished_unseen_with_workers_running_is_working() {
+        let threads = [thread("coord", 10, None, false), thread("w1", 11, Some("coord"), true)];
+        let (ids, _) =
+            rolled(&threads, &[("coord", false, false, true), ("w1", true, false, false)]);
+        assert!(ids[1].is_empty());
+        assert_eq!(ids[2], ["coord"]);
+        // Its workers done: back to Finished.
+        let (ids, _) = rolled(&threads, &[("coord", false, false, true)]);
+        assert_eq!(ids[1], ["coord"]);
+    }
+
+    #[test]
+    fn a_waiting_worker_keeps_its_own_row() {
+        let threads = [
+            thread("coord", 10, None, false),
+            thread("asks", 11, Some("coord"), true),
+            thread("runs", 12, Some("coord"), true),
+        ];
+        // The host says one that waits on a permission runs too.
+        let (ids, workers) =
+            rolled(&threads, &[("asks", true, true, false), ("runs", true, false, false)]);
+        assert_eq!(ids[0], ["asks"]);
+        assert_eq!(ids[2], ["coord"]);
+        // Both live: the waiting one is nested under it too.
+        assert_eq!(workers["coord"], 2);
+        // The only worker waits: the coordinator isn't working.
+        let (ids, _) = rolled(&threads, &[("asks", true, true, false)]);
+        assert!(!works(Some(&state(true, true, false))));
+        assert_eq!(ids[0], ["asks"]);
+        assert!(ids[2].is_empty());
+    }
+
+    #[test]
+    fn a_worker_whose_coordinator_is_gone_keeps_its_own_row() {
+        // Its parent archived (not listed), and a worker of that worker.
+        let threads =
+            [thread("orphan", 10, Some("gone"), true), thread("sub", 11, Some("orphan"), true)];
+        let (ids, workers) =
+            rolled(&threads, &[("orphan", true, false, false), ("sub", true, false, false)]);
+        // The orphan is the top it can reach: it lists, with its worker's count.
+        assert_eq!(ids[2], ["orphan"]);
+        assert_eq!(workers["orphan"], 1);
+    }
+
+    fn row_of(decor: impl Fn() -> Decor, workers: &[&ThreadSummary]) -> String {
+        let t = thread("t1", 5, None, false);
+        let activity = HashMap::new();
+        let decorate = |_: &ThreadSummary, _: &str| decor();
+        let now = Now {
+            candidates: Vec::new(),
+            titles: HashMap::new(),
+            activity: &activity,
+            all_projects: false,
+            others: Vec::new(),
+            highlighted: None,
+            cursor: None,
+            now: 65,
+            decorate: &decorate,
+        };
+        let c = Candidate { thread: &t, project: "orbit" };
+        format!("{:?}", now_row(&c, Bucket::Today, workers, &now, false))
+    }
+
+    #[test]
+    fn a_now_row_has_the_tree_rows_menu_rename_and_hover_info() {
+        let plain = row_of(Decor::default, &[]);
+        // Right-click opens the row menu; hovering tells the list.
+        assert!(plain.contains("row-menu:t1") && plain.contains("hover:t1"));
+        // Not hovered: its age, and no hover info.
+        assert!(plain.contains("1m") && !plain.contains("branch-chip"));
+        let hovered = row_of(
+            || Decor {
+                hovered: true,
+                info: vec![div().id("branch-chip")],
+                buttons: Some(div().id("hover-buttons")),
+                overlay: Some(div().id("thread-menu-t1")),
+                ..Decor::default()
+            },
+            &[],
+        );
+        assert!(hovered.contains("branch-chip") && hovered.contains("hover-buttons"));
+        assert!(hovered.contains("thread-menu-t1") && !hovered.contains("1m"));
+        // Renaming: the title editor, no hover info or buttons.
+        let renaming = row_of(
+            || Decor {
+                hovered: true,
+                renaming: true,
+                info: vec![div().id("branch-chip")],
+                buttons: Some(div().id("hover-buttons")),
+                ..Decor::default()
+            },
+            &[],
+        );
+        assert!(renaming.contains("rename-done:t1") && !renaming.contains("branch-chip"));
+        assert!(!renaming.contains("hover-buttons"));
+        // A coordinator's running workers are named on its chip.
+        let w = thread("builder", 5, Some("t1"), true);
+        assert!(row_of(Decor::default, &[&w]).contains("Working: builder"));
+    }
+
+    #[test]
+    fn a_nested_worker_is_a_row_and_a_waiting_one_leaves_menus_to_its_own() {
+        let w = thread("w1", 5, Some("t1"), true);
+        let activity = HashMap::new();
+        // As the list does: the waiting copy's key matches no rename.
+        let decorate = |t: &ThreadSummary, key: &str| Decor {
+            hovered: true,
+            renaming: key == t.id,
+            overlay: Some(div().id(format!("thread-menu-{key}"))),
+            ..Decor::default()
+        };
+        let now = Now {
+            candidates: Vec::new(),
+            titles: HashMap::new(),
+            activity: &activity,
+            all_projects: false,
+            others: Vec::new(),
+            highlighted: None,
+            cursor: None,
+            now: 65,
+            decorate: &decorate,
+        };
+        let row = format!("{:?}", worker_row(&w, &now, false, false));
+        // The keys scroll to it by its entry's id.
+        assert!(row.contains("thread-w1") && !row.contains("now-worker-w1"));
+        assert!(row.contains("select:w1") && row.contains("row-menu:w1"));
+        assert!(row.contains("thread-menu-w1") && row.contains("rename-done:w1"));
+        let waiting = format!("{:?}", worker_row(&w, &now, false, true));
+        // The waiting copy opens and hovers on its own key, apart from its
+        // "Needs you" row, and a click still opens the worker.
+        assert!(
+            waiting.contains("row-menu:now-worker-w1") && waiting.contains("hover:now-worker-w1")
+        );
+        assert!(waiting.contains("thread-menu-now-worker-w1") && waiting.contains("select:w1"));
+        assert!(!waiting.contains("rename-done"));
     }
 
     #[test]
@@ -481,12 +889,12 @@ mod tests {
 
     #[test]
     fn an_empty_scope_and_a_quiet_one_list_nothing() {
-        let (groups, older) = group(&[], &HashMap::new(), 0);
+        let Grouped { groups, older, .. } = group(&[], &HashMap::new(), 0);
         assert!(groups.iter().all(Vec::is_empty));
         assert_eq!(older, 0);
         let t = thread("old", 1, None, false);
         let candidates = [Candidate { thread: &t, project: "p" }];
-        let (groups, older) = group(&candidates, &HashMap::new(), 100);
+        let Grouped { groups, older, .. } = group(&candidates, &HashMap::new(), 100);
         assert!(groups.iter().all(Vec::is_empty));
         assert_eq!(older, 1);
     }
