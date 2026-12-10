@@ -67,7 +67,7 @@ use crate::{
 };
 
 /// The repo whose releases this build follows.
-const REPO: &str = env!("HAL_RELEASE_REPO");
+pub(crate) const REPO: &str = env!("HAL_RELEASE_REPO");
 /// The tag this copy was built from, without its "v"; empty when it wasn't
 /// built for a release.
 const RELEASE_VERSION: &str = env!("HAL_RELEASE_VERSION");
@@ -186,7 +186,7 @@ pub fn supported() -> bool {
             && !manager::running_from_source())
 }
 
-fn test_feed() -> Option<String> {
+pub(crate) fn test_feed() -> Option<String> {
     std::env::var("HAL_UPDATE_FEED").ok().filter(|f| !f.is_empty())
 }
 
@@ -417,6 +417,10 @@ fn verify_install(root: &Path) -> Result<(), String> {
 /// [`install_path`], once [`verify_install`] passes it. On a background thread.
 fn install_root() -> Result<PathBuf, String> {
     let root = install_path()?;
+    // Velopack's install (its `current` folder): Velopack replaces it.
+    if windows_installed() {
+        return Ok(root);
+    }
     verify_install(&root)?;
     Ok(root)
 }
@@ -501,16 +505,19 @@ fn apply(cx: &mut App) {
                     failed(&format!("{} is installed, but {err}", release.version), cx);
                 }
             }
-            // The helper puts it in place once the app has quit; if the app
-            // can't quit now, it's as it was: staged, waiting.
+            // The swap helper or Velopack's `Update.exe` puts it in place once
+            // the app has quit; if the app can't quit now, it's as it was:
+            // staged, waiting.
             #[cfg(windows)]
-            Ok(()) => match crate::update_swap::restart(&app_for_restart, cx) {
+            Ok(()) => match restart_windows(&app_for_restart, cx) {
+                // Velopack's: `Applying` until the app quits (`restart_windows`).
+                Ok(()) if windows_installed() => {}
                 Ok(()) => {
                     log!("[updater] {} goes in as the app quits", release.version);
                     change(cx, |u| u.phase = Phase::Installed);
                 }
-                // The pending note stays: the next launch of this version
-                // sees it's for another one and clears it.
+                // The pending note (a zip's) stays: the next launch of this
+                // version sees it's for another one and clears it.
                 Err(err) => {
                     change(cx, |u| u.phase = Phase::Ready);
                     failed(&err, cx);
@@ -540,7 +547,8 @@ fn busy_refusal(cx: &App) -> Option<String> {
 }
 
 /// The update is in place (Windows: staged, its helper ready): restart into
-/// it. On Windows that's the swap helper, not a plain restart.
+/// it. On Windows that's the swap helper or Velopack's `Update.exe`
+/// ([`restart_windows`]), not a plain restart.
 fn restart_into_update(
     reply_flushed: Option<futures::channel::oneshot::Receiver<()>>,
     cx: &mut App,
@@ -548,13 +556,45 @@ fn restart_into_update(
     #[cfg(windows)]
     {
         drop(reply_flushed);
-        crate::update_swap::restart(&install_path()?, cx)
+        restart_windows(&install_path()?, cx)
     }
     #[cfg(not(windows))]
     match reply_flushed {
         Some(ready) => crate::handoff::restart_after(ready, false, cx),
         None => crate::handoff::restart(cx),
     }
+}
+
+/// Windows: quit into the staged update. Velopack's install hands it to
+/// `Update.exe`; a zip's has the swap helper put it in place.
+#[cfg(windows)]
+fn restart_windows(root: &Path, cx: &mut App) -> Result<(), String> {
+    if !crate::update_velopack::installed() {
+        return crate::update_swap::restart(root, cx);
+    }
+    if let Some(why) = busy_refusal(cx) {
+        return Err(why);
+    }
+    // Until the app quits: nothing starts a second `Update.exe` (`wait_step`
+    // and Install skip this phase).
+    change(cx, |u| u.phase = Phase::Applying);
+    cx.spawn(async move |cx| {
+        match cx.background_spawn(async { crate::update_velopack::hand_over() }).await {
+            Ok(()) => {
+                log!("[updater] Velopack puts the update in as the app quits");
+                // Long enough for a CLI reply to reach its socket.
+                cx.background_executor().timer(Duration::from_millis(500)).await;
+                cx.update(|cx| cx.quit());
+            }
+            // Idle, not Ready: the next check downloads it again if it's gone.
+            Err(err) => cx.update(|cx| {
+                change(cx, |u| u.phase = Phase::Idle);
+                failed(&err, cx);
+            }),
+        }
+    })
+    .detach();
+    Ok(())
 }
 
 /// With a release staged (or in place, when restarting didn't happen), apply
@@ -1105,6 +1145,15 @@ fn roll_back(mut ledger: Ledger, pending: Pending) -> Result<(), String> {
 /// At startup, once the window is up: tidy what the last update left, and
 /// say what it did.
 fn after_boot(ledger: &Ledger, cx: &mut App) {
+    #[cfg(windows)]
+    if let Some(version) = crate::update_velopack::restarted_into() {
+        announce(
+            t::NotificationLevel::Info,
+            format!("Updated to Halicarnassus {version}"),
+            "Threads carry on from their transcripts.".to_owned(),
+            cx,
+        );
+    }
     if let Some(back) = &ledger.rolled_back {
         let title = match &back.why {
             Some(_) => format!("Halicarnassus {} couldn't go in", back.to),
@@ -1174,6 +1223,10 @@ fn confirm(remove: bool) {
 /// With no update pending, what an earlier one left beside the app: the app
 /// it replaced, and one that failed to start. On a background thread.
 fn tidy() {
+    // Velopack tidies its own install.
+    if windows_installed() {
+        return;
+    }
     let Ok(app) = install_root() else { return };
     for leftover in [sibling(&app, "old"), sibling(&app, "bad"), sibling(&app, "unpacking")] {
         clear(&leftover);
@@ -1198,6 +1251,14 @@ pub(crate) fn sibling(app: &Path, what: &str) -> PathBuf {
 
 // ---- Releases ----------------------------------------------------------------
 
+/// Whether `Setup.exe` installed this copy (Windows only).
+fn windows_installed() -> bool {
+    #[cfg(windows)]
+    return crate::update_velopack::installed();
+    #[cfg(not(windows))]
+    false
+}
+
 /// The archive a release carries for this machine (`release.yml` names it).
 fn asset_name() -> String {
     let arch = match std::env::consts::ARCH {
@@ -1206,6 +1267,9 @@ fn asset_name() -> String {
     };
     if cfg!(target_os = "macos") {
         format!("Halicarnassus-macos-{arch}.zip")
+    } else if cfg!(windows) && windows_installed() {
+        // Velopack's feed: the release has a build for this install.
+        "releases.win.json".to_owned()
     } else if cfg!(windows) {
         format!("Halicarnassus-windows-{arch}.zip")
     } else {
@@ -1441,6 +1505,10 @@ fn run(program: &str, args: &[&std::ffi::OsStr]) -> Result<(), String> {
 /// replaces at `app` (`.<name>.app.new`, `.halicarnassus.new`), for [`swap`].
 /// One staged by an earlier run is kept. On a background thread.
 fn stage(asset: &str, version: &str, app: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    if crate::update_velopack::installed() {
+        return crate::update_velopack::download(version);
+    }
     verify_install(app)?;
     let incoming = sibling(app, "new");
     if check_build(&incoming, version).is_ok() {
@@ -1499,6 +1567,10 @@ fn download_and_stage(asset: &str, version: &str, app: &Path, dir: &Path) -> Res
 /// replaced one beside it (`.<name>.app.old`) until the new one has proved
 /// itself (see [`guard_boot`]). On a background thread.
 fn swap(version: &str, app: &Path) -> Result<(), String> {
+    // Velopack's `Update.exe` puts it in, once the app quits.
+    if windows_installed() {
+        return Ok(());
+    }
     let incoming = sibling(app, "new");
     check_build(&incoming, version)
         .map_err(|err| format!("the downloaded update isn't whole any more ({err})"))?;

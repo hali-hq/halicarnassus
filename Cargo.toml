@@ -123,6 +123,9 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 # Job Objects and process handles (`src/processes/sys.rs`), and DPAPI for
 # the computers' keys file (`src/computers/secrets.rs`), and a startup error
 # dialog (`show_alert`); already in the tree through GPUI.
+# Installs from Setup.exe and their updates (`src/update_velopack.rs`). The
+# same version as the `vpk` that packs them (`.github/workflows/release.yml`).
+velopack = "=1.2.161"
 windows-sys = { version = "0.61", features = [
   "Win32_Foundation",
   "Win32_Security",
@@ -192,6 +195,8 @@ debug = "line-tables-only"
 
 [build-dependencies]
 cc = "1"
+# The Windows binaries' icon (`build.rs`); already in the tree through GPUI.
+embed-resource = "3"
 
 [lints.clippy]
 # Clippy lints on top of its defaults, for every `cargo clippy` and editor (the rust-lint

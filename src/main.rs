@@ -57,6 +57,9 @@ mod ui;
 // Putting an update in place once the app has quit, where it can't itself.
 #[cfg(windows)]
 mod update_swap;
+// Installs from Setup.exe, and their updates (Velopack).
+#[cfg(windows)]
+mod update_velopack;
 mod updater;
 mod usage;
 mod watcher;
@@ -115,6 +118,11 @@ fn main() {
     if let Some(code) = update_swap::run_if_helper() {
         std::process::exit(code);
     }
+    // Velopack's install and uninstall hooks exit here (`Setup.exe` and
+    // Settings → Apps run the app with them). Also unsets variables, so
+    // before any thread starts.
+    #[cfg(windows)]
+    update_velopack::run_hooks();
     // Latched now: what was handed over goes once the app has started.
     let _boot = handoff::boot_id();
     // Before an update can move the install aside (see `launched_from`).

@@ -3,6 +3,7 @@
 # a minute or two. Settings → Appearance picks among them at runtime; each
 # build's bundle has its own (scripts/bundle.sh):
 #   assets/AppIcon.icns, assets/icon.png      Original, warm light: a release's
+#   (and assets/icon.ico, for Windows)
 #   assets/AppIcon-pale-blue.icns,            the same in a pale blue light:
 #   assets/icon-pale-blue.png                 Halicarnassium's (built from source)
 #   assets/icon-blueprint.png                 the original's edges as a blueprint
@@ -57,6 +58,8 @@ else
   "$tmp/render-icon" "$tmp/master.png" 1024 2048
   icns "$tmp/master.png" AppIcon
   cp "$tmp/AppIcon.iconset/icon_512x512.png" assets/icon.png
+  # The Windows binaries' and installer's icon (ImageMagick).
+  magick assets/icon.png -define icon:auto-resize=256,64,48,32,16 assets/icon.ico
   LIGHT=pale-blue "$tmp/render-icon" "$tmp/pale-blue.png" 1024 2048
   icns "$tmp/pale-blue.png" AppIcon-pale-blue
   cp "$tmp/AppIcon-pale-blue.iconset/icon_512x512.png" assets/icon-pale-blue.png

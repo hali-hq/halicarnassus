@@ -7,7 +7,8 @@ name: Release
 # notarizes/staples it (falling back to ad-hoc signing when signing secrets are
 # unset, e.g. in forks), zips it as Halicarnassus-macos-arm64.zip, and builds
 # Linux tarballs for running it headless on a server (scripts/package-linux.sh,
-# docs/linux-server.md) and a Windows x64 zip (scripts/package-windows.sh),
+# docs/linux-server.md) and a Windows x64 zip and installer with its Velopack
+# update feed (scripts/package-windows.sh),
 # then tags the commit vX.Y.Z and publishes the "Next
 # release" draft (release-notes.yml) as that tag's release, with all of them
 # attached. Installed macOS release builds offer it as an update.
@@ -321,6 +322,14 @@ jobs:
             . -> target
             plugins -> plugins/target
 
+      # Velopack's packer for the installer, the same version as the velopack
+      # crate (Cargo.toml).
+      - name: Install vpk
+        if: env.VERSION != ''
+        run: |
+          dotnet tool install vpk --version 1.2.161 --tool-path "$RUNNER_TEMP/vpk"
+          echo "$RUNNER_TEMP/vpk" >> "$GITHUB_PATH"
+
       # A release build: GPUI's build script compiles its shaders with the
       # Windows SDK's fxc.exe, and .cargo/config.toml links the C runtime
       # statically.
@@ -330,7 +339,11 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: Halicarnassus-windows-x86_64-${{ env.HAL_RELEASE_VERSION || github.sha }}
-          path: build/Halicarnassus-windows-x86_64.zip
+          path: |
+            build/Halicarnassus-windows-x86_64.zip
+            build/Halicarnassus-windows-x86_64-Setup.exe
+            build/releases.win.json
+            build/HalicarnassusApp-*-full.nupkg
 
   # Only once every build succeeded (`needs`): a failed one leaves no
   # release and no tag.
@@ -377,6 +390,7 @@ jobs:
               --notes-file /tmp/body.md --draft
           fi
           gh release upload "$tag" "build/$ZIP" build/Halicarnassus-linux-*.tar.gz \
-            build/Halicarnassus-windows-x86_64.zip --clobber
+            build/Halicarnassus-windows-x86_64.zip build/Halicarnassus-windows-x86_64-Setup.exe \
+            build/releases.win.json build/HalicarnassusApp-*-full.nupkg --clobber
           gh release edit "$tag" --draft=false --latest
           echo "Release: https://github.com/$GITHUB_REPOSITORY/releases/tag/$tag" >> "$GITHUB_STEP_SUMMARY"

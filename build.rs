@@ -23,6 +23,19 @@ fn main() -> std::io::Result<()> {
         println!("cargo:rustc-link-lib=framework=CoreImage");
         println!("cargo:rustc-link-lib=framework=ImageIO");
     }
+    // The icon Explorer, the taskbar and the installer's shortcuts show.
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        let icon = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/icon.ico");
+        let rc = std::path::Path::new(&std::env::var("OUT_DIR").map_err(std::io::Error::other)?)
+            .join("icon.rc");
+        // rc reads backslashes in a string as escapes.
+        let path = icon.display().to_string().replace('\\', "/");
+        std::fs::write(&rc, format!("1 ICON \"{path}\"\n"))?;
+        embed_resource::compile(&rc, embed_resource::NONE)
+            .manifest_optional()
+            .map_err(std::io::Error::other)?;
+        println!("cargo:rerun-if-changed=assets/icon.ico");
+    }
     // One lock for the directives below (after `cc`, which prints its own).
     let mut out = std::io::stdout().lock();
     let commit = git(&["rev-parse", "--short=10", "HEAD"]).unwrap_or_else(|| "unknown".into());

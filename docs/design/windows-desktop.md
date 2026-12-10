@@ -88,6 +88,7 @@ import), code signing, keeping turns alive across a restart.
 | #508 | A turn on each provider | `f50e7a3c2` |
 | #509 | Restart by relaunch | `ec5167005` |
 | #510 | Zip, release job, updater | `6ccd3cb2e`, `dcb4a401e` |
+| — | Installer (`Setup.exe`, Velopack), its updates, exe icon | branch `windows-installer-signing-setup` |
 
 Fixes found on the way: full screen (#526), Restart and Reload in a terminal (#527), plain
 canonical paths (#533, #534), restart staying behind on the Mac (#536). Left for later: the
