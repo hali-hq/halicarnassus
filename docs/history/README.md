@@ -3,6 +3,9 @@
 One line per closed day, newest first. Open the day file for detail. How these files are
 kept is described in `AGENTS.md`.
 
+- [2026-12-09](2026-12-09.md): Phones show full tool details, diffs and thumbnails (#599, #605,
+  #606, #611); long threads draw their last rows first (#616, #617); thread messages steer by
+  default (#618); remote Settings as a window (#573a); add-project off the main thread (#586).
 - [2026-12-08](2026-12-08.md): Windows desktop finished; secrets stages 1 and 2 (#512, #514);
   unread divider (#559); native remote features for paired computers (#558, #570–#579, #588);
   lint at zero on main (#562–#568).
