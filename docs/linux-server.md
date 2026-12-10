@@ -27,7 +27,8 @@ and `tar` on the `PATH`.
 ## Updates
 
 It looks for a newer release a minute after it starts and every 4 hours.
-A newer one is downloaded at once, unpacked next to the install
+On a headless server (unlike the app with a window, which only offers it)
+a newer one is downloaded at once, unpacked next to the install
 (`.halicarnassus.new`), and goes in once nobody is using the server (two
 minutes without input, nothing waiting for an answer): the folder is
 swapped and the app restarts in place. Threads, agents and terminals keep

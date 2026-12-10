@@ -219,26 +219,11 @@ pub fn activate(id: u64, action: Option<String>, cx: &mut App) {
     // Whoever's click this is (see `drive::for_plugin`) goes with it.
     let principal = super::drive::for_plugin();
     if notification.source == HAL {
-        // The app's own: a window a thread asked for, the update toast's buttons.
+        // The app's own: a window a thread asked for.
         let (key, action) = (notification.key, action);
         cx.defer(move |cx| {
             super::drive::as_plugin(principal, || {
-                if super::held::activated(&key, action.as_deref(), cx) {
-                    return;
-                }
-                // Installing an update (and restarting) is the user's call:
-                // not another plugin's, through its `activate-notification`,
-                // nor `hal` input's.
-                if crate::processes::grants::builtins_withheld() {
-                    log!(
-                        "[notifications] {} can't act on the app's update notification (install, \
-                         restart): only the user can, from the app's own toasts. Nothing tells a \
-                         click in another plugin's toast panel from a call it makes itself.",
-                        super::drive::who_asks()
-                    );
-                    return;
-                }
-                crate::updater::activated(&key, action.as_deref(), cx);
+                super::held::activated(&key, action.as_deref(), cx);
             });
         });
         return;

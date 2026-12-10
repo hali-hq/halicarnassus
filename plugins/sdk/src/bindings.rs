@@ -19578,10 +19578,11 @@ pub mod hal {
             }
             #[allow(unused_unsafe, clippy::all)]
             /// The keys of the last `count` items held in memory, never read from
-            /// disk: while a long thread's history loads (`thread-items-of` says
-            /// `none`), the newest items, which a pane draws first. Every item's
-            /// once it's in; empty when none is held. For a paired computer's
-            /// thread, the last of those held here.
+            /// disk. While a long thread's history loads (`thread-items-of` says
+            /// `none`), these are its newest items, read ahead for a `thread:` pane
+            /// to draw first; before that pane asks, none are held and the list is
+            /// empty. Once the history is in memory, the last `count` of all its
+            /// items. For a paired computer's thread, the last of those held here.
             #[allow(async_fn_in_trait)]
             pub fn thread_items_tail(thread: &str, count: u32) -> _rt::Vec<ItemKey> {
                 unsafe {
@@ -28207,9 +28208,9 @@ pub mod hal {
             /// actions. It's removed; a click on it opens its `open` reference; and
             /// its source hears `ui-event::notification-activated`. Unless you're
             /// one of the app's own plugins, its source handles that for you, not
-            /// for the user: a built-in then has no more rights than any plugin, and
-            /// the app's own update notification won't install or restart (nothing
-            /// tells a real click from a call). The notification is still removed.
+            /// for the user: a built-in then has no more rights than any plugin
+            /// (nothing tells a real click from a call). The notification is still
+            /// removed.
             #[allow(async_fn_in_trait)]
             pub fn activate_notification(
                 id: u64,
@@ -28243,8 +28244,7 @@ pub mod hal {
             /// takes the keyboard, and isn't offered to panes. One plugin at
             /// a time: the latest call wins; `none` stops yours. Set it in `init`:
             /// it's forgotten when your plugin reloads. Clicks on it act as your
-            /// `activate-notification` does: the update notification's buttons do
-            /// nothing from a toast panel that isn't the app's own.
+            /// `activate-notification` does.
             #[allow(async_fn_in_trait)]
             pub fn set_toast_panel(panel: ::core::option::Option<&str>) -> () {
                 unsafe {
@@ -40349,9 +40349,10 @@ pub mod hal {
                 }
             }
             #[allow(unused_unsafe, clippy::all)]
-            /// How a newer release goes in: "automatic" (it downloads at once and
-            /// goes in, restarting in place, once the app is idle: phase "ready"
-            /// until then) or "ask" (a notification offers it). More may come.
+            /// How a newer release goes in: "ask" (the default: nothing downloads
+            /// until `install-update`; `hal.layouts` offers it in the title row) or
+            /// "automatic" (it downloads at once and goes in, restarting in place,
+            /// once the app is idle: phase "ready" until then). More may come.
             #[allow(async_fn_in_trait)]
             pub fn update_install_mode() -> _rt::String {
                 unsafe {

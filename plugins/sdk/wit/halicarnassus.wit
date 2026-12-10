@@ -3098,9 +3098,9 @@ interface host {
     /// actions. It's removed; a click on it opens its `open` reference; and
     /// its source hears `ui-event::notification-activated`. Unless you're
     /// one of the app's own plugins, its source handles that for you, not
-    /// for the user: a built-in then has no more rights than any plugin, and
-    /// the app's own update notification won't install or restart (nothing
-    /// tells a real click from a call). The notification is still removed.
+    /// for the user: a built-in then has no more rights than any plugin
+    /// (nothing tells a real click from a call). The notification is still
+    /// removed.
     activate-notification: func(id: u64, action: option<string>);
     /// Draw the toasts: your panel `panel` (unqualified) is mounted in the
     /// window's bottom-right corner, over the app, in a column 380 px wide
@@ -3110,8 +3110,7 @@ interface host {
     /// takes the keyboard, and isn't offered to panes. One plugin at
     /// a time: the latest call wins; `none` stops yours. Set it in `init`:
     /// it's forgotten when your plugin reloads. Clicks on it act as your
-    /// `activate-notification` does: the update notification's buttons do
-    /// nothing from a toast panel that isn't the app's own.
+    /// `activate-notification` does.
     set-toast-panel: func(panel: option<string>);
 
     // ---- What's shown --------------------------------------------------------
@@ -4344,9 +4343,10 @@ interface host {
     install-update: func() -> result<_, string>;
     /// Follow `channel` ("production" or "off"). Built-ins only.
     set-update-channel: func(channel: string) -> result<_, string>;
-    /// How a newer release goes in: "automatic" (it downloads at once and
-    /// goes in, restarting in place, once the app is idle: phase "ready"
-    /// until then) or "ask" (a notification offers it). More may come.
+    /// How a newer release goes in: "ask" (the default: nothing downloads
+    /// until `install-update`; `hal.layouts` offers it in the title row) or
+    /// "automatic" (it downloads at once and goes in, restarting in place,
+    /// once the app is idle: phase "ready" until then). More may come.
     update-install-mode: func() -> string;
     /// Set how a newer release goes in ("automatic" or "ask"). Built-ins only.
     set-update-install-mode: func(mode: string) -> result<_, string>;

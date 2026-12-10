@@ -123,7 +123,8 @@ pub struct Settings {
     )]
     pub update_channel: Option<UpdateChannel>,
     /// How a newer release goes in (see `updater`). `None`, or one this
-    /// build doesn't know: `Automatic`.
+    /// build doesn't know: `Ask`, or `Automatic` on a headless server
+    /// (`updater::install_mode`).
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -228,9 +229,10 @@ pub enum UpdateChannel {
 pub enum UpdateInstall {
     /// Download it at once, then put it in place and restart in place once
     /// the app is idle.
-    #[default]
     Automatic,
-    /// A notification offers it; nothing installs until the user says so.
+    /// The title row's update button (`hal.layouts`) offers it; nothing
+    /// downloads until the user says so.
+    #[default]
     Ask,
 }
 

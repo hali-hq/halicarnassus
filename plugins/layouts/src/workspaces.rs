@@ -1171,8 +1171,9 @@ impl Workspaces {
     }
 
     /// The tab bar, in the title bar beside the traffic lights. It has no
-    /// line under it: the gap above the panes sets them apart.
-    pub fn render_bar(&self) -> El {
+    /// line under it: the gap above the panes sets them apart. `trailing`
+    /// goes at its right end (the update button).
+    pub fn render_bar(&self, trailing: Option<El>) -> El {
         let catalog = host::catalog();
         let places = Places::read();
         let prefs = host::all_project_settings();
@@ -1215,6 +1216,7 @@ impl Workspaces {
                     .drop_target("ws-new-drop")
                     .child(icon("plus").size(14.)),
             )
+            .when_some(trailing, |d, el| d.child(div().flex_1()).child(el))
     }
 
     /// Workspace `ix`'s tab: click to go there, right-click for its menu,

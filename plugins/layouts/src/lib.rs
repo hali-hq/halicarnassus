@@ -13,6 +13,7 @@ mod closing;
 mod membership;
 mod settings;
 mod tiling;
+mod update_button;
 mod workspaces;
 
 use hal_sdk::{
@@ -47,6 +48,10 @@ enum OpenOrigin {
 }
 
 #[derive(Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent flags (a menu, a notice, load and start state, pane numbers), not one state"
+)]
 struct Layouts {
     ws: workspaces::Workspaces,
     open_thread_placement: OpenThreadPlacement,
@@ -86,6 +91,8 @@ struct Layouts {
     /// ⌃ alone has been held a moment: each pane shows the digit that goes
     /// to it (`host::watch_modifiers`).
     numbered: bool,
+    /// The update button's card, while it's open (`update_button`).
+    update_card: Option<update_button::Card>,
 }
 
 /// Where the commands ⌘K ticks stand: focus mode, the sidebar.
@@ -321,7 +328,8 @@ impl Layouts {
             Interest::all(Topic::Plugins),
             // The last-pane notice names the keys that close a workspace.
             Interest::all(Topic::Keybindings),
-            // Project custom initials on project-tagged workspace tabs.
+            // Project custom initials on project-tagged workspace tabs, and
+            // the update button (`update-status` reads under Settings).
             Interest::all(Topic::Settings),
             // Remote server state and names (remote pane/tab titles and repair).
             Interest::channels([hal_sdk::remote::SERVERS_CHANNEL]),
@@ -1186,7 +1194,10 @@ impl Plugin for Layouts {
             let layout = div()
                 .size_full()
                 .flex_col()
-                .child(self.ws.render_bar())
+                .child(self.ws.render_bar(update_button::render(
+                    &host::update_status(),
+                    self.update_card.as_ref(),
+                )))
                 .child(div().flex_1().min_h_0().child(panes));
             (layout, cards)
         } else {
@@ -1219,6 +1230,29 @@ impl Layouts {
         let changed = match event {
             UiEvent::OpenRequested(request) => {
                 self.open(&request.reference, request.placement, OpenOrigin::General)
+            }
+            UiEvent::Action(action) if action == update_button::TOGGLE => {
+                self.update_card = self.update_card.is_none().then(update_button::Card::default);
+                return;
+            }
+            UiEvent::Action(action) if action == update_button::CLOSE => {
+                self.update_card = None;
+                return;
+            }
+            // The card stays open: it shows the download, or why it failed.
+            UiEvent::Action(action) if action == update_button::INSTALL => {
+                let refusal = host::install_update().err();
+                if let Some(card) = &mut self.update_card {
+                    card.refusal = refusal;
+                }
+                return;
+            }
+            UiEvent::Action(action) if action == update_button::NOTES => {
+                self.update_card = None;
+                if let Some(release) = host::update_status().newer {
+                    host::open_url(&release.notes_url);
+                }
+                return;
             }
             UiEvent::Action(action) if action == settings::TOGGLE_PLACEMENT_MENU => {
                 self.open_thread_placement_menu = !self.open_thread_placement_menu;

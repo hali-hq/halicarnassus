@@ -11,10 +11,17 @@
 //!
 //! How a newer release goes in (`settings::UpdateInstall`):
 //!
-//! - **Automatic** (the default): it downloads at once, and goes in at the
-//!   first quiet moment ([`idle`]): no input for a while, nothing asking the
-//!   user anything. While the first-run welcome is up, at once.
-//! - **Ask**: a toast offers it, and nothing happens until Install.
+//! - **Ask** (the default, except on a headless server): the title row's
+//!   update button (`hal.layouts`, which reads `update-status`) offers
+//!   it, and nothing downloads until the user installs it there. Then it
+//!   downloads and restarts at once.
+//! - **Automatic** (a headless server's default): it downloads at once, and
+//!   goes in at the first quiet moment ([`idle`]): no input for a while,
+//!   nothing asking the user anything. While the first-run welcome is up,
+//!   at once. The button says it's ready meanwhile.
+//!
+//! No toast offers a release: the button does. Toasts say only what went
+//! wrong, and that an update went in.
 //!
 //! An update that doesn't start mustn't strand anyone, least of all one that
 //! went in by itself. So the replaced app is kept (`.<name>.app.old`) and a
@@ -161,8 +168,6 @@ struct Updates {
     newer: Option<Release>,
     checked: Option<u64>,
     error: Option<String>,
-    /// The version the toast was last sent for: once a run is enough.
-    told: Option<(String, Offer)>,
     /// The user asked to install: restart as soon as the download is in,
     /// not when the app is idle.
     restart_now: bool,
@@ -286,36 +291,12 @@ pub fn check(cx: &mut App) -> Task<()> {
                 && newer.asset.is_some()
                 && skip.as_deref() != Some(newer.version.as_str())
                 && cx.default_global::<Updates>().blocked.is_none();
+            // Else the title row's button offers it.
             if automatic {
                 download(newer, cx);
-                return;
-            }
-            // Installing would only fail with the reason `hal update` gives.
-            if cx.default_global::<Updates>().blocked.is_none() {
-                offer(&newer, Offer::Out, cx);
             }
         })
     })
-}
-
-/// The toast offering `release`, once a run.
-fn offer(release: &Release, offer: Offer, cx: &mut App) {
-    let state = cx.default_global::<Updates>();
-    let told = (release.version.clone(), offer);
-    if state.told.as_ref() != Some(&told) {
-        state.told = Some(told);
-        tell(release, offer, cx);
-    }
-}
-
-/// What the update toast says (one at a time: they share [`KEY`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Offer {
-    /// A newer release is out; Install downloads it (`UpdateInstall::Ask`).
-    Out,
-    /// It's downloaded and goes in by itself when the app is idle; Install
-    /// now doesn't wait (`UpdateInstall::Automatic`).
-    Ready,
 }
 
 /// Install the newer release now: download it unless that's done, put it in
@@ -598,16 +579,10 @@ fn restart_windows(root: &Path, cx: &mut App) -> Result<(), String> {
 }
 
 /// With a release staged (or in place, when restarting didn't happen), apply
-/// it at the first quiet moment, and say so in a toast that can do it now. A
+/// it at the first quiet moment (the title row's button can do it now). A
 /// bounded retry, while an update waits: it ends once the update is in, or
 /// when the user turns automatic installs or updates off.
 fn wait_until_idle(cx: &mut App) {
-    if install_mode() == UpdateInstall::Automatic
-        && channel() == UpdateChannel::Production
-        && let Some(newer) = cx.default_global::<Updates>().newer.clone()
-    {
-        offer(&newer, Offer::Ready, cx);
-    }
     let state = cx.default_global::<Updates>();
     if state.waiting {
         return;
@@ -632,10 +607,7 @@ fn wait_step(cx: &mut App) -> bool {
         return false;
     }
     if install_mode() == UpdateInstall::Ask {
-        // Downloaded, but the user says when now.
-        if let Some(newer) = cx.default_global::<Updates>().newer.clone() {
-            offer(&newer, Offer::Out, cx);
-        }
+        // Downloaded, but the user says when now (the title row's button).
         return false;
     }
     if !idle(cx) {
@@ -682,7 +654,13 @@ fn idle(cx: &App) -> bool {
 }
 
 pub fn install_mode() -> UpdateInstall {
-    settings::get(|s| s.update_install.unwrap_or_default())
+    settings::get(|s| s.update_install).unwrap_or_else(|| default_install_mode(crate::headless()))
+}
+
+/// Unless the user picked one: Ask, but Automatic on a headless server,
+/// which has no window to offer the release in.
+fn default_install_mode(headless: bool) -> UpdateInstall {
+    if headless { UpdateInstall::Automatic } else { UpdateInstall::Ask }
 }
 
 /// `set-update-install-mode`, `hal update install-mode`.
@@ -827,27 +805,6 @@ pub fn describe(cx: &App) -> String {
     lines.join("\n")
 }
 
-/// The update toast was clicked (`action` none: its body, which opens the
-/// release notes by itself).
-pub fn activated(key: &str, action: Option<&str>, cx: &mut App) {
-    if key != KEY {
-        return;
-    }
-    match action {
-        Some("install") => {
-            if let Err(err) = install(cx) {
-                failed(&err, cx);
-            }
-        }
-        Some("notes") => {
-            if let Some(release) = cx.default_global::<Updates>().newer.clone() {
-                registry::open_link(&release.notes_url, cx);
-            }
-        }
-        _ => {}
-    }
-}
-
 /// Change the state, and draw plugins' views again if that changed anything.
 fn change(cx: &mut App, f: impl FnOnce(&mut Updates)) {
     let before = status(cx);
@@ -861,51 +818,6 @@ fn change(cx: &mut App, f: impl FnOnce(&mut Updates)) {
 fn redraw(cx: &mut App) {
     registry::bump_epoch(cx);
     cx.refresh_windows();
-}
-
-/// The update toast's title and body.
-fn offer_text(version: &str, offer: Offer) -> (String, String) {
-    match offer {
-        Offer::Out => (
-            format!("Halicarnassus {version} is out"),
-            format!(
-                "You have {VERSION}. Installing it restarts the app in place: conversations \
-                 keep running."
-            ),
-        ),
-        Offer::Ready => (
-            format!("Halicarnassus {version} is ready"),
-            format!(
-                "It installs by itself once you've been away for {} minutes ({} with the app \
-                 in the background), restarting in place: conversations keep running.",
-                IDLE_IN_FRONT.as_secs() / 60,
-                IDLE_BEHIND.as_secs() / 60
-            ),
-        ),
-    }
-}
-
-fn tell(release: &Release, offer: Offer, cx: &mut App) {
-    let action =
-        |id: &str, label: &str| t::NotificationAction { id: id.into(), label: label.into() };
-    let (title, body) = offer_text(&release.version, offer);
-    let spec = t::NotificationSpec {
-        key: KEY.into(),
-        kind: "app.update".into(),
-        level: t::NotificationLevel::Info,
-        title,
-        body: Some(body),
-        open: Some(release.notes_url.clone()),
-        actions: vec![action("install", "Install now"), action("notes", "Release notes")],
-        sticky: true,
-    };
-    notifications::notify(
-        notifications::next_id(),
-        notifications::HAL,
-        notifications::HAL,
-        spec,
-        cx,
-    );
 }
 
 fn failed(err: &str, cx: &mut App) {
@@ -1966,13 +1878,9 @@ mod tests {
     }
 
     #[test]
-    fn the_toast_says_when_the_update_goes_in() {
-        let (title, body) = offer_text("0.2.0", Offer::Ready);
-        assert_eq!(title, "Halicarnassus 0.2.0 is ready");
-        assert!(body.contains("away for 10 minutes (2 with the app in the background)"), "{body}");
-        let (title, body) = offer_text("0.2.0", Offer::Out);
-        assert_eq!(title, "Halicarnassus 0.2.0 is out");
-        assert!(body.starts_with(&format!("You have {VERSION}.")), "{body}");
+    fn only_a_headless_server_installs_by_itself_by_default() {
+        assert_eq!(default_install_mode(false), UpdateInstall::Ask);
+        assert_eq!(default_install_mode(true), UpdateInstall::Automatic);
     }
 
     #[test]
