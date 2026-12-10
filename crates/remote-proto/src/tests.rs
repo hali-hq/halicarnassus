@@ -1766,8 +1766,22 @@ fn desktop_view_events_round_trip() {
             reference: "panel:hal.files/pane".into(),
             tab: true,
             props: "{}".into(),
+            instead: false,
         },
-        Event::Open { view: 2, reference: "file:/p/a.rs".into(), tab: false, props: String::new() },
+        Event::Open {
+            view: 2,
+            reference: "file:/p/a.rs".into(),
+            tab: false,
+            props: String::new(),
+            instead: false,
+        },
+        Event::Open {
+            view: 2,
+            reference: "hal.usage:thread".into(),
+            tab: false,
+            props: String::new(),
+            instead: true,
+        },
         Event::ViewScroll { view: 2, node: "list".into(), child: Some(4) },
         Event::ViewScroll { view: 2, node: "row-1".into(), child: None },
         Event::FileViewScroll { view: 2, file: 3, line: 9_000_000_000, reveal: false },
@@ -1798,6 +1812,23 @@ fn desktop_view_events_round_trip() {
     assert_eq!(
         round_trip(&ServerMessage::Event(Event::ViewFocus { view: 1, input: None })),
         json!({"message": "event", "event": "view_focus", "view": 1})
+    );
+    // `instead` goes only when set; an older server's Open reads as not.
+    let open = |instead| Event::Open {
+        view: 2,
+        reference: "hal.usage:thread".into(),
+        tab: false,
+        props: String::new(),
+        instead,
+    };
+    assert_eq!(
+        round_trip(&ServerMessage::Event(open(true))),
+        json!({"message": "event", "event": "open", "view": 2,
+            "reference": "hal.usage:thread", "instead": true})
+    );
+    assert_eq!(
+        round_trip(&ServerMessage::Event(open(false))),
+        json!({"message": "event", "event": "open", "view": 2, "reference": "hal.usage:thread"})
     );
     let toast: Event = serde_json::from_value(json!({"event": "toast", "plugin": "p",
         "plugin_name": "P", "title": "t", "level": "catastrophic"}))

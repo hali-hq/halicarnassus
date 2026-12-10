@@ -2169,10 +2169,26 @@ pub fn phone_effects(
             }
         }
         // The window's layout arranges this Mac's window (a launcher asking
-        // it to `show-instead`): nothing a remote view may move.
-        if let Effect::CallPlugin(target, ..) = &effect
+        // it to `show-instead`): nothing a remote view may move. A desktop
+        // view swapping its own pane does so on its computer, in that pane.
+        if let Effect::CallPlugin(target, method, args) = &effect
             && layout_target(target, cx)
         {
+            if let Some(mount) = &remote.mount
+                && let Some(own) = own_reference(origin, mount.view_id, cx)
+                && let Some(new) = swap_own_pane(method, args, &own)
+            {
+                send(
+                    proto::Event::Open {
+                        view: origin.view,
+                        reference: new.to_owned(),
+                        tab: false,
+                        props: String::new(),
+                        instead: true,
+                    },
+                    cx,
+                );
+            }
             continue;
         }
         match on_phone(&effect) {
@@ -2194,6 +2210,14 @@ pub fn phone_effects(
         }
     }
     kept
+}
+
+/// The reference of the remote view `origin`, as its plugin sees it
+/// (`view-info.reference`), while it's still that mount (`view_id`).
+fn own_reference(origin: PhoneOrigin, view_id: u64, cx: &App) -> Option<String> {
+    let views = cx.try_global::<RemoteViews>()?;
+    let view = views.views.get(&(origin.conn, origin.view)).filter(|v| v.view_id == view_id)?;
+    Some(view.reference.clone())
 }
 
 /// Whether the remote view `key` (`textfiles::mount_key`) is still
@@ -2265,21 +2289,13 @@ enum OnDesktop<'e> {
 /// by its file; a copied picture and a notification go there; the rest as
 /// [`on_phone`] says.
 fn on_desktop<'e>(effect: &'e Effect, view: u64, mount: &MountContext) -> OnDesktop<'e> {
-    fn elsewhere(reference: &str) -> bool {
-        let web = |p: &str| reference.get(..p.len()).is_some_and(|r| r.eq_ignore_ascii_case(p));
-        !reference.starts_with("thread:")
-            && !web("https://")
-            && !web("http://")
-            && reference
-                .split_once(':')
-                .is_some_and(|(kind, rest)| !kind.is_empty() && !rest.is_empty())
-    }
     let open = |reference: &str, tab: bool| {
         OnDesktop::Send(Box::new(proto::Event::Open {
             view,
             reference: reference.to_owned(),
             tab,
             props: String::new(),
+            instead: false,
         }))
     };
     match effect {
@@ -2334,6 +2350,7 @@ fn on_desktop<'e>(effect: &'e Effect, view: u64, mount: &MountContext) -> OnDesk
                 reference: format!("panel:{plugin}/{pane}"),
                 tab: false,
                 props: props.clone(),
+                instead: false,
             }))
         }
         // This Mac relaunching (on another data folder) or updating itself,
@@ -2351,6 +2368,30 @@ fn on_desktop<'e>(effect: &'e Effect, view: u64, mount: &MountContext) -> OnDesk
             "A file or folder picker can't open from another computer.",
         ),
         _ => OnDesktop::Phone,
+    }
+}
+
+/// Whether a desktop view opening `reference` opens it on its computer: a
+/// reference of this Mac's other than a thread or a web page (those go as
+/// for a phone).
+fn elsewhere(reference: &str) -> bool {
+    let web = |p: &str| reference.get(..p.len()).is_some_and(|r| r.eq_ignore_ascii_case(p));
+    !reference.starts_with("thread:")
+        && !web("https://")
+        && !web("http://")
+        && reference
+            .split_once(':')
+            .is_some_and(|(kind, rest)| !kind.is_empty() && !rest.is_empty())
+}
+
+/// What a desktop view whose reference is `own` shows in its own pane
+/// instead, when it asks the layout to (`show-instead` of `own`, to a
+/// reference [`elsewhere`] opens): its computer swaps that pane. Any
+/// other call to the layout, or one naming another pane, is none.
+fn swap_own_pane<'a>(method: &str, args: &'a [String], own: &str) -> Option<&'a str> {
+    match args {
+        [old, new] if method == "show-instead" && old == own && elsewhere(new) => Some(new),
+        _ => None,
     }
 }
 

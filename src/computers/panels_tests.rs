@@ -2192,3 +2192,61 @@ fn a_slot_the_parents_tree_shows_again_mounts_again() {
         .collect();
     assert_eq!(mounts, [(2, Some(2))]);
 }
+
+#[gpui::test]
+fn a_swap_goes_only_to_the_layout_pane_its_view_is_drawn_in(cx: &mut gpui::TestAppContext) {
+    use crate::plugins::screen::{Screen, ViewRecord};
+    // Ids no view mounted here takes.
+    const LAYOUT: u64 = 1 << 40;
+    let app = crate::plugins::registry::tests::bare_app();
+    let _ = cx;
+    let handle = app.update(|cx| {
+        let context =
+            RemoteProps { project: Some("/srv/app".into()), thread: None, props: String::new() };
+        let remote = RemoteRef::new(S, "hal.usage:overview", context);
+        let qualified = remote.qualified();
+        assert!(qualified.contains("#ctx="), "the pane keeps its context: {qualified}");
+        // Mounted as the layout's pane-3 mounts it.
+        let mut mount = Mount::top("pane", String::new());
+        mount.reference.clone_from(&qualified);
+        mount.parent = Some(LAYOUT);
+        mount.slot = "pane-3".into();
+        let view = cx.new(|cx| PluginView::new_remote(&remote, None, mount, cx));
+        let handle = parse_scope(&view.read(cx).plugin).map(|(_, m)| m).expect("a scope key");
+        let id = view.read(cx).id();
+        let record = |id, parent, slot: &str, reference: &str| ViewRecord {
+            id,
+            plugin: "p".into(),
+            surface: "s".into(),
+            reference: reference.into(),
+            props: "{}".into(),
+            parent,
+            slot: slot.into(),
+        };
+        let layout = record(LAYOUT, None, "layout", "");
+        let set = |views: Vec<ViewRecord>, cx: &mut App| {
+            cx.default_global::<Screen>().views = views;
+        };
+        // Held, but the last frame didn't draw it (off screen).
+        set(vec![layout.clone()], cx);
+        assert_eq!(pane_of(S, handle, cx), None);
+        // Drawn straight in the layout's pane: that pane, as it keeps it.
+        set(vec![layout.clone(), record(id, Some(LAYOUT), "pane-3", &qualified)], cx);
+        assert_eq!(pane_of(S, handle, cx).as_deref(), Some(qualified.as_str()));
+        // Another computer's view, or a view not held.
+        assert_eq!(pane_of("fedcba9876543210", handle, cx), None);
+        assert_eq!(pane_of(S, handle + 100, cx), None);
+        // In another panel's slot, or in a window's.
+        let panel = record(LAYOUT + 1, Some(LAYOUT), "pane-3", "panel:p/x");
+        set(vec![layout.clone(), panel, record(id, Some(LAYOUT + 1), "pane-3", &qualified)], cx);
+        assert_eq!(pane_of(S, handle, cx), None);
+        let window = record(LAYOUT + 2, None, "modal", "panel:p/s");
+        set(vec![window, record(id, Some(LAYOUT + 2), "pane-3", &qualified)], cx);
+        assert_eq!(pane_of(S, handle, cx), None);
+        // Drawn again in the pane, then the view goes.
+        set(vec![layout, record(id, Some(LAYOUT), "pane-3", &qualified)], cx);
+        drop(view);
+        handle
+    });
+    app.update(|cx| assert_eq!(pane_of(S, handle, cx), None, "the view went"));
+}

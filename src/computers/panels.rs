@@ -275,6 +275,8 @@ pub enum Effect {
         reference: String,
         tab: bool,
         props: String,
+        /// In place of `view`, in the pane it's in (`Event::Open`'s).
+        instead: bool,
     },
     Scroll {
         view: u64,
@@ -409,9 +411,9 @@ impl Extension for Desktop {
             Event::OpenUrl { url, view, .. } => {
                 self.is_mounted(view) && self.effect(Effect::OpenUrl { url })
             }
-            Event::Open { view, reference, tab, props } => {
+            Event::Open { view, reference, tab, props, instead } => {
                 self.mounts.spec(view).is_some()
-                    && self.effect(Effect::Open { view, reference, tab, props })
+                    && self.effect(Effect::Open { view, reference, tab, props, instead })
             }
             Event::ViewScroll { view, node, child } => {
                 self.mounts.spec(view).is_some()
@@ -3225,6 +3227,16 @@ impl Panels {
     }
 }
 
+/// What the layout pane showing `server`'s view `view` keeps, as the
+/// pane keeps it, when the last frame drew that view straight in a pane of
+/// the window's layout: none when it's off screen, in another panel's slot,
+/// in a window, or gone.
+fn pane_of(server: &str, view: u64, cx: &App) -> Option<String> {
+    let held = cx.try_global::<Panels>()?.held.get(&view).filter(|h| h.server == server)?;
+    let id = held.owner.upgrade()?.read(cx).id();
+    crate::plugins::screen::in_layout_pane(id, cx)
+}
+
 /// An effect of one of `server`'s views, on this Mac.
 #[expect(clippy::too_many_lines, reason = "one short arm per effect")]
 fn carry_out(server: &str, effect: Effect, touched: &mut HashSet<u64>, cx: &mut App) {
@@ -3246,7 +3258,7 @@ fn carry_out(server: &str, effect: Effect, touched: &mut HashSet<u64>, cx: &mut 
                 cx.open_url(&url);
             }
         }
-        Effect::Open { view, reference, tab, props } => {
+        Effect::Open { view, reference, tab, props, instead } => {
             // Mounted with the context of the view it came from.
             let Some(context) = held(view, cx) else { return };
             // A secret request's card: answered here, stored there.
@@ -3257,7 +3269,11 @@ fn carry_out(server: &str, effect: Effect, touched: &mut HashSet<u64>, cx: &mut 
             let remote = RemoteRef::new(server, &reference, RemoteProps { props, ..context });
             // Only what reads back as one of the computer's references.
             let Some(remote) = parse(&remote.qualified()).filter(|r| *r == remote) else { return };
-            if tab {
+            if instead {
+                if let Some(old) = pane_of(server, view, cx) {
+                    registry::show_instead(old, remote.qualified(), "remote", cx);
+                }
+            } else if tab {
                 registry::open_in_tab(remote.qualified(), "remote", cx);
             } else {
                 registry::open(remote.qualified(), t::Placement::Auto, "remote", cx);

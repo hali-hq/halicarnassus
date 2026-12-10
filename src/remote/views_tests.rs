@@ -2491,3 +2491,71 @@ fn no_panel_mounts_for_the_no_project_group() {
         );
     });
 }
+
+#[test]
+fn a_desktop_view_swapping_its_own_pane_swaps_it_on_its_computer() {
+    let (app, rx) = app();
+    let own = "hal.usage:overview";
+    let swap = |old: &str, new: &str| {
+        Effect::CallPlugin(
+            "hal.layouts".into(),
+            "show-instead".into(),
+            vec![old.into(), new.into()],
+        )
+    };
+    let desk_rx = app.update(|cx| {
+        let (desk_rx, _) = computer(2, true, cx);
+        let views = &mut cx.global_mut::<RemoteViews>().views;
+        views.insert((2, 1), RemoteView { view_id: 77, ..desktop_view(own, None) });
+        views.insert((1, 5), RemoteView { reference: own.into(), ..view("hal.usage") });
+        let origin = RemoteOrigin {
+            origin: PhoneOrigin { conn: 2, view: 1 },
+            mount: Some(MountContext { view_id: 77, ..MountContext::default() }),
+        };
+        let kept = phone_effects(
+            "hal.usage",
+            &origin,
+            vec![
+                swap(own, "hal.usage:thread"),
+                // Another pane, a thread, or another call to the layout:
+                // nothing a remote view may move.
+                swap("hal.usage:allowance", "hal.usage:thread"),
+                swap(own, "thread:t-1"),
+                Effect::CallPlugin("hal.layouts".into(), "hand-over".into(), vec![own.into()]),
+                Effect::CallPlugin(
+                    "hal.layouts".into(),
+                    "show-instead".into(),
+                    vec![own.into(), "hal.usage:thread".into(), "x".into()],
+                ),
+                // An ordinary open still opens beside.
+                Effect::Open("hal.usage:allowance".into(), t::Placement::Auto),
+            ],
+            cx,
+        );
+        assert!(kept.is_empty(), "{kept:?}");
+        // Another mount under the same handle: not the view that asked.
+        let stale = RemoteOrigin {
+            origin: PhoneOrigin { conn: 2, view: 1 },
+            mount: Some(MountContext { view_id: 78, ..MountContext::default() }),
+        };
+        assert!(
+            phone_effects("hal.usage", &stale, vec![swap(own, "hal.usage:thread")], cx).is_empty()
+        );
+        // A phone's view: dropped as before.
+        let phone = RemoteOrigin { origin: PhoneOrigin { conn: 1, view: 5 }, mount: None };
+        assert!(
+            phone_effects("hal.usage", &phone, vec![swap(own, "hal.usage:thread")], cx).is_empty()
+        );
+        desk_rx
+    });
+    assert_eq!(
+        sent(&desk_rx),
+        vec![
+            serde_json::json!({"message": "event", "event": "open", "view": 1,
+                "reference": "hal.usage:thread", "instead": true}),
+            serde_json::json!({"message": "event", "event": "open", "view": 1,
+                "reference": "hal.usage:allowance"}),
+        ]
+    );
+    assert!(sent(&rx).is_empty(), "nothing reaches the phone");
+}

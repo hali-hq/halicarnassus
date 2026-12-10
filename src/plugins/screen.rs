@@ -391,6 +391,19 @@ pub fn in_thread(id: &str, cx: &App) -> bool {
         })
 }
 
+/// What view `id` shows, when the last frame drew it straight in a pane
+/// of the window's layout: not in a window, in another panel's slot, or
+/// kept off screen.
+pub fn in_layout_pane(id: u64, cx: &App) -> Option<String> {
+    layout_pane_shows(&cx.try_global::<Screen>()?.views, id)
+}
+
+fn layout_pane_shows(views: &[ViewRecord], id: u64) -> Option<String> {
+    let view = views.iter().find(|v| v.id == id)?;
+    let parent = views.iter().find(|v| Some(v.id) == view.parent)?;
+    (parent.parent.is_none() && parent.slot == "layout").then(|| view.reference.to_string())
+}
+
 /// Keys that move about rather than type, besides those held with ⌘, ⌃ or ⌥.
 const MOVING_KEYS: [&str; 11] =
     ["enter", "escape", "tab", "up", "down", "left", "right", "pageup", "pagedown", "home", "end"];
@@ -1715,6 +1728,26 @@ mod tests {
             parent,
             slot: SharedString::default(),
         }
+    }
+
+    #[test]
+    fn only_a_view_drawn_straight_in_a_layout_pane_is_in_one() {
+        let shown = "remote:mac-b:hal.usage:overview#ctx={\"project\":\"/p\"}";
+        let views = vec![
+            ViewRecord { slot: "layout".into(), ..view(1, None, "") },
+            ViewRecord { slot: "pane-3".into(), ..view(2, Some(1), shown) },
+            // In a panel's slot named like a pane.
+            ViewRecord { slot: "pane-3".into(), ..view(3, Some(2), "remote:mac-b:panel:p/x") },
+            // A window's view, and a view in its slot.
+            ViewRecord { slot: "modal".into(), ..view(4, None, "remote:mac-b:panel:p/s") },
+            ViewRecord { slot: "pane-1".into(), ..view(5, Some(4), "remote:mac-b:panel:p/y") },
+        ];
+        assert_eq!(layout_pane_shows(&views, 2).as_deref(), Some(shown));
+        for id in [1, 3, 4, 5] {
+            assert_eq!(layout_pane_shows(&views, id), None, "{id}");
+        }
+        // Not drawn in the last frame (off screen, or gone).
+        assert_eq!(layout_pane_shows(&views, 9), None);
     }
 
     #[test]

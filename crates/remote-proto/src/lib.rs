@@ -1519,7 +1519,10 @@ pub enum Event {
     /// `reference` on the host (`panel:<plugin>/<panel>`, a file or another
     /// reference of the host's): open it on the client as a view of the
     /// host's, mounted with the context of `view` (the one it came from).
-    /// `tab`: the plugin asked for a new tab. A conversation comes as
+    /// `tab`: the plugin asked for a new tab. `instead`: the view asked to
+    /// show it in its own place (`show-instead`): the client swaps the pane
+    /// showing `view` for it, if a pane shows it (an older client ignores
+    /// the field and opens it beside). A conversation comes as
     /// [`Event::OpenThread`], a web page as [`Event::OpenUrl`].
     Open {
         view: u64,
@@ -1528,6 +1531,8 @@ pub enum Event {
         tab: bool,
         #[serde(default, skip_serializing_if = "String::is_empty")]
         props: String,
+        #[serde(default, skip_serializing_if = "is_false")]
+        instead: bool,
     },
     /// Only with [`Feature::DesktopViews`]: scroll desktop view `view` to
     /// the node with id `node` of its tree; with `child`, to that child of
