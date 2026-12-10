@@ -304,8 +304,9 @@ impl Ops {
     }
 
     /// Back from the store. Writes that were running when the plugin or the
-    /// app stopped never report: their outcome is unknown.
-    pub(crate) fn from_json(value: &Value, now: u64) -> Ops {
+    /// app stopped never report: their outcome is unknown. Returns `(ops,
+    /// changed)` where `changed` is true iff any running write became unknown.
+    pub(crate) fn from_json(value: &Value, now: u64) -> (Ops, bool) {
         let mut ops = Ops {
             ops: value
                 .get("ops")
@@ -315,14 +316,16 @@ impl Ops {
             read_ops: VecDeque::new(),
             reads: 0,
         };
+        let mut changed = false;
         for op in ops.ops.iter_mut().filter(|o| o.status == Status::Running) {
             op.finished = now.max(1);
             op.status = Status::Unknown;
             op.text = "The app or the plugin restarted while this ran, so it never heard \
                        GitHub's answer."
                 .into();
+            changed = true;
         }
-        ops
+        (ops, changed)
     }
 
     /// What `issue-result` says about `id`: while it runs, [`pending`]'s
@@ -478,7 +481,8 @@ mod tests {
         ops.begin(write(Some("fix-k3f9"), "a", "t"), 1).unwrap();
         let read = Request { write: false, method: "issue-list", ..write(None, "b", "t") };
         ops.begin(read, 1).unwrap();
-        let back = Ops::from_json(&Value::parse(&ops.to_json().to_string()).unwrap(), 5);
+        let (back, changed) = Ops::from_json(&Value::parse(&ops.to_json().to_string()).unwrap(), 5);
+        assert!(changed);
         let err = back.describe("fix-k3f9", 6).unwrap_err();
         assert!(
             err.starts_with("op fix-k3f9 unknown\n") && err.contains("won't be retried"),
@@ -539,7 +543,8 @@ mod tests {
             ops.finish(&id, Status::Done, String::new(), vec![], 3);
         }
         assert_eq!(ops.read_ops.len(), MAX_READS);
-        let back = Ops::from_json(&Value::parse(&ops.to_json().to_string()).unwrap(), 4);
+        let (back, changed) = Ops::from_json(&Value::parse(&ops.to_json().to_string()).unwrap(), 4);
+        assert!(!changed);
         let mut back = back;
         assert_eq!(
             back.begin(write(Some("fix-k3f9"), "a", "t"), 5),

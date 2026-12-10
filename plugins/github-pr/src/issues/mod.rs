@@ -87,6 +87,9 @@ pub(crate) struct Listing {
     pub(crate) error: Option<String>,
 }
 
+/// Maximum issue detail entries kept in memory (`Issues::shown`).
+pub(crate) const MAX_SHOWN: usize = 32;
+
 /// An issue as its detail view shows it.
 #[derive(Debug, Default)]
 pub(crate) struct Shown {
@@ -189,15 +192,27 @@ fn files_readable() -> Result<(), String> {
 
 impl Issues {
     pub(crate) fn init(&mut self) {
+        self.init_with(host::kv_get, host::kv_set, host::now);
+    }
+
+    fn init_with(
+        &mut self,
+        mut kv_get: impl FnMut(&str) -> Option<String>,
+        mut kv_set: impl FnMut(&str, Option<&str>),
+        now: impl FnOnce() -> u64,
+    ) {
         // Before anything can save them: a save of claims never loaded would
         // wipe the stored ones.
-        self.claims = host::kv_get(claims::KV_KEY)
+        self.claims = kv_get(claims::KV_KEY)
             .and_then(|s| Value::parse(&s))
             .and_then(|v| Claims::from_json(&v))
             .unwrap_or_default();
-        if let Some(saved) = host::kv_get(optable::KV_KEY).and_then(|s| Value::parse(&s)) {
-            self.ops = Ops::from_json(&saved, host::now());
-            self.save_ops();
+        if let Some(saved) = kv_get(optable::KV_KEY).and_then(|s| Value::parse(&s)) {
+            let (ops, changed) = Ops::from_json(&saved, now());
+            self.ops = ops;
+            if changed {
+                kv_set(optable::KV_KEY, Some(&self.ops.to_json().to_string()));
+            }
         }
     }
 
@@ -334,19 +349,9 @@ impl Issues {
         }
         match run.for_.clone() {
             For::Op(id) => {
-                let method = self.ops.get(&id).map(|o| o.method.clone()).unwrap_or_default();
-                self.busy.remove(&key);
-                if run.number > 0 {
-                    self.ops.set_number(&id, run.number);
+                if self.finish_op(&id, &mut run, end, &key, now) {
+                    self.save_ops();
                 }
-                let changed = !run.wrote.is_empty() || matches!(end, End::Unknown(_));
-                let (status, text) = self.op_outcome(&method, &run, end, &key);
-                if self.ops.get(&id).is_some_and(|o| o.write) && changed {
-                    self.invalidate(&run.repo, &key);
-                }
-                let wrote = std::mem::take(&mut run.wrote);
-                self.ops.finish(&id, status, text, wrote, now);
-                self.save_ops();
             }
             For::Settle(id) => {
                 self.settling.remove(&id);
@@ -390,6 +395,7 @@ impl Issues {
                     }
                     End::Failed(e) | End::Unknown(e) => shown.error = Some(e),
                 }
+                self.trim_shown(Some(&key));
             }
             For::Label => {
                 self.labelling.remove(&key);
@@ -400,6 +406,25 @@ impl Issues {
         }
         self.save_claims();
         host::request_render();
+    }
+
+    /// Finish an `issue-*` operation. Returns true iff the operation is a write
+    /// that must be persisted via [`Issues::save_ops`].
+    fn finish_op(&mut self, id: &str, run: &mut Run, end: End, key: &str, now: u64) -> bool {
+        let (method, is_write) =
+            self.ops.get(id).map(|o| (o.method.clone(), o.write)).unwrap_or_default();
+        self.busy.remove(key);
+        if run.number > 0 {
+            self.ops.set_number(id, run.number);
+        }
+        let changed = !run.wrote.is_empty() || matches!(end, End::Unknown(_));
+        let (status, text) = self.op_outcome(&method, run, end, key);
+        if is_write && changed {
+            self.invalidate(&run.repo, key);
+        }
+        let wrote = std::mem::take(&mut run.wrote);
+        self.ops.finish(id, status, text, wrote, now);
+        is_write
     }
 
     /// What views show of `repo` (and issue `key`) is read again.
@@ -554,17 +579,49 @@ impl Issues {
     pub(crate) fn want_issue(&mut self, repo: &Repo, n: u64, force: bool) {
         let now = host::now();
         let err = self.rate_error(now, false);
-        let shown = self.shown.entry(repo.issue_key(n)).or_default();
+        let key = repo.issue_key(n);
+        let shown = self.shown.entry(key.clone()).or_default();
         if shown.reading || (!force && shown.fetched + STALE_SECS > now) {
             return;
         }
         if let Some(err) = err {
             shown.error = Some(err);
             shown.fetched = now;
+            self.trim_shown(Some(&key));
             return;
         }
         shown.reading = true;
+        self.trim_shown(Some(&key));
         self.step(Run::show(For::ViewShow(n), repo.clone(), n));
+    }
+
+    /// Keep `shown` bounded to [`MAX_SHOWN`] entries, evicting the oldest
+    /// unshown, non-reading entries first.
+    pub(crate) fn trim_shown(&mut self, keep_key: Option<&str>) {
+        if self.shown.len() <= MAX_SHOWN {
+            return;
+        }
+        let open_numbers: HashSet<u64> = self.views.values().filter_map(|v| v.open).collect();
+        let mut candidates: Vec<(u64, String)> = self
+            .shown
+            .iter()
+            .filter(|(key, s)| {
+                if keep_key == Some(key.as_str()) || s.reading {
+                    return false;
+                }
+                let open_now = key
+                    .rsplit_once('#')
+                    .and_then(|(_, n)| n.parse::<u64>().ok())
+                    .is_some_and(|n| open_numbers.contains(&n));
+                !open_now
+            })
+            .map(|(key, s)| (s.fetched.max(s.read_at), key.clone()))
+            .collect();
+        candidates.sort();
+        let extra = self.shown.len() - MAX_SHOWN;
+        for (_, key) in candidates.into_iter().take(extra) {
+            self.shown.remove(&key);
+        }
     }
 
     // ---- Calls -----------------------------------------------------------------------
@@ -960,5 +1017,150 @@ impl Issues {
         // (it sets its own issue's).
         self.reconcile(&repo, Some(&key));
         Ok(Self::started(&id, &format!("{method} {about}")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        cell::{Cell, RefCell},
+        collections::BTreeMap,
+    };
+
+    use super::*;
+
+    fn req<'a>(id: Option<&'a str>, method: &'a str, write: bool) -> optable::Request<'a> {
+        optable::Request {
+            id,
+            method,
+            about: "in example-org/example-app".into(),
+            write,
+            repo: "example-org/example-app".into(),
+            number: 1,
+            thread: "t1",
+            fingerprint: optable::fingerprint([method, id.unwrap_or("read")]),
+        }
+    }
+
+    #[test]
+    fn init_skips_save_ops_when_no_running_ops_changed() {
+        let mut ops = Ops::default();
+        let Begin::New(id) = ops.begin(req(Some("op-done-1"), "issue-create", true), 1).unwrap()
+        else {
+            panic!("expected new op");
+        };
+        ops.finish(&id, Status::Done, "ok".into(), vec!["created #1".into()], 2);
+
+        let kv =
+            RefCell::new(BTreeMap::from([(optable::KV_KEY.to_owned(), ops.to_json().to_string())]));
+        let writes = Cell::new(0usize);
+        let mut issues = Issues::default();
+        issues.init_with(
+            |k| kv.borrow().get(k).cloned(),
+            |k, v| {
+                writes.set(writes.get() + 1);
+                let mut map = kv.borrow_mut();
+                match v {
+                    Some(val) => {
+                        map.insert(k.to_owned(), val.to_owned());
+                    }
+                    None => {
+                        map.remove(k);
+                    }
+                }
+            },
+            || 10,
+        );
+        assert_eq!(writes.get(), 0, "startup with no Running ops must not rewrite KV");
+        assert_eq!(issues.ops.get("op-done-1").map(|o| o.status), Some(Status::Done));
+    }
+
+    #[test]
+    fn init_saves_ops_when_running_op_becomes_unknown() {
+        let mut ops = Ops::default();
+        ops.begin(req(Some("op-run-1"), "issue-close", true), 1).unwrap();
+
+        let kv =
+            RefCell::new(BTreeMap::from([(optable::KV_KEY.to_owned(), ops.to_json().to_string())]));
+        let writes = Cell::new(0usize);
+        let mut issues = Issues::default();
+        issues.init_with(
+            |k| kv.borrow().get(k).cloned(),
+            |k, v| {
+                writes.set(writes.get() + 1);
+                if let Some(val) = v {
+                    kv.borrow_mut().insert(k.to_owned(), val.to_owned());
+                }
+            },
+            || 10,
+        );
+        assert_eq!(writes.get(), 1, "transitioning a Running op to Unknown must save");
+        assert_eq!(issues.ops.get("op-run-1").map(|o| o.status), Some(Status::Unknown));
+
+        // Second startup sees Unknown (not Running) and performs 0 KV writes.
+        let second_writes = Cell::new(0usize);
+        let mut issues2 = Issues::default();
+        issues2.init_with(
+            |k| kv.borrow().get(k).cloned(),
+            |_, _| second_writes.set(second_writes.get() + 1),
+            || 20,
+        );
+        assert_eq!(second_writes.get(), 0);
+        assert_eq!(issues2.ops.get("op-run-1").map(|o| o.status), Some(Status::Unknown));
+    }
+
+    #[test]
+    fn finish_op_persists_writes_but_skips_reads() {
+        let repo = Repo::parse("example-org/example-app").unwrap();
+        let mut issues = Issues::default();
+
+        for method in ["issue-list", "issue-ready", "issue-show"] {
+            let Begin::New(id) = issues.ops.begin(req(None, method, false), 1).unwrap() else {
+                panic!("expected new read op");
+            };
+            let mut run = Run::list(For::Op(id.clone()), repo.clone(), "OPEN");
+            assert!(
+                !issues.finish_op(&id, &mut run, End::Ok, "example-org/example-app#1", 2),
+                "{method} must not trigger save_ops"
+            );
+            assert_eq!(issues.ops.get(&id).map(|o| o.status), Some(Status::Done));
+        }
+
+        let Begin::New(write_id) =
+            issues.ops.begin(req(Some("op-write-1"), "issue-close", true), 3).unwrap()
+        else {
+            panic!("expected new write op");
+        };
+        let mut run = Run::label(repo, 1, false);
+        run.for_ = For::Op(write_id.clone());
+        assert!(
+            issues.finish_op(&write_id, &mut run, End::Ok, "example-org/example-app#1", 4),
+            "write op must trigger save_ops"
+        );
+        assert_eq!(issues.ops.get(&write_id).map(|o| o.status), Some(Status::Done));
+    }
+
+    #[test]
+    fn trim_shown_bounds_cache_and_keeps_open_and_reading_entries() {
+        let mut issues = Issues::default();
+        let repo = Repo::parse("example-org/example-app").unwrap();
+        // View 1 has issue #1 open (oldest fetched), and issue #2 is currently reading.
+        issues.views.insert(1, view::Ui { open: Some(1), ..view::Ui::default() });
+        for n in 1..=(MAX_SHOWN as u64 + 15) {
+            let key = repo.issue_key(n);
+            issues.shown.insert(
+                key.clone(),
+                Shown { fetched: n, read_at: n, reading: n == 2, ..Shown::default() },
+            );
+            issues.trim_shown(Some(&key));
+        }
+        assert!(issues.shown.len() <= MAX_SHOWN, "shown grew to {}", issues.shown.len());
+        assert!(issues.shown.contains_key(&repo.issue_key(1)), "open view issue kept");
+        assert!(issues.shown.contains_key(&repo.issue_key(2)), "reading issue kept");
+        assert!(
+            issues.shown.contains_key(&repo.issue_key(MAX_SHOWN as u64 + 15)),
+            "newest issue kept"
+        );
+        assert!(!issues.shown.contains_key(&repo.issue_key(3)), "oldest unshown issue evicted");
     }
 }

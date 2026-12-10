@@ -3,7 +3,10 @@
 //! trust. Saved to `ui.json` in the data dir.
 //! (Older files also have `regions`; they're ignored now.)
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 use anyhow::Context as _;
 use gpui::{App, Global};
@@ -66,10 +69,44 @@ pub fn update(cx: &mut App, f: impl FnOnce(&mut UiConfig)) {
     cx.set_global(config);
 }
 
+/// Copy-on-write plugin key-value map backed by [`Arc<BTreeMap<String, String>>`].
+/// Cloning is O(1) (`Arc::clone`), so handing snapshots to [`super::kv_writer`]
+/// never deep-clones on the main thread; mutations copy only when another
+/// snapshot holder (such as the writer thread) still shares the map.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct KvMap(Arc<BTreeMap<String, String>>);
+
+impl KvMap {
+    pub fn new(map: BTreeMap<String, String>) -> Self {
+        Self(Arc::new(map))
+    }
+
+    pub fn insert(&mut self, key: String, value: String) -> Option<String> {
+        Arc::make_mut(&mut self.0).insert(key, value)
+    }
+
+    pub fn remove(&mut self, key: &str) -> Option<String> {
+        Arc::make_mut(&mut self.0).remove(key)
+    }
+
+    #[cfg(test)]
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl std::ops::Deref for KvMap {
+    type Target = BTreeMap<String, String>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
 /// Per-plugin key-value storage (`kv-get`/`kv-set`). A file that won't parse
 /// is copied aside, as for `load`. A copy still waiting to be written goes
 /// to disk first.
-pub fn load_kv(plugin_key: &str) -> BTreeMap<String, String> {
+pub fn load_kv(plugin_key: &str) -> KvMap {
     if let Err(err) = super::kv_writer::flush(plugin_key, None) {
         plugin_log!(plugin_key, "[plugins] couldn't save its storage: {err:#}");
         // Newer than the file: the writer keeps trying to save it.
@@ -77,7 +114,7 @@ pub fn load_kv(plugin_key: &str) -> BTreeMap<String, String> {
             return kv;
         }
     }
-    store::load_json(&kv_path(plugin_key), SetAside::Copy).unwrap_or_default()
+    KvMap::new(store::load_json(&kv_path(plugin_key), SetAside::Copy).unwrap_or_default())
 }
 
 /// Save a plugin's storage, here and now (`kv_writer` calls it).

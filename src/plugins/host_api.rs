@@ -1812,7 +1812,7 @@ impl Host for HostState {
         } else if let Some(instance) = registry::instance(agent::CLAUDE, self.app()) {
             instance.try_borrow_mut().ok().and_then(|mut i| i.state().kv.get("cache-1h").cloned())
         } else {
-            super::config::load_kv(agent::CLAUDE).remove("cache-1h")
+            super::config::load_kv(agent::CLAUDE).get("cache-1h").cloned()
         };
         pref.map_or_else(|| crate::settings::get(|s| s.prompt_cache_1h), |s| s == "on")
     }
@@ -1948,9 +1948,19 @@ impl Host for HostState {
     }
     fn kv_set(&mut self, key: String, value: Option<String>) {
         match value {
-            Some(value) => self.kv.insert(key, value),
-            None => self.kv.remove(&key),
-        };
+            Some(value) => {
+                if self.kv.get(&key).map(String::as_str) == Some(value.as_str()) {
+                    return;
+                }
+                self.kv.insert(key, value);
+            }
+            None => {
+                if !self.kv.contains_key(&key) {
+                    return;
+                }
+                self.kv.remove(&key);
+            }
+        }
         self.kv_dirty = true;
     }
     fn kv_commit(&mut self, on_saved: String) {
@@ -3930,5 +3940,51 @@ mod tests {
         assert_eq!(got[3].name, "hal");
         assert_eq!(got[3].thread, None);
         assert_eq!(got[3].plugin_process, Some(("hal.antigravity".into(), "mcp-1".into())));
+    }
+
+    #[test]
+    fn kv_set_only_marks_dirty_on_actual_change() {
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            let mut host = HostState::new(Default::default(), cx as *mut App, None);
+            host.plugin_id = "test.host-api.kv-dirty".into();
+            host.kv_adopted = true;
+
+            // Deleting an absent key is a no-op.
+            host.kv_set("missing".into(), None);
+            assert!(!host.kv_dirty);
+            host.save_kv(false);
+            assert!(super::super::kv_writer::queued(&host.plugin_id).is_none());
+
+            // Inserting a new key marks dirty and persists.
+            host.kv_set("k".into(), Some("v1".into()));
+            assert!(host.kv_dirty);
+            assert_eq!(host.kv_get("k".into()).as_deref(), Some("v1"));
+            let before_save = host.kv.clone();
+            host.save_kv(false);
+            assert!(!host.kv_dirty);
+            assert!(host.kv.ptr_eq(&before_save));
+
+            // Re-setting the same value is a no-op: no dirty flag, no clone.
+            for _ in 0..1000 {
+                host.kv_set("k".into(), Some("v1".into()));
+            }
+            assert!(!host.kv_dirty);
+            assert!(host.kv.ptr_eq(&before_save));
+
+            // Updating to a new value marks dirty.
+            host.kv_set("k".into(), Some("v2".into()));
+            assert!(host.kv_dirty);
+            assert_eq!(host.kv_get("k".into()).as_deref(), Some("v2"));
+            host.kv_dirty = false;
+
+            // Removing an existing key marks dirty; removing again is a no-op.
+            host.kv_set("k".into(), None);
+            assert!(host.kv_dirty);
+            assert_eq!(host.kv_get("k".into()), None);
+            host.kv_dirty = false;
+            host.kv_set("k".into(), None);
+            assert!(!host.kv_dirty);
+        });
     }
 }

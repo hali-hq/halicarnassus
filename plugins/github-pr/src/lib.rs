@@ -498,6 +498,7 @@ impl Plugin for Prs {
     }
 
     fn init(&mut self, previous: Option<String>) {
+        purge_legacy_cache();
         self.load_scope();
         self.load_dismissed_links();
         self.load_notify_settings();
@@ -975,10 +976,10 @@ fn reference_of(view: u64) -> String {
 }
 
 /// A pull request as stored the last time GitHub's answer changed
-/// (`kv`, `pr:<name>`: when, a line break, the answer), or nothing.
+/// (`session`, `pr:<name>`: when, a line break, the answer), or nothing.
 fn stored_pr(name: &str) -> PrState {
     let mut st = PrState::default();
-    let stored = host::kv_get(&format!("pr:{name}"));
+    let stored = session::get(&format!("pr:{name}"));
     if let Some((fetched, out)) = stored.as_deref().and_then(|s| s.split_once('\n'))
         && let Ok(pr) = gh::parse_pr(out)
     {
@@ -989,25 +990,83 @@ fn stored_pr(name: &str) -> PrState {
     st
 }
 
-/// Store GitHub's answer `out` for `name` under `<prefix><name>` in `kv`
+/// Remove legacy `pr:*`, `list:*`, `pr-index`, and `list-index` cache entries
+/// from disk `kv` once after upgrade so existing multi-megabyte KV files shrink
+/// down to settings and issue state.
+fn purge_legacy_cache() {
+    purge_legacy_index_with("pr:", PR_INDEX, host::kv_get, host::kv_set);
+    purge_legacy_index_with("list:", list::LIST_INDEX, host::kv_get, host::kv_set);
+}
+
+fn purge_legacy_index_with(
+    prefix: &str,
+    index: &str,
+    mut get: impl FnMut(&str) -> Option<String>,
+    mut set: impl FnMut(&str, Option<&str>),
+) {
+    let Some(raw) = get(index) else {
+        return;
+    };
+    for name in raw.lines().filter(|l| !l.is_empty()) {
+        set(&format!("{prefix}{name}"), None);
+    }
+    set(index, None);
+}
+
+/// Store GitHub's answer `out` for `name` under `<prefix><name>` in `session`
 /// (when, a line break, the answer), and put it first in the index kept
 /// under `index`, which holds `cap` of them: the ones that fall off go.
-/// With no `out` (the answer didn't change), only the index moves, and
-/// only if it isn't first already: `kv` copies the plugin's whole storage
-/// on every change.
+/// With no `out` (an unchanged poll), only the small in-memory `index` moves
+/// `name` to the front when it is cached and not already first (zero disk IO).
 pub(crate) fn remember(prefix: &str, index: &str, cap: usize, name: &str, out: Option<&str>) {
-    let old = host::kv_get(index);
-    if out.is_none() && old.as_deref().and_then(|i| i.lines().next()) == Some(name) {
+    remember_with(
+        prefix,
+        index,
+        cap,
+        name,
+        out,
+        host::now,
+        session::get,
+        session::set,
+        session::remove,
+    );
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "storage callbacks are injected so remember is unit-testable without wasm host stubs"
+)]
+fn remember_with(
+    prefix: &str,
+    index: &str,
+    cap: usize,
+    name: &str,
+    out: Option<&str>,
+    now: impl FnOnce() -> u64,
+    mut get: impl FnMut(&str) -> Option<String>,
+    mut set: impl FnMut(&str, &str),
+    mut remove: impl FnMut(&str),
+) {
+    let old = get(index);
+    if out.is_none() {
+        let Some(existing) = old.as_deref() else {
+            return;
+        };
+        if existing.lines().next() == Some(name) || !existing.lines().any(|l| l == name) {
+            return;
+        }
+        let (names, _) = bump(Some(existing), name, cap);
+        set(index, &names);
         return;
     }
     if let Some(out) = out {
-        host::kv_set(&format!("{prefix}{name}"), Some(&format!("{}\n{out}", host::now())));
+        set(&format!("{prefix}{name}"), &format!("{}\n{out}", now()));
     }
     let (names, gone) = bump(old.as_deref(), name, cap);
     for gone in gone {
-        host::kv_set(&format!("{prefix}{gone}"), None);
+        remove(&format!("{prefix}{gone}"));
     }
-    host::kv_set(index, Some(&names));
+    set(index, &names);
 }
 
 /// An index (a name a line) with `name` moved to the front and cut to
@@ -1083,6 +1142,140 @@ mod tests {
 
         assert_eq!(clip_chars("hello", 10), "hello");
         assert_eq!(clip_chars("héllo world", 5), "héllo…");
+    }
+
+    #[test]
+    fn remember_skips_unchanged_polls_and_caps_session_entries() {
+        use std::cell::{Cell, RefCell};
+
+        let session_map: RefCell<std::collections::BTreeMap<String, String>> = Default::default();
+        let writes = Cell::new(0usize);
+        let run = |prefix: &str, index: &str, cap: usize, name: &str, out: Option<&str>, t: u64| {
+            remember_with(
+                prefix,
+                index,
+                cap,
+                name,
+                out,
+                || t,
+                |k| session_map.borrow().get(k).cloned(),
+                |k, v| {
+                    writes.set(writes.get() + 1);
+                    session_map.borrow_mut().insert(k.to_owned(), v.to_owned());
+                },
+                |k| {
+                    writes.set(writes.get() + 1);
+                    session_map.borrow_mut().remove(k);
+                },
+            );
+        };
+
+        // Unchanged poll on uncached PR writes nothing.
+        run("pr:", PR_INDEX, STORED_PRS, "example-org/example-app#1", None, 100);
+        assert_eq!(writes.get(), 0);
+        assert!(session_map.borrow().is_empty());
+
+        // Caching 25 PRs and 15 lists bounds each to STORED_PRS / 12 in session.
+        for i in 1u64..=25 {
+            let name = format!("example-org/example-app#{i}");
+            let body = format!("{{\"number\":{i}}}");
+            run("pr:", PR_INDEX, STORED_PRS, &name, Some(&body), i);
+        }
+        for i in 1u64..=15 {
+            let q = format!("is:pr repo:example-org/example-app label:q{i}");
+            run("list:", list::LIST_INDEX, 12, &q, Some("[]"), i);
+        }
+        {
+            let map = session_map.borrow();
+            assert_eq!(map.keys().filter(|k| k.starts_with("pr:")).count(), STORED_PRS);
+            assert_eq!(map.keys().filter(|k| k.starts_with("list:")).count(), 12);
+            assert!(!map.contains_key("pr:example-org/example-app#1"));
+            assert!(map.contains_key("pr:example-org/example-app#25"));
+        }
+
+        // Unchanged poll on the already-first cached PR writes 0 times.
+        writes.set(0);
+        run("pr:", PR_INDEX, STORED_PRS, "example-org/example-app#25", None, 200);
+        assert_eq!(writes.get(), 0);
+
+        // Unchanged poll on a non-first cached PR touches only PR_INDEX in session
+        // to move it to the front of the LRU list.
+        let lru_writes = Cell::new(0usize);
+        remember_with(
+            "pr:",
+            PR_INDEX,
+            STORED_PRS,
+            "example-org/example-app#10",
+            None,
+            || 201,
+            |k| session_map.borrow().get(k).cloned(),
+            |k, v| {
+                assert_eq!(k, PR_INDEX, "unchanged poll only updates index");
+                lru_writes.set(lru_writes.get() + 1);
+                session_map.borrow_mut().insert(k.to_owned(), v.to_owned());
+            },
+            |_| panic!("unchanged poll should not evict"),
+        );
+        assert_eq!(lru_writes.get(), 1);
+        assert_eq!(
+            session_map.borrow().get(PR_INDEX).and_then(|s| s.lines().next()),
+            Some("example-org/example-app#10")
+        );
+    }
+
+    #[test]
+    fn legacy_kv_cache_purge_deletes_only_pr_and_list_keys() {
+        use std::cell::{Cell, RefCell};
+
+        let kv: RefCell<std::collections::BTreeMap<String, String>> = RefCell::new(
+            [
+                (
+                    PR_INDEX.to_owned(),
+                    "example-org/example-app#1\nexample-org/example-app#2".to_owned(),
+                ),
+                ("pr:example-org/example-app#1".to_owned(), "1\n{\"big\":true}".to_owned()),
+                ("pr:example-org/example-app#2".to_owned(), "2\n{\"big\":true}".to_owned()),
+                (list::LIST_INDEX.to_owned(), "is:open".to_owned()),
+                ("list:is:open".to_owned(), "3\n[]".to_owned()),
+                ("issue-ops".to_owned(), "{\"ops\":[]}".to_owned()),
+                ("issue-claims".to_owned(), "{}".to_owned()),
+                ("scopes".to_owned(), "example-org/example-app".to_owned()),
+            ]
+            .into_iter()
+            .collect(),
+        );
+
+        let run_purge = || {
+            let deletions = Cell::new(0usize);
+            for (prefix, index) in [("pr:", PR_INDEX), ("list:", list::LIST_INDEX)] {
+                purge_legacy_index_with(
+                    prefix,
+                    index,
+                    |k| kv.borrow().get(k).cloned(),
+                    |k, v| {
+                        assert!(v.is_none(), "purge only deletes");
+                        deletions.set(deletions.get() + 1);
+                        kv.borrow_mut().remove(k);
+                    },
+                );
+            }
+            deletions.get()
+        };
+
+        assert_eq!(run_purge(), 5);
+        {
+            let map = kv.borrow();
+            assert!(!map.contains_key(PR_INDEX));
+            assert!(!map.contains_key(list::LIST_INDEX));
+            assert!(!map.keys().any(|k| k.starts_with("pr:") || k.starts_with("list:")));
+            // Issue ops, claims, and settings stay intact.
+            assert_eq!(map.get("issue-ops").map(String::as_str), Some("{\"ops\":[]}"));
+            assert_eq!(map.get("issue-claims").map(String::as_str), Some("{}"));
+            assert_eq!(map.get("scopes").map(String::as_str), Some("example-org/example-app"));
+        }
+
+        // Second init sees no legacy index and performs 0 deletions.
+        assert_eq!(run_purge(), 0);
     }
 }
 

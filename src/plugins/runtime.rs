@@ -454,7 +454,7 @@ pub struct HostState {
     pub(super) output: Output,
     app: AppPtr,
     pub effects: Vec<Effect>,
-    pub kv: BTreeMap<String, String>,
+    pub kv: super::config::KvMap,
     /// `kv` changed since it was last saved (see [`HostState::save_kv`]).
     pub kv_dirty: bool,
     /// It loaded and runs as its plugin (`manager::swap_in` set it up), so
@@ -577,7 +577,7 @@ impl HostState {
             output,
             app: AppPtr(app),
             effects: Vec::new(),
-            kv,
+            kv: super::config::KvMap::new(kv),
             kv_dirty: false,
             kv_adopted: false,
             kv_commits: Vec::new(),

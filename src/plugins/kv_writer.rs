@@ -41,7 +41,7 @@
 //! good, and the plugin commits again.
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     sync::{
         LazyLock, Mutex, MutexGuard, PoisonError,
         mpsc::{self, RecvTimeoutError},
@@ -69,7 +69,7 @@ const RETRY: Duration = Duration::from_secs(5);
 /// its answer came asks again).
 const ANSWERS_KEPT: usize = 32;
 
-type Kv = BTreeMap<String, String>;
+type Kv = super::config::KvMap;
 
 /// How a commit went: written, or why not.
 pub type Answer = Result<(), String>;
@@ -474,7 +474,9 @@ mod tests {
     use super::*;
 
     fn kv(pairs: &[(&str, &str)]) -> Kv {
-        pairs.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect()
+        super::super::config::KvMap::new(
+            pairs.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect(),
+        )
     }
 
     fn commits(actions: &[&str]) -> Vec<String> {
@@ -635,5 +637,31 @@ mod tests {
         // It isn't loaded, so delivering it is logged against it.
         let lines = crate::log::lines(Some(&id), after, 100);
         assert!(lines.iter().any(|l| l.text.contains("couldn't tell it")), "{}", lines.len());
+    }
+
+    #[test]
+    fn queued_snapshot_shares_arc_and_concurrent_write_copies_on_write() {
+        let id = plugin("cow");
+        let _writing = writing();
+
+        let mut live = kv(&[("k", "v1")]);
+        queue_committing(&id, live.clone(), Vec::new());
+
+        let snapshot1 = queued(&id).expect("first snapshot queued");
+        assert!(snapshot1.ptr_eq(&live), "queueing shares the Arc without deep-cloning");
+        assert_eq!(snapshot1.get("k").map(String::as_str), Some("v1"));
+
+        // Mutating live while kv_writer holds snapshot1 triggers copy-on-write,
+        // leaving snapshot1 intact.
+        live.insert("k".into(), "v2".into());
+        assert!(!snapshot1.ptr_eq(&live));
+        assert_eq!(snapshot1.get("k").map(String::as_str), Some("v1"));
+        assert_eq!(live.get("k").map(String::as_str), Some("v2"));
+
+        // Queueing the new snapshot persists v2 on disk cleanly.
+        queue_committing(&id, live.clone(), commits(&["saved:v2"]));
+        drop(_writing);
+        assert_eq!(answered(&id, "saved:v2"), Some(Ok(())));
+        assert_eq!(super::super::config::load_kv(&id), kv(&[("k", "v2")]));
     }
 }

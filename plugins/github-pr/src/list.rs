@@ -19,12 +19,12 @@ pub(crate) const STALE_SECS: u64 = 20;
 /// it and mark the folder transiently failed (so neither desktop nor phone can
 /// hang indefinitely).
 pub(crate) const REPO_PROBE_TIMEOUT_SECS: u64 = 15;
-/// Lists stored (`kv`, `list:<search>`), the newest.
+/// Lists stored (`session`, `list:<search>`), the newest.
 const STORED_LISTS: usize = 12;
 /// Lists kept in memory at most.
 const MEMORY_LISTS: usize = 24;
-/// `kv`: the stored lists' searches, newest first, a line each.
-const LIST_INDEX: &str = "list-index";
+/// `session`: the stored lists' searches, newest first, a line each.
+pub(crate) const LIST_INDEX: &str = "list-index";
 /// Repositories remembered for the picker.
 const MAX_SCOPES: usize = 8;
 const SCOPES_KEY: &str = "scopes";
@@ -982,10 +982,10 @@ pub(crate) enum ProbeAction {
     Start,
 }
 
-/// A list as stored the last time GitHub's answer changed (`kv`,
+/// A list as stored the last time GitHub's answer changed (`session`,
 /// `list:<search>`: when, a line break, the answer), or an empty one.
 fn stored_list(query: &str) -> List {
-    let stored = host::kv_get(&format!("list:{query}"));
+    let stored = session::get(&format!("list:{query}"));
     let parsed = stored.as_deref().and_then(|s| s.split_once('\n')).and_then(|(when, out)| {
         let (rows, total) = gh::parse_search(out).ok()?;
         Some(List { rows, total, fetched: when.parse().unwrap_or(0), ..List::default() })
