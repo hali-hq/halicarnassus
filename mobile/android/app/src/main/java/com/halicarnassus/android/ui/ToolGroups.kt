@@ -1,5 +1,6 @@
 package com.halicarnassus.android.ui
 
+import androidx.compose.runtime.Immutable
 import com.halicarnassus.core.ItemBody
 import com.halicarnassus.core.ItemView
 import com.halicarnassus.core.PermissionState
@@ -40,6 +41,7 @@ sealed interface GroupItemKind {
 }
 
 /** A run of calls and quiet items, including thoughts at either end. */
+@Immutable
 data class ToolGroup(
     val items: IntRange,
     /** The call shown in the folded header, even while a later thought streams. */
@@ -51,14 +53,17 @@ data class ToolGroup(
 )
 
 /** One row of the transcript list, in chronological order. */
+@Immutable
 sealed interface TranscriptRow {
     /** The item at [index], drawn as itself. */
+    @Immutable
     data class Item(val index: Int) : TranscriptRow
 
     /**
      * A group's header, folded (its items aren't rows) or unfolded. [images]:
      * a folded group's pictures ([groupImages]), shown under it.
      */
+    @Immutable
     data class Header(
         val group: ToolGroup,
         val folded: Boolean,

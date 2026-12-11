@@ -58,6 +58,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
@@ -98,6 +99,7 @@ import com.halicarnassus.core.ToolView
 import java.util.Locale
 
 /** What a transcript row can ask the thread to do. */
+@Stable
 interface TranscriptActions {
     /** Goes up each time an answer fails, so buttons disabled after a tap come back. */
     val failures: Int
@@ -492,7 +494,8 @@ private fun UserMessage(itemId: Long, body: ItemBody.User, modifier: Modifier) {
 private fun Thinking(body: ItemBody.Thinking, modifier: Modifier) {
     val colors = HalTheme.colors
     var open by rememberSaveable { mutableStateOf(false) }
-    Column(modifier.animateContentSize()) {
+    // Avoid 120 Hz spring storms while thinking grows line-by-line during streaming.
+    Column(if (body.streaming) modifier else modifier.animateContentSize()) {
         Row(
             Modifier
                 .clip(HalTheme.shapes.item)
@@ -591,7 +594,7 @@ private fun ToolRow(
     val inFlight = tool.output == null && inRunningTurn && !denied && !pending
 
     val toolContent: @Composable () -> Unit = {
-        Column(Modifier.animateContentSize()) {
+        Column {
             Row(
                 Modifier
                     .fillMaxWidth()
@@ -1218,16 +1221,19 @@ private fun TurnEnd(body: ItemBody.TurnEnd, at: Long?, stoppedByUser: Boolean, m
         },
     )
     val lead = body.durationMs?.let { stringResource(R.string.turn_lasted, label, duration(it)) } ?: label
-    val parts = buildList {
-        add(lead)
-        body.costUsd?.takeIf { it > 0.0 }?.let { add(String.format(Locale.US, "$%.4f", it)) }
-        at?.takeIf { it > 0L }?.let { transcriptTime(it) }?.takeIf { it.isNotEmpty() }?.let(::add)
+    val timeText = at?.takeIf { it > 0L }?.let { transcriptTime(it) }?.takeIf { it.isNotEmpty() }
+    val summary = remember(lead, body.costUsd, timeText) {
+        buildList {
+            add(lead)
+            body.costUsd?.takeIf { it > 0.0 }?.let { add(String.format(Locale.US, "$%.4f", it)) }
+            timeText?.let(::add)
+        }.joinToString(" · ")
     }
     Row(modifier, verticalAlignment = Alignment.CenterVertically) {
         Box(Modifier.width(16.dp).height(1.dp).background(colors.borderStrong))
         Spacer(Modifier.width(10.dp))
         Text(
-            parts.joinToString(" · "),
+            summary,
             style = MaterialTheme.typography.labelSmall,
             color = if (failed) colors.danger else colors.textFaint,
         )

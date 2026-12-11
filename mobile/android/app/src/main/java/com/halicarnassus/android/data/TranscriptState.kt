@@ -2,14 +2,18 @@ package com.halicarnassus.android.data
 
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import com.halicarnassus.android.ui.itemGroupKind
+import com.halicarnassus.android.ui.itemImages
 import com.halicarnassus.core.DetailPart
 import com.halicarnassus.core.DetailState
 import com.halicarnassus.core.DetailUpdate
+import com.halicarnassus.core.ItemBody
 import com.halicarnassus.core.ItemView
 import com.halicarnassus.core.TranscriptPatch
 
@@ -37,13 +41,42 @@ data class FullOutputRequest(
 )
 
 /**
+ * Per-item Compose state holder so streaming text deltas invalidate only the
+ * single `LazyColumn` row bound to this slot instead of every visible row.
+ */
+@Stable
+class ItemSlot(initial: ItemView) {
+    var item: ItemView by mutableStateOf(initial)
+        internal set
+}
+
+/**
  * An open thread's transcript as Compose reads it. Patches from the core
- * replace only the items that changed, so a streaming reply recomposes one row.
+ * update per-item [ItemSlot]s in place so a streaming reply recomposes one row
+ * without invalidating other rows or recomputing tool-group structure.
  */
 @Stable
 class TranscriptState(val thread: String) {
-    /** Oldest first; item `ix` is at `ix - earlier`. */
-    val items = mutableStateListOf<ItemView>()
+    /** Oldest first; item `ix` is at `ix - earlier`. Mutated only on structural changes. */
+    val slots = mutableStateListOf<ItemSlot>()
+
+    /** Plain backing list kept in sync on the main thread for non-reactive reads. */
+    private val rawItems = ArrayList<ItemView>()
+
+    /**
+     * Incremented only when row grouping, item ids, body variants, images, or item count
+     * change. Pure streaming text/thinking deltas leave this unchanged.
+     */
+    var structureVersion by mutableIntStateOf(0)
+        private set
+
+    /** Index of the last [ItemBody.TurnEnd] in [slots], or `-1` when none. */
+    var lastTurnEndIndex by mutableIntStateOf(-1)
+        private set
+
+    /** `(id, hasQuestions)` of the newest item, for auto-follow without reading streaming text. */
+    var latestQuestionKey by mutableStateOf<Pair<Long, Boolean>?>(null)
+        private set
 
     /** Items before the first one here, still on the Mac. */
     var earlier by mutableLongStateOf(0L)
@@ -54,6 +87,18 @@ class TranscriptState(val thread: String) {
         private set
     var error by mutableStateOf<String?>(null)
         private set
+
+    /** Point-in-time copy of all items (does not subscribe to individual [ItemSlot]s). */
+    fun itemsSnapshot(): List<ItemView> = rawItems.toList()
+
+    /** Non-reactive read of the item at [index] (for keys/contentTypes keyed on [structureVersion]). */
+    fun itemAt(index: Int): ItemView = rawItems[index]
+
+    /** Non-reactive predicate scan over loaded items without allocating a copy. */
+    internal fun noneItem(predicate: (ItemView) -> Boolean): Boolean = rawItems.none(predicate)
+
+    /** Number of items currently loaded. */
+    val itemCount: Int get() = slots.size
 
     internal var viewers = 0
 
@@ -101,19 +146,60 @@ class TranscriptState(val thread: String) {
     /** Call on the main thread. */
     internal fun apply(patch: TranscriptPatch) {
         if (patch.reset) {
-            items.clear()
-            items.addAll(patch.items)
+            rawItems.clear()
+            rawItems.addAll(patch.items)
+            slots.clear()
+            patch.items.forEach { slots.add(ItemSlot(it)) }
+            lastTurnEndIndex = rawItems.indexOfLast { it.body is ItemBody.TurnEnd }
+            structureVersion++
         } else {
+            var structuralChange = false
+            var turnEndChanged = false
             for (item in patch.items) {
                 val at = (item.ix - patch.earlier).toInt()
-                if (at < items.size) items[at] = item else items.add(item)
+                if (at in 0 until slots.size) {
+                    val old = rawItems[at]
+                    rawItems[at] = item
+                    slots[at].item = item
+                    if (isStructuralItemChange(old, item)) structuralChange = true
+                    if ((old.body is ItemBody.TurnEnd) != (item.body is ItemBody.TurnEnd)) {
+                        turnEndChanged = true
+                    }
+                } else {
+                    rawItems.add(item)
+                    slots.add(ItemSlot(item))
+                    structuralChange = true
+                    if (item.body is ItemBody.TurnEnd) lastTurnEndIndex = rawItems.lastIndex
+                }
             }
             val keep = (patch.len - patch.earlier).toInt().coerceAtLeast(0)
-            if (items.size > keep) items.removeRange(keep, items.size)
+            if (slots.size > keep) {
+                rawItems.subList(keep, rawItems.size).clear()
+                slots.removeRange(keep, slots.size)
+                structuralChange = true
+                if (lastTurnEndIndex >= keep) turnEndChanged = true
+            }
+            if (turnEndChanged) {
+                lastTurnEndIndex = rawItems.indexOfLast { it.body is ItemBody.TurnEnd }
+            }
+            if (structuralChange) {
+                structureVersion++
+            }
+        }
+        latestQuestionKey = rawItems.lastOrNull()?.let {
+            it.id to ((it.body as? ItemBody.Tool)?.tool?.questions?.isNotEmpty() == true)
         }
         earlier = patch.earlier
         loaded = patch.loaded
         loadingEarlier = patch.loadingEarlier
         error = patch.error
     }
+}
+
+private fun isStructuralItemChange(old: ItemView, next: ItemView): Boolean {
+    if (old.id != next.id) return true
+    if (old.body::class != next.body::class) return true
+    if (itemGroupKind(old) != itemGroupKind(next)) return true
+    if (itemImages(old) != itemImages(next)) return true
+    return false
 }

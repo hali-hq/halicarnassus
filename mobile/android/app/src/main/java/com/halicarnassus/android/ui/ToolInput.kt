@@ -26,6 +26,7 @@ import androidx.compose.ui.platform.LocalView
 import kotlinx.coroutines.delay
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -52,6 +53,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -63,6 +65,8 @@ import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.currentStateAsState
 import com.halicarnassus.android.R
 import com.halicarnassus.android.data.DetailKey
 import com.halicarnassus.android.data.TranscriptState
@@ -307,7 +311,10 @@ internal fun SubSteps(item: Long, transcript: TranscriptState) {
     }
     val state = transcript.details[DetailKey(item, DetailPart.SUB_STEPS)]?.state
     LaunchedEffect(state) {
-        if (state is DetailState.Outdated) transcript.requestDetail(item, DetailPart.SUB_STEPS)
+        if (state is DetailState.Outdated) {
+            delay(400L)
+            transcript.requestDetail(item, DetailPart.SUB_STEPS)
+        }
     }
     var shown by remember(item) { mutableStateOf<Pair<List<SubStepView>?, String>?>(null) }
     LaunchedEffect(state) {
@@ -340,7 +347,20 @@ internal fun SubSteps(item: Long, transcript: TranscriptState) {
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                CircularProgressIndicator(Modifier.size(14.dp), color = colors.accent, strokeWidth = 2.dp)
+                val surfaceVisible = LocalSurfaceVisible.current
+                val animationsOn = LocalAnimatorScaleEnabled.current
+                val lifecycleState by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
+                val activeLoading = state == null || state is DetailState.Loading
+                if (activeLoading && shouldAnimatePulse(surfaceVisible, animationsOn, lifecycleState)) {
+                    CircularProgressIndicator(Modifier.size(14.dp), color = colors.accent, strokeWidth = 2.dp)
+                } else {
+                    Box(
+                        Modifier
+                            .size(8.dp)
+                            .clip(HalTheme.shapes.pill)
+                            .background(colors.accent.copy(alpha = 0.5f)),
+                    )
+                }
                 Text(stringResource(R.string.tool_steps_loading), style = MaterialTheme.typography.bodySmall, color = colors.textMuted)
             }
             steps.first == null -> CodeBlock(
@@ -348,7 +368,7 @@ internal fun SubSteps(item: Long, transcript: TranscriptState) {
                 label = stringResource(R.string.tool_steps_heading),
                 footnote = stringResource(R.string.full_output_rest_on_computer),
             )
-            else -> steps.first.orEmpty().forEach { StepRow(it) }
+            else -> steps.first.orEmpty().forEachIndexed { i, step -> key(i) { StepRow(step) } }
         }
     }
 }

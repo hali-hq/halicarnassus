@@ -28,7 +28,6 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -78,8 +77,8 @@ fun VectorViewer(
         ),
     ) {
         val dialogView = LocalView.current
-        SideEffect {
-            val window = (dialogView.parent as? DialogWindowProvider)?.window ?: return@SideEffect
+        LaunchedEffect(dialogView, colors.isLight) {
+            val window = (dialogView.parent as? DialogWindowProvider)?.window ?: return@LaunchedEffect
             val controller = WindowCompat.getInsetsController(window, dialogView)
             controller.isAppearanceLightStatusBars = colors.isLight
             controller.isAppearanceLightNavigationBars = colors.isLight

@@ -632,60 +632,64 @@ private fun PairedNav(
                             showProjects = true
                         }
                         Box(Modifier.fillMaxSize().then(if (appPanel != null) Hidden else Modifier)) {
-                            ProjectsStack(
-                                visible = projectsShowing,
-                                hasHub = hasHub,
-                                canSwipeToHub = canSwipeToHub,
-                                reveal = projectsReveal,
-                                projects = {
-                                    val appPanelsHost = activeMachine?.let { m ->
-                                        viewModel(
-                                            viewModelStoreOwner = projectsPanelsStore,
-                                            key = projectsPanelsKey,
-                                        ) { PanelsViewModel(m, project = null) }.host
-                                    }
-                                    MachinesDrawer(
-                                        machines = machines,
-                                        active = active,
-                                        currentProject = currentProject,
-                                        tabPrefs = tabPrefs,
-                                        panelsHost = appPanelsHost,
-                                        onSelectMac = hub::select,
-                                        onOpenProject = showProject,
-                                        onOpenThread = showThread,
-                                        onAddMac = { backStack.add(AddMacKey) },
-                                        onOpenSettings = { backStack.add(SettingsKey) },
-                                        showNotices = projectsShowing && appPanel == null,
-                                    )
-                                },
-                                hub = {
-                                    saveable.SaveableStateProvider("home") {
-                                        HomePane(
-                                            pane = pane,
+                            CompositionLocalProvider(
+                                LocalSurfaceVisible provides (LocalSurfaceVisible.current && appPanel == null),
+                            ) {
+                                ProjectsStack(
+                                    visible = projectsShowing,
+                                    hasHub = hasHub,
+                                    canSwipeToHub = canSwipeToHub,
+                                    reveal = projectsReveal,
+                                    projects = {
+                                        val appPanelsHost = activeMachine?.let { m ->
+                                            viewModel(
+                                                viewModelStoreOwner = projectsPanelsStore,
+                                                key = projectsPanelsKey,
+                                            ) { PanelsViewModel(m, project = null) }.host
+                                        }
+                                        MachinesDrawer(
                                             machines = machines,
-                                            projectOpen = projectOpen,
-                                            hubKey = hubKey,
-                                            hubStore = hubStore,
-                                            foreground = foreground.takeIf { fgMachine != null },
-                                            fgMachine = fgMachine,
-                                            fgKey = fgKey,
-                                            fgStore = fgStore,
-                                            showProjects = projectsShowing || appPanel != null,
-                                            draftStore = draftStore,
+                                            active = active,
+                                            currentProject = currentProject,
                                             tabPrefs = tabPrefs,
-                                            onOpenProjects = { showProjects = true },
-                                            projectsPull = projectsReveal,
+                                            panelsHost = appPanelsHost,
+                                            onSelectMac = hub::select,
+                                            onOpenProject = showProject,
                                             onOpenThread = showThread,
-                                            onOpenForeground = openForeground,
-                                            onDiscardDraft = discardDraft,
-                                            onCloseForeground = closeForeground,
-                                            onStarted = { host, thread -> setForeground(OpenForeground.Thread(host, thread)) },
-                                            onNewThreadStaysOpen = { newThreadStaysOpen = it },
-                                            onProject = syncProject,
+                                            onAddMac = { backStack.add(AddMacKey) },
+                                            onOpenSettings = { backStack.add(SettingsKey) },
+                                            showNotices = projectsShowing && appPanel == null,
                                         )
-                                    }
-                                },
-                            )
+                                    },
+                                    hub = {
+                                        saveable.SaveableStateProvider("home") {
+                                            HomePane(
+                                                pane = pane,
+                                                machines = machines,
+                                                projectOpen = projectOpen,
+                                                hubKey = hubKey,
+                                                hubStore = hubStore,
+                                                foreground = foreground.takeIf { fgMachine != null },
+                                                fgMachine = fgMachine,
+                                                fgKey = fgKey,
+                                                fgStore = fgStore,
+                                                showProjects = projectsShowing || appPanel != null,
+                                                draftStore = draftStore,
+                                                tabPrefs = tabPrefs,
+                                                onOpenProjects = { showProjects = true },
+                                                projectsPull = projectsReveal,
+                                                onOpenThread = showThread,
+                                                onOpenForeground = openForeground,
+                                                onDiscardDraft = discardDraft,
+                                                onCloseForeground = closeForeground,
+                                                onStarted = { host, thread -> setForeground(OpenForeground.Thread(host, thread)) },
+                                                onNewThreadStaysOpen = { newThreadStaysOpen = it },
+                                                onProject = syncProject,
+                                            )
+                                        }
+                                    },
+                                )
+                            }
                         }
                         if (appPanel != null) {
                             val (machine, open) = appPanel
@@ -1108,7 +1112,11 @@ private fun ProjectsStack(
                     enabled = canSwipeToHub && (visible || projectsRevealed || reveal.pulling),
                     onDragStopped = { velocity -> if (reveal.pulling) reveal.release(velocity) },
                 ),
-        ) { projects() }
+        ) {
+            CompositionLocalProvider(LocalSurfaceVisible provides (LocalSurfaceVisible.current && projectsRevealed)) {
+                projects()
+            }
+        }
 
         // Foreground layer: Project Hub (+ Thread + Thread Panels), sliding over Projects.
         if (hasHub) {
@@ -1133,7 +1141,11 @@ private fun ProjectsStack(
                             )
                         }
                     },
-            ) { hub() }
+            ) {
+                CompositionLocalProvider(LocalSurfaceVisible provides (LocalSurfaceVisible.current && !projectsFullyOpen)) {
+                    hub()
+                }
+            }
         }
     }
 }

@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.width
 import androidx.compose.ui.layout.layout
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.Stable
@@ -855,7 +856,11 @@ fun SlidingPane(
                     .fillMaxHeight()
                     .nestedScroll(drawerNested)
                     .then(if (drawerClosed) Hidden else Modifier),
-            ) { drawerSlot() }
+            ) {
+                CompositionLocalProvider(LocalSurfaceVisible provides (LocalSurfaceVisible.current && !drawerClosed)) {
+                    drawerSlot()
+                }
+            }
         }
 
         if (!hasContent) return@BoxWithConstraints
@@ -917,7 +922,11 @@ fun SlidingPane(
                                 },
                             )
                             .then(if (drawerClosed) Hidden else Modifier),
-                    ) { drawerSlot() }
+                    ) {
+                        CompositionLocalProvider(LocalSurfaceVisible provides (LocalSurfaceVisible.current && !drawerClosed)) {
+                            drawerSlot()
+                        }
+                    }
                     if (drawerRevealed) {
                         Box(
                             Modifier
@@ -934,7 +943,11 @@ fun SlidingPane(
                         .fillMaxHeight()
                         .nestedScroll(contentNested)
                         .then(if (overlayRevealed) Hidden else Modifier),
-                ) { content() }
+                ) {
+                    CompositionLocalProvider(LocalSurfaceVisible provides (LocalSurfaceVisible.current && !overlayRevealed)) {
+                        content()
+                    }
+                }
 
                 // Expanded / Fold mode: Panels pane docks beside the conversation with no scrim.
                 if (sideBySide && canOpenPanels && panelsRevealed) {

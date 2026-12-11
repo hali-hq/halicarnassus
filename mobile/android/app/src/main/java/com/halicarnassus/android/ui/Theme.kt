@@ -1,6 +1,7 @@
 package com.halicarnassus.android.ui
 
 import android.content.Context
+import android.text.format.DateFormat
 import androidx.core.content.edit
 import androidx.compose.foundation.background
 import androidx.compose.foundation.isSystemInDarkTheme
@@ -15,14 +16,19 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.ReadOnlyComposable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.compositeOver
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
@@ -31,6 +37,9 @@ import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -535,6 +544,19 @@ fun HalTheme(
         HalThemeChoice.OLED -> OledHalColors
         HalThemeChoice.GLASS -> GlassHalColors
     }
+    val context = LocalContext.current
+    val animatorScaleEnabled = rememberAnimatorScaleEnabled()
+    var is24Hour by remember(context) { mutableStateOf(DateFormat.is24HourFormat(context)) }
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner, context) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                is24Hour = DateFormat.is24HourFormat(context)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
     val baseDensity = LocalDensity.current
     val scaledDensity = remember(baseDensity, fontScale) {
         Density(
@@ -546,6 +568,8 @@ fun HalTheme(
         LocalDensity provides scaledDensity,
         LocalHalColors provides halColors,
         LocalContentColor provides halColors.text,
+        LocalAnimatorScaleEnabled provides animatorScaleEnabled,
+        LocalIs24HourFormat provides is24Hour,
     ) {
         MaterialTheme(
             colorScheme = halColors.toMaterialColorScheme(),

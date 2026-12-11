@@ -46,7 +46,6 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -211,8 +210,8 @@ private fun FullOutputViewer(transcript: TranscriptState, request: FullOutputReq
         properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
     ) {
         val dialogView = LocalView.current
-        SideEffect {
-            val window = (dialogView.parent as? DialogWindowProvider)?.window ?: return@SideEffect
+        LaunchedEffect(dialogView, colors.isLight) {
+            val window = (dialogView.parent as? DialogWindowProvider)?.window ?: return@LaunchedEffect
             val controller = WindowCompat.getInsetsController(window, dialogView)
             controller.isAppearanceLightStatusBars = colors.isLight
             controller.isAppearanceLightNavigationBars = colors.isLight

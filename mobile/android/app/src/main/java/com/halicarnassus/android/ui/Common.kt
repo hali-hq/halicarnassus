@@ -6,17 +6,10 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
-import android.text.format.DateFormat
 import android.text.format.DateUtils
 import android.view.HapticFeedbackConstants
 import android.view.View
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.Canvas
@@ -62,7 +55,10 @@ import androidx.compose.material3.TopAppBarColors
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -95,7 +91,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.compose.currentStateAsState
 import coil3.compose.AsyncImage
 import com.halicarnassus.android.R
 import com.halicarnassus.android.data.HalImage
@@ -109,6 +108,9 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.time.temporal.ChronoUnit
 import java.util.Locale
+import kotlin.math.PI
+import kotlin.math.cos
+import kotlinx.coroutines.delay
 
 /** Subtle system haptics (automatically respects Android's touch-feedback setting). */
 object HalHaptics {
@@ -194,18 +196,46 @@ internal fun ForegroundNavIcon(
 }
 
 /**
- * Hali's signature calm pulsing activity dot (`ui::spinner()` on desktop:
- * 8px accent dot, alpha 0.25 ↔ 1.0 over 1000ms). Reads the animated alpha
- * in the draw phase (`graphicsLayer`) so running dots don't recompose each
- * frame, and follows live changes to Android's animator duration scale.
+ * Whether system animator duration scale is non-zero. Provided once at [HalTheme]
+ * so mounted [PulsingDot] instances share one [ContentObserver] instead of one each.
  */
+val LocalAnimatorScaleEnabled = compositionLocalOf { true }
+
+/**
+ * Whether the enclosing surface is visible on screen (not occluded by a foreground
+ * pane, a closed drawer, or a full-screen viewer). Indicators pause when false so
+ * occluded layers never keep an LTPO OLED display locked at 60-120 Hz.
+ */
+val LocalSurfaceVisible = compositionLocalOf { true }
+
+/** Whether the device uses a 24-hour clock. Provided once at [HalTheme]. */
+val LocalIs24HourFormat = compositionLocalOf { true }
+
+internal const val PULSE_STEP_MS = 100L
+internal const val PULSE_STEPS_PER_CYCLE = 14
+internal const val PULSE_STATIC_ALPHA = 0.85f
+
+/**
+ * Whether a pulsing or indeterminate indicator should animate: requires the
+ * surface to be visible, system animator scale > 0, and the lifecycle to be
+ * at least [Lifecycle.State.RESUMED].
+ */
+internal fun shouldAnimatePulse(
+    surfaceVisible: Boolean,
+    animatorScaleEnabled: Boolean,
+    lifecycleState: Lifecycle.State,
+): Boolean = surfaceVisible && animatorScaleEnabled && lifecycleState.isAtLeast(Lifecycle.State.RESUMED)
+
+/** Smooth cosine wave between 0.25 and 1.0 over [PULSE_STEPS_PER_CYCLE] steps (~1.4 s at 10 fps). */
+internal fun pulseAlphaForStep(step: Int): Float {
+    val phase = Math.floorMod(step, PULSE_STEPS_PER_CYCLE).toDouble() / PULSE_STEPS_PER_CYCLE.toDouble()
+    val t = (1.0 - cos(2.0 * PI * phase)) * 0.5
+    return (0.25 + 0.75 * t).toFloat()
+}
+
+/** Observes Android's `ANIMATOR_DURATION_SCALE` once for the enclosing root. */
 @Composable
-fun PulsingDot(
-    modifier: Modifier = Modifier,
-    color: Color = HalTheme.colors.accent,
-    size: Dp = 8.dp,
-    contentDescription: String? = null,
-) {
+internal fun rememberAnimatorScaleEnabled(): Boolean {
     val context = LocalContext.current
     var animationsOn by remember(context) {
         mutableStateOf(animatorScaleEnabled(context))
@@ -220,31 +250,50 @@ fun PulsingDot(
         context.contentResolver.registerContentObserver(uri, false, observer)
         onDispose { context.contentResolver.unregisterContentObserver(observer) }
     }
+    return animationsOn
+}
+
+/**
+ * Hali's signature calm pulsing activity dot (`ui::spinner()` on desktop:
+ * 8px accent dot, alpha 0.25 ↔ 1.0). Steps at ~10 fps in a coroutine and
+ * reads the alpha only in the draw phase (`graphicsLayer`) so running dots
+ * never recompose and never lock 120 Hz LTPO displays. Pauses automatically
+ * when occluded, backgrounded, or when reduced motion is enabled.
+ */
+@Composable
+fun PulsingDot(
+    modifier: Modifier = Modifier,
+    color: Color = HalTheme.colors.accent,
+    size: Dp = 8.dp,
+    contentDescription: String? = null,
+) {
+    val surfaceVisible = LocalSurfaceVisible.current
+    val animationsOn = LocalAnimatorScaleEnabled.current
+    val lifecycleState by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
+    val animate = shouldAnimatePulse(surfaceVisible, animationsOn, lifecycleState)
+    val alphaState = remember { mutableFloatStateOf(PULSE_STATIC_ALPHA) }
+    LaunchedEffect(animate) {
+        if (!animate) {
+            alphaState.floatValue = PULSE_STATIC_ALPHA
+            return@LaunchedEffect
+        }
+        var step = 0
+        while (true) {
+            alphaState.floatValue = pulseAlphaForStep(step)
+            step = (step + 1) % PULSE_STEPS_PER_CYCLE
+            delay(PULSE_STEP_MS)
+        }
+    }
     val semantic = if (contentDescription != null) {
         Modifier.semantics { this.contentDescription = contentDescription }
     } else {
         Modifier
     }
-    val alphaModifier = if (animationsOn) {
-        val transition = rememberInfiniteTransition(label = "hal_pulse")
-        val anim = transition.animateFloat(
-            initialValue = 0.25f,
-            targetValue = 1f,
-            animationSpec = infiniteRepeatable(
-                animation = tween(durationMillis = 1000, easing = FastOutSlowInEasing),
-                repeatMode = RepeatMode.Reverse,
-            ),
-            label = "hal_pulse_alpha",
-        )
-        Modifier.graphicsLayer { alpha = anim.value }
-    } else {
-        Modifier.graphicsLayer { alpha = 0.85f }
-    }
     Box(
         modifier
             .then(semantic)
             .size(size)
-            .then(alphaModifier)
+            .graphicsLayer { alpha = alphaState.floatValue }
             .clip(HalTheme.shapes.pill)
             .background(color),
     )
@@ -367,12 +416,20 @@ private fun ConnectionBannerRows(
         }
     }
     val connecting = state is ConnectionState.Connecting && (state as ConnectionState.Connecting).attempt == 0u
+    val surfaceVisible = LocalSurfaceVisible.current
+    val animationsOn = LocalAnimatorScaleEnabled.current
+    val lifecycleState by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
+    val animateBanner = shouldAnimatePulse(surfaceVisible, animationsOn, lifecycleState)
     AnimatedVisibility(connecting, enter = expandVertically(), exit = shrinkVertically()) {
-        LinearProgressIndicator(
-            modifier = Modifier.fillMaxWidth().height(2.dp),
-            color = colors.accent,
-            trackColor = colors.border,
-        )
+        if (animateBanner) {
+            LinearProgressIndicator(
+                modifier = Modifier.fillMaxWidth().height(2.dp),
+                color = colors.accent,
+                trackColor = colors.border,
+            )
+        } else {
+            Box(Modifier.fillMaxWidth().height(2.dp).background(colors.border))
+        }
     }
     val problem = connectionProblem(state)
     AnimatedVisibility(problem != null, enter = expandVertically(), exit = shrinkVertically()) {
@@ -849,15 +906,16 @@ internal fun formatTranscriptTime(
 /** Formatted timestamp for a transcript turn-end divider, respecting system 12/24-hour clock. */
 @Composable
 fun transcriptTime(seconds: Long): String {
-    val context = LocalContext.current
     val resources = LocalResources.current
-    val is24Hour = DateFormat.is24HourFormat(context)
-    return formatTranscriptTime(
-        seconds = seconds,
-        nowSeconds = System.currentTimeMillis() / 1000L,
-        is24Hour = is24Hour,
-        formatYesterday = { clock -> resources.getString(R.string.time_yesterday_at, clock) },
-    )
+    val is24Hour = LocalIs24HourFormat.current
+    return remember(seconds, is24Hour, resources) {
+        formatTranscriptTime(
+            seconds = seconds,
+            nowSeconds = System.currentTimeMillis() / 1000L,
+            is24Hour = is24Hour,
+            formatYesterday = { clock -> resources.getString(R.string.time_yesterday_at, clock) },
+        )
+    }
 }
 
 /**
