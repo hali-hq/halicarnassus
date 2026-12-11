@@ -606,23 +606,6 @@ impl Host for HostState {
         agent::plugins::fast_model(&provider, self.app())
     }
 
-    fn set_claude_enabled(&mut self, on: bool) -> Result<(), String> {
-        // Compatibility with plugins built against the original switch.
-        if !on
-            && !agent::plugins::providers(self.app())
-                .iter()
-                .any(|(id, info)| id != agent::CLAUDE && !info.off)
-        {
-            return Err("Turn on another provider first: one has to stay on.".to_owned());
-        }
-        self.effects.push(Effect::CallPlugin(
-            agent::CLAUDE.to_owned(),
-            "provider.set-enabled".to_owned(),
-            vec![if on { "on" } else { "off" }.to_owned()],
-        ));
-        Ok(())
-    }
-
     fn first_run(&mut self) -> bool {
         crate::store::first_run()
     }
@@ -705,23 +688,6 @@ impl Host for HostState {
     fn window_fullscreen(&mut self) -> bool {
         self.reads("window-fullscreen", &[Topic::Views], Read::List);
         super::root::fullscreen()
-    }
-
-    fn cli_version(&mut self) -> Option<String> {
-        self.reads("cli-version", &[Topic::Models], Read::List);
-        let cx = self.app();
-        agent::plugins::providers(cx)
-            .into_iter()
-            .find(|(id, _)| id == agent::CLAUDE)
-            .map(|(_, info)| info.note)
-            .filter(|s| !s.is_empty())
-    }
-
-    fn slash_commands(&mut self, cwd: String) -> Vec<t::SlashCommand> {
-        if ids::is_remote(&cwd) {
-            return Vec::new();
-        }
-        self.project_commands(PathBuf::from(cwd), self.active_provider(), false)
     }
 
     fn skills(&mut self, cwd: String) -> Vec<t::SlashCommand> {
@@ -1830,11 +1796,6 @@ impl Host for HostState {
         };
         pref.map_or_else(|| crate::settings::get(|s| s.prompt_cache_1h), |s| s == "on")
     }
-    fn set_prompt_cache_1h(&mut self, on: bool) -> Result<(), String> {
-        self.save_claude_preference("cache-1h", if on { "on" } else { "off" }.into())?;
-        self.effects.push(Effect::Changed(Topics::of(Topic::Settings)));
-        Ok(())
-    }
     fn idle_session_minutes(&mut self) -> u32 {
         self.reads("idle-session-minutes", &[Topic::Settings], Read::List);
         crate::settings::get(|s| s.idle_session_minutes)
@@ -2874,32 +2835,6 @@ impl HostState {
     /// This plugin, as the sender of a message on its own behalf.
     fn plugin_sender(&self) -> thread::Sender {
         thread::Sender::Plugin { id: self.plugin_id.clone(), name: self.plugin_name.clone() }
-    }
-
-    /// Existing plugins may still invoke these settings on behalf of Claude.
-    /// Update the authoritative provider storage in memory if it is loaded.
-    fn save_claude_preference(&mut self, key: &str, value: String) -> Result<(), String> {
-        if self.plugin_id == agent::CLAUDE {
-            self.kv_set(key.to_owned(), Some(value));
-        } else if let Some(instance) = registry::instance(agent::CLAUDE, self.app()) {
-            let mut instance = instance
-                .try_borrow_mut()
-                .map_err(|err| format!("Claude settings are busy ({err})"))?;
-            let state = instance.state();
-            state.kv_set(key.to_owned(), Some(value));
-            state.save_kv(false);
-        } else {
-            let mut kv = super::config::load_kv(agent::CLAUDE);
-            kv.insert(key.to_owned(), value);
-            let dirty = if super::config::is_cache_key(key) {
-                super::config::KvDirty::CACHE
-            } else {
-                super::config::KvDirty::MAIN
-            };
-            super::config::save_kv_parts(agent::CLAUDE, &kv, dirty, false)
-                .map_err(|(_, err)| err.to_string())?;
-        }
-        Ok(())
     }
 
     fn active_provider(&self) -> Option<String> {

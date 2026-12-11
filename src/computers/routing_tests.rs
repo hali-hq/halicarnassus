@@ -182,7 +182,6 @@ fn nothing_remote_reaches_the_local_disk_or_processes() {
         // Answered with nothing.
         assert!(host.search_files(cwd.clone(), String::new(), 10).is_empty());
         assert!(host.mentionables(cwd.clone()).is_empty());
-        assert!(host.slash_commands(cwd.clone()).is_empty());
         assert!(host.skills(cwd).is_empty());
         host.import_attachments("composer".into(), vec![file]);
         // Nothing went on its way: no index, no watch, no files picked up.

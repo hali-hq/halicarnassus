@@ -2659,17 +2659,11 @@ interface host {
     providers: func() -> list<provider-info>;
     /// Qualified model for quick questions and background work, when offered.
     provider-fast-model: func(provider: string) -> option<string>;
-    /// Turn Claude Code on or off as a provider: off, its models leave
-    /// `models` and new threads run on another provider (threads already on
-    /// it keep working). Turning it off fails while no other provider is on.
-    set-claude-enabled: func(on: bool) -> result<_, string>;
     /// The app started with no saved state: this is its first run on this
     /// data folder. Stays true until it quits.
     first-run: func() -> bool;
     /// The provider a thread runs on (`hal.claude`: Claude Code).
     thread-provider: func(thread: string) -> option<string>;
-    cli-version: func() -> option<string>;
-    slash-commands: func(cwd: string) -> list<slash-command>;
     /// The slash commands that are skills (user, project, plugin and bundled
     /// ones), in the CLI's order. Claude Code runs a skill as `/name`.
     skills: func(cwd: string) -> list<slash-command>;
@@ -3449,9 +3443,6 @@ interface host {
     /// instead of 5 minutes (on by default). 1-hour writes cost 2x input
     /// instead of 1.25x, but an idle thread stays cheap to come back to.
     prompt-cache-1h: func() -> bool;
-    /// Turn the 1-hour prompt cache on or off. Applies to sessions started
-    /// afterwards; running ones keep what they started with.
-    set-prompt-cache-1h: func(on: bool) -> result<_, string>;
     /// End a thread's agent process (Claude Code, or a provider plugin's)
     /// once it has been idle this many minutes: no turn, background task,
     /// queued message, permission card or question, and nothing it scheduled
@@ -4242,7 +4233,7 @@ interface host {
         plugins,
         /// Reads: `mentionables`. Event: `mentionables-changed`.
         mentionables,
-        /// Reads: `models`, `providers`, `cli-version`. A thread's
+        /// Reads: `models`, `providers`. A thread's
         /// `model-label` and `effort-levels` come from these too, so a
         /// change here counts as a `threads` change as well.
         models,
@@ -4658,7 +4649,7 @@ interface host {
     //   the qualified folder, `remote:<server>:<folder on that computer>`:
     //   never a local path. Every host call that takes a folder or path
     //   (`read-file`, `read-folder`, `file-open`, `watch`, `search-files`,
-    //   `process-spawn`'s cwd, `mentionables`, `slash-commands`,
+    //   `process-spawn`'s cwd, `mentionables`, `skills`,
     //   `import-attachment`, `new-thread`, …) refuses one, or answers with
     //   nothing. Show `remote-thread.path` instead: the folder as that
     //   computer names it, display text only.

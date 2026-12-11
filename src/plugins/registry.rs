@@ -5136,8 +5136,7 @@ pub(crate) mod tests {
             Effect::SubscribeView(1, Vec::new()),
             // The viewer: `set_file_view_wrap` for each file it shows.
             Effect::FileViewWrap(1, true),
-            // Files, git-history: `search_files`, `skills` and `slash_commands`
-            // ensure the project.
+            // Files, git-history: `search_files` ensures the project.
             Effect::EnsureProject("/p".into()),
             // `set_view_keys` from the panes' `sync_keys`.
             Effect::SetViewKeys(Vec::new()),

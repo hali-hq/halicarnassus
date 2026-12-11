@@ -45,8 +45,6 @@ pub(super) struct Settings {
     renaming: Option<(String, String)>,
     /// The account whose variables are being edited, and what's typed.
     editing_env: Option<(String, String)>,
-    /// Why the last prompt cache change wasn't saved.
-    cache_error: Option<String>,
     /// Why turning Claude Code off was refused (the last provider on).
     pub(super) claude_off_error: Option<String>,
 }
@@ -60,7 +58,6 @@ impl Default for Settings {
             add_error: None,
             renaming: None,
             editing_env: None,
-            cache_error: None,
             claude_off_error: None,
         }
     }
@@ -138,7 +135,9 @@ impl Settings {
         };
         let (name, arg) = a.split_once(':').unwrap_or((a.as_str(), ""));
         match name {
-            "prompt-cache" => self.cache_error = host::set_prompt_cache_1h(arg == "1h").err(),
+            "prompt-cache" => {
+                host::kv_set("cache-1h", Some(if arg == "1h" { "on" } else { "off" }))
+            }
             "account-add" => self.add_account(),
             "account-default" => {
                 let mut accounts = Accounts::load();
@@ -422,9 +421,6 @@ impl Settings {
                             .child(text("5 minutes").text_sm()),
                     ),
             )
-            .when_some(self.cache_error.clone(), |d, err| {
-                d.child(text(err).text_xs().text_color("danger"))
-            })
             .when(plugin_loaded(IDLE_COMPACT), |d| {
                 let props = props(&[("setting", hl.unwrap_or_default())]);
                 let panel = Ref::panel(format!("{IDLE_COMPACT}/settings")).as_string();
