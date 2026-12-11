@@ -12476,9 +12476,9 @@ pub mod hal {
                 /// Start in background mode (mutes finished/error alerts and unseen
                 /// badges; inherited from a background parent thread).
                 pub background: bool,
-                /// The Claude account to run on, by id (as `hal.claude.accounts/v1`
-                /// lists them). None, or one that isn't listed: the default.
-                /// Other providers ignore it.
+                /// The account to run on, by id, as its model's provider lists it
+                /// on `hal.accounts/v1` (`sdk::accounts`). None, or one that isn't
+                /// listed: the default.
                 pub account: ::core::option::Option<_rt::String>,
             }
             impl ::core::fmt::Debug for ThreadOptions {
@@ -16559,7 +16559,7 @@ pub mod hal {
             ///   pending as last heard; an answered one is refused, with a toast.
             /// - Models, accounts, efforts and modes come from that computer:
             ///   `remote-models` and `remote-accounts`, not `models` and
-            ///   `hal.claude.accounts/v1`. `set-model` and `set-effort` to none (the default)
+            ///   `hal.accounts/v1`. `set-model` and `set-effort` to none (the default)
             ///   are `reset-settings`, which remote threads don't support.
             /// - Expanding a tool item (`toggle-expanded`) fetches the rest of its
             ///   input and output when the eager item cut them short;
@@ -23601,11 +23601,12 @@ pub mod hal {
                 }
             }
             #[allow(unused_unsafe, clippy::all)]
-            /// Run a local thread on Claude account `account` (an id from
-            /// `hal.claude.accounts/v1`; none: the default). A started thread moves
-            /// at once: its process (and any running turn) stops and its session is
-            /// copied into the account's folder; if that fails it says so in the
-            /// thread and stays where it was. Local threads only: another
+            /// Run a local thread on account `account` of its provider (an id from
+            /// `hal.accounts/v1`; none: the default). A started thread moves at
+            /// once: its process (and any running turn) stops and its provider
+            /// makes the session resumable there (Claude copies it into the
+            /// account's folder); if that fails it says so in the thread and stays
+            /// where it was. Local threads only: another
             /// computer's thread changes account with `set-model-and-account`.
             #[allow(async_fn_in_trait)]
             pub fn set_account(
@@ -23636,8 +23637,8 @@ pub mod hal {
             }
             #[allow(unused_unsafe, clippy::all)]
             /// Switch `thread` to `model` and, if `account` names one, to that
-            /// Claude account too, as one choice (a model menu's row). A local
-            /// thread gets `set-account` then `set-model`. Another computer's
+            /// account of the model's provider too, as one choice (a model menu's
+            /// row). A local thread gets `set-model` then `set-account`. Another computer's
             /// started thread gets one request there, which moves the account (an
             /// id from `remote-accounts`) and changes the model; its account shows
             /// once the computer's list says so. A remote draft keeps the pair for
@@ -23684,8 +23685,9 @@ pub mod hal {
                 }
             }
             #[allow(unused_unsafe, clippy::all)]
-            /// The Claude account thread `thread` names: a local thread's
-            /// (`set-account`; none: the default, or no such thread), another
+            /// The account thread `thread` runs on: a local thread's (`set-account`,
+            /// else its provider's default; none when it names none and its provider
+            /// lists no accounts, or no such thread), another
             /// computer's thread's as its list last said (none until it says, or
             /// when it doesn't run on Claude), or a remote draft's chosen one.
             #[allow(async_fn_in_trait)]

@@ -574,7 +574,8 @@ pub struct StartRequest {
     #[serde(default)]
     pub env: BTreeMap<String, String>,
     pub hal: HalTools,
-    /// The thread's account, if it names one (Claude's accounts).
+    /// The thread's account, if it names one: an id from the provider's own
+    /// list on `hal.accounts/v1`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<String>,
     /// With `resume`: the last [`AgentEvent::SessionState`] the provider

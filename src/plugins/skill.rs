@@ -751,8 +751,8 @@ so driving their UI with `hal` can't send messages, answer prompts or loosen a t
   Claude Code's syntax, e.g. `deny: vec!["Bash(git push:*)".into()]`; deny holds in every mode)
   and `parent` (a thread id, e.g. `caller.thread` in `call`; the sidebar nests the new thread
   under it, and it keeps that thread's deny and ask rules; none makes your plugin the parent),
-  `background`, and `account` (a Claude account id from `hal.claude.accounts/v1`; one that isn't
-  listed runs on the default, and other providers ignore it). It returns the id or why not (`host::open` the
+  `background`, and `account` (an account id of the model's provider, from `hal.accounts/v1`; one that
+  isn't listed runs on the default). It returns the id or why not (`host::open` the
   id to show it). `ThreadOptions::default()` sets nothing. `host::start_thread(cwd, prompt)` is
   the short form. A `cwd` in a git worktree of a known project joins that project.
 - `thread-summary.parent`/`thread-info.parent` say who started a thread;

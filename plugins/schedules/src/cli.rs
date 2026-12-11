@@ -57,8 +57,8 @@ next open, unless `--skip-late` says to skip it when it's more than a day late.
   `--worktree`); `--cwd` makes it run in that folder instead.
 - `--model <model>`, `--effort <level>`: e.g. `haiku` and `low` for a cheap frequent check.
   `<provider>:<model>` runs on another agent provider.
-- `--account <id>`: the Claude account runs use, by id (Settings › Claude Code › Accounts);
-  `--account ""` goes back to the default. Other providers ignore it.
+- `--account <id>`: the account runs use, by id, as the model's provider lists it (`hal models`;
+  Claude's are in Settings › Claude Code › Accounts); `--account ""` goes back to the default.
 - Runs always start in auto mode (there's no `--mode`). Your own thread's deny and ask rules
   go with them, and you can't make, change, run or resume a schedule at all if your rules deny
   or ask for `hal thread new`; the user can, in the pane. Nobody is there to answer prompts,

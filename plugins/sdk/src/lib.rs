@@ -120,6 +120,7 @@ pub mod remote;
 pub mod rt;
 pub mod scopes;
 
+pub mod accounts;
 pub mod agent;
 pub mod allowance;
 pub mod channels;

@@ -92,7 +92,20 @@ impl HostState {
 }
 
 impl HostState {
-    /// Whether `thread` runs on Claude account `account` already: a remote
+    /// Whether `model` is another provider's than local thread `thread`
+    /// runs on (a remote thread's account check is its computer's).
+    fn switches_provider(&self, thread: &str, model: &str) -> bool {
+        let cx = self.app();
+        if ids::is_remote(thread) {
+            return false;
+        }
+        let Some(t) = app_state::get(cx).read(cx).thread(thread, cx) else { return false };
+        let to = agent::plugins::provider_of(&agent::plugins::qualify_model(model.to_owned()));
+        // One with no provider yet has none to switch from.
+        t.read(cx).effective_provider(cx).is_some_and(|from| Some(from) != to)
+    }
+
+    /// Whether `thread` runs on account `account` already: a remote
     /// one as its list (or its draft) says, a local one as
     /// [`crate::thread::Thread::set_account`] counts it (so moving there
     /// would do nothing).
@@ -1061,7 +1074,7 @@ impl Host for HostState {
         self.effects.push(Effect::SetModel(thread, model));
     }
     fn set_account(&mut self, thread: String, account: Option<String>) {
-        if self.drive_threads("move threads to another Claude account").is_err() {
+        if self.drive_threads("move threads to another account").is_err() {
             return;
         }
         self.effects.push(Effect::SetAccount(thread, account));
@@ -1069,18 +1082,26 @@ impl Host for HostState {
     fn set_model_and_account(&mut self, thread: String, model: String, account: Option<String>) {
         // Only a real move needs the grant: a model change on the account
         // the thread is on already goes through as `set-model` does.
-        let moves = account.is_some() && !self.on_account(&thread, account.as_deref());
-        if moves && self.drive_threads("move threads to another Claude account").is_err() {
+        // A switch to another provider is a move too: the same id there is
+        // another account.
+        let moves = account.is_some()
+            && (self.switches_provider(&thread, &model)
+                || !self.on_account(&thread, account.as_deref()));
+        if moves && self.drive_threads("move threads to another account").is_err() {
             return;
         }
         if ids::is_remote(&thread) {
             self.effects.push(Effect::SetModelAndAccount { thread, model, account });
             return;
         }
-        if moves {
-            self.effects.push(Effect::SetAccount(thread.clone(), account));
+        // The model first: the account is the new model's provider's, and
+        // a move before a switch would prepare the departing session. Sent
+        // whenever named: after a switch to another provider, the same id
+        // may name another account (`set_account` ignores the current one).
+        self.effects.push(Effect::SetModel(thread.clone(), Some(model)));
+        if account.is_some() {
+            self.effects.push(Effect::SetAccount(thread, account));
         }
-        self.effects.push(Effect::SetModel(thread, Some(model)));
     }
     fn thread_account(&mut self, thread: String) -> Option<String> {
         self.reads("thread-account", &[Topic::Threads], Read::Thread(&thread));
@@ -2765,12 +2786,19 @@ impl HostState {
         };
         let account = options.account.filter(|account| {
             let cx = self.app();
-            let listed = crate::claude::accounts::published(cx)
-                .is_some_and(|a| a.list.iter().any(|a| &a.id == account));
-            if !listed {
-                plugin_log!(self.plugin_id, "[plugins] no Claude account {account}: the default");
+            // With no model, the one a new thread there gets: in memory,
+            // as the remote's model list finds it.
+            let model = model.clone().or_else(|| {
+                let project = cwd.as_deref().map(|d| app_state::project_root_in_memory(d, cx));
+                app_state::get(cx).read(cx).new_thread_defaults(project.as_deref(), cx).0
+            });
+            match crate::agent::accounts::check_new(account, model.as_deref(), cx) {
+                Ok(()) => true,
+                Err(why) => {
+                    plugin_log!(self.plugin_id, "[plugins] {why} It runs on the default.");
+                    false
+                }
             }
-            listed
         });
         let id = uuid::Uuid::new_v4().to_string();
         let sender = self.sender();
@@ -3961,9 +3989,14 @@ mod tests {
             cx.set_global(UiConfig::default());
             let entry = registry::tests::entry("schedules", Origin::Builtin, "hal.schedules");
             cx.set_global(registry::tests::registry(vec![entry]));
+            // No default model there: an account any provider lists goes.
+            let state = gpui::AppContext::new(cx, |cx| {
+                app_state::AppState::new(None, crate::store::Index::default(), cx)
+            });
+            cx.set_global(app_state::AppStateHandle(state));
             crate::plugins::channels::publish_for_test(
                 crate::agent::CLAUDE,
-                "hal.claude.accounts/v1",
+                crate::agent::accounts::CHANNEL,
                 "list",
                 r#"{"default":"main","list":[{"id":"main","name":"Main","dir":"/a"},
                     {"id":"work","name":"Work","dir":"/b"}]}"#,

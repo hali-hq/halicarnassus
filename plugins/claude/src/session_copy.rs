@@ -116,6 +116,16 @@ pub fn command(request: &PrepareRequest, target: &str) -> Vec<String> {
         .collect()
 }
 
+/// `recorded` (a session's state) with its config folder now `dir`.
+pub fn state_in(recorded: Option<&Value>, dir: &str) -> Value {
+    let mut fields = match recorded {
+        Some(Value::Object(fields)) => fields.clone(),
+        _ => Default::default(),
+    };
+    fields.insert(STATE_KEY.into(), Value::String(dir.to_owned()));
+    Value::Object(fields)
+}
+
 /// Start copying for request `request` into `target`.
 pub fn start(request: &str, prepare: &PrepareRequest, target: &str) -> Result<(), String> {
     Spawn::new(command(prepare, target)).cwd("/").start(&format!("{PREFIX}{request}"))
@@ -222,6 +232,19 @@ mod tests {
         let text = String::from_utf8_lossy(&out.stdout).into_owned()
             + &String::from_utf8_lossy(&out.stderr);
         answer(&text, out.status.code(), &home.display().to_string())
+    }
+
+    /// A start records where the session runs, keeping what else the
+    /// state held.
+    #[test]
+    fn a_start_records_its_folder_in_the_state() {
+        assert_eq!(state_in(None, "/a").to_string(), r#"{"config_dir":"/a"}"#);
+        let recorded = Value::parse(r#"{"config_dir":"/old","extra":1}"#);
+        assert_eq!(
+            state_in(recorded.as_ref(), "/b").to_string(),
+            r#"{"config_dir":"/b","extra":1}"#
+        );
+        assert_eq!(state_in(Some(&Value::Null), "/c").to_string(), r#"{"config_dir":"/c"}"#);
     }
 
     fn dir_of(state: &Value) -> &str {

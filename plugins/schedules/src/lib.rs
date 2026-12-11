@@ -74,7 +74,7 @@ pub struct Schedules {
     pending: Pending,
     ui: ui::Ui,
     /// When the plugin loaded (unix seconds): runs on an account wait for
-    /// Claude's accounts until [`APPEAR_SECS`] after it.
+    /// their provider's accounts until [`APPEAR_SECS`] after it.
     loaded_at: u64,
 }
 
@@ -82,8 +82,8 @@ pub struct Schedules {
 /// that started them returns.
 #[derive(Default)]
 struct Pending {
-    /// Runs waiting for their schedule's header thread, or for Claude's
-    /// accounts to be listed ([`holds_for_accounts`]).
+    /// Runs waiting for their schedule's header thread, or for their
+    /// provider's accounts to be listed ([`holds_for_accounts`]).
     waiting: Vec<Waiting>,
     /// Header threads started and not seen yet.
     fresh_headers: Vec<String>,
@@ -457,9 +457,10 @@ impl Schedules {
         }
         let s = &self.list[ix];
         let waiting = Waiting { schedule: id.clone(), by_hand, since: now };
-        // At launch, Claude may not have listed its accounts yet: without
-        // them, the host would start it on the default account.
-        if holds_for_accounts(s, !ui::accounts().is_empty(), now.saturating_sub(self.loaded_at)) {
+        // At launch, its provider may not have listed its accounts yet:
+        // without them, the host would start it on the default account.
+        let listed = !ui::accounts(s.model.as_deref(), ui::project_model(&s.cwd)).is_empty();
+        if holds_for_accounts(s, listed, now.saturating_sub(self.loaded_at)) {
             self.pending.waiting.push(waiting);
             self.arm_follow_up();
             return true;
@@ -908,9 +909,9 @@ impl Schedules {
     }
 }
 
-/// Whether a run of `s` waits for Claude's accounts: it names one, none are
-/// `listed`, and the plugin loaded under [`APPEAR_SECS`] ago (`loaded`),
-/// so Claude may still be loading. After that, it runs on the default.
+/// Whether a run of `s` waits for its provider's accounts: it names one,
+/// none are `listed`, and the plugin loaded under [`APPEAR_SECS`] ago
+/// (`loaded`), so the provider may still be loading. After that, it runs on the default.
 fn holds_for_accounts(s: &Schedule, listed: bool, loaded: u64) -> bool {
     s.account.is_some() && !listed && loaded <= APPEAR_SECS
 }

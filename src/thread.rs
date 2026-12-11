@@ -25,7 +25,7 @@ use crate::{
     },
     attachments::{self, Attachment},
     background::{Scheduled, Tasks},
-    claude::{accounts, config_dir},
+    claude::config_dir,
     git,
     import::ImportOrigin,
     project,
@@ -824,9 +824,10 @@ pub struct Thread {
     /// Claude it names the config folder the session last ran in (see
     /// [`config_dir::from_state`]).
     session_state: Option<serde_json::Value>,
-    /// The Claude account it runs on (`claude::accounts`). `None` until its
-    /// first Claude launch pins it: read it through [`Thread::account_id`].
-    /// One that's gone: the default.
+    /// The account it runs on, by id, for its provider (`agent::accounts`).
+    /// `None` until its first launch on a provider that lists accounts pins
+    /// it: read it through [`Thread::account_id`]. One that's gone: the
+    /// default.
     pub account: Option<String>,
     /// Messages steered or queued, not yet in the transcript.
     pub outbox: Vec<Outgoing>,
@@ -3171,10 +3172,13 @@ impl Thread {
         id
     }
 
-    /// The Claude account it runs on: the one it names, else the one it's
-    /// pinned to at its next launch ([`accounts::pinned`]).
+    /// The account it runs on: the one it names (listed or not), else the
+    /// one it's pinned to at its next launch ([`agent::accounts::pinned`]);
+    /// none when it names none and its provider lists no accounts.
     pub fn account_id(&self, cx: &App) -> Option<String> {
-        accounts::pinned(self.account.as_deref(), self.claude_config_dir().as_deref(), cx)
+        self.account
+            .clone()
+            .or_else(|| agent::accounts::pinned(&self.effective_provider(cx)?, None, cx))
     }
 
     /// Store [`Thread::account_id`] if it names no account yet, so a new
@@ -3186,12 +3190,12 @@ impl Thread {
         }
     }
 
-    /// Before its first launch: add its account's variables
-    /// ([`accounts::env_for`]) to its own, which win. Copied once, so later
-    /// changes to the account leave it alone.
-    fn take_account_env(&mut self, cx: &mut Context<Self>) {
+    /// Before its first launch on `provider`: add its account's variables
+    /// ([`agent::accounts::env_for`]) to its own, which win. Copied once,
+    /// so later changes to the account leave it alone.
+    fn take_account_env(&mut self, provider: &str, cx: &mut Context<Self>) {
         let before = self.env.len();
-        for (key, value) in accounts::env_for(self.account.as_deref(), cx) {
+        for (key, value) in agent::accounts::env_for(provider, self.account.as_deref(), cx) {
             if env_var_ok(&key, &value) {
                 self.env.entry(key).or_insert(value);
             }
@@ -3203,9 +3207,10 @@ impl Thread {
     }
 
     /// The account it runs on, as a remote client sees it
-    /// ([`accounts::remote_account`]).
+    /// ([`agent::accounts::remote_account`]).
     pub fn remote_account(&self, cx: &App) -> Option<hal_remote_proto::Account> {
-        accounts::remote_account(self.account.as_deref(), self.claude_config_dir().as_deref(), cx)
+        let provider = self.effective_provider(cx)?;
+        agent::accounts::remote_account(&provider, self.account_id(cx).as_deref(), cx)
     }
 
     /// The session state a start gives the provider: only with the session
@@ -3222,9 +3227,11 @@ impl Thread {
         config_dir::from_state(state)
     }
 
-    /// The Claude config folder its account runs in (`claude::accounts`).
+    /// The Claude config folder its account runs in, as an older
+    /// `hal.claude` lists it (`claude::accounts`). Remove with
+    /// `claude_settings`.
     fn claude_dir(&self, cx: &App) -> PathBuf {
-        accounts::dir_for(self.account_id(cx).as_deref(), cx)
+        crate::claude::accounts::dir_for(self.account_id(cx).as_deref(), cx)
     }
 
     /// The session a new process would resume, if its provider must make it
@@ -3260,7 +3267,7 @@ impl Thread {
         }
         // An older hal.claude doesn't prepare: the host copies for it.
         // Remove with `claude_settings`.
-        let target = accounts::dir_for(account.as_deref(), cx);
+        let target = crate::claude::accounts::dir_for(account.as_deref(), cx);
         let recorded = self.claude_config_dir();
         let state = self.session_state.clone();
         let thread = self.id.clone();
@@ -4520,6 +4527,11 @@ impl Thread {
                     return Ok(());
                 }
             } else {
+                // An account is its provider's: a new one starts on its own
+                // default.
+                if self.effective_provider(cx) != provider {
+                    self.account = None;
+                }
                 self.provider = provider;
             }
         }
@@ -4547,12 +4559,15 @@ impl Thread {
         Ok(())
     }
 
-    /// Run on Claude account `account` from now on (`None`: the default).
+    /// Run on account `account` of its provider from now on (`None`: the
+    /// default).
     /// A thread with a session moves at once: its process stops (a running
     /// turn with it), its provider makes the session resumable on the
     /// account in the background (`agent.prepare`: Claude copies it into
     /// the account's folder), and then the account is set. If that fails, it
-    /// says so and stays on the account it was on.
+    /// says so and stays on the account it was on. On a provider that
+    /// doesn't prepare, the account is set at once and the move takes
+    /// effect at its next launch, with no divider.
     pub fn set_account(&mut self, account: Option<String>, cx: &mut Context<Self>) {
         if self.account == account || (self.account.is_none() && self.account_id(cx) == account) {
             return;
@@ -4610,8 +4625,17 @@ impl Thread {
                 self.session_state = Some(state);
             }
             self.resume_prepared = Some(Prepared { account: self.account_id(cx) });
-            let name = accounts::published(cx)
-                .and_then(|a| a.resolve(self.account.as_deref()).map(|a| a.name.clone()));
+            let name = self.provider.as_deref().and_then(|provider| {
+                let account = self.account.as_deref();
+                agent::accounts::name_of(provider, account, cx).or_else(|| {
+                    // An older hal.claude lists them on its own channel only.
+                    if provider == agent::CLAUDE {
+                        crate::claude::accounts::name_for(account, cx)
+                    } else {
+                        None
+                    }
+                })
+            });
             let provider = agent::plugins::name(self.provider.as_deref());
             self.divider(match name {
                 Some(name) => format!("Moved to {provider} · {name}"),
@@ -4930,6 +4954,8 @@ impl Thread {
         self.cache = None;
         self.context_poll = ContextPoll::default();
         self.provider = Some(to);
+        // The account was the old provider's (kept with its past session).
+        self.account = None;
         self.handover_pending = true;
         self.persist_dirty = true;
         self.divider(format!("Handed over to {name}"));
@@ -5009,14 +5035,15 @@ impl Thread {
                 );
             }
         }
-        if provider == agent::CLAUDE {
-            self.pin_account(cx);
-            // Only a new thread: one handed over to Claude has run before.
-            if !self.has_started() && self.past_sessions.is_empty() {
-                self.take_account_env(cx);
-            }
+        self.pin_account(cx);
+        // Only a new thread: one handed over has run before.
+        if !self.has_started() && self.past_sessions.is_empty() {
+            self.take_account_env(&provider, cx);
         }
-        let claude_dir = (provider == agent::CLAUDE).then(|| self.claude_dir(cx));
+        // A hal.claude that prepares records its folder itself
+        // (`session_state`); an older one has the host record it.
+        let claude_dir = host_records_folder(&provider, agent::plugins::prepares(&provider))
+            .then(|| self.claude_dir(cx));
         let drawing_note = crate::instance::drawing_note(&provider, cx);
         self.resume_prepared = None;
         let skills = self.take_prepared_skills(&provider);
@@ -6552,6 +6579,14 @@ fn move_note(began_in: &Path, now: &Path) -> String {
     )
 }
 
+/// Whether the host records the Claude config folder a session of
+/// `provider` starts in: only for an older hal.claude, which doesn't
+/// prepare (`prepares`) and doesn't record it itself, so that its legacy
+/// copy finds the session. Remove with `claude_settings`.
+fn host_records_folder(provider: &str, prepares: bool) -> bool {
+    provider == agent::CLAUDE && !prepares
+}
+
 /// What [`config_dir::prepare_resume`] found for thread `thread`, as an
 /// `agent.prepare` answer: the session state with `target` as its folder,
 /// or why it can't resume there. For an older hal.claude that doesn't
@@ -6689,6 +6724,15 @@ mod tests {
         assert_eq!(env["HAL_THREAD"], t.id);
     }
 
+    /// A hal.claude that prepares records its own folder at start; an older
+    /// one has the host record it, so its legacy copy finds the session.
+    #[test]
+    fn only_an_older_claude_has_the_host_record_its_folder() {
+        assert!(host_records_folder(agent::CLAUDE, false));
+        assert!(!host_records_folder(agent::CLAUDE, true));
+        assert!(!host_records_folder("hal.codex", false));
+    }
+
     /// A new thread takes its account's variables under its own, once:
     /// changing the account's later leaves it alone, and with no list
     /// published it gets none.
@@ -6697,12 +6741,12 @@ mod tests {
         let app = gpui::TestAppContext::single();
         let publish = |work_env: &str, cx: &mut App| {
             let list = format!(
-                r#"{{"default":"main","list":[{{"id":"main","name":"Main","dir":"/hal-a"}},
-                    {{"id":"work","name":"Work","dir":"/hal-b","env":{work_env}}}]}}"#
+                r#"{{"default":"main","list":[{{"id":"main","name":"Main"}},
+                    {{"id":"work","name":"Work","env":{work_env}}}]}}"#
             );
             crate::plugins::channels::publish_for_test(
                 agent::CLAUDE,
-                "hal.claude.accounts/v1",
+                agent::accounts::CHANNEL,
                 "list",
                 &list,
                 cx,
@@ -6710,7 +6754,7 @@ mod tests {
         };
         app.update(|cx| {
             let none = cx.new(|_| started_on_claude());
-            none.update(cx, |t, cx| t.take_account_env(cx));
+            none.update(cx, |t, cx| t.take_account_env(agent::CLAUDE, cx));
             assert!(none.read(cx).env.is_empty(), "no list published");
 
             publish(r#"{"SHARED":"work","ONLY_WORK":"1","BAD=KEY":"x"}"#, cx);
@@ -6721,8 +6765,20 @@ mod tests {
                 t
             });
             let on_default = cx.new(|_| started_on_claude());
-            thread.update(cx, |t, cx| t.take_account_env(cx));
-            on_default.update(cx, |t, cx| t.take_account_env(cx));
+            thread.update(cx, |t, cx| t.take_account_env(agent::CLAUDE, cx));
+            on_default.update(cx, |t, cx| t.take_account_env(agent::CLAUDE, cx));
+            // Another provider's account of the same id is another account.
+            let codex_env = cx
+                .new(|_| {
+                    let mut t = started_on_claude();
+                    t.account = Some("work".into());
+                    t
+                })
+                .update(cx, |t, cx| {
+                    t.take_account_env("hal.codex", cx);
+                    t.env.clone()
+                });
+            assert!(codex_env.is_empty(), "Codex lists no accounts");
             let want = BTreeMap::from([
                 ("ONLY_WORK".to_owned(), "1".to_owned()),
                 ("SHARED".to_owned(), "mine".to_owned()),
@@ -6736,20 +6792,21 @@ mod tests {
         });
     }
 
-    /// A thread with no account stays where its session last ran when the
-    /// default changes (#489), and is pinned there, or to the default if it
-    /// never ran, when it launches.
+    /// A thread with no account is pinned to its provider's default when it
+    /// launches (#489), so a later change of the default moves no thread; a
+    /// named account is left alone, one that's been removed runs on the
+    /// default, and a provider that lists no accounts pins none.
     #[test]
     fn changing_the_default_account_moves_no_thread() {
         let app = gpui::TestAppContext::single();
         let publish = |default: &str, cx: &mut App| {
             let list = format!(
-                r#"{{"default":"{default}","list":[{{"id":"main","name":"Main","dir":"/hal-a"}},
-                    {{"id":"work","name":"Work","dir":"/hal-b"}}]}}"#
+                r#"{{"default":"{default}","list":[{{"id":"main","name":"Main","initials":"M"}},
+                    {{"id":"work","name":"Work","initials":"W"}}]}}"#
             );
             crate::plugins::channels::publish_for_test(
                 agent::CLAUDE,
-                "hal.claude.accounts/v1",
+                agent::accounts::CHANNEL,
                 "list",
                 &list,
                 cx,
@@ -6757,30 +6814,42 @@ mod tests {
         };
         app.update(|cx| {
             publish("main", cx);
-            let ran = cx.new(|_| {
-                let mut t = started_on_claude();
-                t.session_state = Some(config_dir::into_state(None, Path::new("/hal-a")));
-                t
-            });
             let fresh = cx.new(|_| started_on_claude());
             let named = cx.new(|_| {
                 let mut t = started_on_claude();
                 t.account = Some("main".into());
                 t
             });
+            let removed = cx.new(|_| {
+                let mut t = started_on_claude();
+                t.account = Some("gone".into());
+                t
+            });
+            fresh.update(cx, |t, cx| t.pin_account(cx));
             publish("work", cx);
-            assert_eq!(ran.read(cx).account_id(cx).as_deref(), Some("main"));
-            assert_eq!(ran.read(cx).claude_dir(cx), PathBuf::from("/hal-a"));
-            assert_eq!(fresh.read(cx).account_id(cx).as_deref(), Some("work"));
+            assert_eq!(fresh.read(cx).account_id(cx).as_deref(), Some("main"), "pinned");
             assert_eq!(named.read(cx).account_id(cx).as_deref(), Some("main"));
-            assert_eq!(ran.read(cx).remote_account(cx).map(|a| a.id).as_deref(), Some("main"));
-            // Launching stores it; a named account is left alone.
-            for (thread, pinned) in [(&ran, "main"), (&fresh, "work"), (&named, "main")] {
-                thread.update(cx, |t, cx| t.pin_account(cx));
-                assert_eq!(thread.read(cx).account.as_deref(), Some(pinned));
-            }
-            publish("main", cx);
-            assert_eq!(fresh.read(cx).account_id(cx).as_deref(), Some("work"));
+            assert_eq!(removed.read(cx).account_id(cx).as_deref(), Some("gone"), "as named");
+            let remote =
+                |t: &gpui::Entity<Thread>, cx: &App| t.read(cx).remote_account(cx).map(|a| a.id);
+            assert_eq!(remote(&removed, cx).as_deref(), Some("work"), "runs on the default");
+            assert_eq!(remote(&named, cx).as_deref(), Some("main"));
+            let (codex_account, codex_remote) = cx
+                .new(|_| {
+                    Thread::with_provider(
+                        "/repo".into(),
+                        None,
+                        None,
+                        PermissionMode::Auto,
+                        Some("hal.codex".into()),
+                    )
+                })
+                .update(cx, |t, cx| {
+                    t.pin_account(cx);
+                    (t.account.clone(), t.remote_account(cx))
+                });
+            assert_eq!(codex_account, None, "Codex lists no accounts");
+            assert_eq!(codex_remote, None);
         });
     }
 
@@ -6803,6 +6872,7 @@ mod tests {
                 ],
             })
             .to_string();
+            // An older hal.claude: only its own channel, with the folders.
             crate::plugins::channels::publish_for_test(
                 agent::CLAUDE,
                 "hal.claude.accounts/v1",
@@ -6824,7 +6894,10 @@ mod tests {
         app.update(|cx| {
             let t = thread.read(cx);
             assert_eq!(t.account.as_deref(), Some("work"));
+            assert_eq!(t.account_id(cx).as_deref(), Some("work"), "named, with no shared list");
             assert_eq!(t.claude_config_dir().as_deref(), Some(work.as_path()));
+            // What its next start records (and resumes in): Work's folder.
+            assert_eq!(t.claude_dir(cx), work);
             assert!(t.resume_to_prepare(cx).is_none(), "the next message resumes there");
             let last = t.history().unwrap().last().map(|i| &i.kind);
             assert!(matches!(last, Some(ItemKind::Notice { text, divider: true, .. })
@@ -6849,6 +6922,41 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
+    /// Picking another provider's model with one of its accounts (a menu
+    /// row, `set-model-and-account`: the model, then the account) ends on
+    /// that account, started or not; a switch alone leaves no account.
+    #[test]
+    fn a_switch_to_another_provider_takes_its_account() {
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            let started = cx.new(|_| {
+                let mut t = started_on_claude();
+                t.account = Some("work".into());
+                t
+            });
+            let fresh = cx.new(|_| {
+                let mut t = Thread::with_provider(
+                    "/repo".into(),
+                    Some("hal.claude:opus".into()),
+                    None,
+                    PermissionMode::Auto,
+                    Some(agent::CLAUDE.into()),
+                );
+                t.account = Some("work".into());
+                t
+            });
+            for thread in [&started, &fresh] {
+                thread.update(cx, |t, cx| {
+                    t.set_model(Some("hal.codex:gpt-5.5".into()), cx).unwrap();
+                    assert_eq!(t.provider.as_deref(), Some("hal.codex"));
+                    assert_eq!(t.account, None);
+                    t.set_account(Some("lab".into()), cx);
+                    assert_eq!(t.account.as_deref(), Some("lab"));
+                });
+            }
+        });
+    }
+
     #[test]
     fn another_providers_model_hands_a_started_thread_over() {
         let app = gpui::TestAppContext::single();
@@ -6861,6 +6969,7 @@ mod tests {
                 t.session_state = Some(claude_state.clone());
                 t.set_model(Some("hal.codex:gpt-5.5".into()), cx).unwrap();
                 assert_eq!(t.session_state, None, "the new session starts without one");
+                assert_eq!(t.account, None, "Claude's account isn't Codex's");
                 assert_eq!(t.provider.as_deref(), Some("hal.codex"));
                 assert_eq!(t.model.as_deref(), Some("hal.codex:gpt-5.5"));
                 assert_eq!(t.session_id, None);
@@ -6895,7 +7004,7 @@ mod tests {
                 assert_eq!(t.provider.as_deref(), Some(agent::CLAUDE));
                 assert!(t.handover_pending && t.session_id.is_none());
                 assert_eq!(t.session_state, None);
-                assert_eq!(t.account.as_deref(), Some("work"));
+                assert_eq!(t.account, None, "it starts on Claude's default");
                 let codex = &t.past_sessions[1];
                 assert_eq!(codex.session, "c1");
                 assert_eq!(codex.state, Some(serde_json::json!({"rollout": "/r"})));

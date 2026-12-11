@@ -529,6 +529,9 @@ impl Claude {
             .map(|a| a.id.clone())
             .unwrap_or_default();
         let config_dir = config_dir(&prefs.config_dir, config, &host::home_dir());
+        // The host keeps where it runs with the session, for the next
+        // resume or move (`agent.prepare`).
+        let state = session_copy::state_in(config.session_state.as_ref(), &config_dir);
         let sess = Sess {
             prep: prep.map(|(prep, _)| prep),
             relaunch,
@@ -553,6 +556,7 @@ impl Claude {
         if let Some(pid) = host::process_pid(id).and_then(|p| i32::try_from(p).ok()) {
             emit(id, &[Event::ProcessStarted { pid }]);
         }
+        emit(id, &[Event::SessionState { state }]);
         self.save();
         Ok(())
     }

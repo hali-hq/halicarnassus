@@ -3,9 +3,10 @@
 //! `CLAUDE_CONFIG_DIR` set to its folder.
 //!
 //! Kept in storage under `accounts` as `{"default": id, "list": [{"id",
-//! "name", "initials", "dir", "env"}]}`, and published on [`CHANNEL`] for the host
-//! and the composer, each with the `models` its folder's CLI lists (ids,
-//! from [`MODELS`]). With nothing stored yet there's one account, `main`,
+//! "name", "initials", "dir", "env"}]}`, and published on the shared
+//! accounts channel (`hal_sdk::accounts`, without the folders) for the host,
+//! the composer and schedules, each with the `models` its folder's CLI lists
+//! (ids, from [`MODELS`]); also on [`OLD_CHANNEL`] for a release. With nothing stored yet there's one account, `main`,
 //! on the folder Claude used before accounts.
 //!
 //! An account's `env` is the variables its new threads start with: the
@@ -15,6 +16,7 @@
 use std::collections::BTreeMap;
 
 use hal_sdk::{
+    accounts,
     agent::Model,
     channels,
     json::{Persist, Value},
@@ -36,9 +38,11 @@ Claude accounts (Settings → Claude Code → Accounts), for a run with no windo
 Also: provider.set-enabled on|off, provider.detect.";
 /// Storage: each account's models, `{account id: [Model]}`.
 pub(super) const MODELS: &str = "models";
-/// The list, for the host (which account folder a thread runs in) and the
-/// composer (the model menu and badge).
-pub(super) const CHANNEL: &str = "hal.claude.accounts/v1";
+/// The list with each account's folder, as builds before the shared
+/// channel (`hal_sdk::accounts::CHANNEL`) read it: an older host's own
+/// copy for an older hal.claude reads the folders here. Remove after one
+/// release.
+pub(super) const OLD_CHANNEL: &str = "hal.claude.accounts/v1";
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct Account {
@@ -88,10 +92,15 @@ impl Accounts {
         self.publish();
     }
 
+    /// Publish the list on the shared channel (without the folders,
+    /// which are ours) and on the old one (with them).
     pub(super) fn publish(&self) {
-        let json = self.with_models(&stored_models()).to_string();
-        if let Err(err) = channels::publish(CHANNEL, "list", &json) {
-            host::log(&format!("[claude] couldn't publish the accounts: {err}"));
+        let old = self.with_models(&stored_models());
+        let shared = without_dirs(old.clone());
+        for (channel, json) in [(accounts::CHANNEL, shared), (OLD_CHANNEL, old)] {
+            if let Err(err) = channels::publish(channel, accounts::KEY, &json.to_string()) {
+                host::log(&format!("[claude] couldn't publish the accounts on {channel}: {err}"));
+            }
         }
     }
 
@@ -262,6 +271,20 @@ fn parse_env(words: &[String]) -> Result<Vec<(String, String)>, String> {
         .collect()
 }
 
+/// `list` without its accounts' folders.
+fn without_dirs(mut list: Value) -> Value {
+    if let Value::Object(fields) = &mut list
+        && let Some(Value::Array(entries)) = fields.get_mut("list")
+    {
+        for entry in entries {
+            if let Value::Object(entry) = entry {
+                entry.remove("dir");
+            }
+        }
+    }
+    list
+}
+
 /// Each account's models, as last listed ([`MODELS`]).
 pub(super) fn stored_models() -> BTreeMap<String, Vec<Model>> {
     host::kv_get(MODELS)
@@ -347,6 +370,13 @@ mod tests {
         assert!(ids(2).is_empty(), "not asked yet");
         // Still the stored shape for readers that don't know `models`.
         assert_eq!(Accounts::from_json(&json).unwrap(), accounts);
+        // The shared channel gets it without the folders, as every
+        // provider's reader parses it.
+        let shared = without_dirs(json).to_string();
+        assert!(!shared.contains("claude-local"), "{shared}");
+        let read = accounts::Accounts::parse("hal.claude", &shared).unwrap();
+        assert_eq!(read.default, "main");
+        assert_eq!(read.list[1].models, ["opus", "qwen3-coder:30b"]);
     }
 
     #[test]

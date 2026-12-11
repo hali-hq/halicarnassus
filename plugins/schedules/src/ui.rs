@@ -41,8 +41,8 @@ const UNTIL: &str = "f-until";
 /// Timing short forms offered as chips in the form.
 const PRESETS: [&str; 7] =
     ["every 30m", "hourly", "daily 9:00", "weekdays 9:00", "mon 9:00", "0 */4 * * *", "in 1h"];
-/// Where `hal.claude` lists its accounts (`{"list": [{"id", "name"}, …]}`).
-pub const ACCOUNTS: &str = "hal.claude.accounts/v1";
+/// Where providers list their accounts (`hal_sdk::accounts`).
+pub const ACCOUNTS: &str = hal_sdk::accounts::CHANNEL;
 /// How often "next run in…" is brought up to date while the pane is drawn.
 const CLOCK_MS: u32 = 30_000;
 
@@ -66,6 +66,7 @@ pub struct Ui {
 
 /// The form's contents, as typed.
 #[derive(Clone, Default)]
+#[expect(clippy::struct_excessive_bools, reason = "independent form fields, not one state")]
 struct Draft {
     /// The schedule being edited; None: a new one.
     id: Option<String>,
@@ -77,7 +78,7 @@ struct Draft {
     prompt: String,
     model: String,
     effort: String,
-    /// A Claude account id; empty: the default.
+    /// An account id of the model's provider; empty: the default.
     account: String,
     worktree: bool,
     skip_late: bool,
@@ -766,16 +767,65 @@ fn field(id: &str, placeholder: &str, lines: u32, keys: &[&str]) -> El {
         .child(text_input(id, placeholder).max_lines(lines).intercept(keys))
 }
 
-/// Claude's accounts as (id, name), as `hal.claude` lists them.
-pub fn accounts() -> Vec<(String, String)> {
-    let value = channels::published(ACCOUNTS, None)
-        .into_iter()
-        .find(|v| v.plugin == "hal.claude")
-        .and_then(|v| json::Value::parse(&v.value));
-    let list = value.as_ref().and_then(|v| v.get("list")?.as_array().cloned()).unwrap_or_default();
-    let field =
-        |a: &json::Value, k: &str| a.get(k).and_then(json::Value::as_str).unwrap_or("").to_owned();
-    list.iter().map(|a| (field(a, "id"), field(a, "name"))).collect()
+/// The accounts a run on `model` can use, as (id, name): its provider's,
+/// as it lists them. With no model, those of `project_model` (the
+/// project's default) or Settings' default; with neither, every provider's.
+pub fn accounts(model: Option<&str>, project_model: Option<String>) -> Vec<(String, String)> {
+    let model = model.filter(|m| !m.is_empty()).map(str::to_owned);
+    let model = model.or(project_model).or_else(|| host::new_thread_defaults().model);
+    // Qualified: a bare id is Claude's.
+    let model = model.map(|m| hal_sdk::models::saved_model_id(&m));
+    choices(&hal_sdk::accounts::Accounts::load_all(), model.as_deref(), |p| {
+        hal_sdk::models::Providers::load().name(p).map(str::to_owned)
+    })
+}
+
+/// The default model of the project at `cwd` (a saved schedule's folder).
+pub fn project_model(cwd: &str) -> Option<String> {
+    Some(cwd).filter(|c| !c.is_empty()).and_then(|c| host::get_project_settings(c).model)
+}
+
+/// [`project_model`] for a folder as typed in the form, from the saved
+/// project settings only (their paths as `host::projects()` reports them): nothing is resolved
+/// on the disk while the user types. The deepest project holding it wins.
+fn typed_project_model(
+    cwd: &str,
+    settings: Vec<(String, host::ProjectSettings)>,
+) -> Option<String> {
+    let cwd = cwd.trim().trim_end_matches('/');
+    let holds = |path: &str| {
+        let path = path.trim_end_matches('/');
+        cwd == path || cwd.strip_prefix(path).is_some_and(|rest| rest.starts_with('/'))
+    };
+    let found = settings.into_iter().filter(|(path, _)| !cwd.is_empty() && holds(path));
+    found.max_by_key(|(path, _)| path.len()).and_then(|(_, s)| s.model)
+}
+
+/// [`accounts`] from `all`; `name` is a provider's name, which tells
+/// accounts apart once several providers list some.
+fn choices(
+    all: &[hal_sdk::accounts::Accounts],
+    model: Option<&str>,
+    name: impl Fn(&str) -> Option<String>,
+) -> Vec<(String, String)> {
+    let provider = model.and_then(|m| m.split_once(':')).map(|(p, _)| p);
+    let lists: Vec<_> = all.iter().filter(|a| provider.is_none_or(|p| a.provider == p)).collect();
+    let several = lists.len() > 1;
+    let mut out: Vec<(String, String)> = Vec::new();
+    for list in lists {
+        let provider = if several { name(&list.provider) } else { None };
+        for a in &list.list {
+            if out.iter().any(|(id, _)| *id == a.id) {
+                continue;
+            }
+            let label = match &provider {
+                Some(p) => format!("{} · {p}", a.name),
+                None => a.name.clone(),
+            };
+            out.push((a.id.clone(), label));
+        }
+    }
+    out
 }
 
 fn chip(title: &str, act: String, on: bool) -> El {
@@ -816,7 +866,8 @@ fn form(p: &Schedules, d: &Draft) -> El {
         Err(err) => text(err).text_xs().text_color("danger"),
     };
     let models = host::models();
-    let accounts = accounts();
+    let accounts =
+        accounts(Some(d.model.as_str()), typed_project_model(&d.cwd, host::all_project_settings()));
     let section = |title: &str, body: El| div().flex_col().gap(4.).child(label(title)).child(body);
     div()
         .size_full()
@@ -954,6 +1005,74 @@ fn form(p: &Schedules, d: &Draft) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The form finds a typed folder's project default from the saved
+    /// settings alone: the deepest project holding it.
+    #[test]
+    fn a_typed_folder_finds_its_projects_model_in_memory() {
+        let saved = |path: &str, model: Option<&str>| {
+            (
+                path.to_owned(),
+                host::ProjectSettings {
+                    name: None,
+                    initials: None,
+                    provider: None,
+                    model: model.map(str::to_owned),
+                    effort: None,
+                    auto_archive_hours: None,
+                },
+            )
+        };
+        let settings = || {
+            vec![
+                saved("/w/app", Some("hal.codex:gpt-6")),
+                saved("/w/app/sub", Some("hal.claude:opus")),
+                saved("/w/other", None),
+            ]
+        };
+        let model = |cwd: &str| typed_project_model(cwd, settings());
+        assert_eq!(model("/w/app").as_deref(), Some("hal.codex:gpt-6"));
+        assert_eq!(model(" /w/app/src/ ").as_deref(), Some("hal.codex:gpt-6"));
+        assert_eq!(model("/w/app/sub/x").as_deref(), Some("hal.claude:opus"), "the deepest");
+        assert_eq!(model("/w/apple"), None, "not a prefix of a name");
+        assert_eq!(model("/w/other"), None);
+        assert_eq!(model(""), None);
+    }
+
+    /// A run's account choices are its model's provider's; with the default
+    /// model, every provider's, told apart by provider once several list
+    /// some (an id both use is offered once).
+    #[test]
+    fn the_account_choices_are_the_models_providers() {
+        use hal_sdk::accounts::Accounts;
+        let all = [
+            Accounts::parse(
+                "hal.claude",
+                r#"{"list":[{"id":"main","name":"Main"},{"id":"work","name":"Work"}]}"#,
+            )
+            .unwrap(),
+            Accounts::parse(
+                "hal.codex",
+                r#"{"list":[{"id":"work","name":"Lab"},{"id":"team","name":"Team"}]}"#,
+            )
+            .unwrap(),
+        ];
+        let name =
+            |p: &str| Some(if p == "hal.codex" { "Codex" } else { "Claude Code" }.to_owned());
+        let ids = |model| choices(&all, model, name);
+        let pair = |id: &str, label: &str| (id.to_owned(), label.to_owned());
+        assert_eq!(ids(Some("hal.claude:opus")), [pair("main", "Main"), pair("work", "Work")]);
+        assert_eq!(ids(Some("hal.codex:gpt-6")), [pair("work", "Lab"), pair("team", "Team")]);
+        assert!(ids(Some("hal.antigravity:g")).is_empty(), "lists none");
+        assert_eq!(
+            ids(None),
+            [
+                pair("main", "Main · Claude Code"),
+                pair("work", "Work · Claude Code"),
+                pair("team", "Team · Codex"),
+            ]
+        );
+    }
 
     #[test]
     fn new_draft_uses_local_workspace_folder_and_leaves_remote_or_empty_blank() {

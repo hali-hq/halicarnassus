@@ -195,8 +195,8 @@ pub struct ThreadSnapshot {
     /// `claude_config_dir` stands in for it then.
     #[serde(default)]
     pub session_state: Option<serde_json::Value>,
-    /// The Claude account it runs on (`claude::accounts`); `None`: the
-    /// default.
+    /// The account it runs on, for its provider (`agent::accounts`);
+    /// `None`: the default.
     #[serde(default)]
     pub account: Option<String>,
     /// Where the session was last working, if it moved from `cwd`.

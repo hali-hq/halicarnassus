@@ -4378,7 +4378,7 @@ fn models(dir: Option<&std::path::Path>, hidden: &[String], cx: &mut App) -> Res
             })
         })
         .collect::<Vec<_>>();
-    let accounts = crate::claude::accounts::for_remote(cx, convert::account_model_value(&listed));
+    let accounts = crate::agent::accounts::for_remote(cx, convert::account_model_value(&listed));
     let models = convert::picker_models(listed, default.as_deref(), hidden);
     Response::Models { models, accounts, effort }
 }

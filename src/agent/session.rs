@@ -48,7 +48,8 @@ pub struct StartConfig {
     /// agent (Claude Code's `--worktree`), and stays based in `cwd`. Ignored
     /// with `resume`: a resumed session goes back into its own worktree.
     pub worktree: Option<String>,
-    /// The thread's Claude account, if it names one (`claude::accounts`).
+    /// The thread's account, if it names one, for its provider
+    /// (`agent::accounts`).
     pub account: Option<String>,
     /// With `resume`: the provider's state for that session
     /// ([`AgentEvent::SessionState`]).

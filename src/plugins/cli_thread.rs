@@ -828,18 +828,22 @@ pub(super) async fn models(cwd: &Path, caller: Caller<'_>, cx: &mut AsyncApp) ->
         let default = app_state::get(cx).read(cx).new_thread_model(&project, cx);
         let providers = crate::agent::plugins::model_providers(cx);
         let mut out = crate::agent::model_check::list(&providers, default.as_deref());
-        if let Some(accounts) = crate::claude::accounts::published(cx).filter(|a| a.list.len() > 1)
-        {
+        for (provider, accounts) in crate::agent::accounts::all(cx) {
+            if accounts.list.len() < 2 {
+                continue;
+            }
             let ids: Vec<_> = accounts.list.iter().map(|a| a.id.as_str()).collect();
+            #[expect(clippy::let_underscore_must_use, reason = "writing to a String can't fail")]
             let _ = write!(
                 out,
-                "\nClaude accounts (`hal thread new --account`): {} (default: {}).",
+                "\n{} accounts (`hal thread new --account`): {} (default: {}).",
+                crate::agent::plugins::name(Some(&provider)),
                 ids.join(", "),
                 accounts.default
             );
             for account in accounts.list.iter().filter(|a| !a.models.is_empty()) {
                 let ids: Vec<_> =
-                    account.models.iter().map(|m| format!("hal.claude:{m}")).collect();
+                    account.models.iter().map(|m| format!("{provider}:{m}")).collect();
                 let _ = write!(out, "\n  {}: {}", account.id, ids.join(", "));
             }
         }
@@ -988,11 +992,17 @@ async fn new(
     // The folder and the instructions file are on the disk: not on the main
     // thread.
     let base = cwd.to_path_buf();
+    let projects = cx.update(|cx| app_state::get(cx).read(cx).project_paths());
     let read = cx.background_executor().spawn(async move {
         let dir = match dunce::canonicalize(&dir) {
             Ok(dir) if dir.is_dir() => dir,
             _ => return Err(format!("{} isn't a folder.", dir.display())),
         };
+        // Its project, for the default model an `--account` is checked
+        // against; this fills the settings' path cache, so reading them on
+        // the main thread stays in memory (as `models` does).
+        let project = app_state::project_folder_for(dir.clone(), &projects);
+        let _ = crate::settings::project_settings(&project);
         let instructions = match given {
             (Some(_), Some(_)) => {
                 return Err("Give --instructions or --instructions-file, not both.".to_owned());
@@ -1007,9 +1017,9 @@ async fn new(
             },
             (None, None) => None,
         };
-        Ok((dir, instructions))
+        Ok((dir, instructions, project))
     });
-    let (dir, instructions) = match read.await {
+    let (dir, instructions, project) = match read.await {
         Ok(read) => read,
         Err(err) => return fail(err),
     };
@@ -1026,11 +1036,15 @@ async fn new(
         }
     }
     if let Some(account) = &opts.account {
-        let accounts = cx.update(|cx| crate::claude::accounts::published(cx)).unwrap_or_default();
-        if !accounts.list.iter().any(|a| a.id == *account) {
-            return fail(format!(
-                "There's no Claude account `{account}` (`hal models` lists them)."
-            ));
+        let checked = cx.update(|cx| {
+            let model = opts
+                .model
+                .clone()
+                .or_else(|| app_state::get(cx).read(cx).new_thread_model(&project, cx));
+            crate::agent::accounts::check_new(account, model.as_deref(), cx)
+        });
+        if let Err(err) = checked {
+            return fail(err);
         }
     }
     // What the prompt is from: the thread running `hal` (see `caller_sender`).

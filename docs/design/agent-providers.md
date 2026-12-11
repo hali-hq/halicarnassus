@@ -111,6 +111,14 @@ to that thread provider’s fast model. Antigravity advertises Gemini Hydrogen f
   the move divider. `hal.claude` copies the session into the account's config folder with a
   shell helper process. An older `hal.claude` that doesn't prepare gets the host's copy
   (`src/claude/config_dir.rs`) until `claude_settings` goes.
+- **Accounts (#669).** A provider with accounts publishes them on `hal.accounts/v1`, one
+  value per provider (`{"default", "list": [{"id", "name", "initials", "env", "models"}]}`,
+  read with `hal_sdk::accounts`); where an account keeps its data stays the provider's. The
+  host keeps the selection: a thread names an account id of its provider, pinned to the
+  default at its first launch, which also copies the account's `env` under the thread's
+  own; one that's gone runs on the default. The composer, schedules and `hal models` show
+  every provider's. `hal.claude` also publishes the old `hal.claude.accounts/v1` (with
+  folders) for one release, and records its folder in the session state at start.
 - **The thread's folder** comes from the provider's `work_dir` event. `hal.claude` reads the
   end of each session's transcript in a worker (`read-files`) after tool results and at the
   end of a turn, one read per session at a time; the host no longer reads Claude's

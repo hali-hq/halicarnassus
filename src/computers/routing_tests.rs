@@ -1121,8 +1121,9 @@ fn a_remote_threads_model_is_its_catalog_value_first() {
     });
 }
 
-/// `set-model-and-account`: one effect for a remote thread, `set-account`
-/// then `set-model` for a local one; an account needs the threads grant.
+/// `set-model-and-account`: one effect for a remote thread, `set-model`
+/// then `set-account` for a local one (the account is the new model's
+/// provider's); an account needs the threads grant.
 #[test]
 fn set_model_and_account_goes_as_one_choice() {
     let app = colliding_app();
@@ -1140,7 +1141,7 @@ fn set_model_and_account_goes_as_one_choice() {
         host.set_model_and_account(SHARED_ID.into(), OPUS.into(), Some("home".into()));
         assert!(matches!(
             host.effects.as_slice(),
-            [Effect::SetAccount(_, Some(a)), Effect::SetModel(_, Some(m))] if a == "home" && m == OPUS
+            [Effect::SetModel(_, Some(m)), Effect::SetAccount(_, Some(a))] if a == "home" && m == OPUS
         ));
         host.effects.clear();
         // A third-party plugin without the grant moves no account.
@@ -1157,13 +1158,21 @@ fn set_model_and_account_goes_as_one_choice() {
         let local = app_state::get(cx).read(cx).thread(SHARED_ID, cx);
         local.unwrap().update(cx, |t, _| t.account = Some("work".into()));
         other.set_model_and_account(SHARED_ID.into(), OPUS.into(), Some("work".into()));
+        // Its own account goes along (a no-op there), as after a switch the
+        // same id may be another provider's account.
         assert!(
-            matches!(other.effects.as_slice(), [Effect::SetModel(_, Some(m))] if m == OPUS),
+            matches!(other.effects.as_slice(),
+                [Effect::SetModel(_, Some(m)), Effect::SetAccount(_, Some(a))] if m == OPUS && a == "work"),
             "{:?}",
             other.effects
         );
         other.effects.clear();
         other.set_model_and_account(SHARED_ID.into(), OPUS.into(), Some("home".into()));
+        assert!(other.effects.is_empty(), "{:?}", other.effects);
+        // The same id on another provider is another account: a move.
+        let local = app_state::get(cx).read(cx).thread(SHARED_ID, cx);
+        local.unwrap().update(cx, |t, _| t.provider = Some(crate::agent::CLAUDE.into()));
+        other.set_model_and_account(SHARED_ID.into(), "hal.codex:gpt-5.5".into(), Some("work".into()));
         assert!(other.effects.is_empty(), "{:?}", other.effects);
     });
 }

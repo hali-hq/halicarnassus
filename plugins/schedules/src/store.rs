@@ -16,6 +16,10 @@ pub const DEFAULT_KEEP: u32 = 10;
 
 /// One schedule: a prompt, where and how it runs, and when.
 #[derive(Clone, Debug, Default, PartialEq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent stored options (on, worktree, projectless, …), not one state"
+)]
 pub struct Schedule {
     pub id: String,
     pub name: String,
@@ -31,7 +35,8 @@ pub struct Schedule {
     /// A model alias or id; `<provider>:<model>` runs on another provider.
     pub model: Option<String>,
     pub effort: Option<String>,
-    /// The Claude account its runs use, by id; None: the default.
+    /// The account its runs use, by id, as its model's provider lists it;
+    /// None: the default.
     pub account: Option<String>,
     // No mode: runs always start in auto. A `mode` saved by older
     // versions is ignored on load and dropped on the next save.

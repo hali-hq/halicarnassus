@@ -182,8 +182,9 @@ struct DraftPersistence {
 
 #[derive(Default)]
 struct Composer {
-    /// Claude's accounts as last published (read again when they change).
-    accounts: accounts::Accounts,
+    /// Each provider's accounts as last published (read again when they
+    /// change).
+    accounts: Vec<accounts::Accounts>,
     /// Cached `host::models()` + `PROVIDERS`, refreshed on demand.
     models: ModelCache,
     threads: HashMap<String, ThreadState>,
@@ -594,7 +595,7 @@ impl Plugin for Composer {
             Some(v) => session::set(k, v),
             None => session::remove(k),
         });
-        self.accounts = accounts::Accounts::load();
+        self.accounts = accounts::Accounts::load_all();
         self.worktree.default_new = worktree::load_default();
         self.setup_drafts = util::restore(host::kv_get("setup-drafts")).unwrap_or_default();
         worktree::cleanup_old_jobs();
@@ -920,7 +921,7 @@ impl Plugin for Composer {
         self.models.note_own_wake();
         match event {
             HostEvent::ChannelChanged(name) if name == accounts::CHANNEL => {
-                self.accounts = accounts::Accounts::load();
+                self.accounts = accounts::Accounts::load_all();
                 self.models.invalidate();
             }
             HostEvent::PluginsChanged => {
@@ -3106,18 +3107,17 @@ impl Composer {
             Some(effort) => format!("{model_label} · {effort}"),
             None => model_label.clone(),
         };
-        // The Claude account it runs on, once there's more than one (on
+        // The account it runs on, once its provider has more than one (on
         // another computer, that computer's, as its list says).
-        let account = selected_model
-            .as_deref()
-            .is_none_or(|m| model_menu::provider_in(info, m) == CLAUDE)
-            .then(|| self.accounts_of(thread))
-            .filter(|a| a.several())
-            .and_then(|a| {
-                let id = model_menu::current_account(info, &a)?;
+        let account = {
+            let all = self.accounts_of(thread);
+            let model = selected_model.as_deref();
+            model_menu::accounts_for(info, &all, model).filter(|a| a.several()).and_then(|a| {
+                let id = model_menu::current_account(info, &all, model)?;
                 let a = a.list.iter().find(|a| a.id == id)?;
                 Some((a.initials.clone(), a.name.clone()))
-            });
+            })
+        };
         let model_glyph = if is_remote {
             // The server's model, by the provider its id names; nothing of
             // this computer's providers.
@@ -3246,7 +3246,7 @@ impl Composer {
                 .when_some(account, |d, (initials, name)| {
                     d.child(
                         ui::account_badge(initials)
-                            .tooltip(format!("Claude account: {name}"))
+                            .tooltip(format!("Account: {name}"))
                             .on_click(format!("menu:model:{thread}")),
                     )
                 })

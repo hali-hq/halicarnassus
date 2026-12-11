@@ -72,10 +72,11 @@ struct MenuModel {
 }
 
 /// Models offered in `info`'s model menu, whether local or remote, plus
-/// whether a remote server's catalog is still loading.
+/// whether a remote server's catalog is still loading. A provider with
+/// several `accounts` has its models listed once per account.
 fn menu_models(
     info: &ThreadInfo,
-    accounts: &Accounts,
+    accounts: &[Accounts],
     local_models: &[ModelInfo],
 ) -> (Option<String>, Vec<MenuModel>, Vec<String>, Option<String>, bool) {
     if hal_sdk::is_remote(&info.id) {
@@ -111,23 +112,34 @@ fn menu_models(
                     None => provider_name.clone(),
                 },
             };
-            if provider_id == CLAUDE && accounts.several() {
-                // Each account's section lists its own folder's models.
-                accounts.list.iter().filter(|a| a.offers(&m.value)).map(|a| row(Some(a))).collect()
-            } else {
-                vec![row(None)]
-            }
+            per_account(accounts, &provider_id, &m.value, row)
         })
         .collect();
     (current, rows, levels, effort, false)
 }
 
-/// A remote thread's menu rows from its computer's models: Claude's once
-/// per account (each with the models it offers), when it has several.
+/// Model `value`'s rows (`row` makes one): once per account of its
+/// provider that offers it, when that provider has several; else one.
+fn per_account(
+    accounts: &[Accounts],
+    provider: &str,
+    value: &str,
+    row: impl Fn(Option<&accounts::Account>) -> MenuModel,
+) -> Vec<MenuModel> {
+    match accounts::of(accounts, provider).filter(|a| a.several()) {
+        Some(a) => {
+            a.list.iter().filter(|acc| a.offers(acc, value)).map(|acc| row(Some(acc))).collect()
+        }
+        None => vec![row(None)],
+    }
+}
+
+/// A remote thread's menu rows from its computer's models: a provider's
+/// once per account (each with the models it offers), when it has several.
 fn remote_rows(
     info: &ThreadInfo,
     models: Vec<host::RemoteModel>,
-    accounts: &Accounts,
+    accounts: &[Accounts],
 ) -> Vec<MenuModel> {
     models
         .into_iter()
@@ -147,19 +159,30 @@ fn remote_rows(
                     None => provider_name.clone(),
                 },
             };
-            if provider_id == CLAUDE && accounts.several() {
-                accounts.list.iter().filter(|a| a.offers(&m.value)).map(|a| row(Some(a))).collect()
-            } else {
-                vec![row(None)]
-            }
+            per_account(accounts, &provider_id, &m.value, row)
         })
         .collect()
 }
 
-/// The account `info`'s thread runs on, if Claude has accounts. Another
-/// computer's started thread: what its list says, never a guessed default
-/// (none until it says, or off Claude).
-pub(crate) fn current_account(info: &ThreadInfo, accounts: &Accounts) -> Option<String> {
+/// The accounts of the provider `model` (`info`'s thread's) runs on, if
+/// it lists any.
+pub(crate) fn accounts_for<'a>(
+    info: &ThreadInfo,
+    accounts: &'a [Accounts],
+    model: Option<&str>,
+) -> Option<&'a Accounts> {
+    accounts::of(accounts, &provider_in(info, model?))
+}
+
+/// The account `info`'s thread, on `model`, runs on, if its provider has
+/// accounts. Another computer's started thread: what its list says, never
+/// a guessed default (none until it says).
+pub(crate) fn current_account(
+    info: &ThreadInfo,
+    accounts: &[Accounts],
+    model: Option<&str>,
+) -> Option<String> {
+    let accounts = accounts_for(info, accounts, model)?;
     let named = host::thread_account(&info.id);
     if hal_sdk::is_remote(&info.id) && !hal_sdk::remote::is_draft(&info.id) {
         return named.filter(|_| accounts.several());
@@ -270,11 +293,11 @@ pub(crate) fn matching(models: &[ModelInfo], query: &str) -> Vec<usize> {
 }
 
 impl Composer {
-    /// The Claude accounts `thread` can run on: this Mac's, or for a
-    /// thread on another computer, that computer's.
-    pub(crate) fn accounts_of(&self, thread: &str) -> Cow<'_, Accounts> {
+    /// The accounts `thread` can run on, by provider: this Mac's, or for
+    /// a thread on another computer, that computer's.
+    pub(crate) fn accounts_of(&self, thread: &str) -> Cow<'_, [Accounts]> {
         if hal_sdk::is_remote(thread) {
-            Cow::Owned(Accounts::remote(thread))
+            Cow::Owned(vec![accounts::remote(thread)])
         } else {
             Cow::Borrowed(&self.accounts)
         }
@@ -296,7 +319,7 @@ impl Composer {
         }
         let accounts = self.accounts_of(thread);
         let (current, listed, _, _, _) = menu_models(&info, &accounts, self.models.get());
-        let account = current_account(&info, &accounts);
+        let account = current_account(&info, &accounts, current.as_deref());
         drop(accounts);
         let sections = sections(&listed, "");
         let initial = flat(&sections)
@@ -431,7 +454,7 @@ impl Composer {
             let models = self.ensure_models();
             model_name(info, models).0
         };
-        let now = current_account(info, &self.accounts_of(thread));
+        let now = current_account(info, &self.accounts_of(thread), current.as_deref());
         let asked = self.handover_for(thread) == Some(row);
         match pick_plan(info, row, current.as_deref(), now.as_deref(), asked) {
             Pick::Ask => {
@@ -467,7 +490,7 @@ impl Composer {
         let (current, listed, levels, effort, loading) =
             menu_models(info, &accounts, self.models.get());
         if let Some(row) = self.handover_for(&info.id) {
-            return self.handover_question(info, &listed, row);
+            return self.handover_question(info, &listed, row, current.as_deref());
         }
         let sections = sections(&listed, self.model_menu.query());
         let picked = self.model_menu.picked();
@@ -480,7 +503,7 @@ impl Composer {
             "No model matches".to_owned()
         };
 
-        let account = current_account(info, &accounts);
+        let account = current_account(info, &accounts, current.as_deref());
         let mut items = Vec::new();
         let mut ix = 0;
         for section in &sections {
@@ -563,15 +586,14 @@ impl Composer {
             .into_el()
     }
 
-    /// The name and variables of the Claude account `info`'s thread starts
-    /// on, if it runs Claude and that account has any.
+    /// The name and variables of the account `info`'s thread starts on, if
+    /// its provider has accounts and that one has any.
     fn account_env(&self, info: &ThreadInfo) -> Option<(String, Vec<(String, String)>)> {
         let (current, _) = model_name(info, self.models.get());
-        if provider_of(current.as_deref()?) != CLAUDE {
-            return None;
-        }
-        let accounts = self.accounts_of(&info.id);
-        let account = accounts.resolve(current_account(info, &accounts).as_deref())?;
+        let all = self.accounts_of(&info.id);
+        let accounts = accounts_for(info, &all, current.as_deref())?;
+        let account =
+            accounts.resolve(current_account(info, &all, current.as_deref()).as_deref())?;
         (!account.env.is_empty()).then(|| (account.name.clone(), account.env.clone()))
     }
 }
@@ -586,12 +608,18 @@ impl Composer {
     /// The menu asking whether to hand the thread over to row `row`'s
     /// model, another provider's (or move it to the row's account): Hand
     /// over (Enter) and Cancel. Both keep the whole row, its account too.
-    fn handover_question(&self, info: &ThreadInfo, listed: &[MenuModel], row: &str) -> El {
+    fn handover_question(
+        &self,
+        info: &ThreadInfo,
+        listed: &[MenuModel],
+        row: &str,
+        current: Option<&str>,
+    ) -> El {
         let (bare, account) = accounts::split(row);
-        let accounts = self.accounts_of(&info.id);
-        if moves_account(info, current_account(info, &accounts).as_deref(), account)
-            && provider_in(info, bare) == CLAUDE
-            && let Some(to) = accounts.resolve(account)
+        let all = self.accounts_of(&info.id);
+        if moves_account(info, current_account(info, &all, current).as_deref(), account)
+            && !crosses_providers(info, current, bare)
+            && let Some(to) = accounts_for(info, &all, Some(bare)).and_then(|a| a.resolve(account))
         {
             return self.move_question(info, row, &to.name);
         }
@@ -696,13 +724,10 @@ fn pick_plan(
     }
 }
 
-/// Whether picking `account` moves `info`'s started Claude thread, on
-/// account `now`, to another account.
+/// Whether picking `account` moves `info`'s started thread, on account
+/// `now`, to another account.
 fn moves_account(info: &ThreadInfo, now: Option<&str>, account: Option<&str>) -> bool {
-    let Some(account) = account else { return false };
-    info.session_id.is_some()
-        && info.model.as_deref().is_none_or(|m| provider_in(info, m) == CLAUDE)
-        && now != Some(account)
+    account.is_some_and(|account| info.session_id.is_some() && now != Some(account))
 }
 
 /// Whether picking `id` for `info`'s thread, now on `current`, moves a
@@ -835,21 +860,21 @@ mod tests {
         info
     }
 
-    fn two_accounts() -> Accounts {
-        let account = |id: &str, name: &str, models: &[&str]| accounts::Account {
-            id: id.into(),
-            name: name.into(),
-            initials: name.chars().take(1).collect(),
-            models: models.iter().map(|m| (*m).to_owned()).collect(),
-            env: Vec::new(),
+    fn two_accounts() -> Vec<Accounts> {
+        let account = |id: &str, name: &str, models: &[&str]| {
+            let mut a = accounts::Account::new(id, name);
+            a.initials = name.chars().take(1).collect();
+            a.models = models.iter().map(|m| (*m).to_owned()).collect();
+            a
         };
-        Accounts {
-            default: "work".into(),
-            list: vec![
+        vec![Accounts::new(
+            CLAUDE,
+            "work",
+            vec![
                 account("work", "Work", &[]),
                 account("home", "Home", &["hal.claude:claude-sonnet-5-5"]),
             ],
-        }
+        )]
     }
 
     fn remote_model(value: &str, name: &str, provider: &str) -> host::RemoteModel {
@@ -885,10 +910,35 @@ mod tests {
             ]
         );
         // One account (or an older computer): no accounts on the rows.
-        let rows = remote_rows(&info, models, &Accounts::default());
+        let rows = remote_rows(&info, models, &[]);
         assert!(rows.iter().all(|m| m.account.is_none() && !m.id.contains('\t')));
         // Codex is Codex there, whatever is installed here.
         assert_eq!(rows[2].provider_id, "hal.codex");
+    }
+
+    /// Each provider's models are listed once per account of its own, and
+    /// an id both use names each provider's own account.
+    #[test]
+    fn each_provider_lists_its_models_per_account_of_its_own() {
+        let mut all = two_accounts();
+        all.push(Accounts::new(
+            "hal.codex",
+            "work",
+            ["work", "lab"].map(|id| accounts::Account::new(id, format!("Codex {id}"))).into(),
+        ));
+        let row =
+            |a: Option<&accounts::Account>| row("m", a.map_or("none", |a| a.name.as_str()), "");
+        let names = |provider: &str, value: &str| -> Vec<String> {
+            per_account(&all, provider, value, row).into_iter().map(|r| r.display_name).collect()
+        };
+        assert_eq!(names("hal.codex", "hal.codex:gpt-6"), ["Codex work", "Codex lab"]);
+        assert_eq!(names(CLAUDE, "hal.claude:claude-opus-5-5"), ["Work"], "Home doesn't offer it");
+        assert_eq!(names(CLAUDE, "hal.claude:claude-sonnet-5-5"), ["Work", "Home"]);
+        assert_eq!(names("hal.antigravity", "hal.antigravity:g"), ["none"], "lists no accounts");
+        let info = remote_info("hal.codex:gpt-6", true);
+        let codex = accounts_for(&info, &all, Some("hal.codex:gpt-6")).unwrap();
+        assert_eq!(codex.resolve(Some("work")).unwrap().name, "Codex work");
+        assert!(accounts_for(&info, &all, None).is_none());
     }
 
     #[test]
