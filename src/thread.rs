@@ -803,6 +803,8 @@ pub struct Thread {
     /// Its last turn ended on a question to the user: the item id of the
     /// agent's final message (see [`Thread::asked`]).
     asked: Option<u64>,
+    /// What its last turn asked or said, in a line (see [`Thread::turn_line`]).
+    turn_line: Option<String>,
     /// Secrets its agent asked for that the user hasn't answered
     /// ([`crate::secrets`]): it waits on the user meanwhile. Not saved: the
     /// requests aren't either.
@@ -1183,6 +1185,7 @@ impl Thread {
             tasks: Tasks::default(),
             finished_unseen: false,
             asked: None,
+            turn_line: None,
             secret_requests: 0,
             background: false,
             context_poll: ContextPoll::default(),
@@ -1646,6 +1649,7 @@ impl Thread {
         thread.background = snapshot.background;
         thread.finished_unseen = snapshot.finished_unseen && !snapshot.background;
         thread.asked = snapshot.asked.filter(|_| !snapshot.background);
+        thread.turn_line = snapshot.turn_line.filter(|_| !snapshot.background);
         // Saved before session states: a Claude session's folder becomes
         // its state.
         thread.session_state = snapshot.session_state.or_else(|| {
@@ -1825,6 +1829,7 @@ impl Thread {
             tasks: &self.tasks,
             finished_unseen: self.finished_unseen,
             asked: self.asked,
+            turn_line: self.turn_line.as_deref(),
             background: self.background,
             tokens: &self.tokens,
             turns: &self.turns,
@@ -2126,10 +2131,36 @@ impl Thread {
         self.asked
     }
 
+    /// What its last turn left to show in a line: the question it ended on
+    /// (`asked`), else the last sentence of its last reply. Set when a turn
+    /// ends, cleared when the next starts or it goes to the background;
+    /// saved with the thread, so it's there after a restart while the
+    /// transcript isn't loaded. Never for a background thread.
+    pub fn turn_line(&self) -> Option<&str> {
+        self.turn_line.as_deref()
+    }
+
+    /// Sets [`Thread::turn_line`] as a finished turn would.
+    #[cfg(test)]
+    pub fn set_turn_line_for_test(&mut self, line: Option<&str>) {
+        self.turn_line = line.map(str::to_owned);
+    }
+
     /// Sets [`Thread::asked`] as a finished turn would.
     #[cfg(test)]
     pub fn set_asked_for_test(&mut self, asked: Option<u64>) {
         self.asked = asked;
+    }
+
+    /// [`Thread::turn_line`] for the turn that ended at item index `end`.
+    fn ended_line(&self, end: usize) -> Option<String> {
+        let start = self.items[..end]
+            .iter()
+            .rposition(|item| matches!(item.kind, ItemKind::TurnEnd { .. }))
+            .map_or(0, |ix| ix + 1);
+        let turn = self.items.get(start..=end).unwrap_or_default();
+        let asked = self.asked.and_then(|id| turn.iter().find(|i| i.id == id));
+        crate::status_line::ended(turn, asked)
     }
 
     /// The agent's final message of the turn that ended at item index
@@ -2202,6 +2233,7 @@ impl Thread {
         if background {
             self.finished_unseen = false;
             self.asked = None;
+            self.turn_line = None;
         }
     }
 
@@ -2215,6 +2247,7 @@ impl Thread {
         if background {
             self.finished_unseen = false;
             self.asked = None;
+            self.turn_line = None;
         }
         self.persist_dirty = true;
         cx.emit(ThreadEvent::MetadataChanged);
@@ -5284,7 +5317,7 @@ impl Thread {
     fn set_running(&mut self, running: bool, cx: &mut Context<Self>) {
         if running {
             self.status = ThreadStatus::Running;
-            if self.asked.take().is_some() {
+            if self.asked.take().is_some() | self.turn_line.take().is_some() {
                 self.persist_dirty = true;
             }
             self.turn_started = Some(Instant::now());
@@ -5689,6 +5722,7 @@ impl Thread {
                     && !self.background
                     && !self.has_pending_permission();
                 self.asked = if clean { self.final_question(end) } else { None };
+                self.turn_line = (!self.background).then(|| self.ended_line(end)).flatten();
                 self.finish_active_turn(Some(end_item_id), now_ms, turn_status);
                 self.tokens.turn_ended();
                 self.tokens_touched();
@@ -9478,6 +9512,53 @@ mod tests {
                 // A background thread never asks.
                 turn_saying(t, "Ready to ship?", ok(), cx);
                 assert_eq!(t.asked(), None);
+            });
+        });
+    }
+
+    #[test]
+    fn a_turn_leaves_its_line_and_a_restart_keeps_it() {
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            let thread = cx.new(|_| Thread::new("/repo".into(), None, None, PermissionMode::Auto));
+            thread.update(cx, |t, cx| {
+                let ok = || TurnResult { subtype: "success".into(), ..Default::default() };
+                let saved = |t: &Thread| store::encode_thread(&t.snapshot().unwrap()).unwrap();
+                let restored =
+                    |t: &Thread| Thread::from_snapshot(serde_json::from_slice(&saved(t)).unwrap());
+                turn_saying(t, "Tests pass.\n\nShould I merge it?", ok(), cx);
+                assert_eq!(t.turn_line(), Some("Should I merge it?"));
+                assert_eq!(restored(t).turn_line(), Some("Should I merge it?"));
+                let done = "Done: all green. Updated three badges and checked the links.";
+                turn_saying(t, done, ok(), cx);
+                let last = Some("Updated three badges and checked the links.");
+                assert_eq!(t.turn_line(), last);
+                assert_eq!(restored(t).turn_line(), last);
+                // A failed turn says why.
+                let failed =
+                    TurnResult { is_error: true, result: Some("Overloaded".into()), ..ok() };
+                turn_saying(t, "Should I retry?", failed, cx);
+                assert_eq!(t.turn_line(), Some("Overloaded"));
+                turn_saying(t, done, ok(), cx);
+                // The next turn clears it, and a thread saved without one
+                // (or by an older build) has none.
+                t.set_running(true, cx);
+                assert_eq!(t.turn_line(), None);
+                assert!(!String::from_utf8_lossy(&saved(t)).contains("turn_line"));
+                assert_eq!(restored(t).turn_line(), None);
+                // An older build reads a header that has one.
+                turn_saying(t, done, ok(), cx);
+                #[derive(serde::Deserialize)]
+                struct OldHeader {
+                    id: String,
+                }
+                let old: OldHeader = serde_json::from_slice(&saved(t)).unwrap();
+                assert_eq!(old.id, t.id);
+                // The background has none.
+                t.set_background(true, cx);
+                assert_eq!(t.turn_line(), None);
+                turn_saying(t, done, ok(), cx);
+                assert_eq!(t.turn_line(), None);
             });
         });
     }

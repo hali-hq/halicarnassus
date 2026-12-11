@@ -196,6 +196,7 @@ mod tests {
             bg_commands: 0,
             unseen,
             asked: None,
+            status_line: None,
             background: false,
             updated_at: 0,
             parent: None,

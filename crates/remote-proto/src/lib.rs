@@ -1804,6 +1804,12 @@ pub struct ThreadSummary {
     /// an older Mac.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asked: Option<u64>,
+    /// One line on what it's doing or waits on: the prompt or question, the
+    /// tool call a running turn is on, or what its last turn asked or said.
+    /// While it runs, a change to this alone isn't sent: it comes with the
+    /// next summary sent for another reason. None from an older Mac.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_line: Option<String>,
     /// Running in background mode: finished/error alerts and unseen badges are
     /// muted. False from an older Mac.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

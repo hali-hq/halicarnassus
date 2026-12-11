@@ -2693,6 +2693,7 @@ fn on_phone(effect: &Effect) -> OnPhone<'_> {
         | Effect::LoadEarlier(_)
         | Effect::LoadHistory(_)
         | Effect::MarkRead(..)
+        | Effect::MarkSeen(..)
         | Effect::RemoteSend(..) => Keep,
     }
 }

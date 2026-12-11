@@ -3214,6 +3214,7 @@ fn reach(effect: &Effect) -> Reach<'_> {
         | Effect::RemoveToolchain
         | Effect::ResetPlugin(..)
         | Effect::RunCommand(..)
+        | Effect::MarkSeen(..)
         | Effect::SelectThread(..)
         | Effect::SetAppIcon(..)
         | Effect::SetBlur(..)
@@ -3332,6 +3333,7 @@ fn apply_effects_for(plugin_id: &str, effects: Vec<Effect>, thread: Option<&str>
             Effect::Watch(path, on) => super::fs::set_watch(plugin_id, path, on, cx),
             // A plugin goes to a thread when the user does (a sidebar row, a
             // pane's header, opening it): they see how it ended.
+            Effect::MarkSeen(id) => state.update(cx, |s, cx| s.mark_seen(&id, cx)),
             Effect::SelectThread(id) => state.update(cx, |s, cx| {
                 s.mark_seen(&id, cx);
                 s.select_thread(&id, cx);

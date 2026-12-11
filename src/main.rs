@@ -47,6 +47,7 @@ mod settings;
 mod skill_front;
 mod skills;
 mod stall;
+mod status_line;
 mod store;
 mod textfiles;
 mod thread;

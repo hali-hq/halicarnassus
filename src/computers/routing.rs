@@ -515,6 +515,16 @@ pub fn asked(thread: Remote, cx: &App) -> Option<u64> {
     (mirror.presence(thread) == Presence::Present).then(|| mirror.summary(thread)?.asked).flatten()
 }
 
+/// Its status line (its server's, `ThreadSummary::status_line`), while its
+/// server is connected and has sent its list: none while that's unknown,
+/// and from an older Mac.
+pub fn status_line(thread: Remote, cx: &App) -> Option<String> {
+    let mirror = mirror(cx)?;
+    (mirror.presence(thread) == Presence::Present)
+        .then(|| mirror.summary(thread)?.status_line.clone())
+        .flatten()
+}
+
 /// The items held of remote thread `thread`, with their revisions. Kinds
 /// this app doesn't know are left out.
 pub fn item_keys(thread: Remote, cx: &App) -> Vec<t::ItemKey> {

@@ -2545,6 +2545,22 @@ interface host {
     /// turn, and for another computer's thread while that computer is
     /// offline, not synced yet, or too old to say. Read under `threads`.
     thread-asked: func(threads: list<string>) -> list<option<u64>>;
+    /// For each of `threads` (this app's ids or another computer's), in
+    /// input order, one line on what it's doing or waits on: the permission
+    /// prompt or question ("Bash: cargo test"), a secret request, a message
+    /// that may not have been delivered, the tool call a running turn is on,
+    /// or what its last turn asked or said. None when there's nothing to
+    /// say, for a thread the app doesn't know, and for another computer's
+    /// thread while it's offline, not synced yet or too old to say. A
+    /// running thread elsewhere sends its line every few seconds at most.
+    /// Read under `threads` and `thread-items`: a running line moves with
+    /// each tool call.
+    thread-lines: func(threads: list<string>) -> list<option<string>>;
+    /// The user saw how `thread`'s last turn ended without going to it:
+    /// clears its finished-unseen mark (`thread-finished-unseen`), on its
+    /// own computer for another computer's thread (nothing while that one
+    /// is offline). Nothing else changes: the active thread stays.
+    mark-seen: func(thread: string);
     /// The user saw item `item` of `thread` (and so everything before it):
     /// moves `thread-info.unread-from` past it, never back, and never past
     /// the thread's items.

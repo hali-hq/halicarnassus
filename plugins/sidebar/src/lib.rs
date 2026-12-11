@@ -1,6 +1,7 @@
 //! The project/thread sidebar.
 
 mod asks;
+mod glance;
 mod now;
 mod remote;
 mod scope;
@@ -198,6 +199,8 @@ struct Sidebar {
     /// The question each listed thread ended on, as the host said at the
     /// last render (`thread-asked`).
     questions: HashMap<String, u64>,
+    /// "At a glance" (⌘J), while it's open.
+    glance: glance::Glance,
     /// Whether `Topic::Catalog` is currently in our declared interests (only
     /// while at least one paired computer is listed, so local catalog changes
     /// don't redraw the sidebar when no computer is paired).
@@ -271,6 +274,13 @@ impl Plugin for Sidebar {
             .command("project-down", "Project: Move down in the list", Some("ctrl-alt-shift-down"))
             .command("show-more", "Project: Show all its threads, or fewer again", None)
             .command("focus", "Sidebar: Focus the thread list", None)
+            .window(glance::PANEL, "At a glance", WindowSize::Compact)
+            .not_on_computers(glance::PANEL)
+            .command(glance::PANEL, "At a glance", Some("cmd-j"))
+            .command_keywords(
+                glance::PANEL,
+                &["glance", "overview", "active", "threads", "needs you", "working", "status"],
+            )
             .command("move-thread", "Thread: Move to another project…", None)
             // Moving a thread changes where its sessions run.
             .capability("threads");
@@ -327,6 +337,9 @@ impl Plugin for Sidebar {
     fn render(&mut self, view: &ViewInfo) -> El {
         if view.surface == "settings" {
             return self.settings(highlighted_setting(view).as_deref());
+        }
+        if view.surface == glance::PANEL {
+            return self.render_glance(view);
         }
         if view.surface == "header" {
             let project = self.scope.project();
@@ -1102,6 +1115,7 @@ impl Plugin for Sidebar {
     }
 
     fn handle(&mut self, view: Option<&ViewInfo>, event: UiEvent) {
+        let Some(event) = self.glance_event(event) else { return };
         let action = match event {
             // The thread list's own keys (it has the keyboard, not an input).
             UiEvent::InputKey((state, key)) if state.id.is_empty() => {
@@ -1323,6 +1337,9 @@ impl Plugin for Sidebar {
             }
             "close-scope" => self.scope.close_menu(),
             "scope-all" => self.scope.choose(false),
+            glance::PANEL => self.toggle_glance(),
+            "glance-open" => self.glance_act(glance::Act::Open(arg.to_owned(), false)),
+            "glance-open-choosing" => self.glance_act(glance::Act::Open(arg.to_owned(), true)),
             "scope-follow" => self.scope.choose(true),
             scope::FOLLOW => self.scope.toggle(),
             "sidebar-new-thread" if host::current_layout() == "hal.layouts/tiling" => {

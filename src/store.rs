@@ -269,6 +269,10 @@ pub struct ThreadSnapshot {
     /// (`Thread::asked`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asked: Option<u64>,
+    /// What its last turn asked or said, in a line (`Thread::turn_line`).
+    /// None from an older app.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_line: Option<String>,
     /// Running in the background: finished/error alerts and unseen badges muted.
     #[serde(default)]
     pub background: bool,
@@ -370,6 +374,8 @@ pub struct ThreadSnapshotRef<'a> {
     pub finished_unseen: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub asked: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub turn_line: Option<&'a str>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub background: bool,
     #[serde(skip_serializing_if = "TokenLog::is_empty")]

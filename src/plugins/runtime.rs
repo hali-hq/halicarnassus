@@ -100,6 +100,8 @@ pub enum Effect {
     ProbeCommands(PathBuf, String),
     ProjectCommands(PathBuf, u64, Vec<crate::agent::CommandInfo>, Vec<String>),
     SelectThread(String),
+    /// `mark-seen`: the user saw how this thread's turn ended.
+    MarkSeen(String),
     NewThread(Option<String>),
     /// A new thread for a pane of its own (never one already on screen).
     NewPaneThread(Option<String>),

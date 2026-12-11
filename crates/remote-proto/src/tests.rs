@@ -527,6 +527,7 @@ fn plain_summary() -> ThreadSummary {
         bg_commands: 0,
         unseen: false,
         asked: None,
+        status_line: None,
         background: false,
         updated_at: 1,
         parent: None,
@@ -558,6 +559,25 @@ fn summaries_say_where_a_worker_reports() {
     let address = "reply:00112233445566778899aabbccddeeff:t-1";
     let worker = ThreadSummary { reports_to: Some(address.into()), ..plain_summary() };
     assert_eq!(round_trip(&worker)["reports_to"], json!(address));
+}
+
+#[test]
+fn summaries_carry_a_status_line() {
+    // An older Mac's summary has none, and a summary without one leaves it out.
+    let plain = round_trip(&plain_summary());
+    assert!(plain.get("status_line").is_none());
+    let old: ThreadSummary = serde_json::from_value(plain).unwrap();
+    assert_eq!(old.status_line, None);
+    let line = ThreadSummary { status_line: Some("Bash: cargo test".into()), ..plain_summary() };
+    let wire = round_trip(&line);
+    assert_eq!(wire["status_line"], json!("Bash: cargo test"));
+    assert_eq!(serde_json::from_value::<ThreadSummary>(wire.clone()).unwrap(), line);
+    // An older app's copy of the type ignores the field it doesn't know.
+    #[derive(Deserialize)]
+    struct OldSummary {
+        id: String,
+    }
+    assert_eq!(serde_json::from_value::<OldSummary>(wire).unwrap().id, "t");
 }
 
 #[test]

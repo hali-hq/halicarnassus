@@ -734,6 +734,7 @@ impl World {
                 bg_commands: 0,
                 unseen: false,
                 asked: None,
+                status_line: None,
                 background: false,
                 updated_at: now(),
                 parent: parent.map(str::to_owned),

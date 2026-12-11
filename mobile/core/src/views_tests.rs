@@ -253,6 +253,7 @@ fn wire_summary() -> proto::ThreadSummary {
         bg_commands: 0,
         unseen: false,
         asked: None,
+        status_line: None,
         background: false,
         updated_at: 1,
         parent: None,

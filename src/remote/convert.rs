@@ -15,6 +15,7 @@ use crate::{
     agent::{ContextKind, ContextUsage, ModelInfo, PermissionMode},
     app_state,
     attachments::{self, Attachment},
+    status_line::one_line,
     store::ArchivedEntry,
     thread::{Item, ItemKind, PermissionState, Sender, Thread, ThreadParent, ThreadStatus},
 };
@@ -372,6 +373,7 @@ fn summary(
         bg_commands: t.background_command_count(),
         unseen: t.finished_unseen(),
         asked: t.asked(),
+        status_line: crate::status_line::line(t, cx),
         background: t.background(),
         updated_at: t.updated_at,
         parent: thread_parent(t.parent.as_ref()),
@@ -601,6 +603,7 @@ pub fn archived(entry: &ArchivedEntry) -> proto::ThreadSummary {
         bg_commands: 0,
         unseen: false,
         asked: None,
+        status_line: None,
         background: false,
         updated_at: entry.updated_at,
         parent: thread_parent(entry.parent.as_ref()),
@@ -1020,7 +1023,7 @@ fn local_path(dest: &str) -> Option<PathBuf> {
 /// How a turn ended, as the phone shows it: stopped (by the user, here or
 /// on the phone) is `interrupted` and not an error, as the desktop shows it
 /// ("Interrupted", not in red; [`crate::tokens::TurnStatus::from_turn_end`]).
-fn turn_outcome(is_error: bool, subtype: &str) -> (bool, String) {
+pub(crate) fn turn_outcome(is_error: bool, subtype: &str) -> (bool, String) {
     use crate::tokens::TurnStatus;
     match TurnStatus::from_turn_end(is_error, subtype) {
         TurnStatus::Interrupted => (false, "interrupted".to_owned()),
@@ -1277,23 +1280,14 @@ pub fn turn_finished(thread: &Thread, project: &str) -> Option<proto::Notificati
     if !turn_for_user(turn, thread.parent.is_some()) {
         return None;
     }
-    let failed = turn.iter().rev().find_map(|i| match &i.kind {
-        ItemKind::TurnEnd { result, .. } if turn_outcome(result.is_error, &result.subtype).0 => {
-            Some(result.result.clone().unwrap_or_else(|| result.subtype.clone()))
-        }
-        ItemKind::Notice { text, error: true, .. } => Some(text.clone()),
-        _ => None,
-    });
+    let failed = crate::status_line::failure(turn);
     let reply = turn.iter().rev().find_map(|i| match &i.kind {
         ItemKind::Assistant { text, .. } if !text.trim().is_empty() => Some(text.as_str()),
         _ => None,
     });
     // The turn ended on a question (`Thread::asked` is set by the result
     // that ends the turn, before this runs): tell it as one, in its words.
-    let question = thread.asked().and_then(|id| match &thread.item(id)?.kind {
-        ItemKind::Assistant { text, .. } => crate::asks::question(text).map(str::to_owned),
-        _ => None,
-    });
+    let question = thread.asked().and_then(|id| crate::status_line::question(thread.item(id)?));
     let (kind, body) = match (failed, question) {
         (Some(err), _) => (proto::NotificationKind::Failed, err),
         (None, Some(question)) => (proto::NotificationKind::Asked, question),
@@ -1310,40 +1304,16 @@ pub fn turn_finished(thread: &Thread, project: &str) -> Option<proto::Notificati
 /// What to tell a phone about a prompt or question waiting on `item`.
 pub fn needs_input(thread: &Thread, item: u64, project: &str) -> Option<proto::Notification> {
     let ItemKind::Tool(tool) = &thread.item(item)?.kind else { return None };
-    let body = if tool.name == QUESTION_TOOL {
-        questions(&tool.input)
-            .first()
-            .map_or_else(|| "A question for you.".into(), |q| q.question.clone())
-    } else {
-        let summary = crate::ui::tool_summary(&tool.name, &tool.input, &thread.cwd);
-        if summary.is_empty() {
-            format!("Wants to use {}.", tool.name)
-        } else {
-            format!("{}: {summary}", tool.name)
-        }
-    };
     Some(proto::Notification {
         thread: thread.id.clone(),
         kind: proto::NotificationKind::NeedsInput,
         title: title(thread, project),
-        body: one_line(&body),
+        body: crate::status_line::prompt(tool, &thread.cwd),
     })
 }
 
 pub(super) fn title(thread: &Thread, project: &str) -> String {
     thread.title.as_ref().map_or_else(|| project.to_owned(), ToString::to_string)
-}
-
-/// A notification's line: whitespace folded, cut short.
-fn one_line(text: &str) -> String {
-    const MAX: usize = 240;
-    let folded: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if folded.chars().count() <= MAX {
-        return folded;
-    }
-    let mut cut: String = folded.chars().take(MAX - 1).collect();
-    cut.push('…');
-    cut
 }
 
 #[cfg(test)]

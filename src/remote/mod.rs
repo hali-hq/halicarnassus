@@ -2704,6 +2704,19 @@ pub(super) fn phone_view_wait(
     PHONE_VIEW_FLUSH_EVERY.checked_sub(now.saturating_duration_since(last)).filter(|d| !d.is_zero())
 }
 
+/// Whether `now` differs from the summary `sent` before, as worth sending:
+/// a running thread's status line moves with every tool call, so while it
+/// runs a change to that alone waits for the next summary sent for another
+/// reason (the context poll's, every few seconds at most).
+fn summary_changed(sent: Option<&proto::ThreadSummary>, now: &proto::ThreadSummary) -> bool {
+    let Some(sent) = sent else { return true };
+    if now.status == proto::ThreadStatus::Running && sent.status_line != now.status_line {
+        let masked = proto::ThreadSummary { status_line: sent.status_line.clone(), ..now.clone() };
+        return *sent != masked;
+    }
+    sent != now
+}
+
 fn flush(cx: &mut App) {
     let remote = cx.global_mut::<Remote>();
     let generation = remote.dirty.generation;
@@ -2750,7 +2763,7 @@ fn flush(cx: &mut App) {
             events.push(proto::Event::ThreadRemoved { thread: gone.clone() });
         }
         for (id, summary) in &now {
-            if sent_threads.get(id) != Some(summary) {
+            if summary_changed(sent_threads.get(id), summary) {
                 events.push(proto::Event::Thread(summary.clone()));
             }
         }
@@ -2759,7 +2772,7 @@ fn flush(cx: &mut App) {
         let catalog = crate::agent::plugins::catalog();
         for id in &dirty.threads {
             match convert::thread_summary(id, &catalog, cx) {
-                Some(summary) if sent_threads.get(id) != Some(&summary) => {
+                Some(summary) if summary_changed(sent_threads.get(id), &summary) => {
                     events.push(proto::Event::Thread(summary.clone()));
                     sent_threads.insert(id.clone(), summary);
                 }
@@ -4711,6 +4724,30 @@ mod tests {
     use super::*;
     use server::Login;
     use test_resources::{TempProject, TestPairing};
+
+    #[test]
+    fn a_running_threads_line_alone_isnt_sent() {
+        let idle = proto::ThreadSummary {
+            status_line: Some("Should I merge it?".into()),
+            ..crate::computers::mirror::tests::summary("t", "/p")
+        };
+        let running = proto::ThreadSummary {
+            status: proto::ThreadStatus::Running,
+            status_line: Some("Bash: cargo test".into()),
+            ..idle.clone()
+        };
+        assert!(summary_changed(None, &running), "a new thread goes");
+        assert!(summary_changed(Some(&idle), &running), "starting goes, line and all");
+        let next =
+            proto::ThreadSummary { status_line: Some("Edit: src/a.rs".into()), ..running.clone() };
+        assert!(!summary_changed(Some(&running), &next), "a tool call alone waits");
+        let polled = proto::ThreadSummary { updated_at: 9, ..next.clone() };
+        assert!(summary_changed(Some(&running), &polled), "and rides on the next change");
+        let done = proto::ThreadSummary { status: proto::ThreadStatus::Idle, ..next };
+        assert!(summary_changed(Some(&running), &done), "the turn's end goes");
+        let asked = proto::ThreadSummary { status_line: Some("Go on?".into()), ..idle.clone() };
+        assert!(summary_changed(Some(&idle), &asked), "an idle thread's line goes");
+    }
 
     #[test]
     fn qr_codes_hold_a_pairing_link() {

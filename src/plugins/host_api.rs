@@ -225,6 +225,26 @@ impl Host for HostState {
             .collect()
     }
 
+    fn thread_lines(&mut self, threads: Vec<String>) -> Vec<Option<String>> {
+        // Items too: a running thread's line follows its tool calls, which
+        // don't change `Threads`.
+        self.reads("thread-lines", &[Topic::Threads, Topic::ThreadItems], Read::EveryThread);
+        let cx = self.app();
+        let state = app_state::get(cx).read(cx);
+        threads
+            .iter()
+            .map(|id| match ids::remote(id) {
+                Some(remote) => routing::status_line(remote, cx),
+                None if ids::is_remote(id) => None,
+                None => state.thread(id, cx).and_then(|t| crate::status_line::line(t.read(cx), cx)),
+            })
+            .collect()
+    }
+
+    fn mark_seen(&mut self, thread: String) {
+        self.effects.push(Effect::MarkSeen(thread));
+    }
+
     fn mark_read(&mut self, thread: String, item: u64) {
         if !ids::is_remote(&thread) {
             self.effects.push(Effect::MarkRead(thread, item));
@@ -3631,6 +3651,59 @@ mod tests {
             thread
         });
         (app, thread)
+    }
+
+    /// `thread-lines` on a cold thread answers from its header, reading
+    /// nothing; unknown and offline remote threads have none.
+    #[test]
+    fn a_cold_threads_line_reads_no_transcript() {
+        use gpui::AppContext as _;
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let doc = serde_json::json!({"id":"cold","cwd":"/test","mode":"Ask","total_cost":0.0,
+            "created_at":1,"updated_at":2,"turn_line":"Should I merge it?","items":[
+                {"id":1,"kind":{"Assistant":{"text":"Should I merge it?","streaming":false}}}]});
+        let reader = crate::store::database::reader_for_test(&dir, &doc);
+        let app = registry::tests::bare_app();
+        app.update(|cx| {
+            let thread = cx.new(|_| Thread::restore(reader, false).unwrap().unwrap());
+            app_state::get(cx).update(cx, |s, cx| s.insert_for_test(thread.clone(), cx));
+            let mut host = plugin_host(cx, false);
+            let ids = ["cold", "gone", "remote:0011:t"].map(String::from).to_vec();
+            assert_eq!(
+                Host::thread_lines(&mut host, ids),
+                [Some("Should I merge it?".to_owned()), None, None]
+            );
+            assert!(!thread.read(cx).history_ready(), "nothing was read on this thread");
+        });
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// `mark-seen` clears a thread's unseen mark and changes nothing else;
+    /// for an offline (unknown) computer's thread it does nothing, quietly.
+    #[test]
+    fn mark_seen_clears_unseen_here_and_skips_an_offline_computer() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let (app, thread) = cold_thread(&dir);
+        app.update(|cx| {
+            thread.update(cx, |t, cx| t.set_finished_unseen(true, cx));
+            let active = app_state::get(cx).read(cx).active_id(cx);
+            let mut host = plugin_host(cx, false);
+            Host::mark_seen(&mut host, "cold".into());
+            Host::mark_seen(&mut host, "remote:0011:t".into());
+            for effect in std::mem::take(&mut host.effects) {
+                if let Effect::MarkSeen(id) = effect {
+                    app_state::get(cx).update(cx, |s, cx| s.mark_seen(&id, cx));
+                }
+            }
+            assert!(!thread.read(cx).finished_unseen());
+            assert_eq!(
+                app_state::get(cx).read(cx).active_id(cx),
+                active,
+                "the active thread stays"
+            );
+        });
+        app.run_until_parked();
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     fn plugin_host(cx: &mut App, provider: bool) -> HostState {

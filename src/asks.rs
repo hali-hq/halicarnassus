@@ -23,7 +23,7 @@ pub fn question(text: &str) -> Option<&str> {
 
 /// The last line of prose in `text`, trimmed: code, block quotes and
 /// headings skipped.
-fn last_line(text: &str) -> &str {
+pub fn last_line(text: &str) -> &str {
     let mut fence: Option<&str> = None;
     let mut last = "";
     for line in text.lines() {
