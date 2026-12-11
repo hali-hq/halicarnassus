@@ -140,6 +140,23 @@ fn a_card_reaches_computers_that_asked_and_phones_hear_of_it() {
 }
 
 #[test]
+fn active_mac_approval_clears_send_no_withdraw_to_phones() {
+    let s = Setup::new();
+    s.app.update(|cx| {
+        cx.global_mut::<Remote>().test_input_age = Some(std::time::Duration::from_secs(5));
+    });
+    for _ in 0..20 {
+        s.ask_disk_log();
+        let id = s.cards(1).expect("sent to computer")[0].id;
+        assert_eq!(s.ask(1, Request::AnswerApproval { id, allow: false }), Ok(Response::Done));
+    }
+    assert!(
+        s.events(3).is_empty(),
+        "phone receives 0 Notify and 0 WithdrawNotify over 20 Mac-active approval clears"
+    );
+}
+
+#[test]
 fn a_card_answered_elsewhere_refuses_a_second_answer() {
     let s = Setup::new();
     s.ask_disk_log();

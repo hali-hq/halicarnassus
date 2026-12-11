@@ -104,8 +104,12 @@ pub(crate) fn other_texts() -> Vec<&'static str> {
 /// How long the local-network path may take to open a socket: it's a local
 /// network, and a stale address there shouldn't hold up Tailscale for long.
 const LAN_CONNECT_MS: u64 = 3_000;
-/// Wait before reconnect attempt `n` (from 1); the last repeats.
+/// Wait before reconnect attempt `n` (from 1) in `Mode::Full`; the last repeats.
 const BACKOFF_MS: [u64; 7] = [500, 1_000, 2_000, 4_000, 8_000, 15_000, 30_000];
+/// Wait before reconnect attempt `n` (from 1) in `Mode::Notifications`; ramps
+/// up to five minutes so a sleeping computer doesn't wake a phone's radio every 30 s.
+const NOTIFICATIONS_BACKOFF_MS: [u64; 8] =
+    [1_000, 2_000, 5_000, 15_000, 30_000, 60_000, 120_000, 300_000];
 
 /// How long after a hang-up ([`ExtOut::hang_up`]) the `n`th in a row
 /// waits: 1 s doubling, at most a minute.
@@ -797,6 +801,8 @@ impl<E: Extension> Session<E> {
     /// Try now rather than when the backoff ends (the network came back).
     pub fn retry_now(&mut self) {
         if matches!(self.phase, Phase::Waiting { .. } | Phase::Unreachable(_)) {
+            self.attempt = 0;
+            self.lan_failed = None;
             self.connect();
         }
     }
@@ -813,7 +819,10 @@ impl<E: Extension> Session<E> {
         self.on_lan = on_lan;
         self.on_tailnet = on_tailnet;
         match self.phase {
-            Phase::Waiting { .. } | Phase::Unreachable(_) => self.connect(),
+            Phase::Waiting { .. } | Phase::Unreachable(_) => {
+                self.attempt = 0;
+                self.connect();
+            }
             Phase::Ready { .. } => self.move_to_lan(),
             _ => {}
         }
@@ -828,7 +837,10 @@ impl<E: Extension> Session<E> {
         }
         self.lan_candidate = Some(addr.to_owned());
         match self.phase {
-            Phase::Waiting { .. } | Phase::Unreachable(_) => self.connect(),
+            Phase::Waiting { .. } | Phase::Unreachable(_) => {
+                self.attempt = 0;
+                self.connect();
+            }
             Phase::Ready { .. } => self.move_to_lan(),
             _ => {}
         }
@@ -1157,8 +1169,12 @@ impl<E: Extension> Session<E> {
         }
         self.fail_pending();
         self.attempt = self.attempt.saturating_add(1);
-        let step = usize::try_from(self.attempt).unwrap_or(usize::MAX).min(BACKOFF_MS.len()) - 1;
-        let delay_ms = BACKOFF_MS[step];
+        let schedule: &[u64] = match self.mode {
+            proto::Mode::Full => &BACKOFF_MS,
+            proto::Mode::Notifications => &NOTIFICATIONS_BACKOFF_MS,
+        };
+        let step = usize::try_from(self.attempt).unwrap_or(usize::MAX).min(schedule.len()) - 1;
+        let delay_ms = schedule[step];
         self.set_timer(delay_ms);
         self.set_phase(Phase::Waiting { delay_ms, error, unknown_device });
     }

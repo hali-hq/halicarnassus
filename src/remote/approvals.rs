@@ -104,21 +104,39 @@ fn changed(cx: &mut App) {
     let told = sent.told_phones;
     let newest = approvals.iter().map(|a| a.id).max().unwrap_or(told).max(told);
     let fresh: Vec<&proto::Approval> = approvals.iter().filter(|a| a.id > told).collect();
-    let conns = &cx.global::<Remote>().conns;
-    let granted = || conns.values().filter(|c| c.granted.approvals);
-    let away = super::should_notify_phone(
-        crate::plugins::screen::mac_input_age(cx),
-        super::convert::TurnFrom::Here,
-    );
+    let away = super::should_notify_phone(super::mac_input_age(cx), super::convert::TurnFrom::Here);
     if new_cards {
         let event = ServerMessage::Event(proto::Event::Approvals { approvals: approvals.clone() });
-        granted().for_each(|c| c.out.send(&event));
-        let fresh = if away { fresh } else { Vec::new() };
-        if conns.values().any(is_phone) {
-            // Never looked up here: the first lookup runs a process.
-            let host = super::server::host_name_if_known();
-            for message in phone_notices(&fresh, approvals.is_empty(), host.as_deref()) {
-                conns.values().filter(|c| is_phone(c)).for_each(|c| c.out.send(&message));
+        let host = super::server::host_name_if_known();
+        let remote = cx.global_mut::<Remote>();
+        for conn in remote.conns.values().filter(|c| c.granted.approvals) {
+            conn.out.send(&event);
+        }
+        if approvals.is_empty() {
+            if let Some(devices) = remote.notified.get_mut(PHONE_THREAD) {
+                let message = ServerMessage::Event(proto::Event::WithdrawNotify {
+                    thread: PHONE_THREAD.to_owned(),
+                });
+                let mut sent = std::collections::HashSet::new();
+                for conn in remote.conns.values().filter(|c| is_phone(c)) {
+                    if devices.contains(&conn.device) {
+                        conn.out.send(&message);
+                        sent.insert(conn.device.clone());
+                    }
+                }
+                devices.retain(|d| !sent.contains(d));
+                if devices.is_empty() {
+                    remote.notified.remove(PHONE_THREAD);
+                }
+            }
+        } else if away && !fresh.is_empty() && remote.conns.values().any(is_phone) {
+            let notices = phone_notices(&fresh, host.as_deref());
+            let notified = remote.notified.entry(PHONE_THREAD.to_owned()).or_default();
+            for conn in remote.conns.values().filter(|c| is_phone(c)) {
+                for message in &notices {
+                    conn.out.send(message);
+                }
+                notified.insert(conn.device.clone());
             }
         }
     }
@@ -126,7 +144,9 @@ fn changed(cx: &mut App) {
         let event = ServerMessage::Event(proto::Event::AppNotifications {
             notifications: notifications.clone(),
         });
-        granted().for_each(|c| c.out.send(&event));
+        for conn in cx.global::<Remote>().conns.values().filter(|c| c.granted.approvals) {
+            conn.out.send(&event);
+        }
     }
     let sent = cx.global_mut::<Sent>();
     sent.approvals = approvals;
@@ -140,18 +160,9 @@ fn is_phone(conn: &Conn) -> bool {
     !conn.granted.computer
 }
 
-/// What phones hear: a notice for each new card (`fresh`), or once none
-/// is left, that the notice is out of date. `host`: this computer's name,
-/// if it's known. Not about a thread: [`PHONE_THREAD`].
-fn phone_notices(
-    fresh: &[&proto::Approval],
-    none_left: bool,
-    host: Option<&str>,
-) -> Vec<ServerMessage> {
-    if none_left {
-        let thread = PHONE_THREAD.to_owned();
-        return vec![ServerMessage::Event(proto::Event::WithdrawNotify { thread })];
-    }
+/// What phones hear: a notice for each new card (`fresh`). `host`: this
+/// computer's name, if it's known. Not about a thread: [`PHONE_THREAD`].
+fn phone_notices(fresh: &[&proto::Approval], host: Option<&str>) -> Vec<ServerMessage> {
     (fresh.iter())
         .map(|card| {
             ServerMessage::Event(proto::Event::Notify(proto::Notification {

@@ -1530,6 +1530,146 @@ fn a_failed_lan_that_is_the_only_path_is_still_tried() {
     assert_eq!(dialled(&s.take_effects()), LAN_URL);
 }
 
+fn notifications_session() -> Session {
+    Session::new(Options { mode: proto::Mode::Notifications, ..options() }, ())
+}
+
+#[test]
+fn notifications_mode_backs_off_to_five_minutes_and_resets_on_wake_signals() {
+    let mut s = notifications_session();
+    let mut conn = connected(&mut s).conn;
+    let mut delays = Vec::new();
+    for _ in 0..9 {
+        s.on_closed(conn, Some("network down".into()));
+        let effects = s.take_effects();
+        let (t, delay) = timer(&effects);
+        delays.push(delay);
+        s.on_timer(t);
+        conn = opened(&s.take_effects());
+    }
+    assert_eq!(delays, [1_000, 2_000, 5_000, 15_000, 30_000, 60_000, 120_000, 300_000, 300_000]);
+
+    // Back off to 300 s, then network_changed resets backoff to the first step.
+    s.on_closed(conn, None);
+    assert_eq!(timer(&s.take_effects()).1, 300_000);
+    s.network_changed(true, true);
+    let conn = opened(&s.take_effects());
+    s.on_closed(conn, None);
+    assert_eq!(timer(&s.take_effects()).1, 1_000);
+
+    // Back off again, then lan_found resets backoff to the first step.
+    for _ in 0..8 {
+        let t = s.timer;
+        s.on_timer(t);
+        let conn = opened(&s.take_effects());
+        s.on_closed(conn, None);
+        s.take_effects();
+    }
+    s.lan_found("192.168.1.6:7842");
+    let lan_conn = opened(&s.take_effects());
+    s.on_closed(lan_conn, None);
+    let tailnet_conn = opened(&s.take_effects());
+    s.on_closed(tailnet_conn, None);
+    assert_eq!(timer(&s.take_effects()).1, 1_000);
+
+    // Back off again, then retry_now resets backoff to the first step.
+    for _ in 0..8 {
+        let t = s.timer;
+        s.on_timer(t);
+        let conn = opened(&s.take_effects());
+        s.on_closed(conn, None);
+        let lan_conn = opened(&s.take_effects());
+        s.on_closed(lan_conn, None);
+        s.take_effects();
+    }
+    s.retry_now();
+    let conn = opened(&s.take_effects());
+    s.on_closed(conn, None);
+    // retry_now also cleared lan_failed, so the failed LAN falls back to Tailnet.
+    let tailnet_conn = opened(&s.take_effects());
+    s.on_closed(tailnet_conn, None);
+    assert_eq!(timer(&s.take_effects()).1, 1_000);
+
+    // Pause and resume also resets backoff to the first step.
+    for _ in 0..8 {
+        let t = s.timer;
+        s.on_timer(t);
+        let conn = opened(&s.take_effects());
+        s.on_closed(conn, None);
+        let lan_conn = opened(&s.take_effects());
+        s.on_closed(lan_conn, None);
+        s.take_effects();
+    }
+    s.pause();
+    s.take_effects();
+    s.resume();
+    let conn = opened(&s.take_effects());
+    s.on_closed(conn, None);
+    let lan_conn = opened(&s.take_effects());
+    s.on_closed(lan_conn, None);
+    assert_eq!(timer(&s.take_effects()).1, 1_000);
+}
+
+#[test]
+fn notifications_offline_one_hour_caps_reconnect_dials() {
+    let mut s = notifications_session();
+    s.set_server(both_paths(), device());
+    let mut elapsed_ms = 0u64;
+    let mut lan_dials = 0u32;
+    let mut tailnet_dials = 0u32;
+    let mut attempts = 0u32;
+
+    // Simulate 1 hour (3,600,000 ms) of the paired computer being asleep/offline.
+    loop {
+        let effects = s.take_effects();
+        for effect in &effects {
+            if let Effect::Open { url, .. } = effect {
+                if url == LAN_URL {
+                    lan_dials += 1;
+                } else if url == URL {
+                    tailnet_dials += 1;
+                }
+            }
+        }
+        match s.connection() {
+            Connection::Connecting { .. } => {
+                // Socket fails to connect.
+                s.on_closed(s.conn, Some("unreachable".into()));
+            }
+            Connection::Waiting { retry_in_ms, .. } => {
+                attempts += 1;
+                if elapsed_ms + retry_in_ms > 3_600_000 {
+                    break;
+                }
+                elapsed_ms += retry_in_ms;
+                s.on_timer(s.timer);
+            }
+            other => panic!("unexpected connection state: {other:?}"),
+        }
+    }
+
+    assert_eq!(attempts, 19, "5-minute backoff caps offline reconnect attempts over 1 hour");
+    assert_eq!(tailnet_dials, attempts);
+    assert_eq!(lan_dials, attempts, "failed LAN stays as fallback behind Tailnet");
+    assert!(
+        lan_dials + tailnet_dials <= 40,
+        "expected <= 40 total dials in 1 hour, got {}",
+        lan_dials + tailnet_dials
+    );
+
+    // When LAN is the only path (no Tailnet), notifications mode still retries LAN.
+    let lan_only = ServerPaths { tailnet: None, ..both_paths() };
+    let mut s = notifications_session();
+    s.set_server(lan_only, device());
+    let first = s.take_effects();
+    assert_eq!(dialled(&first), LAN_URL);
+    s.on_closed(opened(&first), Some("unreachable".into()));
+    let (t, delay) = timer(&s.take_effects());
+    assert_eq!(delay, 1_000);
+    s.on_timer(t);
+    assert_eq!(dialled(&s.take_effects()), LAN_URL);
+}
+
 #[test]
 fn a_host_cant_make_the_client_hold_more_than_the_limits() {
     let mut s = session();

@@ -1904,9 +1904,11 @@ fn write_loop<S: Socket>(
     let mut ws = WebSocket::from_raw_socket(stream, Role::Server, None);
     // Pings only once the handshake is done, at `ping_interval(mode)`: the
     // reader drops a connection it hears nothing from (not even a pong) for
-    // `idle_timeout(mode)`. On `Mode::Notifications`, answering a phone's ping
-    // (`Out::Raw`) also resets the server's ping timer so the two sides don't
-    // wake the phone's cellular radio twice per period.
+    // `idle_timeout(mode)`, so server-to-client messages (`Out::Message`,
+    // `Out::Acked`, `Pull::Part`) don't reset `pinged`. Answering a client's
+    // ping (`Out::Raw`) resets `pinged` in both `Mode::Full` and
+    // `Mode::Notifications` because the reader just heard from the peer, so
+    // the two sides don't wake a phone's radio twice per period.
     let mut open = false;
     let mut mode = Mode::Full;
     let mut pinged = Instant::now();
@@ -1952,11 +1954,12 @@ fn write_loop<S: Socket>(
             }
             Ok(Out::Refusal(text)) => ws.send(Message::text(text)).map_err(drop),
             Ok(Out::Raw(bytes)) => {
-                if mode == Mode::Notifications {
+                let stream = ws.get_mut();
+                let sent = stream.write_all(&bytes).and_then(|()| stream.flush()).map_err(drop);
+                if sent.is_ok() {
                     pinged = Instant::now();
                 }
-                let stream = ws.get_mut();
-                stream.write_all(&bytes).and_then(|()| stream.flush()).map_err(drop)
+                sent
             }
             Ok(Out::Authenticated(next_mode)) => {
                 mode = next_mode;

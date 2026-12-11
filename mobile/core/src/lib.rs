@@ -197,8 +197,8 @@ const READ_CHUNK: u32 = 16 * 1024;
 
 /// How long a connection may read nothing before [`HalClient::on_idle`]:
 /// the core pings, and gives up once a whole idle period passes after its
-/// ping was written with nothing back (40 to 60 s on a quiet connection).
-const IDLE_MS: u32 = 20_000;
+/// ping was written with nothing back (90 to 135 s on a quiet connection).
+const IDLE_MS: u32 = 45_000;
 
 /// How long a background notifications connection (`notifications_only`) may
 /// read nothing before [`HalClient::on_idle`] (3 min): keeps NAT/Tailscale
@@ -212,7 +212,7 @@ pub fn socket_read_chunk() -> u32 {
 }
 
 /// How long a full connection may read nothing before the platform calls
-/// [`HalClient::on_idle`] (20 s).
+/// [`HalClient::on_idle`] (45 s).
 #[uniffi::export]
 pub fn socket_idle_ms() -> u32 {
     IDLE_MS

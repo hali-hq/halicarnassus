@@ -615,6 +615,13 @@ struct Remote {
     probe_failed: Option<String>,
     /// Paired computers' `hal` commands running here, and replies sent back.
     hal: hal::Hal,
+    /// Paired device ids that received an [`proto::Event::Notify`] for each
+    /// thread (or [`approvals::PHONE_THREAD`] `""` for approval notices) and
+    /// haven't had it withdrawn yet. Keyed by device id (not connection id) so
+    /// a phone that reconnects after Doze still receives `WithdrawNotify`.
+    notified: HashMap<String, HashSet<String>>,
+    #[cfg(test)]
+    test_input_age: Option<Duration>,
 }
 
 impl Remote {
@@ -660,7 +667,17 @@ impl Remote {
             probing: None,
             probe_failed: None,
             hal: hal::Hal::default(),
+            notified: HashMap::new(),
+            #[cfg(test)]
+            test_input_age: None,
         }
+    }
+
+    fn forget_notified_device(&mut self, device: &str) {
+        self.notified.retain(|_, devices| {
+            devices.remove(device);
+            !devices.is_empty()
+        });
     }
 }
 
@@ -1345,6 +1362,7 @@ pub fn access(cx: &App) -> Access {
 /// fails shows in Settings.
 fn forget(id: &str, cx: &mut App) {
     drop_connections_of(id, cx);
+    cx.global_mut::<Remote>().forget_notified_device(id);
     save_devices(cx);
     // Its pins on this computer's terminals go.
     closing::devices_changed(cx);
@@ -2813,30 +2831,59 @@ fn send_for(out: &Outbox, message: &ServerMessage, granted: rich::Granted, hidde
     }
 }
 
-fn broadcast_withdraw(thread_id: &str, cx: &App) {
+fn mac_input_age(cx: &App) -> Option<Duration> {
+    #[cfg(test)]
+    if let Some(age) = cx.try_global::<Remote>().and_then(|r| r.test_input_age) {
+        return Some(age);
+    }
+    crate::plugins::screen::mac_input_age(cx)
+}
+
+fn broadcast_withdraw(thread_id: &str, cx: &mut App) {
+    withdraw_notified(thread_id, false, cx);
+}
+
+fn withdraw_notified(thread_id: &str, deleted: bool, cx: &mut App) {
+    if !cx.global::<Remote>().notified.contains_key(thread_id) {
+        return;
+    }
     // A device that wasn't told of it never heard of it. (A deleted one
     // can't be told apart: its id says nothing about it.)
     let projectless = cx
         .try_global::<app_state::AppStateHandle>()
         .is_some_and(|state| state.0.read(cx).is_projectless(thread_id, cx));
+    let remote = cx.global_mut::<Remote>();
+    let Some(devices) = remote.notified.get_mut(thread_id) else {
+        return;
+    };
     let message = ServerMessage::Event(proto::Event::WithdrawNotify { thread: thread_id.into() });
-    for conn in cx.global::<Remote>().conns.values() {
-        if !projectless || conn.granted.projectless {
+    let mut sent = HashSet::new();
+    for conn in remote.conns.values() {
+        if devices.contains(&conn.device) && (!projectless || conn.granted.projectless) {
             conn.out.send(&message);
+            sent.insert(conn.device.clone());
+        }
+    }
+    if deleted {
+        remote.notified.remove(thread_id);
+    } else {
+        devices.retain(|d| !sent.contains(d));
+        if devices.is_empty() {
+            remote.notified.remove(thread_id);
         }
     }
 }
 
 /// An agent asked the user for a secret on `thread_id` ([`crate::secrets`]):
 /// alert those that would hear of a prompt there ([`alert`]).
-pub fn secret_requested(thread_id: &str, cx: &App) {
+pub fn secret_requested(thread_id: &str, cx: &mut App) {
     if cx.has_global::<Remote>() {
         alert(thread_id, None, cx);
     }
 }
 
 /// A secret request on `thread_id` was answered: take its alert back.
-pub fn secret_settled(thread_id: &str, cx: &App) {
+pub fn secret_settled(thread_id: &str, cx: &mut App) {
     if cx.has_global::<Remote>() {
         broadcast_withdraw(thread_id, cx);
     }
@@ -2859,8 +2906,12 @@ fn wants_notify_event(event: &AppEvent) -> bool {
 fn notify(event: &AppEvent, cx: &mut App) {
     let state = app_state::get(cx);
     let (thread_id, item) = match event {
-        AppEvent::TurnStarted(id) | AppEvent::ThreadDeleted(id) => {
+        AppEvent::TurnStarted(id) => {
             broadcast_withdraw(id, cx);
+            return;
+        }
+        AppEvent::ThreadDeleted(id) => {
+            withdraw_notified(id, true, cx);
             return;
         }
         AppEvent::ThreadInput(change) if !change.pending => {
@@ -2893,54 +2944,73 @@ fn notify(event: &AppEvent, cx: &mut App) {
 /// its turn finished, or (while it waits on a secret) the fixed "Secret
 /// requested", never the secret's name or reason. An app that can't show the
 /// request ([`proto::Feature::SecretRequests`]) is told where to answer it.
-fn alert(thread_id: &str, item: Option<u64>, cx: &App) {
-    let state = app_state::get(cx).read(cx);
-    let Some(project) = (state.projects.iter().chain([&state.projectless]))
-        .find(|p| p.threads.iter().any(|t| t.read(cx).id == thread_id))
-    else {
-        return;
+fn alert(thread_id: &str, item: Option<u64>, cx: &mut App) {
+    enum Alert {
+        Secret { title: String },
+        Note(proto::Notification),
+    }
+
+    let (projectless, phones, alert) = {
+        let state = cx.global::<app_state::AppStateHandle>().0.read(cx);
+        let Some((project, thread)) = (state.projects.iter().chain([&state.projectless]))
+            .find_map(|p| p.threads.iter().find(|t| t.read(cx).id == thread_id).map(|t| (p, t)))
+        else {
+            return;
+        };
+        // Only to connections that know of conversations with no project.
+        let projectless = std::ptr::eq(project, &state.projectless);
+        // The audience first: a client with its own policy (another computer,
+        // `AllAlerts`) hears of every one; phones only when the turn came from a
+        // phone, or from here while this Mac's user isn't at it (never one sent
+        // from another computer: the user is there).
+        let input_age = mac_input_age(cx);
+        let phones = should_notify_phone(input_age, convert::last_turn_from(thread.read(cx)));
+        let hears =
+            |c: &Conn| hears_alert(c.granted, phones) && (!projectless || c.granted.projectless);
+        if !cx.global::<Remote>().conns.values().any(hears) {
+            return;
+        }
+        let secret = item.is_none() && !crate::secrets::requests_for(thread_id, cx).is_empty();
+        let alert = if secret {
+            Alert::Secret { title: convert::title(thread.read(cx), &project.name) }
+        } else {
+            let notification = match item {
+                None => convert::turn_finished(thread.read(cx), &project.name),
+                Some(item) => convert::needs_input(thread.read(cx), item, &project.name),
+            };
+            let Some(notification) = notification else { return };
+            Alert::Note(notification)
+        };
+        (projectless, phones, alert)
     };
-    // Only to connections that know of conversations with no project.
-    let projectless = std::ptr::eq(project, &state.projectless);
-    let Some(thread) = state.thread(thread_id, cx) else { return };
-    let thread = thread.read(cx);
-    // The audience first: a client with its own policy (another computer,
-    // `AllAlerts`) hears of every one; phones only when the turn came from a
-    // phone, or from here while this Mac's user isn't at it (never one sent
-    // from another computer: the user is there).
-    let input_age = crate::plugins::screen::mac_input_age(cx);
-    let phones = should_notify_phone(input_age, convert::last_turn_from(thread));
     let hears =
         |c: &Conn| hears_alert(c.granted, phones) && (!projectless || c.granted.projectless);
-    let conns = &cx.global::<Remote>().conns;
-    if !conns.values().any(hears) {
-        return;
-    }
-    let secret = item.is_none() && !crate::secrets::requests_for(thread_id, cx).is_empty();
-    if secret {
-        for conn in conns.values().filter(|c| hears(c)) {
-            let body = if conn.granted.secrets {
-                "Secret requested"
-            } else {
-                "Secret requested. Update the app to answer it here, or answer on the desktop."
-            };
-            conn.out.send(&ServerMessage::Event(proto::Event::Notify(proto::Notification {
-                thread: thread_id.to_owned(),
-                kind: proto::NotificationKind::NeedsInput,
-                title: convert::title(thread, &project.name),
-                body: body.to_owned(),
-            })));
+    let remote = cx.global_mut::<Remote>();
+    let notified = remote.notified.entry(thread_id.to_owned()).or_default();
+    match alert {
+        Alert::Secret { title } => {
+            for conn in remote.conns.values().filter(|c| hears(c)) {
+                let body = if conn.granted.secrets {
+                    "Secret requested"
+                } else {
+                    "Secret requested. Update the app to answer it here, or answer on the desktop."
+                };
+                conn.out.send(&ServerMessage::Event(proto::Event::Notify(proto::Notification {
+                    thread: thread_id.to_owned(),
+                    kind: proto::NotificationKind::NeedsInput,
+                    title: title.clone(),
+                    body: body.to_owned(),
+                })));
+                notified.insert(conn.device.clone());
+            }
         }
-        return;
-    }
-    let notification = match item {
-        None => convert::turn_finished(thread, &project.name),
-        Some(item) => convert::needs_input(thread, item, &project.name),
-    };
-    let Some(notification) = notification else { return };
-    let message = ServerMessage::Event(proto::Event::Notify(notification));
-    for conn in conns.values().filter(|c| hears(c)) {
-        conn.out.send(&message);
+        Alert::Note(notification) => {
+            let message = ServerMessage::Event(proto::Event::Notify(notification));
+            for conn in remote.conns.values().filter(|c| hears(c)) {
+                conn.out.send(&message);
+                notified.insert(conn.device.clone());
+            }
+        }
     }
 }
 
@@ -5080,6 +5150,7 @@ mod tests {
     fn withdraw_broadcasts_to_both_full_and_notification_connections() {
         let (app, rx) = app_with(server::Via::Tailnet);
         let (notif_out, notif_rx, _) = Outbox::detached();
+        let (other_out, other_rx, _) = Outbox::detached();
         app.update(|cx| {
             let notif = Conn {
                 via: server::Via::Lan,
@@ -5089,7 +5160,18 @@ mod tests {
                 open: HashMap::new(),
                 granted: rich::Granted::default(),
             };
-            cx.global_mut::<Remote>().conns.insert(2, notif);
+            let other = Conn {
+                via: server::Via::Lan,
+                device: "d3".into(),
+                mode: Mode::Notifications,
+                out: other_out,
+                open: HashMap::new(),
+                granted: rich::Granted::default(),
+            };
+            let remote = cx.global_mut::<Remote>();
+            remote.conns.insert(2, notif);
+            remote.conns.insert(3, other);
+            remote.notified.insert("t-42".into(), HashSet::from(["d1".into(), "d2".into()]));
             broadcast_withdraw("t-42", cx);
         });
         let expected = ServerMessage::Event(proto::Event::WithdrawNotify { thread: "t-42".into() });
@@ -5099,6 +5181,161 @@ mod tests {
         };
         assert_eq!(take_msg(rx), expected);
         assert_eq!(take_msg(notif_rx), expected);
+        assert!(other_rx.try_recv().is_err(), "un-notified device receives no withdraw");
+    }
+
+    #[test]
+    fn withdraw_notify_is_filtered_to_notified_devices_and_survives_reconnect() {
+        use crate::thread::ItemKind;
+        use gpui::AppContext as _;
+
+        let dir = std::env::temp_dir().join(format!("hal-remote-withdraw-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let app = gpui::TestAppContext::single();
+        let (phone_out, phone_rx, _) = Outbox::detached();
+        let (desk_out, desk_rx, _) = Outbox::detached();
+        let take_events = |rx: &std::sync::mpsc::Receiver<server::Out>| -> Vec<proto::Event> {
+            rx.try_iter()
+                .filter_map(|out| match out {
+                    server::Out::Message(text, _) => match serde_json::from_str(&text).ok()? {
+                        ServerMessage::Event(event) => Some(event),
+                        ServerMessage::Reply { .. } => None,
+                    },
+                    _ => None,
+                })
+                .collect()
+        };
+        let make_conn = |device: &str, mode, granted, out| Conn {
+            via: server::Via::Tailnet,
+            device: device.into(),
+            mode,
+            out,
+            open: HashMap::new(),
+            granted,
+        };
+        let thread_id = app.update(|cx| {
+            let state = cx.new(|cx| {
+                crate::app_state::AppState::new(None, crate::store::Index::default(), cx)
+            });
+            cx.set_global(crate::app_state::AppStateHandle(state.clone()));
+            let thread = state.update(cx, |s, cx| {
+                s.start_thread_with(dir.clone(), None, crate::app_state::NewThread::default(), cx)
+            });
+            drop(state);
+            thread.update(cx, |t, cx| {
+                t.push_for_test(ItemKind::Assistant { text: "Done.".into(), streaming: false });
+                cx.notify();
+            });
+            let id = thread.read(cx).id.clone();
+            drop(thread);
+            let (tx, _rx) = mpsc::unbounded();
+            let mut remote = Remote::new(tx);
+            let all = rich::Granted::of(&[proto::Feature::AllAlerts]);
+            remote.conns.insert(
+                1,
+                make_conn("phone-1", Mode::Notifications, rich::Granted::default(), phone_out),
+            );
+            remote.conns.insert(2, make_conn("desk-1", Mode::Full, all, desk_out));
+            cx.set_global(remote);
+            id
+        });
+
+        // 1. Active Mac (away == false): 50 turns send 0 Notify and 0 WithdrawNotify to the
+        //    phone, while the paired computer with AllAlerts still receives Notify + WithdrawNotify.
+        app.update(|cx| {
+            cx.global_mut::<Remote>().test_input_age = Some(Duration::from_secs(5));
+            for _ in 0..50 {
+                notify(&AppEvent::TurnFinished(thread_id.clone()), cx);
+                notify(&AppEvent::TurnStarted(thread_id.clone()), cx);
+            }
+            notify(&AppEvent::ThreadDeleted(thread_id.clone()), cx);
+        });
+        assert!(take_events(&phone_rx).is_empty());
+        let desk_events = take_events(&desk_rx);
+        assert_eq!(desk_events.iter().filter(|e| matches!(e, proto::Event::Notify(_))).count(), 50);
+        assert_eq!(
+            desk_events.iter().filter(|e| matches!(e, proto::Event::WithdrawNotify { .. })).count(),
+            50
+        );
+
+        // 2. Away Mac (away == true): alert sends Notify, TurnStarted sends WithdrawNotify once,
+        //    and a second TurnStarted sends 0.
+        app.update(|cx| {
+            cx.global_mut::<Remote>().test_input_age = Some(Duration::from_secs(300));
+            notify(&AppEvent::TurnFinished(thread_id.clone()), cx);
+            notify(&AppEvent::TurnStarted(thread_id.clone()), cx);
+            notify(&AppEvent::TurnStarted(thread_id.clone()), cx);
+        });
+        let phone_events = take_events(&phone_rx);
+        assert_eq!(phone_events.len(), 2, "{phone_events:?}");
+        assert!(matches!(phone_events[0], proto::Event::Notify(_)));
+        assert!(matches!(phone_events[1], proto::Event::WithdrawNotify { .. }));
+        let _ = take_events(&desk_rx);
+
+        // 3. Reconnect parity: phone receives Notify on conn 1, disconnects and reconnects as
+        //    conn 3 with the same device id, and still receives WithdrawNotify on TurnStarted.
+        let (reconn_out, reconn_rx, _) = Outbox::detached();
+        app.update(|cx| {
+            notify(&AppEvent::TurnFinished(thread_id.clone()), cx);
+            let remote = cx.global_mut::<Remote>();
+            remote.conns.remove(&1);
+            remote.conns.insert(
+                3,
+                make_conn("phone-1", Mode::Notifications, rich::Granted::default(), reconn_out),
+            );
+            notify(&AppEvent::TurnStarted(thread_id.clone()), cx);
+        });
+        assert_eq!(take_events(&phone_rx).len(), 1, "original conn got Notify");
+        assert_eq!(
+            take_events(&reconn_rx),
+            vec![proto::Event::WithdrawNotify { thread: thread_id }]
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn offline_notified_device_stays_tracked_until_sent_or_thread_deleted() {
+        let (app, rx) = app_with(server::Via::Tailnet);
+        let (reconn_out, reconn_rx, _) = Outbox::detached();
+        app.update(|cx| {
+            let remote = cx.global_mut::<Remote>();
+            remote.notified.insert("t-1".into(), HashSet::from(["d1".into(), "d-offline".into()]));
+            // Withdraw while d-offline has no live connection: d1 receives WithdrawNotify
+            // and is cleared, while d-offline stays tracked for a later event.
+            broadcast_withdraw("t-1", cx);
+            let remaining = cx.global::<Remote>().notified.get("t-1").cloned();
+            assert_eq!(remaining, Some(HashSet::from(["d-offline".to_owned()])));
+
+            // d-offline reconnects and a later withdraw event fires: it receives WithdrawNotify
+            // and the empty map entry is removed.
+            cx.global_mut::<Remote>().conns.insert(
+                2,
+                Conn {
+                    via: server::Via::Tailnet,
+                    device: "d-offline".into(),
+                    mode: Mode::Notifications,
+                    out: reconn_out,
+                    open: HashMap::new(),
+                    granted: rich::Granted::default(),
+                },
+            );
+            broadcast_withdraw("t-1", cx);
+            assert!(!cx.global::<Remote>().notified.contains_key("t-1"));
+
+            // ThreadDeleted drops even offline devices since no later event will fire.
+            cx.global_mut::<Remote>()
+                .notified
+                .insert("t-del".into(), HashSet::from(["d-gone".into()]));
+            withdraw_notified("t-del", true, cx);
+            assert!(!cx.global::<Remote>().notified.contains_key("t-del"));
+        });
+        let expected = ServerMessage::Event(proto::Event::WithdrawNotify { thread: "t-1".into() });
+        let take_msg = |rx: std::sync::mpsc::Receiver<server::Out>| match rx.try_recv().unwrap() {
+            server::Out::Message(text, _) => serde_json::from_str::<ServerMessage>(&text).unwrap(),
+            _ => panic!("expected server::Out::Message"),
+        };
+        assert_eq!(take_msg(rx), expected);
+        assert_eq!(take_msg(reconn_rx), expected);
     }
 
     #[test]
@@ -5117,7 +5354,9 @@ mod tests {
                 open: HashMap::new(),
                 granted: rich::Granted::default(),
             };
-            cx.global_mut::<Remote>().conns.insert(2, notif);
+            let remote = cx.global_mut::<Remote>();
+            remote.conns.insert(2, notif);
+            remote.notified.insert("t-bg".into(), HashSet::from(["d1".into(), "d2".into()]));
 
             let events = [
                 // Transition into background while idle and not waiting for input: withdraws on both.

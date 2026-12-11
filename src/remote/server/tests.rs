@@ -1306,6 +1306,46 @@ fn notifications_connections_use_slower_keepalives_and_reset_ping_on_client_ping
     assert!(client.closed());
 }
 
+#[test]
+fn full_connections_reset_ping_timer_on_client_pings() {
+    let mut fixture = Fixture::new("full-keepalive", false);
+    let (mut client, _, _) = pair(&mut fixture, "Phone");
+    let (_, _, mode, out) = fixture.connected();
+    assert_eq!(mode, Mode::Full);
+
+    // Pinging faster than PING_EVERY (500 ms) resets the server's ping timer
+    // via Out::Raw (the Pong), so the Mac sends no unsolicited Pings.
+    let step = PING_EVERY * 3 / 5;
+    let mut reset: Option<Instant> = None;
+    for round in 0..5 {
+        if round > 0 {
+            std::thread::sleep(step);
+        }
+        let sent = Instant::now();
+        client.ws.send(Message::Ping(Default::default())).unwrap();
+        loop {
+            match client.ws.read().unwrap() {
+                Message::Pong(_) => break,
+                Message::Ping(_) => {
+                    if let Some(at) = &mut reset {
+                        let quiet = at.elapsed();
+                        assert!(
+                            quiet >= PING_EVERY,
+                            "an unsolicited full-mode Ping {quiet:?} after the last reset"
+                        );
+                        *at += PING_EVERY;
+                    }
+                }
+                frame => panic!("expected a Pong, got {frame:?}"),
+            }
+        }
+        reset = Some(sent);
+    }
+
+    out.hang_up_now();
+    assert!(client.closed());
+}
+
 /// A Tailscale-path listener on localhost TCP (any free port, `prefix`),
 /// checking the login: it, and its port.
 fn tcp_server(fixture: &Fixture, prefix: Option<PathSecret>) -> (Server, u16) {
