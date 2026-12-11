@@ -57,21 +57,20 @@ impl Card {
     }
 }
 
-/// The cards in the transcripts, by "<thread>|<item>". Kept up to date with
-/// the items as the transcript notes them (`Conversation::item_info`), so a
+/// The cards in one thread's transcript, by item id. Kept up to date with
+/// the items as the transcript notes them (`ThreadCache::item_info`), so a
 /// call's words are read once per change, not on every draw.
 #[derive(Default)]
-pub(super) struct Cards {
-    cards: HashMap<String, Card>,
+pub(super) struct ThreadCards {
+    cards: HashMap<u64, Card>,
 }
 
-impl Cards {
-    /// Read the item at `slot` again; whether it's a card.
-    pub(super) fn note(&mut self, slot: &str, item: Option<&Item>) -> bool {
-        let (thread, id) = slot.rsplit_once('|').unwrap_or((slot, ""));
+impl ThreadCards {
+    /// Read item `id` in `thread` again; whether it's a card.
+    pub(super) fn note(&mut self, thread: &str, id: u64, item: Option<&Item>) -> bool {
         let shown = match item {
-            Some(Item::Tool(tool)) if hal_sdk::is_remote(slot) => shown(tool).map(|show| {
-                let meta = id.parse().map(|id| host::item_meta(thread, id)).unwrap_or_default();
+            Some(Item::Tool(tool)) if hal_sdk::is_remote(thread) => shown(tool).map(|show| {
+                let meta = host::item_meta(thread, id);
                 let remote = Some(remote_pictures(show.files.len(), &meta));
                 Card { show, remote }
             }),
@@ -83,25 +82,25 @@ impl Cards {
         };
         match shown {
             Some(show) => {
-                self.cards.insert(slot.to_owned(), show);
+                self.cards.insert(id, show);
                 true
             }
             None => {
-                self.cards.remove(slot);
+                self.cards.remove(&id);
                 false
             }
         }
     }
 
-    /// The card at `slot`, if the item there is one.
-    pub(super) fn get(&self, slot: &str) -> Option<&Card> {
-        self.cards.get(slot)
+    /// The card for item `id`, if it is one.
+    pub(super) fn get(&self, id: u64) -> Option<&Card> {
+        self.cards.get(&id)
     }
 
-    /// Show the set at `slot` again, at picture `at` (`None`: where the
+    /// Show the set for item `id` again, at picture `at` (`None`: where the
     /// agent started it).
-    pub(super) fn open(&self, slot: &str, at: Option<usize>) {
-        let Some(card) = self.cards.get(slot) else { return };
+    pub(super) fn open(&self, id: u64, at: Option<usize>) {
+        let Some(card) = self.cards.get(&id) else { return };
         let args = match &card.remote {
             None => reopen_args(&card.show, at.unwrap_or(card.show.start)),
             Some(pictures) => {

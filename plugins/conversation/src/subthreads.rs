@@ -426,16 +426,68 @@ fn build_family(
 }
 
 /// Every live thread `thread_id`'s family can show: itself, its parent, its
-/// descendants and its siblings (see [`family_scope_ids`]).
-fn family_ids<'a>(threads: &'a [ThreadSummary], thread_id: &str) -> HashSet<&'a str> {
-    let mut ids = reachable_family_ids(threads, thread_id, true);
-    for t in threads.iter().filter(|t| t.id == thread_id) {
-        ids.insert(t.id.as_str());
-        if let Some(ThreadParent::Thread(parent)) = &t.parent {
-            ids.insert(parent.as_str());
+/// descendants and its siblings (see [`family_scope_ids`]), walking through
+/// `archived` parent edges too when `archived` is non-empty.
+fn family_ids_with_archived<'a>(
+    threads: &'a [ThreadSummary],
+    archived: &'a [ArchivedNode],
+    thread_id: &str,
+) -> HashSet<&'a str> {
+    let mut children: HashMap<&'a str, Vec<&'a str>> = HashMap::new();
+    let mut self_parent: Option<&'a str> = None;
+    let mut ids: HashSet<&'a str> = HashSet::new();
+    for t in threads {
+        if t.id == thread_id {
+            ids.insert(t.id.as_str());
+        }
+        if let Some(ThreadParent::Thread(pid)) = &t.parent
+            && !pid.is_empty()
+            && pid != &t.id
+        {
+            if t.id == thread_id {
+                self_parent = Some(pid.as_str());
+                ids.insert(pid.as_str());
+            }
+            children.entry(pid.as_str()).or_default().push(t.id.as_str());
         }
     }
+    for a in archived {
+        if let Some(pid) = a.parent_thread.as_deref()
+            && !pid.is_empty()
+            && pid != a.id
+        {
+            if a.id == thread_id && self_parent.is_none() {
+                self_parent = Some(pid);
+            }
+            children.entry(pid).or_default().push(a.id.as_str());
+        }
+    }
+    let mut visited: HashSet<&'a str> = HashSet::new();
+    let mut stack: Vec<&'a str> = children.get(thread_id).cloned().unwrap_or_default();
+    let mut has_descendants = false;
+    while let Some(id) = stack.pop() {
+        if id == thread_id || !visited.insert(id) {
+            continue;
+        }
+        has_descendants = true;
+        ids.insert(id);
+        if let Some(kids) = children.get(id) {
+            stack.extend(kids.iter().copied());
+        }
+    }
+    if !has_descendants
+        && let Some(pid) = self_parent
+        && let Some(sibs) = children.get(pid)
+    {
+        ids.extend(sibs.iter().copied());
+    }
     ids
+}
+
+/// Every live thread `thread_id`'s family can show: itself, its parent, its
+/// descendants and its siblings (see [`family_scope_ids`]).
+fn family_ids<'a>(threads: &'a [ThreadSummary], thread_id: &str) -> HashSet<&'a str> {
+    family_ids_with_archived(threads, &[], thread_id)
 }
 
 /// Ids of live threads reachable from `thread_id` (descendants, or siblings if
@@ -496,12 +548,58 @@ fn family_scope_ids(thread_id: &str, family: &Family) -> BTreeSet<String> {
     ids
 }
 
-/// `thread_id` and its live descendants: what an idle thread's mark goes by
-/// (the host's rollup), without the parent and siblings
-/// [`family_scope_ids`] adds.
-fn descendant_ids(thread_id: &str, family: &Family) -> BTreeSet<String> {
-    let live = family.descendants.iter().filter(|e| e.status != Status::Archived);
-    std::iter::once(thread_id.to_owned()).chain(live.map(|e| e.id.clone())).collect()
+/// Pure core of [`live_descendant_ids`]: `thread_id` and its live descendants
+/// (without parent or siblings), plus any paired-computer workers whose parent
+/// is a local member of that set.
+fn collect_live_descendant_ids(
+    live: &[ThreadSummary],
+    remote_threads: &[host::RemoteThread],
+    thread_id: &str,
+) -> BTreeSet<String> {
+    let mut ids = BTreeSet::new();
+    ids.insert(thread_id.to_owned());
+    for id in reachable_family_ids(live, thread_id, false) {
+        ids.insert(id.to_owned());
+    }
+    for rt in remote_threads {
+        if let Some(ThreadParent::Thread(parent)) = &rt.summary.parent
+            && !hal_sdk::is_remote(parent)
+            && ids.contains(parent.as_str())
+        {
+            ids.insert(rt.summary.id.clone());
+        }
+    }
+    ids
+}
+
+/// `thread_id` and its live descendants (including paired-computer workers of
+/// local descendants), without fetching `thread_finished_unseen`, allocating
+/// `LiveNode`s, or running `build_family`.
+fn live_descendant_ids(thread_id: &str) -> BTreeSet<String> {
+    if hal_sdk::is_remote(thread_id) {
+        let mut ids = BTreeSet::new();
+        ids.insert(thread_id.to_owned());
+        let Some(server) = hal_sdk::remote::server_id(thread_id) else {
+            return ids;
+        };
+        let Some(share) = host::remote_threads(server) else {
+            return ids;
+        };
+        let summaries: Vec<ThreadSummary> =
+            share.threads.iter().map(|rt| rt.summary.clone()).collect();
+        for id in reachable_family_ids(&summaries, thread_id, false) {
+            ids.insert(id.to_owned());
+        }
+        return ids;
+    }
+    let raw_live = host::threads();
+    let mut remote_threads = Vec::new();
+    for server in host::remote_servers() {
+        if let Some(share) = host::remote_threads(&server.id) {
+            remote_threads.extend(share.threads);
+        }
+    }
+    collect_live_descendant_ids(&raw_live, &remote_threads, thread_id)
 }
 
 /// Collect live and (optionally) archived thread snapshots from the host for
@@ -525,16 +623,12 @@ fn load_family(thread_id: &str, include_archived: bool, need_archived_data: bool
         let live: Vec<LiveNode> = share
             .threads
             .iter()
+            .filter(|rt| family.contains(rt.summary.id.as_str()))
             .map(|rt| LiveNode {
                 id: rt.summary.id.clone(),
                 title: display_title(rt.summary.title.as_deref()),
                 parent_thread: parent_thread_id(&rt.summary.parent),
-                status: live_status(
-                    &rt.summary,
-                    rt.unseen,
-                    family.contains(rt.summary.id.as_str()),
-                    fresh,
-                ),
+                status: live_status(&rt.summary, rt.unseen, true, fresh),
                 background: rt.summary.background,
                 updated_at: rt.summary.updated_at,
                 remote_branch: rt.branch.clone(),
@@ -543,31 +637,6 @@ fn load_family(thread_id: &str, include_archived: bool, need_archived_data: bool
             .collect();
         return build_family(thread_id, &live, &[], false);
     }
-
-    let raw_live = host::threads();
-    let reachable = reachable_family_ids(&raw_live, thread_id, need_archived_data);
-    let family = family_ids(&raw_live, thread_id);
-    let mut live: Vec<LiveNode> = raw_live
-        .iter()
-        .map(|t| {
-            let unseen = t.status == ThreadStatus::Idle
-                && !t.needs_input
-                && !t.background
-                && reachable.contains(t.id.as_str())
-                && host::thread_finished_unseen(&t.id);
-            LiveNode {
-                id: t.id.clone(),
-                title: display_title(t.title.as_deref()),
-                parent_thread: parent_thread_id(&t.parent),
-                status: live_status(t, unseen, family.contains(t.id.as_str()), true),
-                background: t.background,
-                updated_at: t.updated_at,
-                remote_branch: None,
-                remote_worktree_status: None,
-            }
-        })
-        .collect();
-    live.extend(remote_workers(&family));
 
     let archived: Vec<ArchivedNode> = if need_archived_data {
         host::archived_threads()
@@ -583,6 +652,32 @@ fn load_family(thread_id: &str, include_archived: bool, need_archived_data: bool
         Vec::new()
     };
 
+    let raw_live = host::threads();
+    let reachable = reachable_family_ids(&raw_live, thread_id, need_archived_data);
+    let family = family_ids_with_archived(&raw_live, &archived, thread_id);
+    let mut live: Vec<LiveNode> = raw_live
+        .iter()
+        .filter(|t| family.contains(t.id.as_str()))
+        .map(|t| {
+            let unseen = t.status == ThreadStatus::Idle
+                && !t.needs_input
+                && !t.background
+                && reachable.contains(t.id.as_str())
+                && host::thread_finished_unseen(&t.id);
+            LiveNode {
+                id: t.id.clone(),
+                title: display_title(t.title.as_deref()),
+                parent_thread: parent_thread_id(&t.parent),
+                status: live_status(t, unseen, true, true),
+                background: t.background,
+                updated_at: t.updated_at,
+                remote_branch: None,
+                remote_worktree_status: None,
+            }
+        })
+        .collect();
+    live.extend(remote_workers(&family));
+
     build_family(thread_id, &live, &archived, include_archived)
 }
 
@@ -594,7 +689,7 @@ fn remote_workers(family: &HashSet<&str>) -> Vec<LiveNode> {
     let mut workers = Vec::new();
     for server in host::remote_servers() {
         if let Some(share) = host::remote_threads(&server.id) {
-            let fresh = is_fresh(&server.id, &share);
+            let fresh = server.state == host::RemoteServerState::Connected && share.synced;
             workers.extend(workers_on(&server.name, share.threads, family, fresh));
         }
     }
@@ -932,18 +1027,19 @@ impl State {
         narrow: bool,
         rollup: Option<SubthreadRollup>,
     ) -> HeaderFamily {
+        let mark = rollup.and_then(|r| r.mark());
+        if !narrow {
+            // Only the live descendant ids are needed to scope `Topic::Threads`
+            // for the rollup mark; skip `thread_finished_unseen`, `LiveNode`
+            // allocation, and `build_family`.
+            return HeaderFamily { chip: None, mark, ids: live_descendant_ids(thread_id) };
+        }
         let family = load_family(thread_id, false, false);
-        let chip = (narrow && family.counts.live > 0).then(|| {
+        let chip = (family.counts.live > 0).then(|| {
             let open = action("drawer-summary", format!("{thread_id}|hal.conversation/{SECTION}"));
             summary_pill_el(&family).cursor_pointer().on_click(open)
         });
-        let mark = rollup.and_then(|r| r.mark());
-        // The pill counts the whole family; the mark only what's below.
-        let ids = if narrow {
-            family_scope_ids(thread_id, &family)
-        } else {
-            descendant_ids(thread_id, &family)
-        };
+        let ids = family_scope_ids(thread_id, &family);
         HeaderFamily { chip, mark, ids }
     }
 
@@ -1652,7 +1748,14 @@ mod tests {
         // from its parent or a streaming sibling.
         let lives = [lives, vec![live("sib", Some("root"), Status::Working, 100)]].concat();
         let mid = build_family("mid", &lives, &[], false);
-        let ids = descendant_ids("mid", &mid);
+        let summaries = vec![
+            summary("root", None),
+            summary("mid", Some("root")),
+            summary("deep", Some("mid")),
+            summary("sib", Some("root")),
+            summary("other", None),
+        ];
+        let ids = collect_live_descendant_ids(&summaries, &[], "mid");
         assert_eq!(ids.iter().map(String::as_str).collect::<Vec<_>>(), ["deep", "mid"]);
         assert!(family_scope_ids("mid", &mid).contains("root"));
     }
@@ -1859,5 +1962,74 @@ mod tests {
         assert_eq!(step_selection(Some(2), 3, true), Some(2));
         assert_eq!(step_selection(None, 3, false), Some(2));
         assert_eq!(step_selection(Some(0), 3, false), Some(0));
+    }
+
+    #[test]
+    fn family_ids_with_archived_filters_unrelated_and_keeps_live_under_archived() {
+        let live = vec![
+            summary("root", None),
+            summary("live-grandchild", Some("arch-child")),
+            summary("unrelated-root", None),
+            summary("unrelated-child", Some("unrelated-root")),
+        ];
+        let archived = vec![arch("arch-child", Some("root"), 100)];
+        let ids = family_ids_with_archived(&live, &archived, "root");
+        assert!(ids.contains("root"));
+        assert!(ids.contains("live-grandchild"));
+        assert!(!ids.contains("unrelated-root"));
+        assert!(!ids.contains("unrelated-child"));
+    }
+
+    #[test]
+    fn workers_on_skips_remote_parents_and_respects_fresh() {
+        let mk = |id: &str, parent: Option<&str>| {
+            let mut s = summary(id, parent);
+            s.status = ThreadStatus::Running;
+            host::RemoteThread {
+                summary: s,
+                server: "srv".into(),
+                project: "proj".into(),
+                path: "/p".into(),
+                unseen: false,
+                branch: None,
+                worktree_status: None,
+            }
+        };
+        let family: HashSet<&str> = ["root"].into_iter().collect();
+        let threads = vec![
+            mk("w-in", Some("root")),
+            mk("w-remote-parent", Some("remote:0123456789abcdef:p")),
+        ];
+        let fresh_nodes: Vec<LiveNode> =
+            workers_on("Mini", threads.clone(), &family, true).collect();
+        assert_eq!(fresh_nodes.len(), 1);
+        assert_eq!(fresh_nodes[0].id, "w-in");
+        assert_eq!(fresh_nodes[0].status, Status::Working);
+
+        let stale_nodes: Vec<LiveNode> = workers_on("Mini", threads, &family, false).collect();
+        assert_eq!(stale_nodes.len(), 1);
+        assert_eq!(stale_nodes[0].status, Status::Idle);
+    }
+
+    #[test]
+    fn leaf_child_siblings_are_included_when_archive_is_empty() {
+        let live = vec![
+            summary("root", None),
+            summary("leaf-a", Some("root")),
+            summary("leaf-b", Some("root")),
+            summary("other", None),
+        ];
+        // Even with an empty archive (`need_archived_data = true`, `archived = &[]`),
+        // `reachable_family_ids` and `family_ids_with_archived` include the leaf's sibling
+        // so `thread_finished_unseen` still marks sibling `UnseenDone`.
+        let reachable = reachable_family_ids(&live, "leaf-a", true);
+        assert!(reachable.contains("leaf-b"));
+        assert!(!reachable.contains("other"));
+
+        let family = family_ids_with_archived(&live, &[], "leaf-a");
+        assert!(family.contains("root"));
+        assert!(family.contains("leaf-a"));
+        assert!(family.contains("leaf-b"));
+        assert!(!family.contains("other"));
     }
 }

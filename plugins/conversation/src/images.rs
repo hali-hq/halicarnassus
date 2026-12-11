@@ -8,8 +8,8 @@ use pulldown_cmark::{Event, Options, Parser, Tag};
 use super::{parse_input, read_image};
 
 #[derive(Default)]
-pub(super) struct Gallery {
-    rows: HashMap<String, Row>,
+pub(super) struct ThreadGallery {
+    rows: HashMap<u64, Row>,
 }
 
 #[derive(Clone, Copy)]
@@ -24,12 +24,12 @@ enum Row {
     Pictures(Vec<(usize, String)>),
 }
 
-impl Gallery {
-    pub(super) fn note(&mut self, slot: &str, item: Option<&Item>) {
-        // A slot is "<thread>|<item>": another computer's markdown links and
-        // Read tool paths aren't files on this one, so only memory-backed
-        // remote image handles attached to user messages join the gallery.
-        if hal_sdk::is_remote(slot) {
+impl ThreadGallery {
+    pub(super) fn note(&mut self, thread: &str, id: u64, item: Option<&Item>) {
+        // Another computer's markdown links and Read tool paths aren't files
+        // on this one, so only memory-backed remote image handles attached to
+        // user messages join the gallery.
+        if hal_sdk::is_remote(thread) {
             match item {
                 Some(Item::User((_, files))) if !files.is_empty() => {
                     let pics: Vec<(usize, String)> = files
@@ -39,13 +39,13 @@ impl Gallery {
                         .map(|(i, f)| (i, f.path.clone()))
                         .collect();
                     if pics.is_empty() {
-                        self.rows.remove(slot);
+                        self.rows.remove(&id);
                     } else {
-                        self.rows.insert(slot.to_owned(), Row::Pictures(pics));
+                        self.rows.insert(id, Row::Pictures(pics));
                     }
                 }
                 _ => {
-                    self.rows.remove(slot);
+                    self.rows.remove(&id);
                 }
             }
             return;
@@ -66,9 +66,9 @@ impl Gallery {
             _ => None,
         };
         if let Some(row) = row {
-            self.rows.insert(slot.to_owned(), row);
+            self.rows.insert(id, row);
         } else {
-            self.rows.remove(slot);
+            self.rows.remove(&id);
         }
     }
 }
@@ -77,9 +77,11 @@ impl super::Conversation {
     pub(super) fn preview_images(&mut self, thread: &str, item: u64, target: Target<'_>) -> bool {
         let mut paths = Vec::new();
         let mut selected = None;
-        for key in host::thread_items(thread) {
-            self.item_info(thread, &key);
-            let Some(row) = self.images.rows.get_mut(&format!("{thread}|{}", key.id)) else {
+        let items = host::thread_items(thread);
+        let cache = self.cache_mut(thread);
+        for key in items {
+            cache.item_info(thread, &key);
+            let Some(row) = cache.images.rows.get_mut(&key.id) else {
                 continue;
             };
             if matches!(row, Row::Markdown) {

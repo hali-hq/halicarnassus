@@ -188,6 +188,29 @@ pub fn divider_row(rows: &[Row], items: &[ItemKey], divider: u64) -> Option<usiz
     })
 }
 
+/// Result of [`read_through_fast`]: either the read cursor was resolved
+/// directly from the row key (`end@<id>` or `unread*`), or full `items`/`rows`
+/// are needed (bare `end`, group headers, or normal item keys).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FastReadThrough {
+    Resolved(Option<u64>),
+    NeedsRows,
+}
+
+/// Fast path for [`read_through`] when `key` (after `<thread>|`) names its
+/// item directly (`end@<id>`) or is the unread divider (`unread*`), without
+/// fetching `items` or building `rows`.
+pub fn read_through_fast(key: &str, divider: Option<u64>) -> FastReadThrough {
+    if let Some(id) = key.strip_prefix(END).and_then(|end| end.strip_prefix('@')) {
+        return FastReadThrough::Resolved(id.parse().ok());
+    }
+    // With the column's width after it, if not the default.
+    if key.starts_with(DIVIDER) {
+        return FastReadThrough::Resolved(divider.and_then(|id| id.checked_sub(1)));
+    }
+    FastReadThrough::NeedsRows
+}
+
 /// The last item read once the user has seen the row keyed `key` (after
 /// `<thread>|`) and those above it: none if no row has that key any more
 /// (the rows changed since), or it's above every item.
@@ -201,18 +224,14 @@ pub fn read_through(
     items: &[ItemKey],
     divider: Option<u64>,
 ) -> Option<u64> {
+    if let FastReadThrough::Resolved(fast) = read_through_fast(key, divider) {
+        return fast;
+    }
     let before = |id: u64| id.checked_sub(1);
     // The last item when the row was drawn; a remote transcript's, the
     // last now.
     if key == END {
         return items.last().map(|k| k.id);
-    }
-    if let Some(id) = key.strip_prefix(END).and_then(|end| end.strip_prefix('@')) {
-        return id.parse().ok();
-    }
-    // With the column's width after it, if not the default.
-    if key.starts_with(DIVIDER) {
-        return divider.and_then(before);
     }
     if let Some(first) = key.strip_prefix("g:").and_then(|g| g.split(':').next()) {
         let first: u64 = first.parse().ok()?;

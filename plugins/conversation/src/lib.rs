@@ -54,29 +54,68 @@ const FOLDED_MESSAGE_H: f32 = 132.;
 /// How much of a folded message's bottom fades out (px): about two lines.
 const FOLDED_FADE_H: f32 = 44.;
 
+/// Maximum number of off-screen threads whose per-item caches are retained
+/// before evicting the least-recently-used off-screen caches.
+const MAX_OFFSCREEN_CACHES: usize = 16;
+
+/// Per-thread rebuildable item caches, keyed by `u64` item id. Dropped on
+/// `ThreadDeleted` and bounded for off-screen threads by
+/// [`MAX_OFFSCREEN_CACHES`]. User UI choices (`thread_ui`, `drawers`,
+/// `docked`, `drafts`) live outside this struct so eviction never loses them.
+#[derive(Default)]
+struct ThreadCache {
+    /// Monotonic counter when this thread's cache was last touched, for LRU
+    /// eviction of off-screen threads.
+    last_used: u64,
+    /// Per item id: (rev, what else the row depends on, what it is to
+    /// `groups`, whether the unread pill counts it). Saves refetching
+    /// unchanged items on every render.
+    live: HashMap<u64, (u64, Follows, Kind, bool)>,
+    /// Local transcript still growing upward on its first draws: the id of
+    /// the oldest item drawn so far (`shown_from`).
+    growing: Option<u64>,
+    /// Local transcript whose every item has been worked out since the
+    /// plugin started: drawn whole.
+    whole: bool,
+    /// Per item id: its landmark on the scrollbar, if it is one; kept with
+    /// `live`.
+    landmarks: HashMap<u64, landmarks::Landmark>,
+    /// Pictures shown by this thread's transcript, by item id.
+    images: images::ThreadGallery,
+    /// What agents showed with `hal call preview show`, drawn as cards.
+    cards: preview_card::ThreadCards,
+}
+
+/// Per-thread user UI state keyed by `u64` item id: fold toggles and folder
+/// notice errors. Cleared on `ThreadDeleted`, never evicted by the off-screen
+/// cache cap.
+#[derive(Default)]
+struct ThreadUi {
+    /// Long messages from other threads, sessions or plugins the user
+    /// unfolded (not persisted: they start folded).
+    unfolded: HashSet<u64>,
+    /// Why the last button of a "folder is gone" notice didn't work, by item
+    /// id: shown under its buttons.
+    folder_errors: HashMap<u64, String>,
+    /// Groups of tool calls the user folded (true) or unfolded (false), by
+    /// first item id. Others fold as `groups` says.
+    folded_groups: HashMap<u64, bool>,
+}
+
 #[derive(Default)]
 struct Conversation {
     /// In-progress answers to AskUserQuestion cards, keyed by "<thread>|<item>".
     drafts: HashMap<String, Draft>,
     /// Source of fresh draft revisions (so row keys never repeat).
     counter: u64,
-    /// Per "<thread>|<item>": (rev, what else the row depends on, what it
-    /// is to `groups`). Saves refetching unchanged items on every render.
-    live: HashMap<String, (u64, Follows, Kind, bool)>,
-    /// Local transcripts still growing upward on their first draws: the id of
-    /// the oldest item drawn so far (`shown_from`).
-    growing: HashMap<String, u64>,
-    /// Local transcripts whose every item has been worked out since the
-    /// plugin started: drawn whole.
-    whole: HashSet<String>,
-    /// Per "<thread>|<item>": its landmark on the scrollbar, if it is one;
-    /// kept with `live`.
-    landmarks: HashMap<String, landmarks::Landmark>,
+    /// Per-thread rebuildable item caches, keyed by thread id.
+    thread_caches: HashMap<String, ThreadCache>,
+    /// Per-thread user fold choices and folder-notice errors, keyed by thread id.
+    thread_ui: HashMap<String, ThreadUi>,
+    /// Monotonic counter for [`ThreadCache::last_used`] LRU eviction.
+    cache_clock: u64,
     /// The marks each view's transcript put on its scrollbar.
     list_marks: hal_sdk::list_marks::ListMarks,
-    images: images::Gallery,
-    /// What agents showed with `hal call preview show`, drawn as cards.
-    cards: preview_card::Cards,
     /// Threads whose drawer is open → the section picked there (a
     /// qualified panel; empty: the first).
     drawers: HashMap<String, String>,
@@ -105,15 +144,6 @@ struct Conversation {
     keyboard: Option<String>,
     /// Bumped when keys are rebound, so question cards draw their keys again.
     keys_rev: u64,
-    /// Long messages from other threads, sessions or plugins the user
-    /// unfolded, by "<thread>|<item>" (not persisted: they start folded).
-    unfolded: HashSet<String>,
-    /// Why the last button of a "folder is gone" notice didn't work, by
-    /// "<thread>|<item>": shown under its buttons.
-    folder_errors: HashMap<String, String>,
-    /// Groups of tool calls the user folded (true) or unfolded (false), by
-    /// "<thread>|<first item>". Others fold as `groups` says.
-    folded_groups: HashMap<String, bool>,
     /// Whether new threads default to a new git worktree (`true`) or the main
     /// checkout (`false`), pushed by `hal.composer`. `None` before syncing
     /// (defaults to `true`).
@@ -295,7 +325,7 @@ impl Plugin for Conversation {
         // it has the keyboard.
         if view.surface == drawer::SESSION {
             self.subscribe(thread.as_deref());
-            subscribe_view(view, thread.as_deref());
+            subscribe_session_view(view, thread.as_deref());
             return thread
                 .as_deref()
                 .and_then(host::thread)
@@ -507,7 +537,7 @@ impl Plugin for Conversation {
         let content = match item {
             Item::User(_) if is_auto_compact(thread, id) => auto_compact(thread, id),
             Item::User((text, attachments)) => {
-                let unfolded = self.unfolded.contains(&format!("{thread}|{id}"));
+                let unfolded = self.thread_ui.get(thread).is_some_and(|u| u.unfolded.contains(&id));
                 user_message(
                     thread,
                     id,
@@ -526,7 +556,10 @@ impl Plugin for Conversation {
                 thinking(thread, id, text, streaming, expanded)
             }
             Item::Tool(tool) if tool.name == "AskUserQuestion" => self.question(thread, id, &tool),
-            Item::Tool(_) if let Some(card) = self.cards.get(&format!("{thread}|{id}")) => {
+            Item::Tool(_)
+                if let Some(card) =
+                    self.thread_caches.get(thread).and_then(|c| c.cards.get(id)) =>
+            {
                 preview_card::card(&format!("{thread}|{id}"), card)
             }
             Item::Tool(tool) => {
@@ -549,7 +582,7 @@ impl Plugin for Conversation {
             ),
             Item::Notice((text, false)) if is_divider(thread, id) => divider(&text),
             Item::Notice((text, error)) => {
-                let failed = self.folder_errors.get(&format!("{thread}|{id}"));
+                let failed = self.thread_ui.get(thread).and_then(|u| u.folder_errors.get(&id));
                 notice(text, error, folder_gone_actions(thread, id, failed.map(String::as_str)))
             }
         };
@@ -689,11 +722,17 @@ impl Plugin for Conversation {
                 self.subthreads.on_views_changed(&on_screen);
                 self.note_views(&views);
                 self.sync_keyboard();
+                if self.thread_caches.len() > MAX_OFFSCREEN_CACHES {
+                    self.evict_offscreen_caches_now(None);
+                }
             }
             // A phone closed a Subthreads tab: stop watching its family.
             HostEvent::PhoneViewsChanged => {
                 if self.subthreads.on_phone_views_changed() {
                     self.subscribe(None);
+                }
+                if self.thread_caches.len() > MAX_OFFSCREEN_CACHES {
+                    self.evict_offscreen_caches_now(None);
                 }
             }
             // Views with no thread of their own follow the active one.
@@ -717,9 +756,7 @@ impl Plugin for Conversation {
                 self.subthreads.on_thread_list_changed();
             }
             HostEvent::ThreadDeleted(thread) => {
-                self.drafts.retain(|slot, _| slot_thread(slot) != Some(thread.as_str()));
-                self.earlier_anchor.remove(&thread);
-                self.subthreads.on_thread_deleted(&thread);
+                self.on_thread_deleted(&thread);
             }
             HostEvent::ThreadItemsChanged((thread, _)) => {
                 self.restore_earlier_anchor(&thread);
@@ -737,7 +774,8 @@ impl Plugin for Conversation {
                         else {
                             continue;
                         };
-                        let next = host::thread_items(&thread).last().map_or(0, |k| k.id + 1);
+                        let next =
+                            host::thread_items_tail(&thread, 1).last().map_or(0, |k| k.id + 1);
                         self.visits.unseen(view.id, next);
                     }
                 }
@@ -921,9 +959,28 @@ fn subscribe_header_view(view: &ViewInfo, thread: Option<&str>, ids: &BTreeSet<S
     interests::subscribe_view(view.id, &list);
 }
 
-/// What one view draws from: its own thread, not every one on screen, so
-/// it doesn't render again while another conversation streams. The rest as
-/// in [`Conversation::subscribe`].
+/// What the drawer's Session section draws from: its own thread, models,
+/// plugins (for the cost extension point), paired computer state, and (for
+/// remote threads) that computer's catalog. It does not read transcripts,
+/// views, keybindings, or mentionables.
+fn subscribe_session_view(view: &ViewInfo, thread: Option<&str>) {
+    let is_remote = thread.is_some_and(hal_sdk::is_remote);
+    let own: Vec<&str> = thread.into_iter().collect();
+    let mut list = vec![
+        Interest::threads(Topic::Threads, own),
+        Interest::all(Topic::Models),
+        Interest::all(Topic::Plugins),
+        Interest::channels([hal_sdk::remote::SERVERS_CHANNEL]),
+    ];
+    if is_remote {
+        list.push(Interest::all(Topic::Catalog));
+    }
+    interests::subscribe_view(view.id, &list);
+}
+
+/// What one conversation or transcript view draws from: its own thread, not
+/// every one on screen, so it doesn't render again while another conversation
+/// streams. Does not read `Topic::Models`.
 fn subscribe_view(view: &ViewInfo, thread: Option<&str>) {
     let is_remote = thread.is_some_and(hal_sdk::is_remote);
     let own: Vec<&str> = thread.into_iter().collect();
@@ -934,7 +991,6 @@ fn subscribe_view(view: &ViewInfo, thread: Option<&str>) {
         Interest::all(Topic::Keybindings),
         Interest::all(Topic::Plugins),
         Interest::all(Topic::Mentionables),
-        Interest::all(Topic::Models),
         Interest::channels([hal_sdk::remote::SERVERS_CHANNEL]),
     ];
     if is_remote {
@@ -1125,7 +1181,179 @@ fn question_pending(slot: &str) -> bool {
 
 // ---- Transcript ------------------------------------------------------------------
 
+impl ThreadCache {
+    /// What else an item's row depends on, what it is to `groups`, and
+    /// whether the unread pill counts it (a reply, or a message from
+    /// another thread or session).
+    #[cfg_attr(
+        dylint_lib = "hal_lints",
+        expect(
+            hash_twice,
+            reason = "fast-path get avoids entry overhead on warm cache hits; insert only runs on miss"
+        )
+    )]
+    fn item_info(&mut self, thread: &str, key: &ItemKey) -> (Follows, Kind, bool) {
+        if let Some(&(rev, follows, kind, counts)) = self.live.get(&key.id)
+            && rev == key.rev
+        {
+            return (follows, kind, counts);
+        }
+        let item = host::thread_item(thread, key.id);
+        // A message's sender, and whether it's an automatic compact: read
+        // once, for its row and its landmark.
+        let (sender, auto_compact) = match &item {
+            Some(Item::User(_)) => {
+                let sender = host::item_sender(thread, key.id);
+                let auto = compacts_on_its_own(thread, key.id, sender.as_ref());
+                (sender, auto)
+            }
+            _ => (None, false),
+        };
+        let follows = match &item {
+            Some(Item::Tool(t))
+                if t.name == "AskUserQuestion" && t.permission == PermissionState::Pending =>
+            {
+                Follows::Keyboard
+            }
+            // A tool call without output spins while the thread runs and
+            // goes quiet when it stops, without its own revision changing.
+            Some(Item::Tool(t))
+                if t.output.is_none() && t.permission != PermissionState::Denied =>
+            {
+                Follows::Running
+            }
+            Some(Item::User(_)) if auto_compact => Follows::Next,
+            Some(Item::User((text, _))) if mentions_plugins(text) => Follows::Mentions,
+            _ => Follows::Nothing,
+        };
+        // A preview card stands on its own, out of any group of calls.
+        let kind = if self.cards.note(thread, key.id, item.as_ref()) {
+            Kind::Other
+        } else {
+            item.as_ref().map_or(Kind::Other, item_kind)
+        };
+        self.images.note(thread, key.id, item.as_ref());
+        let landmark = item
+            .as_ref()
+            .and_then(|item| landmark_of(thread, key.id, item, sender.as_ref(), auto_compact));
+        match landmark {
+            Some(landmark) => self.landmarks.insert(key.id, landmark),
+            None => self.landmarks.remove(&key.id),
+        };
+        let counts = match &item {
+            Some(Item::Assistant(_)) => true,
+            Some(Item::User(_)) => !auto_compact && sender.as_ref().is_some_and(incoming),
+            _ => false,
+        };
+        self.live.insert(key.id, (key.rev, follows, kind, counts));
+        (follows, kind, counts)
+    }
+
+    /// The transcript's rows and per-item info, computed in one pass over
+    /// `items` without allocating string keys.
+    fn rows_with_info(
+        &mut self,
+        thread: &str,
+        items: &[ItemKey],
+        folded_groups: Option<&HashMap<u64, bool>>,
+    ) -> (Vec<Row>, Vec<(Follows, Kind, bool)>) {
+        let mut infos = Vec::with_capacity(items.len());
+        let mut kinds = Vec::with_capacity(items.len());
+        for key in items {
+            let info = self.item_info(thread, key);
+            kinds.push(info.1);
+            infos.push(info);
+        }
+        let groups = groups::find(&kinds);
+        let rows = groups::rows(items.len(), &groups, &|first, foldable| {
+            folded_groups.and_then(|map| map.get(&items[first].id)).copied().unwrap_or(foldable)
+        });
+        (rows, infos)
+    }
+}
+
 impl Conversation {
+    fn cache_mut(&mut self, thread: &str) -> &mut ThreadCache {
+        self.cache_clock += 1;
+        let clock = self.cache_clock;
+        let cache = self.thread_caches.entry(thread.to_owned()).or_default();
+        cache.last_used = clock;
+        cache
+    }
+
+    /// Evict oldest off-screen caches only when a brand-new thread is about to
+    /// be cached and the cache is at or above [`MAX_OFFSCREEN_CACHES`], so
+    /// already-cached streaming threads never call `host::views()`/`offscreen()`.
+    fn ensure_cache_budget(&mut self, thread: &str) {
+        if !self.thread_caches.contains_key(thread)
+            && self.thread_caches.len() >= MAX_OFFSCREEN_CACHES
+        {
+            self.evict_offscreen_caches_now(Some(thread));
+        }
+    }
+
+    fn on_thread_deleted(&mut self, thread: &str) {
+        self.thread_caches.remove(thread);
+        self.thread_ui.remove(thread);
+        self.docked.retain(|k, _| k.rsplit_once('|').is_none_or(|(_, t)| t != thread));
+        self.drafts.retain(|slot, _| slot_thread(slot) != Some(thread));
+        self.earlier_anchor.remove(thread);
+        self.subthreads.on_thread_deleted(thread);
+    }
+
+    fn active_cache_threads(&self, current: Option<&str>) -> HashSet<String> {
+        let mut active: HashSet<String> = self
+            .on_screen
+            .iter()
+            .chain(self.views.values())
+            .cloned()
+            .chain(current.map(str::to_owned))
+            .collect();
+        for v in host::views().into_iter().chain(host::phone_views()) {
+            if let Some(t) = explicit_thread(&v.reference, &v.props) {
+                active.insert(t);
+            }
+        }
+        for reference in host::offscreen() {
+            if let Some(t) =
+                Ref::parse(&reference).and_then(|r| r.id_of(Ref::THREAD).map(str::to_owned))
+            {
+                active.insert(t);
+            }
+        }
+        active
+    }
+
+    fn evict_offscreen_caches_now(&mut self, current: Option<&str>) {
+        if self.thread_caches.len() <= MAX_OFFSCREEN_CACHES {
+            return;
+        }
+        let protected = self.active_cache_threads(current);
+        self.evict_offscreen_caches(&protected);
+    }
+
+    /// Cap off-screen [`ThreadCache`]s at [`MAX_OFFSCREEN_CACHES`], keeping
+    /// every thread in `protected` plus the most recently used off-screen
+    /// threads. Persisted UI state (`drawers`, `docked`, `drafts`) is untouched.
+    fn evict_offscreen_caches(&mut self, protected: &HashSet<String>) {
+        let offscreen_count =
+            self.thread_caches.keys().filter(|t| !protected.contains(t.as_str())).count();
+        if offscreen_count <= MAX_OFFSCREEN_CACHES {
+            return;
+        }
+        let mut candidates: Vec<(u64, String)> = self
+            .thread_caches
+            .iter()
+            .filter(|(t, _)| !protected.contains(t.as_str()))
+            .map(|(t, c)| (c.last_used, t.clone()))
+            .collect();
+        candidates.sort_by_key(|(used, _)| *used);
+        let drop_count = candidates.len() - MAX_OFFSCREEN_CACHES;
+        for (_, thread) in candidates.into_iter().take(drop_count) {
+            self.thread_caches.remove(&thread);
+        }
+    }
+
     fn start_load_earlier(&mut self, thread: &str) {
         let ready = hal_sdk::remote::supports(thread, "load-earlier")
             && host::thread_presence(thread) == host::Existence::Present
@@ -1172,37 +1400,84 @@ impl Conversation {
     /// The host says which row is the lowest on screen in a transcript:
     /// mark what's above it read, unless the visit still holds.
     fn list_seen(&mut self, seen: &ListSeenEvent) {
-        let Some(thread) = self.visits.get_mut(seen.view).map(|v| v.thread.clone()) else {
+        self.list_seen_with(
+            seen,
+            host::thread_items,
+            |thread| host::thread_items_tail(thread, 1),
+            |thread| host::thread(thread).map_or(u64::MAX, |t| t.unread_from),
+            |thread, id| {
+                matches!(host::thread_item(thread, id), Some(Item::User(_)))
+                    && typed_by_user(host::item_sender(thread, id).as_ref())
+            },
+            host::mark_read,
+        );
+    }
+
+    /// Core of [`Self::list_seen`] with injectable host reads/writes for unit
+    /// testing. Fast-paths `end@{id}` and `DIVIDER` keys so they skip fetching
+    /// full `thread_items` and rebuilding `rows`.
+    fn list_seen_with(
+        &mut self,
+        seen: &ListSeenEvent,
+        mut fetch_items: impl FnMut(&str) -> Vec<ItemKey>,
+        mut fetch_tail: impl FnMut(&str) -> Vec<ItemKey>,
+        mut fetch_unread_from: impl FnMut(&str) -> u64,
+        mut is_user_reply: impl FnMut(&str, u64) -> bool,
+        mut mark_read: impl FnMut(&str, u64),
+    ) {
+        let Some((thread, divider, held, since)) =
+            self.visits.get_mut(seen.view).map(|v| (v.thread.clone(), v.divider, v.held, v.since))
+        else {
             return;
         };
-        let Some(key) = seen.key.strip_prefix(&format!("{thread}|")) else { return };
+        let Some(key) = seen.key.strip_prefix(thread.as_str()).and_then(|s| s.strip_prefix('|'))
+        else {
+            return;
+        };
         // Still growing: what's on screen says nothing about older items.
-        if seen.list != transcript_list(&thread) || self.growing.contains_key(&thread) {
+        if seen.list != transcript_list(&thread)
+            || self.thread_caches.get(&thread).is_some_and(|c| c.growing.is_some())
+        {
             return;
         }
-        let items = host::thread_items(&thread);
-        let rows = self.rows(&thread, &items);
-        let Some(visit) = self.visits.get_mut(seen.view) else { return };
-        let through = unread::read_through(key, &rows, &items, visit.divider);
-        let unread_from = host::thread(&thread).map_or(u64::MAX, |t| t.unread_from);
+        let mut loaded_items: Option<Vec<ItemKey>> = None;
+        let through = match unread::read_through_fast(key, divider) {
+            unread::FastReadThrough::Resolved(fast) => fast,
+            unread::FastReadThrough::NeedsRows => {
+                let items = fetch_items(&thread);
+                let rows = self.rows(&thread, &items);
+                let through = unread::read_through(key, &rows, &items, divider);
+                loaded_items = Some(items);
+                through
+            }
+        };
+        let unread_from = fetch_unread_from(&thread);
         let at_end = key.split('@').next() == Some(unread::END);
         // A message of the user's own sent during the visit (here or on
         // their phone): only looked for while it holds.
-        let replied = visit.held && {
-            let first = items.partition_point(|k| k.id < visit.since);
-            items[first..].iter().rev().any(|k| {
-                matches!(host::thread_item(&thread, k.id), Some(Item::User(_)))
-                    && typed_by_user(host::item_sender(&thread, k.id).as_ref())
-            })
+        let replied = held && {
+            let has_since = match &loaded_items {
+                Some(items) => items.last().is_some_and(|k| k.id >= since),
+                None => fetch_tail(&thread).last().is_some_and(|k| k.id >= since),
+            };
+            if has_since {
+                let items = loaded_items.get_or_insert_with(|| fetch_items(&thread));
+                let first = items.partition_point(|k| k.id < since);
+                items[first..].iter().rev().any(|k| is_user_reply(&thread, k.id))
+            } else {
+                false
+            }
         };
+        let Some(visit) = self.visits.get_mut(seen.view) else { return };
         if let Some(item) = visit.seen(through, seen.scrolled, at_end, replied)
             && item.checked_add(1).is_some_and(|next| next > unread_from)
         {
-            host::mark_read(&thread, item);
+            mark_read(&thread, item);
         }
     }
 
     fn transcript(&mut self, view: u64, thread: &str) -> El {
+        self.ensure_cache_budget(thread);
         let is_remote = hal_sdk::is_remote(thread);
         let items = if is_remote {
             host::thread_items(thread)
@@ -1236,7 +1511,7 @@ impl Conversation {
             }
             let banner = remote::classify_banner(presence, server.as_ref(), unknown, ts.as_ref());
             let running = host::thread(thread).is_some_and(|t| t.status == ThreadStatus::Running);
-            let rows = self.rows(thread, &items);
+            let (rows, infos) = self.rows_with_info(thread, &items);
             let mut keys: Vec<String> = Vec::with_capacity(rows.len() + 2);
             let has_earlier = remote::has_earlier_row(thread, ts.as_ref());
             if has_earlier
@@ -1247,7 +1522,7 @@ impl Conversation {
             }
             // Turns count from the thread's start, which isn't here yet.
             self.set_marks(view, thread, &items, &rows, keys.len(), !has_earlier, None);
-            keys.extend(self.row_keys(thread, &items, &rows, running));
+            keys.extend(self.row_keys_with_info(thread, &items, &rows, &infos, running));
             keys.push(format!("{thread}|end"));
             let max_w = self.width.max_w();
             return div()
@@ -1299,15 +1574,15 @@ impl Conversation {
         let info = host::thread(thread);
         let running = info.as_ref().is_some_and(|t| t.status == ThreadStatus::Running);
         let unread_from = info.as_ref().map_or(u64::MAX, |t| t.unread_from);
-        let rows = self.rows(thread, &items);
-        let mut keys = self.row_keys(thread, &items, &rows, running);
+        let (rows, infos) = self.rows_with_info(thread, &items);
+        let mut keys = self.row_keys_with_info(thread, &items, &rows, &infos, running);
         // Only the unread items are looked at: usually a few.
-        let new = unread::count(&items, |ix| self.item_info(thread, &items[ix]).2, unread_from);
+        let new = unread::count(&items, |ix| infos[ix].2, unread_from);
         // Messages that came while the window was in the background start a
         // new visit; the rows the user had in view stay put otherwise.
         let came_away = self.visits.away(view).is_some_and(|since| {
             let since = since.max(unread_from);
-            unread::count(&items, |ix| self.item_info(thread, &items[ix]).2, since) > 0
+            unread::count(&items, |ix| infos[ix].2, since) > 0
         });
         // A new visit's divider skips the turn's end of a reply already read.
         let from = if new > 0 && self.visits.starts(view, thread, came_away) {
@@ -1366,14 +1641,9 @@ impl Conversation {
         numbered: bool,
         divider: Option<usize>,
     ) {
-        let found = &self.landmarks;
-        // One key for every row's lookup: "<thread>|<item>".
-        let mut slot = format!("{thread}|");
-        let prefix = slot.len();
+        let found = self.thread_caches.get(thread).map(|c| &c.landmarks);
         let mut marks = landmarks::marks(rows, first_row, numbered, |ix| {
-            slot.truncate(prefix);
-            write!(slot, "{}", items[ix].id).ok()?;
-            found.get(&slot)
+            found.and_then(|map| map.get(&items[ix].id))
         });
         if let Some(row) = divider {
             landmarks::with_divider(&mut marks, first_row + row);
@@ -1388,19 +1658,19 @@ impl Conversation {
     /// that ends a group of calls (within a frame's batch), so growing doesn't
     /// change the group the top row shows. 0 once it's whole.
     fn shown_from(&mut self, thread: &str, items: &[ItemKey]) -> usize {
-        if self.whole.contains(thread) {
+        if self.thread_caches.get(thread).is_some_and(|c| c.whole) {
             return 0;
         }
-        let drawn_from =
-            self.growing.get(thread).map(|&oldest| items.partition_point(|k| k.id < oldest));
+        let cache = self.cache_mut(thread);
+        let drawn_from = cache.growing.map(|oldest| items.partition_point(|k| k.id < oldest));
         let start = grow_from(items.len(), drawn_from, |ix| {
-            self.item_info(thread, &items[ix]).1 == Kind::Other
+            cache.item_info(thread, &items[ix]).1 == Kind::Other
         });
         if start == 0 {
-            self.growing.remove(thread);
-            self.whole.insert(thread.to_owned());
+            cache.growing = None;
+            cache.whole = true;
         } else {
-            self.growing.insert(thread.to_owned(), items[start].id);
+            cache.growing = Some(items[start].id);
             host::request_render();
         }
         start
@@ -1410,20 +1680,22 @@ impl Conversation {
     /// which the host reads first. Once the rest is in (`thread-items-changed`),
     /// it grows from there, as `shown_from` does.
     fn loading_transcript(&mut self, thread: &str) -> El {
+        self.ensure_cache_budget(thread);
         let held = host::thread_items_tail(thread, u32::MAX);
         // Where a group of calls ends, as `shown_from` starts; and never on
         // the first item held unless it's the thread's first, so every row
         // drawn has the item before it (a turn's end looks at it).
-        let mut start =
-            grow_from(held.len(), None, |ix| self.item_info(thread, &held[ix]).1 == Kind::Other);
         let whole = usize::try_from(host::thread_item_count(thread)).unwrap_or(usize::MAX);
+        let cache = self.cache_mut(thread);
+        let mut start =
+            grow_from(held.len(), None, |ix| cache.item_info(thread, &held[ix]).1 == Kind::Other);
         if held.len() < whole {
             start = start.max(1);
         }
         let shown = held.get(start..).unwrap_or_default();
         if let Some(first) = shown.first() {
-            self.whole.remove(thread);
-            self.growing.insert(thread.to_owned(), first.id);
+            cache.whole = false;
+            cache.growing = Some(first.id);
         }
         self.growing_transcript(thread, shown)
     }
@@ -1434,8 +1706,8 @@ impl Conversation {
     /// older unread reply isn't passed over.
     fn growing_transcript(&mut self, thread: &str, shown: &[ItemKey]) -> El {
         let running = host::thread(thread).is_some_and(|t| t.status == ThreadStatus::Running);
-        let rows = self.rows(thread, shown);
-        let mut keys = self.row_keys(thread, shown, &rows, running);
+        let (rows, infos) = self.rows_with_info(thread, shown);
+        let mut keys = self.row_keys_with_info(thread, shown, &rows, &infos, running);
         let last = shown.last().map_or(0, |k| k.id);
         keys.push(format!("{thread}|{}@{last}", unread::END));
         // The host reads `report_seen` only when it first makes the list, so
@@ -1454,144 +1726,96 @@ impl Conversation {
         }
     }
 
-    /// The list keys of `rows` of `items`.
-    fn row_keys(
-        &mut self,
+    /// The list keys of `rows` of `items`, reusing `infos` computed by
+    /// [`Self::rows_with_info`] so `item_info` is never looked up twice and
+    /// `thread_caches` is looked up once outside the loop.
+    fn row_keys_with_info(
+        &self,
         thread: &str,
         items: &[ItemKey],
         rows: &[Row],
+        infos: &[(Follows, Kind, bool)],
         running: bool,
     ) -> Vec<String> {
+        let ui = self.thread_ui.get(thread);
+        let width = self.width;
+        let width_tag = width.key_tag();
+        let mentions_rev = self.mentions_rev;
+        let keys_rev = self.keys_rev;
+        let has_keyboard = self.keyboard.as_deref() == Some(thread);
+        let drafts = (!self.drafts.is_empty()).then_some(&self.drafts);
+        let unfolded = ui.filter(|u| !u.unfolded.is_empty()).map(|u| &u.unfolded);
+        let folder_errors = ui.filter(|u| !u.folder_errors.is_empty()).map(|u| &u.folder_errors);
+        let mut draft_slot = String::new();
         rows.iter()
             .map(|row| match row {
-                &Row::Item(ix) => self.row_key(thread, &items[ix], items.get(ix + 1), running),
+                &Row::Item(ix) => {
+                    let key = &items[ix];
+                    let follows = infos[ix].0;
+                    let mut out = String::with_capacity(thread.len() + 24);
+                    write!(out, "{thread}|{}@{}", key.id, key.rev).ok();
+                    match follows {
+                        Follows::Nothing => {}
+                        Follows::Mentions => {
+                            write!(out, "~m{mentions_rev}").ok();
+                        }
+                        Follows::Keyboard => {
+                            let lit = if has_keyboard { "*" } else { "" };
+                            write!(out, "~k{keys_rev}{lit}").ok();
+                        }
+                        Follows::Running => out.push_str(if running { "~r" } else { "~i" }),
+                        // "Compacting…" until its turn ends, then how it went.
+                        Follows::Next => match items.get(ix + 1) {
+                            Some(next) => {
+                                write!(out, "~n{}.{}", next.id, next.rev).ok();
+                            }
+                            None => out.push_str(if running { "~r" } else { "~i" }),
+                        },
+                    }
+                    if let Some(drafts) = drafts {
+                        draft_slot.clear();
+                        write!(draft_slot, "{thread}|{}", key.id).ok();
+                        if let Some(draft) = drafts.get(&draft_slot) {
+                            write!(out, "#q{}", draft.rev).ok();
+                        }
+                    }
+                    if unfolded.is_some_and(|set| set.contains(&key.id)) {
+                        out.push_str("#u");
+                    }
+                    if let Some(err) = folder_errors.and_then(|map| map.get(&key.id)) {
+                        write!(out, "#f{}", err.len()).ok();
+                    }
+                    // Rows are cached by key: a new width draws them again.
+                    if !width_tag.is_empty() {
+                        write!(out, "#{width_tag}").ok();
+                    }
+                    out
+                }
                 Row::Header { group, folded } => {
-                    group_key(thread, items, group, *folded, running, self.width)
+                    group_key(thread, items, group, *folded, running, width)
                 }
             })
             .collect()
     }
 
-    /// The transcript's rows: its items, with groups of tool calls folded.
-    fn rows(&mut self, thread: &str, items: &[ItemKey]) -> Vec<Row> {
-        let kinds: Vec<Kind> = items.iter().map(|key| self.item_info(thread, key).1).collect();
-        let groups = groups::find(&kinds);
-        groups::rows(items.len(), &groups, &|first, foldable| {
-            self.folded_groups
-                .get(&format!("{thread}|{}", items[first].id))
-                .copied()
-                .unwrap_or(foldable)
-        })
-    }
-
-    /// What else an item's row depends on, what it is to `groups`, and
-    /// whether the unread pill counts it (a reply, or a message from
-    /// another thread or session).
-    #[cfg_attr(
-        dylint_lib = "hal_lints",
-        expect(hash_twice, reason = "the slot is read by the cards, images and landmarks first")
-    )]
-    fn item_info(&mut self, thread: &str, key: &ItemKey) -> (Follows, Kind, bool) {
-        let slot = format!("{thread}|{}", key.id);
-        if let Some(&(rev, follows, kind, counts)) = self.live.get(&slot)
-            && rev == key.rev
-        {
-            return (follows, kind, counts);
-        }
-        let item = host::thread_item(thread, key.id);
-        // A message's sender, and whether it's an automatic compact: read
-        // once, for its row and its landmark.
-        let (sender, auto_compact) = match &item {
-            Some(Item::User(_)) => {
-                let sender = host::item_sender(thread, key.id);
-                let auto = compacts_on_its_own(thread, key.id, sender.as_ref());
-                (sender, auto)
-            }
-            _ => (None, false),
-        };
-        let follows = match &item {
-            Some(Item::Tool(t))
-                if t.name == "AskUserQuestion" && t.permission == PermissionState::Pending =>
-            {
-                Follows::Keyboard
-            }
-            // A tool call without output spins while the thread runs and
-            // goes quiet when it stops, without its own revision changing.
-            Some(Item::Tool(t))
-                if t.output.is_none() && t.permission != PermissionState::Denied =>
-            {
-                Follows::Running
-            }
-            Some(Item::User(_)) if auto_compact => Follows::Next,
-            Some(Item::User((text, _))) if mentions_plugins(text) => Follows::Mentions,
-            _ => Follows::Nothing,
-        };
-        // A preview card stands on its own, out of any group of calls.
-        let kind = if self.cards.note(&slot, item.as_ref()) {
-            Kind::Other
-        } else {
-            item.as_ref().map_or(Kind::Other, item_kind)
-        };
-        self.images.note(&slot, item.as_ref());
-        let landmark = item
-            .as_ref()
-            .and_then(|item| landmark_of(thread, key.id, item, sender.as_ref(), auto_compact));
-        match landmark {
-            Some(landmark) => self.landmarks.insert(slot.clone(), landmark),
-            None => self.landmarks.remove(&slot),
-        };
-        let counts = match &item {
-            Some(Item::Assistant(_)) => true,
-            Some(Item::User(_)) => !auto_compact && sender.as_ref().is_some_and(incoming),
-            _ => false,
-        };
-        self.live.insert(slot, (key.rev, follows, kind, counts));
-        (follows, kind, counts)
-    }
-
-    fn row_key(
+    /// The transcript's rows and per-item info: its items, with groups of tool
+    /// calls folded.
+    fn rows_with_info(
         &mut self,
         thread: &str,
-        key: &ItemKey,
-        next: Option<&ItemKey>,
-        running: bool,
-    ) -> String {
-        let slot = format!("{thread}|{}", key.id);
-        let (follows, ..) = self.item_info(thread, key);
-        let mut out = format!("{slot}@{}", key.rev);
-        match follows {
-            Follows::Nothing => {}
-            Follows::Mentions => {
-                write!(out, "~m{}", self.mentions_rev).ok();
-            }
-            Follows::Keyboard => {
-                let lit = if self.keyboard.as_deref() == Some(thread) { "*" } else { "" };
-                write!(out, "~k{}{lit}", self.keys_rev).ok();
-            }
-            Follows::Running => out.push_str(if running { "~r" } else { "~i" }),
-            // "Compacting…" until its turn ends, then how it went.
-            Follows::Next => match next {
-                Some(next) => {
-                    write!(out, "~n{}.{}", next.id, next.rev).ok();
-                }
-                None => out.push_str(if running { "~r" } else { "~i" }),
-            },
-        }
-        if let Some(draft) = self.drafts.get(&slot) {
-            write!(out, "#q{}", draft.rev).ok();
-        }
-        if self.unfolded.contains(&slot) {
-            out.push_str("#u");
-        }
-        if let Some(err) = self.folder_errors.get(&slot) {
-            write!(out, "#f{}", err.len()).ok();
-        }
-        // Rows are cached by key: a new width draws them again.
-        let tag = self.width.key_tag();
-        if !tag.is_empty() {
-            write!(out, "#{tag}").ok();
-        }
-        out
+        items: &[ItemKey],
+    ) -> (Vec<Row>, Vec<(Follows, Kind, bool)>) {
+        self.cache_clock += 1;
+        let clock = self.cache_clock;
+        let cache = self.thread_caches.entry(thread.to_owned()).or_default();
+        cache.last_used = clock;
+        let folded_groups = self.thread_ui.get(thread).map(|u| &u.folded_groups);
+        cache.rows_with_info(thread, items, folded_groups)
+    }
+
+    /// The transcript's rows: its items, with groups of tool calls folded.
+    fn rows(&mut self, thread: &str, items: &[ItemKey]) -> Vec<Row> {
+        self.rows_with_info(thread, items).0
     }
 
     fn action(&mut self, action: &str) {
@@ -1636,7 +1860,7 @@ impl Conversation {
                     return;
                 };
                 visit.jump();
-                if let Some(last) = host::thread_items(&visit.thread).last() {
+                if let Some(last) = host::thread_items_tail(&visit.thread, 1).last() {
                     host::mark_read(&visit.thread, last.id);
                 }
                 host::request_render();
@@ -1697,11 +1921,16 @@ impl Conversation {
             }
             // "group:<thread>|<first item>|<1 if folded now>"
             "group" => {
-                self.folded_groups.insert(slot, parts.next() != Some("1"));
+                self.thread_ui
+                    .entry(thread.to_owned())
+                    .or_default()
+                    .folded_groups
+                    .insert(id, parts.next() != Some("1"));
             }
             "fold" => {
-                if !self.unfolded.remove(&slot) {
-                    self.unfolded.insert(slot);
+                let unfolded = &mut self.thread_ui.entry(thread.to_owned()).or_default().unfolded;
+                if !unfolded.remove(&id) {
+                    unfolded.insert(id);
                 }
             }
             // The notice that the thread's folder is gone: make the
@@ -1720,11 +1949,17 @@ impl Conversation {
                 let Some(to) = to else { return };
                 match host::move_thread_to_folder(thread, &to) {
                     Ok(()) => {
-                        self.folder_errors.remove(&slot);
+                        if let Some(ui) = self.thread_ui.get_mut(thread) {
+                            ui.folder_errors.remove(&id);
+                        }
                     }
                     Err(err) => {
                         host::log(&format!("couldn't move thread {thread} to {to}: {err}"));
-                        self.folder_errors.insert(slot, err);
+                        self.thread_ui
+                            .entry(thread.to_owned())
+                            .or_default()
+                            .folder_errors
+                            .insert(id, err);
                     }
                 }
             }
@@ -1762,7 +1997,11 @@ impl Conversation {
             }
             "fork-at" => fork_at(thread, id),
             // "preview-card:<thread>|<item>[|<n>]": a preview card's set again.
-            "preview-card" => self.cards.open(&slot, parts.next().and_then(|n| n.parse().ok())),
+            "preview-card" => {
+                if let Some(cache) = self.thread_caches.get(thread) {
+                    cache.cards.open(id, parts.next().and_then(|n| n.parse().ok()));
+                }
+            }
             // "preview:<thread>|<item>|<n>": the item's n-th image, full size.
             "preview" => {
                 self.preview_images(
@@ -4278,13 +4517,20 @@ impl Conversation {
         let mut rows = self.rows(thread, &items);
         // Every item is worked out now: draw it whole, so the row found here
         // is the row the next render draws (also for a thread not drawn yet).
-        self.growing.remove(thread.as_str());
-        self.whole.insert(thread.clone());
+        {
+            let cache = self.cache_mut(thread);
+            cache.growing = None;
+            cache.whole = true;
+        }
         let mut row = find(&rows).ok_or_else(|| format!("Item {item} isn't in the transcript."))?;
         // In a folded group: unfold it and go to the item's own row, as the
         // rows will be once it's open.
         if let Some(Row::Header { group, folded: true }) = rows.get(row) {
-            self.folded_groups.insert(format!("{thread}|{}", items[group.items.start].id), false);
+            self.thread_ui
+                .entry(thread.clone())
+                .or_default()
+                .folded_groups
+                .insert(items[group.items.start].id, false);
             host::request_render();
             rows = self.rows(thread, &items);
             row = find(&rows).ok_or_else(|| format!("Item {item} isn't in the transcript."))?;
@@ -5125,6 +5371,247 @@ mod tests {
                 || Some("t1".into()),
             ),
             Some("t1".into())
+        );
+    }
+
+    #[test]
+    fn list_seen_fast_paths_end_and_divider_without_full_transcript_read() {
+        let thread = "t-fast";
+        let list = transcript_list(thread);
+        let items: Vec<ItemKey> = (0..1_000).map(|id| ItemKey { id, rev: 1 }).collect();
+        let mut conv = Conversation::default();
+        {
+            let cache = conv.cache_mut(thread);
+            for &k in &items {
+                let kind =
+                    if (10..15).contains(&k.id) { Kind::Call(Call::Ok) } else { Kind::Other };
+                cache.live.insert(k.id, (k.rev, Follows::Nothing, kind, false));
+            }
+        }
+        // Unheld visit: 100 `end@{id}` calls do 0 full `thread_items` fetches.
+        conv.visits.visit(1, thread, 0, 0, false);
+        let mut full_fetches = 0usize;
+        let mut marked = Vec::new();
+        for id in 900..1_000u64 {
+            let ev = ListSeenEvent {
+                view: 1,
+                list: list.clone(),
+                key: format!("{thread}|end@{id}"),
+                scrolled: false,
+            };
+            conv.list_seen_with(
+                &ev,
+                |_| {
+                    full_fetches += 1;
+                    items.clone()
+                },
+                |_| vec![*items.last().unwrap()],
+                |_| 0,
+                |_, _| false,
+                |_, item| marked.push(item),
+            );
+        }
+        assert_eq!(full_fetches, 0, "end@{{id}} must not fetch full thread_items");
+        assert_eq!(marked.len(), 100);
+        assert_eq!(*marked.last().unwrap(), 999);
+
+        // Held visit with divider: DIVIDER and end@{id} skip full fetches when
+        // no new items arrived since `visit.since`, and preserve hold semantics.
+        let v = conv.visits.visit(2, thread, 500, 3, false);
+        v.since = 1_000;
+        let mut full_fetches_held = 0usize;
+        let mut marked_held = Vec::new();
+        let divider_ev = ListSeenEvent {
+            view: 2,
+            list: list.clone(),
+            key: format!("{thread}|{}w2", unread::DIVIDER),
+            scrolled: false,
+        };
+        conv.list_seen_with(
+            &divider_ev,
+            |_| {
+                full_fetches_held += 1;
+                items.clone()
+            },
+            |_| vec![ItemKey { id: 999, rev: 1 }],
+            |_| 500,
+            |_, _| false,
+            |_, item| marked_held.push(item),
+        );
+        assert_eq!(full_fetches_held, 0, "DIVIDER must not fetch full thread_items");
+        assert!(marked_held.is_empty(), "held visit marks nothing on opening report");
+
+        // Scrolling to `end@999` ends the hold without fetching full items.
+        let end_scroll_ev =
+            ListSeenEvent { view: 2, list, key: format!("{thread}|end@999"), scrolled: true };
+        conv.list_seen_with(
+            &end_scroll_ev,
+            |_| {
+                full_fetches_held += 1;
+                items.clone()
+            },
+            |_| vec![ItemKey { id: 999, rev: 1 }],
+            |_| 500,
+            |_, _| false,
+            |_, item| marked_held.push(item),
+        );
+        assert_eq!(full_fetches_held, 0);
+        assert_eq!(marked_held, [999]);
+    }
+
+    #[test]
+    fn list_seen_handles_held_reply_and_item_or_group_keys() {
+        let thread = "t-rows";
+        let list = transcript_list(thread);
+        let items: Vec<ItemKey> = (0..1_000).map(|id| ItemKey { id, rev: 1 }).collect();
+        let mut conv = Conversation::default();
+        {
+            let cache = conv.cache_mut(thread);
+            for &k in &items {
+                let kind =
+                    if (10..15).contains(&k.id) { Kind::Call(Call::Ok) } else { Kind::Other };
+                cache.live.insert(k.id, (k.rev, Follows::Nothing, kind, false));
+            }
+        }
+        // Held visit where the user sent a reply after `since`: fetches items
+        // to detect the reply and releases the hold.
+        let v = conv.visits.visit(3, thread, 500, 2, false);
+        v.since = 998;
+        let mut marked_reply = Vec::new();
+        let end_reply_ev = ListSeenEvent {
+            view: 3,
+            list: list.clone(),
+            key: format!("{thread}|end@999"),
+            scrolled: false,
+        };
+        conv.list_seen_with(
+            &end_reply_ev,
+            |_| items.clone(),
+            |_| vec![ItemKey { id: 999, rev: 1 }],
+            |_| 500,
+            |_, id| id == 999,
+            |_, item| marked_reply.push(item),
+        );
+        assert_eq!(marked_reply, [999]);
+
+        // Normal item key and folded group key fall back to `rows` and mark
+        // through the exact item or group end.
+        conv.visits.visit(4, thread, 0, 0, false);
+        let mut marked_rows = Vec::new();
+        for key in [format!("{thread}|5@1"), format!("{thread}|g:10:14:5:ok:f:1")] {
+            let ev = ListSeenEvent { view: 4, list: list.clone(), key, scrolled: false };
+            conv.list_seen_with(
+                &ev,
+                |_| items.clone(),
+                |_| vec![ItemKey { id: 999, rev: 1 }],
+                |_| 0,
+                |_, _| false,
+                |_, item| marked_rows.push(item),
+            );
+        }
+        assert_eq!(marked_rows, [5, 14]);
+    }
+
+    #[test]
+    fn thread_deleted_and_offscreen_eviction_bound_caches_and_preserve_drawers() {
+        let mut conv = Conversation::default();
+        let protected: HashSet<String> =
+            ["t-0", "t-1", "t-2"].into_iter().map(str::to_owned).collect();
+
+        for i in 0..50usize {
+            let id = format!("t-{i}");
+            {
+                let cache = conv.cache_mut(&id);
+                cache.live.insert(1, (1, Follows::Nothing, Kind::Other, false));
+                cache.whole = true;
+            }
+            {
+                let ui = conv.thread_ui.entry(id.clone()).or_default();
+                ui.unfolded.insert(1);
+                ui.folded_groups.insert(2, true);
+                ui.folder_errors.insert(3, "missing".into());
+            }
+            conv.drawers.insert(id.clone(), "hal.conversation/session".into());
+            conv.docked.insert(format!("pane:p1|{id}"), true);
+            conv.evict_offscreen_caches(&protected);
+        }
+
+        // Bounded: 3 protected + at most MAX_OFFSCREEN_CACHES (16) off-screen.
+        assert_eq!(conv.thread_caches.len(), protected.len() + MAX_OFFSCREEN_CACHES);
+        // Protected (mounted / offscreen / phone) threads are preserved.
+        for p in &protected {
+            assert!(conv.thread_caches.contains_key(p), "protected {p} must remain cached");
+        }
+        // Most recent 16 off-screen threads (t-34..t-50) are kept; oldest (t-3..t-34) evicted.
+        assert!(!conv.thread_caches.contains_key("t-3"));
+        assert!(!conv.thread_caches.contains_key("t-33"));
+        assert!(conv.thread_caches.contains_key("t-34"));
+        assert!(conv.thread_caches.contains_key("t-49"));
+        // User fold choices, folder errors, `drawers`, and `docked` survive off-screen eviction.
+        assert_eq!(conv.thread_ui.len(), 50);
+        assert!(conv.thread_ui["t-3"].unfolded.contains(&1));
+        assert_eq!(conv.thread_ui["t-3"].folded_groups.get(&2), Some(&true));
+        assert_eq!(
+            conv.thread_ui["t-3"].folder_errors.get(&3).map(String::as_str),
+            Some("missing")
+        );
+        assert_eq!(conv.drawers.len(), 50);
+        assert_eq!(conv.docked.len(), 50);
+
+        // `ThreadDeleted` removes caches, fold choices, docked, drafts, and anchors,
+        // while leaving `drawers` untouched so archive + unarchive keeps the drawer open.
+        conv.drafts.insert("t-49|1".into(), Draft::default());
+        conv.drafts.insert("t-0|1".into(), Draft::default());
+        conv.earlier_anchor
+            .insert("t-49".into(), remote::EarlierAnchor { item_id: 1, saw_loading: false });
+        conv.on_thread_deleted("t-49");
+        assert!(!conv.thread_caches.contains_key("t-49"));
+        assert!(!conv.thread_ui.contains_key("t-49"));
+        assert!(conv.drawers.contains_key("t-49"));
+        assert!(!conv.docked.contains_key("pane:p1|t-49"));
+        assert!(!conv.drafts.contains_key("t-49|1"));
+        assert!(!conv.earlier_anchor.contains_key("t-49"));
+        // Unrelated thread state stays intact.
+        assert!(conv.thread_caches.contains_key("t-0"));
+        assert!(conv.thread_ui.contains_key("t-0"));
+        assert!(conv.drawers.contains_key("t-0"));
+        assert!(conv.docked.contains_key("pane:p1|t-0"));
+        assert!(conv.drafts.contains_key("t-0|1"));
+    }
+
+    #[test]
+    fn row_keys_with_info_preserves_unfolded_errors_drafts_and_width_tags() {
+        let thread = "t-keys";
+        let items =
+            vec![ItemKey { id: 1, rev: 2 }, ItemKey { id: 2, rev: 5 }, ItemKey { id: 3, rev: 1 }];
+        let mut conv = Conversation {
+            width: width::Width::Wide,
+            keyboard: Some(thread.into()),
+            keys_rev: 7,
+            ..Conversation::default()
+        };
+        conv.drafts.insert(format!("{thread}|2"), Draft { rev: 9, ..Draft::default() });
+        {
+            let cache = conv.cache_mut(thread);
+            cache.live.insert(1, (2, Follows::Nothing, Kind::Other, false));
+            cache.live.insert(2, (5, Follows::Keyboard, Kind::Other, false));
+            cache.live.insert(3, (1, Follows::Running, Kind::Other, false));
+        }
+        {
+            let ui = conv.thread_ui.entry(thread.to_owned()).or_default();
+            ui.unfolded.insert(1);
+            ui.folder_errors.insert(3, "gone".into());
+        }
+        let (rows, infos) = conv.rows_with_info(thread, &items);
+        let keys = conv.row_keys_with_info(thread, &items, &rows, &infos, true);
+        let tag = conv.width.key_tag();
+        assert_eq!(
+            keys,
+            vec![
+                format!("{thread}|1@2#u#{tag}"),
+                format!("{thread}|2@5~k7*#q9#{tag}"),
+                format!("{thread}|3@1~r#f4#{tag}"),
+            ]
         );
     }
 }
