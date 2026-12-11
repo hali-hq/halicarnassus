@@ -1961,6 +1961,7 @@ impl Host for HostState {
         self.kv.get(&key).cloned()
     }
     fn kv_set(&mut self, key: String, value: Option<String>) {
+        let cache = super::config::is_cache_key(&key);
         match value {
             Some(value) => {
                 if self.kv.get(&key).map(String::as_str) == Some(value.as_str()) {
@@ -1975,6 +1976,13 @@ impl Host for HostState {
                 self.kv.remove(&key);
             }
         }
+        let mut parts = self.effective_kv_dirty();
+        if cache {
+            parts.cache = true;
+        } else {
+            parts.main = true;
+        }
+        self.kv_dirty_parts = parts;
         self.kv_dirty = true;
     }
     fn kv_commit(&mut self, on_saved: String) {
@@ -2883,7 +2891,13 @@ impl HostState {
         } else {
             let mut kv = super::config::load_kv(agent::CLAUDE);
             kv.insert(key.to_owned(), value);
-            super::config::save_kv(agent::CLAUDE, &kv).map_err(|err| err.to_string())?;
+            let dirty = if super::config::is_cache_key(key) {
+                super::config::KvDirty::CACHE
+            } else {
+                super::config::KvDirty::MAIN
+            };
+            super::config::save_kv_parts(agent::CLAUDE, &kv, dirty, false)
+                .map_err(|(_, err)| err.to_string())?;
         }
         Ok(())
     }
@@ -3995,10 +4009,60 @@ mod tests {
             // Removing an existing key marks dirty; removing again is a no-op.
             host.kv_set("k".into(), None);
             assert!(host.kv_dirty);
+            assert!(host.kv_dirty_parts.main);
+            assert!(!host.kv_dirty_parts.cache);
             assert_eq!(host.kv_get("k".into()), None);
             host.kv_dirty = false;
+            host.kv_dirty_parts = super::super::config::KvDirty::NONE;
             host.kv_set("k".into(), None);
             assert!(!host.kv_dirty);
+
+            // Cache keys only mark `cache` dirty and never clone the main Arc;
+            // main keys only mark `main` dirty and never clone the cache Arc.
+            host.kv_set("cache:missing".into(), None);
+            assert!(!host.kv_dirty);
+            assert!(!host.kv_dirty_parts.cache);
+
+            let snap_before_cache = host.kv.clone();
+            host.kv_set("cache:pr:example-org/example-app#1".into(), Some("v1".into()));
+            assert!(host.kv_dirty);
+            assert!(!host.kv_dirty_parts.main);
+            assert!(host.kv_dirty_parts.cache);
+            assert!(host.kv.main_ptr_eq(&snap_before_cache), "cache write must not clone main");
+            assert!(!host.kv.cache_ptr_eq(&snap_before_cache));
+            assert_eq!(
+                host.kv_get("cache:pr:example-org/example-app#1".into()).as_deref(),
+                Some("v1")
+            );
+            host.save_kv(false);
+            assert!(!host.kv_dirty);
+            assert!(!host.kv_dirty_parts.cache);
+
+            // Re-setting the same cache value is a no-op.
+            let snap_after_cache = host.kv.clone();
+            host.kv_set("cache:pr:example-org/example-app#1".into(), Some("v1".into()));
+            assert!(!host.kv_dirty);
+            assert!(!host.kv_dirty_parts.cache);
+            assert!(host.kv.ptr_eq(&snap_after_cache));
+
+            // Main write does not clone cache Arc.
+            host.kv_set("issue-ops".into(), Some("op1".into()));
+            assert!(host.kv_dirty);
+            assert!(host.kv_dirty_parts.main);
+            assert!(!host.kv_dirty_parts.cache);
+            assert!(host.kv.cache_ptr_eq(&snap_after_cache), "main write must not clone cache");
+            assert!(!host.kv.main_ptr_eq(&snap_after_cache));
+
+            // Removing a cache key marks only `cache` dirty; removing again is a no-op.
+            host.save_kv(false);
+            host.kv_set("cache:pr:example-org/example-app#1".into(), None);
+            assert!(host.kv_dirty);
+            assert!(!host.kv_dirty_parts.main);
+            assert!(host.kv_dirty_parts.cache);
+            host.save_kv(false);
+            host.kv_set("cache:pr:example-org/example-app#1".into(), None);
+            assert!(!host.kv_dirty);
+            assert!(!host.kv_dirty_parts.cache);
         });
     }
 }

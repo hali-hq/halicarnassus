@@ -70,6 +70,7 @@ const RETRY: Duration = Duration::from_secs(5);
 const ANSWERS_KEPT: usize = 32;
 
 type Kv = super::config::KvMap;
+use super::config::KvDirty;
 
 /// How a commit went: written, or why not.
 pub type Answer = Result<(), String>;
@@ -78,6 +79,7 @@ pub type Answer = Result<(), String>;
 struct Copy {
     seq: u64,
     kv: Kv,
+    dirty: KvDirty,
 }
 
 #[derive(Default)]
@@ -244,15 +246,19 @@ fn send(plugin_id: &str, actions: Vec<String>) {
 /// a copy still waiting. Only tests queue without commits now.
 #[cfg(test)]
 pub fn queue(plugin_id: &str, kv: Kv) {
-    queue_committing(plugin_id, kv, Vec::new());
+    queue_committing(plugin_id, kv, KvDirty::ALL, Vec::new());
 }
 
 /// Queue `kv` like `queue`, and answer `commits` (their `on-saved` actions) once this copy
-/// or a newer one is written.
-pub fn queue_committing(plugin_id: &str, kv: Kv, commits: Vec<String>) {
+/// or a newer one is written. Only the partitions marked in `dirty` are written.
+pub fn queue_committing(plugin_id: &str, kv: Kv, dirty: KvDirty, commits: Vec<String>) {
     let mut queue = queue_lock();
     let seq = queue.next_seq();
-    queue.copies.insert(plugin_id.to_owned(), Copy { seq, kv });
+    let mut merged_dirty = dirty;
+    if let Some(prev) = queue.copies.get(plugin_id) {
+        merged_dirty.merge(prev.dirty);
+    }
+    queue.copies.insert(plugin_id.to_owned(), Copy { seq, kv, dirty: merged_dirty });
     queue.wait(plugin_id, seq, commits);
     if queue.wake() {
         return;
@@ -308,15 +314,27 @@ pub fn queued(plugin_id: &str) -> Option<Kv> {
 /// answered here (this may be the main thread, which mustn't sync): the
 /// copy goes back to the writer, which writes it durably and answers them.
 pub fn flush(plugin_id: &str, kv: Option<&Kv>) -> anyhow::Result<()> {
-    flush_inner(plugin_id, kv, Vec::new())
+    let dirty = if kv.is_some() { KvDirty::ALL } else { KvDirty::NONE };
+    flush_inner(plugin_id, kv, dirty, Vec::new()).map_err(|(_, err)| err)
 }
 
-/// [`flush`] `kv`, which `commits` wait for.
-pub fn flush_committing(plugin_id: &str, kv: &Kv, commits: Vec<String>) -> anyhow::Result<()> {
-    flush_inner(plugin_id, Some(kv), commits)
+/// [`flush`] `kv`'s `dirty` partitions, which `commits` wait for. On error,
+/// returns the partitions still unsaved.
+pub fn flush_committing(
+    plugin_id: &str,
+    kv: &Kv,
+    dirty: KvDirty,
+    commits: Vec<String>,
+) -> Result<(), (KvDirty, anyhow::Error)> {
+    flush_inner(plugin_id, Some(kv), dirty, commits)
 }
 
-fn flush_inner(plugin_id: &str, kv: Option<&Kv>, commits: Vec<String>) -> anyhow::Result<()> {
+fn flush_inner(
+    plugin_id: &str,
+    kv: Option<&Kv>,
+    dirty: KvDirty,
+    commits: Vec<String>,
+) -> Result<(), (KvDirty, anyhow::Error)> {
     let _writing = writing();
     let (queued, seq) = {
         let mut queue = queue_lock();
@@ -330,15 +348,33 @@ fn flush_inner(plugin_id: &str, kv: Option<&Kv>, commits: Vec<String>) -> anyhow
         drop(queue);
         (queued, seq)
     };
-    let Some(kv) = kv.or_else(|| queued.as_ref().map(|copy| &copy.kv)) else { return Ok(()) };
-    let written = super::config::save_kv(plugin_id, kv);
-    let mut queue = queue_lock();
-    if written.is_ok() {
-        queue.retries.remove(plugin_id);
+    let mut to_write = dirty;
+    if let Some(prev) = &queued {
+        to_write.merge(prev.dirty);
     }
+    let Some(kv) = kv.or_else(|| queued.as_ref().map(|copy| &copy.kv)) else { return Ok(()) };
+    let written = super::config::save_kv_parts(plugin_id, kv, to_write, false);
+    let mut queue = queue_lock();
+    let requeue_dirty = match &written {
+        Ok(()) => {
+            queue.retries.remove(plugin_id);
+            if queue.awaits(plugin_id, seq) {
+                let mut requeue = to_write;
+                requeue.main = true;
+                requeue
+            } else {
+                KvDirty::NONE
+            }
+        }
+        Err((remaining, _)) => *remaining,
+    };
     // Kept for the writer: to try again, or to write durably for commits.
     if written.is_err() || queue.awaits(plugin_id, seq) {
-        queue.copies.entry(plugin_id.to_owned()).or_insert_with(|| Copy { seq, kv: kv.clone() });
+        queue
+            .copies
+            .entry(plugin_id.to_owned())
+            .and_modify(|newer| newer.dirty.merge(requeue_dirty))
+            .or_insert_with(|| Copy { seq, kv: kv.clone(), dirty: requeue_dirty });
         if !queue.wake() {
             // No writer: nothing will sync it.
             let why = "The storage writer stopped, so it couldn't be synced to disk.".to_owned();
@@ -429,13 +465,13 @@ fn write_due(now: Instant, on_writer: bool) {
     };
     for (id, copy, committed) in due {
         let durable = committed && on_writer;
-        let written = if durable {
-            super::config::save_kv_durable(&id, &copy.kv)
-        } else {
-            super::config::save_kv(&id, &copy.kv)
-        };
+        let mut to_write = copy.dirty;
+        if committed {
+            to_write.main = true;
+        }
+        let written = super::config::save_kv_parts(&id, &copy.kv, to_write, durable);
         let mut queue = queue_lock();
-        let actions = match &written {
+        let actions = match written {
             Ok(()) => {
                 let was_failing = queue.retries.remove(&id).is_some();
                 let answer = if durable || !committed {
@@ -450,12 +486,17 @@ fn write_due(now: Instant, on_writer: bool) {
                 }
                 actions
             }
-            Err(err) => {
+            Err((remaining, err)) => {
                 let cause = err.root_cause().to_string();
                 let actions = queue.settle(&id, copy.seq, &Err(format!("{err:#}")));
-                // Unless a newer copy came meanwhile: that one's tried instead.
+                // Unless a newer copy came meanwhile: merge `remaining` into it so
+                // no failed partition is dropped.
                 let seq = copy.seq;
-                queue.copies.entry(id.clone()).or_insert(Copy { seq, kv: copy.kv });
+                queue
+                    .copies
+                    .entry(id.clone())
+                    .and_modify(|newer| newer.dirty.merge(remaining))
+                    .or_insert(Copy { seq, kv: copy.kv, dirty: remaining });
                 let retry = queue.retries.entry(id.clone()).or_insert(Retry::new(RETRY, RETRY));
                 let news = retry.failed(&cause, Instant::now());
                 drop(queue);
@@ -503,13 +544,17 @@ mod tests {
     }
 
     fn kv_file(id: &str) -> std::path::PathBuf {
-        crate::store::data_dir().join("plugin-data").join(format!("{id}.json"))
+        super::super::config::kv_path(id)
+    }
+
+    fn kv_cache_file(id: &str) -> std::path::PathBuf {
+        super::super::config::kv_cache_path(id)
     }
 
     #[test]
     fn a_commit_is_answered_once_its_copy_is_on_disk() {
         let id = plugin("one");
-        queue_committing(&id, kv(&[("attempt", "a1")]), commits(&["saved:a1"]));
+        queue_committing(&id, kv(&[("attempt", "a1")]), KvDirty::MAIN, commits(&["saved:a1"]));
         assert_eq!(answered(&id, "saved:a1"), Some(Ok(())));
         assert_eq!(super::super::config::load_kv(&id), kv(&[("attempt", "a1")]));
     }
@@ -518,8 +563,8 @@ mod tests {
     fn several_commits_before_one_write_are_all_answered() {
         let id = plugin("several");
         let _writing = writing();
-        queue_committing(&id, kv(&[("a", "1")]), commits(&["first"]));
-        queue_committing(&id, kv(&[("a", "2")]), commits(&["second", "third"]));
+        queue_committing(&id, kv(&[("a", "1")]), KvDirty::MAIN, commits(&["first"]));
+        queue_committing(&id, kv(&[("a", "2")]), KvDirty::MAIN, commits(&["second", "third"]));
         // A plain save after them is newer, so it covers them too.
         queue(&id, kv(&[("a", "3")]));
         drop(_writing);
@@ -532,7 +577,7 @@ mod tests {
     #[test]
     fn a_main_thread_flush_leaves_commits_to_the_writer() {
         let id = plugin("flush");
-        flush_committing(&id, &kv(&[("a", "1")]), commits(&["saved"])).unwrap();
+        flush_committing(&id, &kv(&[("a", "1")]), KvDirty::MAIN, commits(&["saved"])).unwrap();
         // Written (plainly) at once, then synced and answered by the writer.
         assert_eq!(super::super::config::load_kv(&id), kv(&[("a", "1")]));
         assert_eq!(answered(&id, "saved"), Some(Ok(())));
@@ -558,7 +603,7 @@ mod tests {
     #[test]
     fn committing_an_action_again_replaces_the_earlier_commit() {
         let id = plugin("again");
-        queue_committing(&id, kv(&[("a", "1")]), commits(&["saved"]));
+        queue_committing(&id, kv(&[("a", "1")]), KvDirty::MAIN, commits(&["saved"]));
         assert_eq!(answered(&id, "saved"), Some(Ok(())));
         // The host forgets the answer when the plugin commits again …
         forget(&id, "saved");
@@ -580,7 +625,7 @@ mod tests {
         // Its file's place is taken by a folder, so writing it fails.
         let path = kv_file(&id);
         std::fs::create_dir_all(path.join("in-the-way")).unwrap();
-        queue_committing(&id, kv(&[("a", "1")]), commits(&["saved:1"]));
+        queue_committing(&id, kv(&[("a", "1")]), KvDirty::MAIN, commits(&["saved:1"]));
         assert!(matches!(answered(&id, "saved:1"), Some(Err(why)) if !why.is_empty()));
         // The copy stays queued for the writer to try again. Looked at while
         // no write is under way: a retry takes it off the queue while it tries.
@@ -592,7 +637,7 @@ mod tests {
         // A later write doesn't turn the failed commit into a success.
         assert!(matches!(answer(&id, "saved:1"), Some(Err(_))));
         // A new commit is answered by its own write.
-        queue_committing(&id, kv(&[("a", "1")]), commits(&["saved:2"]));
+        queue_committing(&id, kv(&[("a", "1")]), KvDirty::MAIN, commits(&["saved:2"]));
         assert_eq!(answered(&id, "saved:2"), Some(Ok(())));
     }
 
@@ -645,7 +690,7 @@ mod tests {
         let _writing = writing();
 
         let mut live = kv(&[("k", "v1")]);
-        queue_committing(&id, live.clone(), Vec::new());
+        queue_committing(&id, live.clone(), KvDirty::MAIN, Vec::new());
 
         let snapshot1 = queued(&id).expect("first snapshot queued");
         assert!(snapshot1.ptr_eq(&live), "queueing shares the Arc without deep-cloning");
@@ -659,9 +704,261 @@ mod tests {
         assert_eq!(live.get("k").map(String::as_str), Some("v2"));
 
         // Queueing the new snapshot persists v2 on disk cleanly.
-        queue_committing(&id, live.clone(), commits(&["saved:v2"]));
+        queue_committing(&id, live.clone(), KvDirty::MAIN, commits(&["saved:v2"]));
         drop(_writing);
         assert_eq!(answered(&id, "saved:v2"), Some(Ok(())));
         assert_eq!(super::super::config::load_kv(&id), kv(&[("k", "v2")]));
+    }
+
+    fn remove_if_exists(path: &std::path::Path) {
+        if let Err(err) = std::fs::remove_file(path) {
+            assert_eq!(
+                err.kind(),
+                std::io::ErrorKind::NotFound,
+                "remove {}: {err}",
+                path.display()
+            );
+        }
+    }
+
+    fn measure_single_file_writes(
+        live: &Kv,
+        path: &std::path::Path,
+        count: usize,
+    ) -> (u64, Duration) {
+        let mut combined: std::collections::BTreeMap<String, String> = live
+            .main()
+            .iter()
+            .chain(live.cache().iter())
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let pad = "o".repeat(4090);
+        let start = Instant::now();
+        let mut total_bytes: u64 = 0;
+        for i in 0..count {
+            combined.insert("issue-ops".into(), format!("{pad}{i:06}"));
+            let bytes = serde_json::to_vec_pretty(&combined).unwrap();
+            crate::store::write_atomic(path, &bytes).unwrap();
+            total_bytes += std::fs::metadata(path).unwrap().len();
+        }
+        let elapsed = start.elapsed();
+        remove_if_exists(path);
+        (total_bytes, elapsed)
+    }
+
+    #[test]
+    fn split_cache_keys_avoid_rewriting_cache_file_on_main_writes_and_reload_cold() {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt as _;
+
+        let id = plugin("split-cache-perf");
+        let main_path = kv_file(&id);
+        let cache_path = kv_cache_file(&id);
+        remove_if_exists(&main_path);
+        remove_if_exists(&cache_path);
+
+        // Populate ~1.4 MB of `cache:pr:*` keys (20 × 70 KB) plus ~5 KB of
+        // `issue-ops` / `issue-claims`.
+        let mut live = Kv::default();
+        let pr_payload = "x".repeat(70 * 1024);
+        for i in 1..=20 {
+            live.insert(format!("cache:pr:example-org/example-app#{i}"), pr_payload.clone());
+        }
+        live.insert(
+            "cache:pr-index".into(),
+            (1..=20).map(|i| format!("example-org/example-app#{i}")).collect::<Vec<_>>().join("\n"),
+        );
+        live.insert("issue-claims".into(), "c".repeat(1024));
+        live.insert("issue-ops".into(), "o".repeat(4096));
+
+        // Initial flush writes both `<safe>.json` (~5 KB) and `<safe>.cache.json` (~1.4 MB).
+        flush_committing(&id, &live, KvDirty::ALL, Vec::new()).unwrap();
+        let main_meta0 = std::fs::metadata(&main_path).unwrap();
+        let cache_meta0 = std::fs::metadata(&cache_path).unwrap();
+        assert!(
+            main_meta0.len() < 16 * 1024,
+            "main file should be ~5 KB, got {}",
+            main_meta0.len()
+        );
+        assert!(
+            cache_meta0.len() > 1_300_000,
+            "cache file should be ~1.4 MB, got {}",
+            cache_meta0.len()
+        );
+        let cache_mtime0 = cache_meta0.modified().unwrap();
+        #[cfg(unix)]
+        let cache_ino0 = cache_meta0.ino();
+
+        // Measure single-file baseline vs split-file `kv_writer` across 20 `issue-ops` saves.
+        let (before_total_bytes, before_elapsed) =
+            measure_single_file_writes(&live, &main_path.with_extension("combined.json"), 20);
+        let pad = "o".repeat(4090);
+        let after_start = Instant::now();
+        let mut total_main_bytes: u64 = 0;
+        let mut cache_writes: usize = 0;
+        for i in 0..20 {
+            live.insert("issue-ops".into(), format!("{pad}{i:06}"));
+            flush_committing(&id, &live, KvDirty::MAIN, Vec::new()).unwrap();
+            total_main_bytes += std::fs::metadata(&main_path).unwrap().len();
+            let cache_meta = std::fs::metadata(&cache_path).unwrap();
+            #[cfg(unix)]
+            let cache_changed =
+                cache_meta.ino() != cache_ino0 || cache_meta.modified().unwrap() != cache_mtime0;
+            #[cfg(not(unix))]
+            let cache_changed = cache_meta.modified().unwrap() != cache_mtime0;
+            if cache_changed {
+                cache_writes += 1;
+            }
+        }
+        let after_elapsed = after_start.elapsed();
+        println!(
+            "[perf #648] 20 issue-ops saves: before(single-file)={before_total_bytes} B ({:.2} ms), after(split)={total_main_bytes} B ({:.2} ms), main_file={} B, cache_file={} B, cache_writes={cache_writes}",
+            before_elapsed.as_secs_f64() * 1000.0,
+            after_elapsed.as_secs_f64() * 1000.0,
+            std::fs::metadata(&main_path).unwrap().len(),
+            cache_meta0.len(),
+        );
+        assert_eq!(cache_writes, 0, "main writes must not rewrite .cache.json");
+        assert!(
+            total_main_bytes < 200 * 1024,
+            "20 main writes should total ~100 KB, got {total_main_bytes} B"
+        );
+        assert!(before_total_bytes > 25 * 1024 * 1024, "20 single-file writes should exceed 25 MB");
+
+        // Durable `kv_commit` for a main write must also leave `.cache.json` untouched.
+        live.insert("issue-ops".into(), "o".repeat(4096));
+        queue_committing(&id, live.clone(), KvDirty::MAIN, commits(&["saved:op"]));
+        assert_eq!(answered(&id, "saved:op"), Some(Ok(())));
+        let cache_meta_after_commit = std::fs::metadata(&cache_path).unwrap();
+        assert_eq!(cache_meta_after_commit.modified().unwrap(), cache_mtime0);
+        #[cfg(unix)]
+        assert_eq!(cache_meta_after_commit.ino(), cache_ino0);
+
+        // Writing a `cache:pr:*` key rewrites `<safe>.cache.json` and touches `<safe>.json` 0 times.
+        let main_meta_before = std::fs::metadata(&main_path).unwrap();
+        live.insert("cache:pr:example-org/example-app#20".into(), "y".repeat(70 * 1024));
+        flush_committing(&id, &live, KvDirty::CACHE, Vec::new()).unwrap();
+        let main_meta_after = std::fs::metadata(&main_path).unwrap();
+        assert_eq!(main_meta_after.modified().unwrap(), main_meta_before.modified().unwrap());
+        #[cfg(unix)]
+        assert_eq!(main_meta_after.ino(), main_meta_before.ino());
+
+        // Cold reload (`load_kv`) restores both `issue-ops` and all 20 `cache:pr:*` keys.
+        let reloaded = super::super::config::load_kv(&id);
+        assert_eq!(reloaded.cache().len(), 21);
+        assert_eq!(reloaded, live);
+    }
+
+    #[test]
+    fn corrupt_cache_file_is_set_aside_without_losing_main_kv() {
+        let id = plugin("corrupt-cache");
+        let main_path = kv_file(&id);
+        let cache_path = kv_cache_file(&id);
+        remove_if_exists(&main_path);
+        remove_if_exists(&cache_path);
+
+        let initial = kv(&[
+            ("issue-ops", "{\"ops\":[\"op1\"]}"),
+            ("issue-claims", "{\"648\":\"thread-1\"}"),
+            ("cache:pr:example-org/example-app#1", "1\n{}"),
+        ]);
+        flush_committing(&id, &initial, KvDirty::ALL, Vec::new()).unwrap();
+
+        // Corrupt `.cache.json` while leaving `<safe>.json` valid.
+        std::fs::write(&cache_path, b"{not valid json").unwrap();
+
+        let loaded = super::super::config::load_kv(&id);
+        assert_eq!(loaded.get("issue-ops").map(String::as_str), Some("{\"ops\":[\"op1\"]}"));
+        assert_eq!(loaded.get("issue-claims").map(String::as_str), Some("{\"648\":\"thread-1\"}"));
+        assert!(loaded.cache().is_empty(), "corrupt cache should fall back to empty");
+
+        // A `.corrupt-*` sidecar copy of the corrupt cache file was created.
+        let dir = cache_path.parent().unwrap();
+        let cache_name = cache_path.file_name().unwrap().to_string_lossy().into_owned();
+        let has_aside = std::fs::read_dir(dir).unwrap().flatten().any(|e| {
+            e.file_name().to_string_lossy().starts_with(&format!("{cache_name}.corrupt-"))
+        });
+        assert!(has_aside, "corrupt cache file should be copied aside");
+    }
+
+    #[test]
+    fn coalesced_main_and_cache_writes_merge_dirty_flags() {
+        let id = plugin("coalesce-dirty");
+        let main_path = kv_file(&id);
+        let cache_path = kv_cache_file(&id);
+        remove_if_exists(&main_path);
+        remove_if_exists(&cache_path);
+
+        let _writing = writing();
+        let mut live = kv(&[("k", "v1"), ("cache:a", "c1")]);
+        queue_committing(&id, live.clone(), KvDirty::CACHE, Vec::new());
+        live.insert("k".into(), "v2".into());
+        queue_committing(&id, live.clone(), KvDirty::MAIN, commits(&["saved:both"]));
+        drop(_writing);
+
+        assert_eq!(answered(&id, "saved:both"), Some(Ok(())));
+        let loaded = super::super::config::load_kv(&id);
+        assert_eq!(loaded.get("k").map(String::as_str), Some("v2"));
+        assert_eq!(loaded.get("cache:a").map(String::as_str), Some("c1"));
+    }
+
+    #[test]
+    fn clearing_all_cache_keys_removes_cache_file() {
+        let id = plugin("clear-cache");
+        let cache_path = kv_cache_file(&id);
+        let mut live = kv(&[("k", "v1"), ("cache:a", "c1")]);
+        flush_committing(&id, &live, KvDirty::ALL, Vec::new()).unwrap();
+        assert!(cache_path.exists());
+
+        live.remove("cache:a");
+        flush_committing(&id, &live, KvDirty::CACHE, Vec::new()).unwrap();
+        assert!(!cache_path.exists(), "empty cache partition removes .cache.json");
+        assert_eq!(super::super::config::load_kv(&id), kv(&[("k", "v1")]));
+    }
+
+    #[test]
+    fn partial_cache_failure_preserves_cache_dirty_across_newer_main_write() {
+        let id = plugin("partial-cache-fail");
+        let main_path = kv_file(&id);
+        let cache_path = kv_cache_file(&id);
+        remove_if_exists(&main_path);
+        if cache_path.is_dir() {
+            std::fs::remove_dir_all(&cache_path).unwrap();
+        } else {
+            remove_if_exists(&cache_path);
+        }
+
+        // Block `.cache.json` with a directory so writing `main` succeeds while
+        // writing `cache` fails.
+        std::fs::create_dir_all(cache_path.join("in-the-way")).unwrap();
+
+        let initial = kv(&[("issue-ops", "op1"), ("cache:pr:example-org/example-app#1", "v1")]);
+        queue_committing(&id, initial, KvDirty::ALL, commits(&["saved:partial"]));
+        assert!(matches!(answered(&id, "saved:partial"), Some(Err(why)) if !why.is_empty()));
+
+        // `<safe>.json` succeeded while the requeued copy kept only `cache` dirty.
+        assert!(main_path.exists(), "main file should have been written before cache failed");
+        let writing = writing();
+        let pending_dirty =
+            queue_lock().copies.get(&id).expect("failed cache copy stays queued").dirty;
+        assert_eq!(pending_dirty, KvDirty::CACHE);
+
+        // A newer MAIN-only write merges with the queued CACHE dirty flag.
+        let updated = kv(&[("issue-ops", "op2"), ("cache:pr:example-org/example-app#1", "v1")]);
+        queue_committing(&id, updated, KvDirty::MAIN, Vec::new());
+        let merged_dirty = queue_lock().copies.get(&id).expect("merged copy stays queued").dirty;
+        assert_eq!(merged_dirty, KvDirty::ALL);
+
+        // Remove the blocking directory and flush: both partitions persist cleanly.
+        std::fs::remove_dir_all(&cache_path).unwrap();
+        drop(writing);
+        flush(&id, None).unwrap();
+
+        let reloaded = super::super::config::load_kv(&id);
+        assert_eq!(reloaded.get("issue-ops").map(String::as_str), Some("op2"));
+        assert_eq!(
+            reloaded.get("cache:pr:example-org/example-app#1").map(String::as_str),
+            Some("v1")
+        );
     }
 }

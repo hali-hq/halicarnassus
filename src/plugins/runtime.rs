@@ -456,7 +456,11 @@ pub struct HostState {
     pub effects: Vec<Effect>,
     pub kv: super::config::KvMap,
     /// `kv` changed since it was last saved (see [`HostState::save_kv`]).
+    /// Kept true whenever either partition in `kv_dirty_parts` is dirty;
+    /// setting it directly (e.g. hot-swap carry-over) marks both.
     pub kv_dirty: bool,
+    /// Per-partition dirty flags (`main` `<safe>.json` vs `cache` `<safe>.cache.json`).
+    pub kv_dirty_parts: super::config::KvDirty,
     /// It loaded and runs as its plugin (`manager::swap_in` set it up), so
     /// `kv` is its storage to save. Until then, `kv` may be half-written by
     /// a build whose `init` failed, over the storage the next build reads.
@@ -579,6 +583,7 @@ impl HostState {
             effects: Vec::new(),
             kv: super::config::KvMap::new(kv),
             kv_dirty: false,
+            kv_dirty_parts: super::config::KvDirty::NONE,
             kv_adopted: false,
             kv_commits: Vec::new(),
             capabilities: Vec::new(),
@@ -617,6 +622,19 @@ impl HostState {
         unsafe { &*self.app.0 }
     }
 
+    /// Which partitions of `kv` have unsaved changes.
+    pub fn effective_kv_dirty(&self) -> super::config::KvDirty {
+        if !self.kv_dirty {
+            return super::config::KvDirty::NONE;
+        }
+        if self.kv_dirty_parts.any() { self.kv_dirty_parts } else { super::config::KvDirty::ALL }
+    }
+
+    fn set_kv_dirty(&mut self, dirty: super::config::KvDirty) {
+        self.kv_dirty_parts = dirty;
+        self.kv_dirty = dirty.any();
+    }
+
     /// Save its storage if `kv-set` changed it or `kv-commit` asked: a copy
     /// goes to the storage writer ([`super::kv_writer`]), off the main
     /// thread, unless `now`: the instance is about to go (unloaded,
@@ -636,15 +654,17 @@ impl HostState {
         if !self.kv_dirty && self.kv_commits.is_empty() {
             return;
         }
+        let dirty = self.effective_kv_dirty();
         let commits = std::mem::take(&mut self.kv_commits);
         if !now {
-            super::kv_writer::queue_committing(&self.plugin_id, self.kv.clone(), commits);
-            self.kv_dirty = false;
+            super::kv_writer::queue_committing(&self.plugin_id, self.kv.clone(), dirty, commits);
+            self.set_kv_dirty(super::config::KvDirty::NONE);
             return;
         }
-        match super::kv_writer::flush_committing(&self.plugin_id, &self.kv, commits) {
-            Ok(()) => self.kv_dirty = false,
-            Err(err) => {
+        match super::kv_writer::flush_committing(&self.plugin_id, &self.kv, dirty, commits) {
+            Ok(()) => self.set_kv_dirty(super::config::KvDirty::NONE),
+            Err((remaining, err)) => {
+                self.set_kv_dirty(remaining);
                 plugin_log!(self.plugin_id, "[plugins] couldn't save its storage: {err:#}");
             }
         }
@@ -1102,6 +1122,49 @@ mod tests {
             drop(host);
             let answer = super::super::kv_writer::answer("test.runtime.turned-away", "saved");
             assert!(matches!(answer, Some(Err(_))), "{answer:?}");
+        });
+    }
+
+    #[test]
+    fn hot_swap_carry_over_preserves_both_main_and_cache_maps() {
+        use wit::hal::plugin::host::Host as _;
+
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            let id = "test.runtime.hot-swap-carry";
+            let mut old = HostState::new(Default::default(), cx as *mut App, None);
+            old.plugin_id = id.into();
+            old.kv.insert("issue-ops".into(), "{\"ops\":[\"a\"]}".into());
+            old.kv.insert("cache:pr:example-org/example-app#7".into(), "7\n{}".into());
+            old.kv_dirty = true;
+
+            // Tests `save_kv`'s carry fallback (simulating `manager::swap_in`
+            // carrying over unsaved KV by setting `kv` and `kv_dirty = true`
+            // with `kv_dirty_parts = NONE`, and clearing `old.kv_dirty = false`).
+            let mut carried = HostState::new(Default::default(), cx as *mut App, None);
+            carried.plugin_id = id.into();
+            carried.kv = old.kv.clone();
+            carried.kv_dirty = true;
+            carried.kv_adopted = true;
+            old.kv_dirty = false;
+            assert_eq!(carried.effective_kv_dirty(), super::super::config::KvDirty::ALL);
+
+            // A `kv_set` on one partition during `init` must preserve the other
+            // carried partition in `kv_dirty_parts`.
+            carried.kv_set("scopes".into(), Some("example-org/example-app".into()));
+            assert_eq!(carried.effective_kv_dirty(), super::super::config::KvDirty::ALL);
+
+            carried.save_kv(true);
+            assert!(!carried.kv_dirty);
+            assert_eq!(carried.kv_dirty_parts, super::super::config::KvDirty::NONE);
+
+            let reloaded = super::super::config::load_kv(id);
+            assert_eq!(reloaded.get("issue-ops").map(String::as_str), Some("{\"ops\":[\"a\"]}"));
+            assert_eq!(reloaded.get("scopes").map(String::as_str), Some("example-org/example-app"));
+            assert_eq!(
+                reloaded.get("cache:pr:example-org/example-app#7").map(String::as_str),
+                Some("7\n{}")
+            );
         });
     }
 
