@@ -103,19 +103,59 @@ impl Transcript {
     }
 
     /// The end of the transcript, as an open (or reopen) returned it:
-    /// replaces everything held.
+    /// diffs against what's already held when the window overlaps on matching
+    /// ids (including a forward shift when a turn ran while away), falling
+    /// back to replacing everything otherwise.
     pub(crate) fn replace(&mut self, transcript: proto::Transcript) {
-        self.earlier = transcript.earlier;
-        self.items = transcript.items.into_iter().map(Arc::new).collect();
-        self.items.sort_by_key(|item| item.ix);
+        let mut incoming: Vec<Arc<proto::Item>> =
+            transcript.items.into_iter().map(Arc::new).collect();
+        incoming.sort_by_key(|item| item.ix);
+        let state_changed =
+            !self.loaded || self.loading_earlier || self.error.is_some() || self.waiting_for_visit;
+        let overlap_offset = if self.loaded && !self.reset && !self.stale {
+            transcript
+                .earlier
+                .checked_sub(self.earlier)
+                .and_then(|d| usize::try_from(d).ok())
+                .filter(|&offset| {
+                    offset <= self.items.len()
+                        && offset.saturating_add(incoming.len()) >= self.items.len()
+                        && self.items[offset..]
+                            .iter()
+                            .zip(&incoming)
+                            .all(|(old, new)| old.id == new.id)
+                })
+        } else {
+            None
+        };
         self.loaded = true;
         self.loading_earlier = false;
         self.error = None;
-        self.reset = true;
         self.stale = false;
         self.scrolled_back = false;
         self.waiting_for_visit = false;
-        self.changed.clear();
+        if let Some(offset) = overlap_offset {
+            for (i, new) in incoming.into_iter().enumerate() {
+                let place = offset + i;
+                if let Some(old) = self.items.get_mut(place) {
+                    if *old != new {
+                        *old = new;
+                        self.changed.insert(place);
+                    }
+                } else {
+                    self.items.push(new);
+                    self.changed.insert(place);
+                }
+            }
+            if state_changed {
+                self.touched = true;
+            }
+        } else {
+            self.earlier = transcript.earlier;
+            self.items = incoming;
+            self.reset = true;
+            self.changed.clear();
+        }
         self.trim();
     }
 
@@ -530,5 +570,87 @@ pub(crate) mod tests {
         assert!(Arc::ptr_eq(&reset.items[0], &prepended.items[2]));
         assert!(Arc::ptr_eq(&reset.items[1], &prepended.items[3]));
         assert!(Arc::ptr_eq(&delta.items[0], &prepended.items[4]));
+    }
+
+    #[test]
+    fn replace_diffs_unchanged_and_trailing_updates_and_resets_on_reshape() {
+        let initial: Vec<proto::Item> =
+            (0..200u64).map(|i| notice(i + 1, i, &format!("msg-{i}"))).collect();
+        let mut t = opened(0, initial.clone());
+        let mut list = Vec::new();
+        let first = t.patch().unwrap();
+        assert!(first.reset);
+        assert_eq!(first.items.len(), 200);
+        follow(&mut list, first);
+
+        // Reconnect with 200 identical items: no reset, no patch emitted at all.
+        t.replace(proto::Transcript { thread: "t".into(), items: initial.clone(), earlier: 0 });
+        assert!(t.patch().is_none(), "200 unchanged items must emit zero items");
+
+        // Reconnect with 199 unchanged + 1 updated + 2 appended: reset == false, 3 items only.
+        let mut grown = initial.clone();
+        grown[199] = notice(200, 199, "msg-199-updated");
+        grown.push(notice(201, 200, "msg-200"));
+        grown.push(notice(202, 201, "msg-201"));
+        t.replace(proto::Transcript { thread: "t".into(), items: grown.clone(), earlier: 0 });
+        let patch = t.patch().unwrap();
+        assert!(!patch.reset, "diffable reconnect must keep reset == false");
+        assert_eq!(patch.items.len(), 3);
+        assert_eq!(patch.len, 202);
+        follow(&mut list, patch);
+        assert_eq!(list.len(), 202);
+        assert_eq!(texts(&t)[199], "msg-199-updated");
+        assert_eq!(texts(&t)[201], "msg-201");
+
+        // Forward sliding window (e.g. a turn ran while backgrounded): diffs cleanly without reset.
+        let mut shifted: Vec<proto::Item> =
+            (5..205u64).map(|i| notice(i + 1, i, &format!("msg-{i}"))).collect();
+        shifted[199 - 5] = notice(200, 199, "msg-199-updated");
+        t.replace(proto::Transcript { thread: "t".into(), items: shifted, earlier: 5 });
+        let patch = t.patch().unwrap();
+        assert!(!patch.reset, "overlapping forward shift must diff without reset");
+        assert_eq!(patch.earlier, 0);
+        assert_eq!(patch.len, 205);
+        assert_eq!(patch.items.len(), 3, "only newly appended items 202..205 emit");
+        follow(&mut list, patch);
+        assert_eq!(list.len(), 205);
+
+        // Forward gap past held items: falls back to full reset.
+        let gapped: Vec<proto::Item> =
+            (210..220u64).map(|i| notice(i + 1, i, &format!("msg-{i}"))).collect();
+        t.replace(proto::Transcript { thread: "t".into(), items: gapped, earlier: 210 });
+        let patch = t.patch().unwrap();
+        assert!(patch.reset, "gap past held items must fall back to reset");
+        assert_eq!(patch.earlier, 210);
+        follow(&mut list, patch);
+
+        // Backward `earlier` shift: falls back to full reset.
+        let earlier_back: Vec<proto::Item> =
+            (205..220u64).map(|i| notice(i + 1, i, &format!("msg-{i}"))).collect();
+        t.replace(proto::Transcript { thread: "t".into(), items: earlier_back, earlier: 205 });
+        let patch = t.patch().unwrap();
+        assert!(patch.reset, "backward earlier shift must fall back to reset");
+        assert_eq!(patch.earlier, 205);
+        follow(&mut list, patch);
+
+        // Item id shifted in place: falls back to full reset.
+        let mut id_changed: Vec<proto::Item> =
+            (205..220u64).map(|i| notice(i + 1, i, &format!("msg-{i}"))).collect();
+        id_changed[5] = notice(9999, 210, "replaced-id");
+        t.replace(proto::Transcript {
+            thread: "t".into(),
+            items: id_changed.clone(),
+            earlier: 205,
+        });
+        let patch = t.patch().unwrap();
+        assert!(patch.reset, "shifted item id must fall back to reset");
+        follow(&mut list, patch);
+
+        // Items shrank: falls back to full reset.
+        id_changed.truncate(5);
+        t.replace(proto::Transcript { thread: "t".into(), items: id_changed, earlier: 205 });
+        let patch = t.patch().unwrap();
+        assert!(patch.reset, "shrunk transcript must fall back to reset");
+        assert_eq!(patch.items.len(), 5);
     }
 }

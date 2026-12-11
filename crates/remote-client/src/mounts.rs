@@ -12,10 +12,14 @@
 //! reach it (the session drops them with that connection), and calls drawn
 //! from an older connection's tree are refused ([`Mounts::current`]).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use hal_remote_proto::{self as proto, Request};
+
+/// Most rows held per lazy list on a phone: bounds RAM and reconnect row
+/// re-fetches while keeping scrolled rows warm.
+pub const MAX_PHONE_LIST_ROWS: usize = 128;
 
 /// How a client's views behave across a reconnect.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -95,6 +99,8 @@ struct View {
     /// Its lists' rows the host sent, by list and key, and the keys asked
     /// for and not here yet.
     rows: HashMap<String, HashMap<String, Arc<Vec<proto::ViewNode>>>>,
+    /// Insertion/update order per list for oldest-arrived eviction on phones.
+    row_order: HashMap<String, VecDeque<String>>,
     asked: HashSet<(String, String)>,
     /// Rows that arrived and the caller hasn't taken, by list.
     rows_dirty: BTreeMap<String, BTreeSet<String>>,
@@ -295,6 +301,7 @@ impl Mounts {
             tree: None,
             inputs: HashMap::new(),
             rows: HashMap::new(),
+            row_order: HashMap::new(),
             asked: HashSet::new(),
             rows_dirty: BTreeMap::new(),
             commands: Vec::new(),
@@ -479,6 +486,9 @@ impl Mounts {
         let gone: Vec<String> =
             rows.keys().filter(|key| !keep.contains(key.as_str())).cloned().collect();
         rows.retain(|key, _| keep.contains(key.as_str()));
+        if let Some(order) = v.row_order.get_mut(list) {
+            order.retain(|key| keep.contains(key.as_str()));
+        }
         self.released.push((view, list.to_owned(), gone));
         if let Some(dirty) = v.rows_dirty.get_mut(list) {
             dirty.retain(|key| keep.contains(key.as_str()));
@@ -689,6 +699,7 @@ impl Mounts {
         let Some(tree) = &v.tree else { return false };
         let Some(items) = list_items(&tree.nodes, &list) else { return false };
         let plugin = tree.plugin.clone();
+        let phone = self.policy.form_factor == proto::FormFactor::Phone;
         let mut any = false;
         for row in rows {
             v.asked.remove(&(list.clone(), row.key.clone()));
@@ -702,8 +713,40 @@ impl Mounts {
                 }
             }
             v.rows_dirty.entry(list.clone()).or_default().insert(row.key.clone());
-            v.rows.entry(list.clone()).or_default().insert(row.key, Arc::new(row.nodes));
+            let replaced = v
+                .rows
+                .entry(list.clone())
+                .or_default()
+                .insert(row.key.clone(), Arc::new(row.nodes))
+                .is_some();
+            if phone {
+                let order = v.row_order.entry(list.clone()).or_default();
+                if replaced && let Some(pos) = order.iter().position(|k| k == &row.key) {
+                    order.remove(pos);
+                }
+                order.push_back(row.key);
+            }
             any = true;
+        }
+        if phone
+            && let Some(held) = v.rows.get_mut(&list)
+            && held.len() > MAX_PHONE_LIST_ROWS
+        {
+            let mut evicted = Vec::new();
+            if let Some(order) = v.row_order.get_mut(&list) {
+                while held.len() > MAX_PHONE_LIST_ROWS {
+                    let Some(oldest) = order.pop_front() else { break };
+                    if held.remove(&oldest).is_some() {
+                        if let Some(dirty) = v.rows_dirty.get_mut(&list) {
+                            dirty.remove(&oldest);
+                        }
+                        evicted.push(oldest);
+                    }
+                }
+            }
+            if !evicted.is_empty() {
+                self.released.push((view, list, evicted));
+            }
         }
         any
     }
@@ -768,6 +811,7 @@ impl Mounts {
                 rows: std::mem::take(&mut v.rows),
                 ..View::forgotten()
             };
+            v.row_order.clear();
             v.asked.clear();
             v.rows_dirty.clear();
             v.commands.clear();
@@ -919,6 +963,7 @@ impl View {
             tree: None,
             inputs: HashMap::new(),
             rows: HashMap::new(),
+            row_order: HashMap::new(),
             asked: HashSet::new(),
             rows_dirty: BTreeMap::new(),
             commands: Vec::new(),
@@ -933,6 +978,7 @@ impl View {
         self.asked.clear();
         if !keep {
             self.rows.clear();
+            self.row_order.clear();
             self.rows_dirty.clear();
             self.commands.clear();
         }
@@ -998,6 +1044,10 @@ impl View {
         });
         self.asked.retain(|(list, key)| list_items(nodes, list).is_some_and(|i| i.contains(key)));
         let rows = &self.rows;
+        self.row_order.retain(|list, order| {
+            order.retain(|key| rows.get(list).is_some_and(|r| r.contains_key(key)));
+            !order.is_empty()
+        });
         self.rows_dirty.retain(|list, keys| {
             keys.retain(|key| rows.get(list).is_some_and(|r| r.contains_key(key)));
             !keys.is_empty()

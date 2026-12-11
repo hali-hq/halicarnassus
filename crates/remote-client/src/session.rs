@@ -654,12 +654,17 @@ impl<E: Extension> Session<E> {
 
     pub fn with_clock(options: Options, ext: E, clock: Clock) -> Self {
         let Options { device_name, mode, hosts, features } = options;
+        let max_detail_bytes = if features.contains(&Feature::Computer) {
+            crate::detail::MAX_HELD_BYTES
+        } else {
+            crate::detail::PHONE_MAX_HELD_BYTES
+        };
         Session {
             clock,
             hosts,
             features,
             granted: Vec::new(),
-            details: Details::default(),
+            details: Details::with_max_bytes(max_detail_bytes),
             ext,
             lan_candidate: None,
             lan_moved: false,
@@ -1931,6 +1936,9 @@ impl<E: Extension> Session<E> {
         if !limits::summary_ok(&summary) {
             return;
         }
+        if self.threads.get(&summary.id) == Some(&summary) {
+            return;
+        }
         let size = limits::summary_bytes(&summary);
         let old = self.threads.get(&summary.id).map_or(0, limits::summary_bytes);
         let new = !self.threads.contains_key(&summary.id);
@@ -1957,8 +1965,11 @@ impl<E: Extension> Session<E> {
     fn event(&mut self, event: Event) {
         match event {
             Event::Projects { projects } => {
-                self.projects = limits::projects_kept(projects);
-                self.dirty.projects = true;
+                let kept = limits::projects_kept(projects);
+                if self.projects != kept {
+                    self.projects = kept;
+                    self.dirty.projects = true;
+                }
                 if self.ready() {
                     // New threads waiting for it go, or stop, now.
                     self.projects_fresh = true;

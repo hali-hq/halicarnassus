@@ -174,18 +174,35 @@ pub struct Shared {
     /// What a Welcome says about this Mac and how to reach it.
     pub paths: Mutex<Paths>,
     /// The plugins a Welcome names, kept up to date by the main thread.
-    pub plugins: Mutex<Vec<PluginName>>,
+    pub plugins: Mutex<Versioned<Vec<PluginName>>>,
     /// What a Welcome says the plugins offer the phone, kept up to date by
     /// the main thread.
-    pub catalog: Mutex<hal_remote_proto::Catalog>,
+    pub catalog: Mutex<Versioned<hal_remote_proto::Catalog>>,
     /// What a Welcome says the plugins offer a computer that may use
     /// panels (`Feature::DesktopViews`), kept up to date by the main thread.
-    pub computer_catalog: Mutex<hal_remote_proto::Catalog>,
+    pub computer_catalog: Mutex<Versioned<hal_remote_proto::Catalog>>,
     /// Connections open on every listener (a limit for the Mac), and of
     /// those still in their handshake, per path.
     pub open: Arc<AtomicUsize>,
     pub unauthenticated_tailnet: Arc<AtomicUsize>,
     pub unauthenticated_lan: Arc<AtomicUsize>,
+}
+
+/// A snapshot shared with connection threads, with a revision incremented on
+/// each change so `welcome()` only resends when the value changed between
+/// `Response::Welcome` and `Inbound::Connected`.
+#[derive(Default)]
+pub struct Versioned<T> {
+    pub rev: u64,
+    pub value: T,
+}
+
+/// The [`Versioned::rev`]s that `Response::Welcome` already delivered.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WelcomeRevs {
+    pub plugins: u64,
+    pub catalog: u64,
+    pub computer_catalog: u64,
 }
 
 /// The Tailscale login connections must come from, as last checked.
@@ -278,6 +295,8 @@ pub enum Inbound {
         mode: Mode,
         /// What its hello asked for and this Mac granted.
         features: Vec<Feature>,
+        /// The revisions of plugins/catalogs already sent in `Response::Welcome`.
+        welcome_revs: WelcomeRevs,
         out: Outbox,
     },
     /// A request. `permit` holds its place among the connection's requests
@@ -1235,7 +1254,7 @@ fn serve<S: Socket>(
         return;
     }
     let route = Route { via: gate.via, listener: gate.listener, login };
-    let Some((device, mode, features)) =
+    let Some((device, mode, features, welcome_revs)) =
         handshake(&mut ws, conn, &route, &outbox, &channel, &gate.shared, tx)
     else {
         outbox.close();
@@ -1254,6 +1273,7 @@ fn serve<S: Socket>(
             device,
             mode,
             features,
+            welcome_revs,
             out: outbox.clone(),
         })
         .is_err()
@@ -1536,6 +1556,7 @@ fn decode_header_word(value: &str) -> String {
 /// pairing code, then the sealed Hello, the first proof the app knows the
 /// secret. Pairing also waits for the user's Allow. The device and mode,
 /// once welcomed; `None` once refused (the refusal, if any, is queued).
+#[expect(clippy::too_many_lines, reason = "handshake flow spans opening, pairing, and welcome")]
 fn handshake<S: Socket>(
     ws: &mut WebSocket<ReadHalf<S>>,
     conn: u64,
@@ -1544,7 +1565,7 @@ fn handshake<S: Socket>(
     slot: &OnceLock<Mutex<Channel>>,
     shared: &Shared,
     tx: &UnboundedSender<Inbound>,
-) -> Option<(String, Mode, Vec<Feature>)> {
+) -> Option<(String, Mode, Vec<Feature>, WelcomeRevs)> {
     let refuse = |reason, message: &str| {
         outbox.refuse(reason, message);
         None
@@ -1695,6 +1716,35 @@ fn handshake<S: Socket>(
     let features = grant(&asked, computer, paired_computer);
     let desktop = features.contains(&Feature::DesktopViews);
     let paths = shared.paths.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let (plugins, catalog, computer_catalog, welcome_revs) = if mode == Mode::Full {
+        let (plugins_rev, plugins) = {
+            let guard = shared.plugins.lock().unwrap_or_else(|e| e.into_inner());
+            (guard.rev, guard.value.clone())
+        };
+        let (catalog_rev, catalog) = {
+            let guard = shared.catalog.lock().unwrap_or_else(|e| e.into_inner());
+            (guard.rev, guard.value.clone())
+        };
+        let (computer_catalog_rev, computer_catalog) = if desktop {
+            let guard = shared.computer_catalog.lock().unwrap_or_else(|e| e.into_inner());
+            (guard.rev, Some(guard.value.clone()))
+        } else {
+            (0, None)
+        };
+        (
+            plugins,
+            Some(catalog),
+            computer_catalog,
+            WelcomeRevs {
+                plugins: plugins_rev,
+                catalog: catalog_rev,
+                computer_catalog: computer_catalog_rev,
+            },
+        )
+    } else {
+        // Notification-only connections never show plugins or catalogs.
+        (Vec::new(), None, None, WelcomeRevs::default())
+    };
     let welcome = ServerMessage::Reply {
         id,
         result: ReplyResult::Ok(Response::Welcome(Welcome {
@@ -1705,11 +1755,10 @@ fn handshake<S: Socket>(
             mac_id: paths.mac_id,
             tailnet: paths.tailnet,
             lan_port: paths.lan_port,
-            plugins: shared.plugins.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+            plugins,
             features: features.clone(),
-            catalog: Some(shared.catalog.lock().unwrap_or_else(|e| e.into_inner()).clone()),
-            computer_catalog: desktop
-                .then(|| shared.computer_catalog.lock().unwrap_or_else(|e| e.into_inner()).clone()),
+            catalog,
+            computer_catalog,
             token,
         })),
     };
@@ -1731,7 +1780,7 @@ fn handshake<S: Socket>(
         outbox.send(&welcome);
     }
     let _ = tx.unbounded_send(Inbound::DevicesChanged);
-    Some((device, mode, features))
+    Some((device, mode, features, welcome_revs))
 }
 
 /// A pairing, proved by its Hello: ask the user (showing `code`), and on

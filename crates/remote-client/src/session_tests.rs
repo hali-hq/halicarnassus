@@ -1158,8 +1158,11 @@ fn a_shown_thread_streams_and_survives_a_reconnect() {
         earlier: 42,
     };
     mac.reply(&mut s, reopen[0].0, Response::Transcript(transcript));
-    follow(&mut list, s.take_changes().transcripts.remove(0));
-    assert_eq!(list.iter().map(|i| i.ix).collect::<Vec<_>>(), [42, 43]);
+    let patch = s.take_changes().transcripts.remove(0);
+    assert!(!patch.reset, "overlapping forward shift appends without resetting");
+    assert_eq!(patch.items.iter().map(|i| i.ix).collect::<Vec<_>>(), [43]);
+    follow(&mut list, patch);
+    assert_eq!(list.iter().map(|i| i.ix).collect::<Vec<_>>(), (0..44).collect::<Vec<_>>());
 
     // A delta with a gap (missed items) reopens it, once.
     for (id, ix) in [(15, 45), (16, 46)] {
@@ -2229,7 +2232,7 @@ fn threads_gone_while_away_go_at_the_end_of_the_new_list() {
     mac.event(&mut s, Event::Thread(summary("p", ThreadStatus::Idle)));
     let changes = s.take_changes();
     assert!(changes.removed_threads.is_empty(), "the list doesn't empty before its end");
-    assert_eq!(ids(&changes), ["c", "p"]);
+    assert_eq!(ids(&changes), ["c"], "unchanged 'p' is not re-emitted on reconnect");
 
     mac.event(&mut s, Event::ThreadsListed);
     let changes = s.take_changes();
@@ -2385,4 +2388,131 @@ fn multi_chunk_item_detail_wakes_only_on_completion() {
         }
         other => panic!("expected Ready detail, got {other:?}"),
     }
+}
+
+#[test]
+fn reconnect_deduplicates_unchanged_threads_and_projects() {
+    let mut s = listing_session();
+    let mut mac = connected_with(&mut s, &[Feature::ThreadsListed]);
+    let projects: Vec<proto::Project> = (0..10)
+        .map(|i| proto::Project {
+            path: format!("/work/proj-{i}"),
+            name: format!("proj-{i}"),
+            icon: None,
+            threads: Vec::new(),
+            git: Some(false),
+            projectless: false,
+        })
+        .collect();
+    let threads: Vec<ThreadSummary> =
+        (0..50).map(|i| summary(&format!("t-{i}"), ThreadStatus::Idle)).collect();
+
+    // Initial connect: all 10 projects and 50 threads are dirty.
+    mac.event(&mut s, Event::Projects { projects: projects.clone() });
+    for t in &threads {
+        mac.event(&mut s, Event::Thread(t.clone()));
+    }
+    mac.event(&mut s, Event::ThreadsListed);
+    let initial = s.take_changes();
+    assert_eq!(initial.projects.as_ref().map(Vec::len), Some(10));
+    assert_eq!(initial.threads.len(), 50);
+
+    // Reconnect with identical projects and threads: 0 dirty projects, 0 dirty threads.
+    let mut mac = reconnected_with(&mut s, &mac, &[Feature::ThreadsListed]);
+    mac.event(&mut s, Event::Projects { projects: projects.clone() });
+    for t in &threads {
+        mac.event(&mut s, Event::Thread(t.clone()));
+    }
+    mac.event(&mut s, Event::ThreadsListed);
+    let reconnected = s.take_changes();
+    assert!(reconnected.projects.is_none(), "unchanged projects must not be marked dirty");
+    assert!(reconnected.threads.is_empty(), "unchanged threads must not be marked dirty");
+    assert!(reconnected.removed_threads.is_empty());
+
+    // Reorder projects, update one thread, and omit one removed thread: only diffs emit.
+    let mut reordered = projects;
+    reordered.swap(0, 1);
+    let mut mac = reconnected_with(&mut s, &mac, &[Feature::ThreadsListed]);
+    mac.event(&mut s, Event::Projects { projects: reordered });
+    for (i, t) in threads.iter().enumerate() {
+        if i == 49 {
+            continue;
+        }
+        let mut t = t.clone();
+        if i == 0 {
+            t.status = ThreadStatus::Running;
+        }
+        mac.event(&mut s, Event::Thread(t));
+    }
+    mac.event(&mut s, Event::ThreadsListed);
+    let diff = s.take_changes();
+    assert_eq!(diff.projects.as_ref().map(Vec::len), Some(10), "reordered projects emit");
+    assert_eq!(ids(&diff), ["t-0"], "only the changed thread emits");
+    assert_eq!(diff.removed_threads, ["t-49"], "removed thread is still dropped");
+}
+
+#[test]
+fn reconnect_open_thread_diffs_forward_shifted_window_without_reset() {
+    let mut s = session();
+    let mut mac = connected(&mut s);
+    let item = |i: u64, text: &str| proto::Item {
+        id: i + 1,
+        ix: i,
+        at: None,
+        kind: proto::ItemKind::Notice {
+            text: text.into(),
+            error: false,
+            divider: false,
+            folder_gone: None,
+        },
+        meta: None,
+    };
+
+    // Open a thread whose history has 100 items: host returns the last 60 (earlier = 40).
+    s.open_thread("t1".into());
+    let reqs = mac.read(&s.take_effects());
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0].1["request"], "open_thread");
+    let initial: Vec<proto::Item> = (40..100u64).map(|i| item(i, &format!("m-{i}"))).collect();
+    mac.reply(
+        &mut s,
+        reqs[0].0,
+        Response::Transcript(proto::Transcript {
+            thread: "t1".into(),
+            items: initial,
+            earlier: 40,
+        }),
+    );
+    let first = s.take_changes();
+    assert_eq!(first.transcripts.len(), 1);
+    assert!(first.transcripts[0].reset);
+    assert_eq!(first.transcripts[0].earlier, 40);
+    assert_eq!(first.transcripts[0].items.len(), 60);
+
+    // Reconnect after a turn ran while backgrounded: item 99 updated + 4 new items (100..104).
+    // Session reopens asking for the last 60, so host returns 44..104 (earlier = 44, shifted by 4).
+    let conn = reconnect(&mut s, mac.conn);
+    let (mut mac, effects) = handshake(&mut s, conn, TOKEN, welcome(None));
+    let reopen = mac.read(&effects);
+    assert_eq!(reopen.len(), 1);
+    assert_eq!(reopen[0].1["request"], "open_thread");
+    let mut shifted: Vec<proto::Item> = (44..104u64).map(|i| item(i, &format!("m-{i}"))).collect();
+    shifted[99 - 44] = item(99, "m-99-done");
+    mac.reply(
+        &mut s,
+        reopen[0].0,
+        Response::Transcript(proto::Transcript {
+            thread: "t1".into(),
+            items: shifted,
+            earlier: 44,
+        }),
+    );
+    let changes = s.take_changes();
+    assert_eq!(changes.transcripts.len(), 1);
+    let patch = &changes.transcripts[0];
+    assert!(!patch.reset, "forward-shifted reconnect window must not reset");
+    assert_eq!(patch.earlier, 40);
+    assert_eq!(patch.len, 104);
+    let patched_ixs: Vec<u64> = patch.items.iter().map(|i| i.ix).collect();
+    assert_eq!(patched_ixs, vec![99, 100, 101, 102, 103]);
 }

@@ -743,7 +743,7 @@ fn the_local_network_listener_pairs_without_tailscales_headers() {
         lan_port: Some(addr.port()),
     };
     let tasks = PluginName { id: "halicarnassus.tasks".into(), name: "Tasks".into() };
-    *fixture.shared.plugins.lock().unwrap() = vec![tasks.clone()];
+    fixture.shared.plugins.lock().unwrap().value = vec![tasks.clone()];
     let code = fixture.code();
     let mut client = opened(open(fixture.ws_lan(addr, &[]).unwrap(), Auth::Pair, &code));
     client.hello(Some("Pixel"));
@@ -1548,7 +1548,7 @@ fn a_computer_always_gets_desktop_views_and_a_phone_never() {
         summary: None,
         order: None,
     };
-    fixture.shared.computer_catalog.lock().unwrap().panels.push(offer);
+    fixture.shared.computer_catalog.lock().unwrap().value.panels.push(offer);
     let connect = |fixture: &mut Fixture, device: &str, token: &str, features: Vec<Feature>| {
         let auth = Auth::Device { device_id: device.to_owned() };
         let mut client = opened(open(fixture.ws(WS_PATH, &[]).unwrap(), auth, token));
@@ -1601,4 +1601,72 @@ fn a_computer_always_gets_desktop_views_and_a_phone_never() {
     let saved = std::fs::read_to_string(fixture.dir.join("devices.json")).unwrap();
     assert!(saved.contains("\"computer\": true") && saved.contains("\"computer\": false"));
     assert!(!saved.contains("panels"));
+}
+
+#[test]
+fn notifications_welcome_omits_plugins_and_catalog() {
+    let mut fixture = Fixture::new("notifications-welcome", false);
+    let offer = hal_remote_proto::PanelOffer {
+        plugin: "tasks".into(),
+        panel: "board".into(),
+        title: "Tasks".into(),
+        project: None,
+        scope: hal_remote_proto::PanelScope::App,
+        icon: Some("list".into()),
+        extension_point: None,
+        summary: None,
+        order: None,
+    };
+    {
+        let mut plugins = fixture.shared.plugins.lock().unwrap();
+        plugins.rev = 3;
+        plugins.value.push(PluginName { id: "tasks".into(), name: "Tasks".into() });
+    }
+    {
+        let mut catalog = fixture.shared.catalog.lock().unwrap();
+        catalog.rev = 5;
+        catalog.value.panels.push(offer);
+    }
+
+    let (_, device, token) = pair(&mut fixture, "Pixel");
+    fixture.connected();
+
+    let auth = Auth::Device { device_id: device };
+    let mut notif = opened(open(fixture.ws(WS_PATH, &[]).unwrap(), auth.clone(), &token));
+    notif.send(
+        1,
+        Request::Hello {
+            protocol: PROTOCOL,
+            mode: Mode::Notifications,
+            device_name: None,
+            features: vec![Feature::Projectless],
+        },
+    );
+    let Response::Welcome(welcome) = notif.reply(1).unwrap() else { panic!("not welcomed") };
+    assert!(welcome.plugins.is_empty(), "notifications welcome must omit plugins");
+    assert_eq!(welcome.catalog, None, "notifications welcome must omit catalog");
+    assert_eq!(welcome.computer_catalog, None);
+
+    let mut full = opened(open(fixture.ws(WS_PATH, &[]).unwrap(), auth, &token));
+    full.send(
+        1,
+        Request::Hello {
+            protocol: PROTOCOL,
+            mode: Mode::Full,
+            device_name: None,
+            features: vec![Feature::Projectless],
+        },
+    );
+    let Response::Welcome(welcome) = full.reply(1).unwrap() else { panic!("not welcomed") };
+    assert_eq!(welcome.plugins.len(), 1);
+    assert_eq!(welcome.catalog.as_ref().map(|c| c.panels.len()), Some(1));
+    assert_eq!(welcome.computer_catalog, None);
+    let mut saw_revs = None;
+    for _ in 0..8 {
+        if let Inbound::Connected { mode: Mode::Full, welcome_revs, .. } = fixture.inbound() {
+            saw_revs = Some(welcome_revs);
+            break;
+        }
+    }
+    assert_eq!(saw_revs, Some(WelcomeRevs { plugins: 3, catalog: 5, computer_catalog: 0 }));
 }

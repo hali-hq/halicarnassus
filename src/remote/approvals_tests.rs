@@ -190,7 +190,12 @@ fn a_card_up_before_the_connection_is_sent_on_connect() {
     s.events(1);
     let (outbox, rx, _) = server::Outbox::detached();
     s.app.update(|cx| {
-        super::welcome(&outbox, rich::Granted::of(&[Feature::Approvals]), cx);
+        super::welcome(
+            &outbox,
+            rich::Granted::of(&[Feature::Approvals]),
+            super::server::WelcomeRevs::default(),
+            cx,
+        );
     });
     let sent: Vec<String> = rx
         .try_iter()
@@ -202,7 +207,9 @@ fn a_card_up_before_the_connection_is_sent_on_connect() {
     assert!(sent.iter().any(|m| m.contains("\"approvals\"") && m.contains("log to disk")));
     // Without the feature: nothing about cards.
     let (outbox, rx, _) = server::Outbox::detached();
-    s.app.update(|cx| super::welcome(&outbox, rich::Granted::of(&[]), cx));
+    s.app.update(|cx| {
+        super::welcome(&outbox, rich::Granted::of(&[]), super::server::WelcomeRevs::default(), cx);
+    });
     assert!(rx.try_iter().all(|out| match out {
         server::Out::Message(text, _) => !text.contains("\"approvals\""),
         _ => true,

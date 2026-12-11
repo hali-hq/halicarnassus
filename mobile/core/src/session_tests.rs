@@ -389,5 +389,19 @@ fn held_ops_update_and_wake_when_cancelled() {
     assert_eq!(s.take_phone_changes().held, Some(Vec::new()));
 }
 
+#[test]
+fn notifications_mode_requests_only_notification_features() {
+    let without_secrets =
+        options("Pixel".into(), proto::Mode::Notifications, proto::Hosts::Strict, false);
+    assert_eq!(without_secrets.features, vec![proto::Feature::Projectless]);
+
+    let with_secrets =
+        options("Pixel".into(), proto::Mode::Notifications, proto::Hosts::Strict, true);
+    assert_eq!(
+        with_secrets.features,
+        vec![proto::Feature::Projectless, proto::Feature::SecretRequests]
+    );
+}
+
 #[path = "session_views_tests.rs"]
 mod plugin_views;

@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use hal_remote_proto::{self as proto, Request, view::NodeKind};
 
-use super::{InputEvent, MountSpec, Mounts, Policy};
+use super::{InputEvent, MAX_PHONE_LIST_ROWS, MountSpec, Mounts, Policy};
 
 fn panel(show: &str) -> MountSpec {
     MountSpec { show: show.into(), width: 400., height: 300., ..MountSpec::default() }
@@ -493,4 +493,44 @@ fn clean_take_short_circuits_and_all_mutations_still_emit() {
     // unmount cleans up without leaving stale dirty state.
     assert!(m.unmount(views[3]).is_some());
     assert!(!m.is_dirty());
+}
+
+#[test]
+fn phone_lazy_list_caps_retained_and_reconnected_rows() {
+    let mut m = Mounts::new(Policy::PHONE);
+    let (v, _) = m.mount(panel("panel:p/v"));
+    let keys: Vec<String> = (0..300).map(|i| format!("r{i}")).collect();
+    let key_refs: Vec<&str> = keys.iter().map(String::as_str).collect();
+    let list_nodes = tree(&key_refs, "");
+    m.tree(v, 1, "p".into(), list_nodes.clone());
+    m.take();
+
+    // Feed 300 rows in batches of 50 as the user scrolls.
+    let mut total_released = 0usize;
+    for chunk in keys.chunks(50) {
+        let rows: Vec<proto::ListRow> = chunk.iter().map(|k| row(k)).collect();
+        assert!(m.rows(v, "l".into(), rows));
+        let taken = m.take();
+        for (_, _, evicted) in taken.released {
+            total_released += evicted.len();
+        }
+    }
+    assert_eq!(total_released, 300 - MAX_PHONE_LIST_ROWS);
+
+    // Reconnect: remount + first tree re-requests only the newest 128 rows, not all 300.
+    let (remounts, _) = m.welcome(None);
+    assert_eq!(remounts.len(), 1);
+    let (_, reqs) = m.tree(v, 1, "p".into(), list_nodes);
+    let asked: Vec<String> = reqs
+        .into_iter()
+        .flat_map(|r| match r {
+            Request::ListRows { keys, .. } => keys,
+            _ => Vec::new(),
+        })
+        .collect();
+    assert_eq!(asked.len(), MAX_PHONE_LIST_ROWS);
+    let asked_set: HashSet<&str> = asked.iter().map(String::as_str).collect();
+    assert!(!asked_set.contains("r0"), "oldest rows were evicted");
+    assert!(asked_set.contains("r172"), "newest 128 rows start at r172");
+    assert!(asked_set.contains("r299"), "newest row is retained");
 }

@@ -41,14 +41,17 @@ fn options(
     hosts: proto::Hosts,
     secrets: bool,
 ) -> client::Options {
-    let mut features = vec![
-        proto::Feature::ThreadArchive,
-        proto::Feature::Projectless,
-        proto::Feature::ThreadsListed,
-        proto::Feature::RichItems,
-        proto::Feature::ItemDetail,
-        proto::Feature::Documents,
-    ];
+    let mut features = match mode {
+        proto::Mode::Full => vec![
+            proto::Feature::ThreadArchive,
+            proto::Feature::Projectless,
+            proto::Feature::ThreadsListed,
+            proto::Feature::RichItems,
+            proto::Feature::ItemDetail,
+            proto::Feature::Documents,
+        ],
+        proto::Mode::Notifications => vec![proto::Feature::Projectless],
+    };
     if secrets {
         features.push(proto::Feature::SecretRequests);
     }

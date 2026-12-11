@@ -11,8 +11,12 @@ use std::collections::{BTreeMap, HashMap};
 
 use hal_remote_proto::{self as proto, DetailChunk, DetailPart, DetailRequest};
 
-/// The most detail text held, in bytes, across every thread.
+/// The most detail text held, in bytes, across every thread on desktop.
 pub const MAX_HELD_BYTES: usize = 32 * 1024 * 1024;
+/// The most detail text held, in bytes, across every thread on a phone:
+/// still fits a full [`proto::MAX_DETAIL`] (8 MiB) detail while capping
+/// multi-detail retention 4× lower.
+pub const PHONE_MAX_HELD_BYTES: usize = 8 * 1024 * 1024;
 
 /// Which detail: of which item, of which open thread.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -67,11 +71,13 @@ enum State {
     Failed(String),
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct Details {
     held: HashMap<DetailKey, Detail>,
     /// Bytes of text in `held`.
     bytes: usize,
+    /// Cap in bytes before evicting the least-recently-used details.
+    max_held_bytes: usize,
     /// A counter for [`Detail::used`].
     clock: u64,
     /// The last [`Detail::load`] given out.
@@ -80,7 +86,23 @@ pub(crate) struct Details {
     updates: BTreeMap<DetailKey, DetailUpdate>,
 }
 
+impl Default for Details {
+    fn default() -> Self {
+        Self::with_max_bytes(MAX_HELD_BYTES)
+    }
+}
+
 impl Details {
+    pub(crate) fn with_max_bytes(max_held_bytes: usize) -> Self {
+        Details {
+            held: HashMap::new(),
+            bytes: 0,
+            max_held_bytes,
+            clock: 0,
+            loads: 0,
+            updates: BTreeMap::new(),
+        }
+    }
     /// Ask for `key` at `rev`: the first chunk's request and its load,
     /// unless it's already loading or loaded at that revision (then its
     /// state is reported again).
@@ -241,7 +263,7 @@ impl Details {
     /// Past the cap, let the details used longest ago go (never `keep`,
     /// the one just added to), and say so.
     fn trim(&mut self, keep: &DetailKey) {
-        while self.bytes > MAX_HELD_BYTES {
+        while self.bytes > self.max_held_bytes {
             let oldest = self
                 .held
                 .iter()
@@ -396,5 +418,42 @@ mod tests {
         assert_eq!(gone.state, DetailState::Outdated, "the first one went");
         let last = updates.iter().find(|u| u.key == key(items as u64 - 1)).unwrap();
         assert!(matches!(last.state, DetailState::Ready { .. }));
+    }
+
+    #[test]
+    fn phone_cap_evicts_past_8_mib_while_fitting_one_max_detail() {
+        let mut d = Details::with_max_bytes(PHONE_MAX_HELD_BYTES);
+        let big = "x".repeat(proto::DETAIL_CHUNK);
+        // 5 x 4 MiB tool outputs: total 20 MiB offered, retained stays <= 8 MiB.
+        let four_mib_chunks = (4 * 1024 * 1024) / proto::DETAIL_CHUNK;
+        let four_mib = (four_mib_chunks * proto::DETAIL_CHUNK) as u64;
+        for item in 0..5u64 {
+            let l = load(&mut d, key(item), 1);
+            for i in 0..four_mib_chunks as u64 {
+                let offset = i * proto::DETAIL_CHUNK as u64;
+                d.chunk(&key(item), l, chunk(item, 1, offset, &big, four_mib));
+            }
+        }
+        assert!(d.bytes <= PHONE_MAX_HELD_BYTES, "phone cap must hold <= 8 MiB, got {}", d.bytes);
+        let updates = d.take_updates();
+        for evicted in 0..3u64 {
+            let u = updates.iter().find(|u| u.key == key(evicted)).unwrap();
+            assert_eq!(u.state, DetailState::Outdated, "item {evicted} should be evicted");
+        }
+        let newest = updates.iter().find(|u| u.key == key(4)).unwrap();
+        assert!(matches!(newest.state, DetailState::Ready { .. }));
+
+        // A single full-size 8 MiB (`proto::MAX_DETAIL`) detail still fits cleanly.
+        let eight_mib_chunks = proto::MAX_DETAIL / proto::DETAIL_CHUNK;
+        let eight_mib = (eight_mib_chunks * proto::DETAIL_CHUNK) as u64;
+        let l = load(&mut d, key(99), 1);
+        for i in 0..eight_mib_chunks as u64 {
+            let offset = i * proto::DETAIL_CHUNK as u64;
+            d.chunk(&key(99), l, chunk(99, 1, offset, &big, eight_mib));
+        }
+        assert_eq!(d.bytes, eight_mib as usize);
+        let updates = d.take_updates();
+        let full = updates.iter().find(|u| u.key == key(99)).unwrap();
+        assert!(matches!(full.state, DetailState::Ready { .. }));
     }
 }

@@ -826,10 +826,11 @@ pub fn plugins_changed(cx: &mut App) {
         .collect();
     {
         let mut shared = SHARED.plugins.lock().unwrap_or_else(|e| e.into_inner());
-        if *shared == plugins {
+        if shared.value == plugins {
             return;
         }
-        shared.clone_from(&plugins);
+        shared.rev += 1;
+        shared.value.clone_from(&plugins);
     }
     let Some(remote) = cx.try_global::<Remote>() else { return };
     let event = ServerMessage::Event(proto::Event::Plugins { plugins });
@@ -861,10 +862,11 @@ fn computer_catalog_changed(cx: &mut App) {
     let computer = views::computer_catalog(cx);
     {
         let mut shared = SHARED.computer_catalog.lock().unwrap_or_else(|e| e.into_inner());
-        if *shared == computer {
+        if shared.value == computer {
             return;
         }
-        shared.clone_from(&computer);
+        shared.rev += 1;
+        shared.value.clone_from(&computer);
     }
     let phone = views::phone_catalog(cx);
     views::set_catalog(phone, computer.clone(), cx);
@@ -885,17 +887,19 @@ fn catalog_changed(cx: &mut App) {
     views::set_catalog(catalog.clone(), computer.clone(), cx);
     let phone_changed = {
         let mut shared = SHARED.catalog.lock().unwrap_or_else(|e| e.into_inner());
-        let changed = *shared != catalog;
+        let changed = shared.value != catalog;
         if changed {
-            shared.clone_from(&catalog);
+            shared.rev += 1;
+            shared.value.clone_from(&catalog);
         }
         changed
     };
     let computer_changed = {
         let mut shared = SHARED.computer_catalog.lock().unwrap_or_else(|e| e.into_inner());
-        let changed = *shared != computer;
+        let changed = shared.value != computer;
         if changed {
-            shared.clone_from(&computer);
+            shared.rev += 1;
+            shared.value.clone_from(&computer);
         }
         changed
     };
@@ -2370,7 +2374,7 @@ fn qr_rows(text: &str) -> Result<Vec<String>, String> {
 
 fn inbound(inbound: Inbound, cx: &mut App) {
     match inbound {
-        Inbound::Connected { conn, route, device, mode, features, out } => {
+        Inbound::Connected { conn, route, device, mode, features, welcome_revs, out } => {
             // Before anything goes out to it: its path turned off (or
             // restarted) meanwhile, the Tailscale login it came in under
             // isn't the Mac's any more, or its phone was forgotten between
@@ -2381,7 +2385,7 @@ fn inbound(inbound: Inbound, cx: &mut App) {
             }
             let granted = rich::Granted::of(&features);
             if mode == Mode::Full {
-                welcome(&out, granted, cx);
+                welcome(&out, granted, welcome_revs, cx);
             }
             if granted.create {
                 let boot = crate::handoff::boot_id().to_owned();
@@ -2508,27 +2512,37 @@ fn has_full(remote: &Remote) -> bool {
     remote.conns.values().any(|c| c.mode == Mode::Full)
 }
 
+/// Returns a clone of `m`'s value when its revision differs from `rev`
+/// (something changed between `Response::Welcome` and `Inbound::Connected`).
+fn stale<T: Clone>(m: &Mutex<server::Versioned<T>>, rev: u64) -> Option<T> {
+    let shared = m.lock().unwrap_or_else(|e| e.into_inner());
+    (shared.rev != rev).then(|| shared.value.clone())
+}
+
 /// A full connection's start: every project and thread.
-fn welcome(out: &Outbox, granted: rich::Granted, cx: &mut App) {
+fn welcome(out: &Outbox, granted: rich::Granted, welcome_revs: server::WelcomeRevs, cx: &mut App) {
     let mut images = std::mem::take(&mut cx.global_mut::<Remote>().images);
     let projects = convert::projects(cx, &mut images);
     let threads = convert::summaries(cx);
     let hidden = Hidden::parents_of(threads.values(), cx);
     let listed = ServerMessage::Event(proto::Event::Projects { projects: projects.clone() });
-    send_for(out, &listed, granted, &hidden);
-    // The Welcome had them too, but read on the connection's thread: a
-    // change since then reached the connections there were, not this one.
-    let plugins = SHARED.plugins.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    out.send(&ServerMessage::Event(proto::Event::Plugins { plugins }));
-    let catalog = SHARED.catalog.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    out.send(&ServerMessage::Event(proto::Event::Catalog(catalog)));
-    if granted.desktop {
-        let catalog = SHARED.computer_catalog.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    send_for(out, &listed, granted, &hidden, None);
+    // The Welcome had them too, but read on the connection's thread: only
+    // resend if a change landed between Welcome and Inbound::Connected.
+    if let Some(plugins) = stale(&SHARED.plugins, welcome_revs.plugins) {
+        out.send(&ServerMessage::Event(proto::Event::Plugins { plugins }));
+    }
+    if let Some(catalog) = stale(&SHARED.catalog, welcome_revs.catalog) {
+        out.send(&ServerMessage::Event(proto::Event::Catalog(catalog)));
+    }
+    if granted.desktop
+        && let Some(catalog) = stale(&SHARED.computer_catalog, welcome_revs.computer_catalog)
+    {
         out.send(&ServerMessage::Event(proto::Event::ComputerCatalog(catalog)));
     }
     for summary in threads.values() {
         let event = ServerMessage::Event(proto::Event::Thread(summary.clone()));
-        send_for(out, &event, granted, &hidden);
+        send_for(out, &event, granted, &hidden, None);
     }
     if granted.threads_listed {
         out.send(&ServerMessage::Event(proto::Event::ThreadsListed));
@@ -2778,7 +2792,7 @@ fn flush(cx: &mut App) {
     let remote = cx.global_mut::<Remote>();
     for conn in remote.conns.values_mut().filter(|c| c.mode == Mode::Full) {
         for message in &messages {
-            send_for(&conn.out, message, conn.granted, &hidden);
+            send_for(&conn.out, message, conn.granted, &hidden, Some(&conn.open));
         }
         let mut sent_item = false;
         for (thread, revs, changed) in &items {
@@ -2965,18 +2979,60 @@ fn for_conn<'a>(
     }
 }
 
+/// Drops heavy `ContextUsage` breakdown vecs (`slices`, `message_parts`) from
+/// a `ThreadSummary` when sending to a phone that doesn't have the thread open.
+/// Keeping the scalar totals avoids composer ring flicker or dismissing an open
+/// sheet on reconnect; [`open_thread`] sends the full summary once opened.
+fn trim_thread_context<'a>(
+    event: std::borrow::Cow<'a, proto::Event>,
+    granted: rich::Granted,
+    is_open: impl FnOnce(&str) -> bool,
+) -> std::borrow::Cow<'a, proto::Event> {
+    if granted.computer {
+        return event;
+    }
+    let proto::Event::Thread(summary) = event.as_ref() else {
+        return event;
+    };
+    let has_breakdown = summary
+        .context
+        .as_ref()
+        .is_some_and(|c| !c.slices.is_empty() || !c.message_parts.is_empty());
+    if !has_breakdown || is_open(&summary.id) {
+        return event;
+    }
+    let mut owned = event.into_owned();
+    if let proto::Event::Thread(summary) = &mut owned
+        && let Some(ctx) = &mut summary.context
+    {
+        ctx.slices.clear();
+        ctx.message_parts.clear();
+    }
+    std::borrow::Cow::Owned(owned)
+}
+
 /// Sends `message` as a connection granted `granted` gets it
-/// ([`for_conn`]), copying the event only when it differs.
-fn send_for(out: &Outbox, message: &ServerMessage, granted: rich::Granted, hidden: &Hidden) {
+/// ([`for_conn`] and [`trim_thread_context`]), copying the event only when it
+/// differs.
+fn send_for(
+    out: &Outbox,
+    message: &ServerMessage,
+    granted: rich::Granted,
+    hidden: &Hidden,
+    open: Option<&HashMap<String, Vec<u64>>>,
+) {
     use std::borrow::Cow;
     let ServerMessage::Event(event) = message else {
         out.send(message);
         return;
     };
-    match for_conn(event, granted, hidden) {
-        Some(Cow::Borrowed(_)) => out.send(message),
-        Some(Cow::Owned(event)) => out.send(&ServerMessage::Event(event)),
-        None => {}
+    let Some(event) = for_conn(event, granted, hidden) else {
+        return;
+    };
+    let event = trim_thread_context(event, granted, |id| open.is_some_and(|m| m.contains_key(id)));
+    match event {
+        Cow::Borrowed(_) => out.send(message),
+        Cow::Owned(event) => out.send(&ServerMessage::Event(event)),
     }
 }
 
@@ -3886,10 +3942,28 @@ fn open_thread(
     let start = history.len().saturating_sub(last.min(MAX_ITEMS) as usize);
     let mut items = rich::items(history, &revs, start..history.len(), &t.cwd, &mut images, granted);
     convert::folder_gone(&mut items, t);
+    let mut send_full_context = None;
     let remote = cx.global_mut::<Remote>();
     remote.images = images;
     if let Some(conn) = remote.conns.get_mut(&conn) {
-        conn.open.insert(thread.clone(), revs);
+        let was_open = conn.open.insert(thread.clone(), revs).is_some();
+        if !was_open
+            && !conn.granted.computer
+            && let Some(summary) = remote.sent_threads.get(&thread)
+            && summary
+                .context
+                .as_ref()
+                .is_some_and(|c| !c.slices.is_empty() || !c.message_parts.is_empty())
+        {
+            send_full_context = Some((conn.out.clone(), conn.granted, summary.clone()));
+        }
+    }
+    if let Some((out, granted, summary)) = send_full_context {
+        let hidden = Hidden::parents_of([&summary], cx);
+        let event = proto::Event::Thread(summary);
+        if let Some(event) = for_conn(&event, granted, &hidden) {
+            out.send(&ServerMessage::Event(event.into_owned()));
+        }
     }
     if granted.open_marks_seen() {
         state.update(cx, |s, cx| s.mark_seen(&thread, cx));
@@ -5168,6 +5242,7 @@ mod tests {
                         route,
                         device,
                         mode: Mode::Full,
+                        welcome_revs: server::WelcomeRevs::default(),
                         out,
                         features: Vec::new(),
                     },
@@ -5966,5 +6041,73 @@ mod tests {
         assert_eq!(phone_msgs.len(), 1, "re-armed flush must deliver deferred streaming delta");
         assert_eq!(phone_msgs[0]["event"], "items");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn stale_skips_matching_rev_and_returns_value_when_changed() {
+        let slot = Mutex::new(server::Versioned {
+            rev: 4,
+            value: vec![proto::PluginName { id: "tasks".into(), name: "Tasks".into() }],
+        });
+        assert_eq!(stale(&slot, 4), None, "matching rev must not duplicate");
+        assert_eq!(
+            stale(&slot, 3).map(|v| v.len()),
+            Some(1),
+            "stale rev must resend latest snapshot"
+        );
+        slot.lock().unwrap().rev = 5;
+        assert_eq!(stale(&slot, 4).map(|v| v.len()), Some(1));
+        assert_eq!(stale(&slot, 5), None);
+    }
+
+    #[test]
+    fn phone_non_open_thread_omits_context_breakdown_until_opened() {
+        let full_ctx = proto::ContextUsage {
+            total_tokens: 40_000,
+            max_tokens: 200_000,
+            auto_compact_at: Some(160_000),
+            slices: vec![proto::ContextSlice {
+                id: "messages".into(),
+                name: "Messages".into(),
+                tokens: 30_000,
+                kind: proto::ContextKind::Used,
+            }],
+            message_parts: vec![proto::ContextPart { name: "Tool results".into(), tokens: 12_000 }],
+        };
+        let mut summary: proto::ThreadSummary = serde_json::from_value(serde_json::json!({
+            "id": "t1",
+            "title": "Demo",
+            "project": "/work/demo",
+            "cwd": "/work/demo",
+            "status": "idle",
+            "needs_input": false,
+            "unseen": false,
+            "updated_at": 1,
+        }))
+        .unwrap();
+        summary.context = Some(full_ctx.clone());
+        let event = proto::Event::Thread(summary);
+        let phone = rich::Granted::default();
+        let computer = rich::Granted { computer: true, ..rich::Granted::default() };
+
+        // Non-open phone connection: slices and message_parts stripped, scalar totals preserved.
+        let trimmed = trim_thread_context(std::borrow::Cow::Borrowed(&event), phone, |_| false);
+        let proto::Event::Thread(sent) = trimmed.as_ref() else { panic!() };
+        let ctx = sent.context.as_ref().expect("scalar context stays present");
+        assert_eq!(ctx.total_tokens, 40_000);
+        assert_eq!(ctx.max_tokens, 200_000);
+        assert_eq!(ctx.auto_compact_at, Some(160_000));
+        assert!(ctx.slices.is_empty(), "non-open phone summary omits slices");
+        assert!(ctx.message_parts.is_empty(), "non-open phone summary omits message_parts");
+
+        // Open phone connection: receives full breakdown slices + message_parts.
+        let open = trim_thread_context(std::borrow::Cow::Borrowed(&event), phone, |id| id == "t1");
+        let proto::Event::Thread(sent_open) = open.as_ref() else { panic!() };
+        assert_eq!(sent_open.context.as_ref(), Some(&full_ctx));
+
+        // Paired computer (even when not open): receives full breakdown untouched.
+        let desk = trim_thread_context(std::borrow::Cow::Borrowed(&event), computer, |_| false);
+        let proto::Event::Thread(sent_desk) = desk.as_ref() else { panic!() };
+        assert_eq!(sent_desk.context.as_ref(), Some(&full_ctx));
     }
 }

@@ -416,7 +416,9 @@ fn the_end_of_the_list_follows_the_last_thread() {
         (vec![proto::Feature::Projectless], false),
     ] {
         let (outbox, rx, _) = server::Outbox::detached();
-        setup.app.update(|cx| welcome(&outbox, rich::Granted::of(&features), cx));
+        setup.app.update(|cx| {
+            welcome(&outbox, rich::Granted::of(&features), server::WelcomeRevs::default(), cx);
+        });
         let kinds: Vec<String> = rx
             .try_iter()
             .filter_map(|out| match out {
