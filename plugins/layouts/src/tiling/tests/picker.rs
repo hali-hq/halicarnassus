@@ -195,10 +195,11 @@ fn picker_fields_name_their_pane() {
 #[test]
 fn titles_never_show_bare_ids() {
     let cx = Ctx {
-        catalog: Vec::new(),
+        catalog: &render::EMPTY_CATALOG,
         recent: OnceCell::new(),
         active: OnceCell::new(),
         threads: OnceCell::new(),
+        shared_activity: None,
         activity: OnceCell::from(HashMap::new()),
         projects: OnceCell::new(),
         now: OnceCell::new(),

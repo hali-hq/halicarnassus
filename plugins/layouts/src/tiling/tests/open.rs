@@ -460,17 +460,21 @@ fn a_forgotten_computers_panels_close_and_a_paired_ones_stay() {
 #[test]
 fn remote_pane_title_uses_remote_thread_title() {
     const REMOTE_REF: &str = "thread:remote:0123456789abcdef:t1";
+    let empty = CatalogIndex::default();
     assert_eq!(
-        render::title_of_with(&[], REMOTE_REF, |id| {
+        render::title_of_with(&empty, REMOTE_REF, |id| {
             assert_eq!(id, "remote:0123456789abcdef:t1");
             Some("Deploy API".into())
         }),
         "Deploy API"
     );
     // Falls back to "Conversation" before the remote summary arrives.
-    assert_eq!(render::title_of_with(&[], REMOTE_REF, |_| None), "Conversation");
+    assert_eq!(render::title_of_with(&empty, REMOTE_REF, |_| None), "Conversation");
     // Local thread lookup stays on the catalog.
-    assert_eq!(render::title_of_with(&[], "thread:local-uuid", |_| unreachable!()), "Conversation");
+    assert_eq!(
+        render::title_of_with(&empty, "thread:local-uuid", |_| unreachable!()),
+        "Conversation"
+    );
 }
 
 #[test]
@@ -798,14 +802,15 @@ fn remote_panel_titles_ignore_local_entries_even_when_the_remote_catalog_is_miss
             ..Default::default()
         },
     }];
+    let catalog_index = CatalogIndex::new(&catalog);
     assert_eq!(
-        render::title_of_with_panel(&catalog, show, |reference| {
+        render::title_of_with_panel(&catalog_index, show, |reference| {
             assert_eq!(reference, show);
             Some("Token usage".into())
         }),
         "Token usage"
     );
-    assert_eq!(render::title_of_with_panel(&catalog, show, |_| None), "Remote pane");
+    assert_eq!(render::title_of_with_panel(&catalog_index, show, |_| None), "Remote pane");
 }
 
 /// A workspace about a paired computer's project never falls back to a
@@ -846,4 +851,70 @@ fn a_remote_tagged_workspace_repairs_to_an_empty_picker() {
     local_tag.root.pane_mut(3).unwrap().show = format!("thread:{R}removed");
     assert!(local_tag.repair_threads(vec![local("l1", 5)], None, presence, &mut Vec::new()));
     assert_eq!(local_tag.root.pane(3).unwrap().show, "thread:l1");
+}
+
+#[test]
+fn repair_threads_lazy_skips_full_thread_list_when_all_panes_are_valid() {
+    let mut t = Tiling::default();
+    t.root.pane_mut(3).unwrap().show = "thread:t1".into();
+    let mut loaded = 0usize;
+    let changed = t.repair_threads_lazy(
+        |id| id == "t1",
+        || {
+            loaded += 1;
+            Vec::new()
+        },
+        Some("t1".into()),
+        |_| host::Existence::Present,
+        &mut Vec::new(),
+    );
+    assert!(!changed);
+    assert_eq!(loaded, 0);
+
+    // Once the shown thread is gone, `load_threads` runs and replaces the pane.
+    let changed = t.repair_threads_lazy(
+        |id| id == "t2",
+        || {
+            loaded += 1;
+            vec![local("t2", 10)]
+        },
+        Some("t2".into()),
+        |_| host::Existence::Present,
+        &mut Vec::new(),
+    );
+    assert!(changed);
+    assert_eq!(loaded, 1);
+    assert_eq!(t.root.pane(3).unwrap().show, "thread:t2");
+}
+
+#[test]
+fn repair_threads_lazy_drops_gone_hidden_tab_when_shown_tab_is_at_zero() {
+    let mut t = Tiling::default();
+    {
+        let pane = t.root.pane_mut(3).unwrap();
+        pane.show = "thread:t1".into();
+        pane.at = 0;
+        pane.tabs = vec![Tab {
+            show: "thread:gone".into(),
+            back: Vec::new(),
+            forward: Vec::new(),
+            name: None,
+        }];
+    }
+    let mut dropped = Vec::new();
+    let mut loaded = 0usize;
+    let changed = t.repair_threads_lazy(
+        |id| id == "t1",
+        || {
+            loaded += 1;
+            vec![local("t1", 10)]
+        },
+        Some("t1".into()),
+        |_| host::Existence::Present,
+        &mut dropped,
+    );
+    assert!(changed);
+    assert_eq!(loaded, 1);
+    assert!(t.root.pane(3).unwrap().tabs.is_empty());
+    assert_eq!(dropped, vec!["thread:gone".to_owned()]);
 }

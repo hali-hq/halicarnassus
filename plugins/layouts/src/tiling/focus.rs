@@ -354,7 +354,7 @@ impl Tiling {
     /// What the pane the commands act on is called: the name the user gave
     /// its tab, else what it shows (a workspace without a name of its own
     /// goes by it).
-    pub fn command_title(&self, catalog: &[CatalogItem]) -> String {
+    pub fn command_title(&self, catalog: &CatalogIndex<'_>) -> String {
         match self.root.pane(self.command_pane()).and_then(Pane::shown_name) {
             Some(name) => name.to_owned(),
             None => title_of(catalog, self.command_reference()),

@@ -177,7 +177,7 @@ struct Sidebar {
     archive: Option<Archive>,
     /// Plugin names by id, for the threads a plugin started: refreshed by
     /// each `render`, fetched only when some thread was started by a plugin.
-    plugin_names: Vec<(String, String)>,
+    plugin_names: Option<Vec<(String, String)>>,
     /// The row the keyboard is on, shown while the list has the keyboard.
     cursor: Option<Entry>,
     /// The list's rows as last drawn, each with its project's index (the
@@ -390,26 +390,53 @@ impl Plugin for Sidebar {
         };
         let shares: Vec<Option<host::RemoteShare>> =
             servers.iter().map(|s| host::remote_threads(&s.id)).collect();
-        // What every thread is doing, here and on the paired computers, in
+        // A section's plugin lists its own threads ("Now" lists them too).
+        let (threads, section_threads): (Vec<ThreadSummary>, Vec<ThreadSummary>) =
+            threads.into_iter().partition(|t| !owned_by_section(t, &sections));
+        let thread_index: HashMap<&str, &ThreadSummary> =
+            threads.iter().map(|t| (t.id.as_str(), t)).collect();
+        // The header's search: each word in the thread's title or its
+        // project's name. Sections (other plugins' lists) can't be
+        // searched, so they step aside while it's on.
+        let words: Vec<String> = self.filter.split_whitespace().map(str::to_lowercase).collect();
+        let searching = !words.is_empty();
+        let now_tab = !searching && !self.scope.all_threads();
+        // The conversations with no project come first, as a group of their
+        // own: not a folder, so it has no place among the projects' order.
+        // A list narrowed to one project leaves it out.
+        let projectless = project_scope.is_none().then(host::projectless);
+        // What visible threads are doing, here and on the paired computers, in
         // one read: the host rolls subthreads up across computers.
-        // And which ended on a question.
-        let listed: Vec<String> = threads
-            .iter()
-            .map(|t| t.id.clone())
-            .chain(
-                shares
-                    .iter()
-                    .flatten()
-                    .flat_map(|s| s.threads.iter().map(|t| t.summary.id.clone())),
+        // On "Now", every thread can qualify; on "All", skip collapsed groups
+        // and section threads so we only query threads that can render.
+        let listed: Vec<String> = if now_tab {
+            threads
+                .iter()
+                .chain(&section_threads)
+                .map(|t| t.id.clone())
+                .chain(
+                    shares
+                        .iter()
+                        .flatten()
+                        .flat_map(|s| s.threads.iter().map(|t| t.summary.id.clone())),
+                )
+                .collect()
+        } else {
+            all_tab_listed_ids(
+                projectless.as_ref(),
+                &projects,
+                &thread_index,
+                &self.collapsed,
+                &servers,
+                &shares,
+                &self.remote_collapsed,
+                searching,
             )
-            .collect();
+        };
         let activity = hal_sdk::thread_activity(listed.iter().map(String::as_str));
         let asked = host::thread_asked(&listed);
         self.questions =
             listed.into_iter().zip(asked).filter_map(|(id, q)| Some((id, q?))).collect();
-        // A section's plugin lists its own threads ("Now" lists them too).
-        let (threads, section_threads): (Vec<ThreadSummary>, Vec<ThreadSummary>) =
-            threads.into_iter().partition(|t| !owned_by_section(t, &sections));
         let now = host::now();
         let active = host::active_thread();
         let views = host::views();
@@ -430,12 +457,11 @@ impl Plugin for Sidebar {
             .iter()
             .filter_map(|r| Some(Ref::parse(r)?.id_of(Ref::THREAD)?.to_owned()))
             .collect();
-        self.plugin_names =
-            if threads.iter().any(|t| matches!(t.parent, Some(ThreadParent::Plugin(_)))) {
-                host::plugins().into_iter().map(|p| (p.id, p.name)).collect()
-            } else {
-                Vec::new()
-            };
+        if self.plugin_names.is_none()
+            && threads.iter().any(|t| matches!(t.parent, Some(ThreadParent::Plugin(_))))
+        {
+            self.plugin_names = Some(host::plugins().into_iter().map(|p| (p.id, p.name)).collect());
+        }
 
         self.sync_keys();
         // The keyboard's row, drawn while the list has the keyboard.
@@ -444,12 +470,6 @@ impl Plugin for Sidebar {
         let mut entries = Vec::new();
         let mut thread_folds = Vec::new();
 
-        // The header's search: each word in the thread's title or its
-        // project's name. Sections (other plugins' lists) can't be
-        // searched, so they step aside while it's on.
-        let words: Vec<String> = self.filter.split_whitespace().map(str::to_lowercase).collect();
-        let searching = !words.is_empty();
-        let now_tab = !searching && !self.scope.all_threads();
         // Each tab keeps its own scroll offset.
         let mut list = div()
             .id(if now_tab { LIST_NOW } else { LIST })
@@ -478,10 +498,6 @@ impl Plugin for Sidebar {
         }
         // The list's child each project's group is (sections come first).
         let mut group_ix = sections.len();
-        // The conversations with no project come first, as a group of their
-        // own: not a folder, so it has no place among the projects' order.
-        // A list narrowed to one project leaves it out.
-        let projectless = project_scope.is_none().then(host::projectless);
         // "Now" lists its own rows, after these.
         let groups = projectless
             .iter()
@@ -491,7 +507,7 @@ impl Plugin for Sidebar {
         for project in groups {
             let key = project.key();
             // Pinned ones first (drag them, or ⌃⌥↑/↓), then by activity.
-            let mut rows = group_rows(project.threads(), &threads);
+            let mut rows = group_rows_indexed(project.threads(), &thread_index);
             if searching {
                 let name = project.name().to_lowercase();
                 rows.retain(|t| {
@@ -504,7 +520,9 @@ impl Plugin for Sidebar {
             } else if !match project {
                 // Only while it has some.
                 Group::NoProject(_) => !rows.is_empty(),
-                Group::Project(p) => project_shown(p, &threads, &sections),
+                // `threads` already filtered out section-owned threads, so
+                // `rows` is non-empty iff this project has a non-section thread.
+                Group::Project(p) => p.threads.is_empty() || !rows.is_empty(),
             } {
                 continue;
             }
@@ -577,7 +595,15 @@ impl Plugin for Sidebar {
                 let limit = if expanded || searching { None } else { self.limit };
                 let (nested, pinned) = nest(&rows, project.pinned());
                 let (nested, pinned) = fold(nested, pinned, folded, keep);
-                let (shown, hidden) = limit_rows(nested.clone(), pinned, limit, keep);
+                // "Show fewer" only where the limit would hide some; avoid cloning
+                // `nested` when not expanded past the limit.
+                let (shown, hidden, fewer) = if expanded {
+                    let fewer = limit_rows(nested.clone(), pinned, self.limit, keep).1 > 0;
+                    (nested, 0, fewer)
+                } else {
+                    let (shown, hidden) = limit_rows(nested, pinned, limit, keep);
+                    (shown, hidden, false)
+                };
                 if pinned > 0 {
                     group = group.child(section_label(key, true));
                 }
@@ -610,8 +636,6 @@ impl Plugin for Sidebar {
                     ));
                     entries.push((entry, group_ix));
                 }
-                // "Show fewer" only where the limit would hide some.
-                let fewer = expanded && limit_rows(nested, pinned, self.limit, keep).1 > 0;
                 if hidden > 0 || fewer {
                     let entry = Entry::More(key.to_owned());
                     let entry_id = entry.node_id();
@@ -804,8 +828,16 @@ impl Plugin for Sidebar {
                                         if expanded || searching { None } else { self.limit };
                                     let (nested, pinned) = nest(&summaries, &pinned_ids);
                                     let (nested, pinned) = fold(nested, pinned, folded, keep);
-                                    let (shown_rows, hidden) =
-                                        limit_rows(nested.clone(), pinned, limit, keep);
+                                    let (shown_rows, hidden, fewer) = if expanded {
+                                        let fewer =
+                                            limit_rows(nested.clone(), pinned, self.limit, keep).1
+                                                > 0;
+                                        (nested, 0, fewer)
+                                    } else {
+                                        let (shown_rows, hidden) =
+                                            limit_rows(nested, pinned, limit, keep);
+                                        (shown_rows, hidden, false)
+                                    };
                                     if pinned > 0 {
                                         group = group.child(section_label(&project.id, true));
                                     }
@@ -843,8 +875,6 @@ impl Plugin for Sidebar {
                                         ));
                                         entries.push((entry, group_ix));
                                     }
-                                    let fewer = expanded
-                                        && limit_rows(nested, pinned, self.limit, keep).1 > 0;
                                     if hidden > 0 || fewer {
                                         let entry = Entry::More(proj_key.clone());
                                         let entry_id = entry.node_id();
@@ -1049,7 +1079,11 @@ impl Plugin for Sidebar {
             HostEvent::ChannelChanged(ch) if ch == hal_sdk::workspace::IDS_CHANNEL => {
                 self.scope.refresh();
             }
-            HostEvent::ViewsChanged | HostEvent::PluginsChanged => self.scope.refresh(),
+            HostEvent::ViewsChanged => self.scope.refresh(),
+            HostEvent::PluginsChanged => {
+                self.plugin_names = None;
+                self.scope.refresh();
+            }
             HostEvent::ChannelChanged(ch) if ch == hal_sdk::remote::SERVERS_CHANNEL => {
                 let servers = host::remote_servers();
                 let has_servers = !servers.is_empty();
@@ -2433,7 +2467,9 @@ impl Sidebar {
         let renaming = self.renaming.as_ref().is_some_and(|r| r.thread == thread.id);
         // The plugin that started it, if one did: named quietly after the title.
         let started_by = match &thread.parent {
-            Some(ThreadParent::Plugin(id)) => Some(plugin_name(&self.plugin_names, id)),
+            Some(ThreadParent::Plugin(id)) => {
+                Some(plugin_name(self.plugin_names.as_deref().unwrap_or(&[]), id))
+            }
             _ => None,
         };
         div()
@@ -2647,7 +2683,10 @@ impl Sidebar {
             };
             info.extend(branch.map(|(b, status)| branch_chip(b, status, idle)));
             if let Some(ThreadParent::Plugin(p)) = &thread.parent {
-                info.push(started_by_label(plugin_name(&self.plugin_names, p)));
+                info.push(started_by_label(plugin_name(
+                    self.plugin_names.as_deref().unwrap_or(&[]),
+                    p,
+                )));
             }
             // Its background tasks' chips are on the row itself ([`now::Tasks`]).
             info.extend(thread.background.then(background_bell));
@@ -3159,13 +3198,23 @@ fn owned_by_section(thread: &ThreadSummary, sections: &[ExtensionRef]) -> bool {
 }
 
 /// Whether the list shows a project: not when every thread it has shows in
-/// a section instead.
-fn project_shown(project: &Project, threads: &[ThreadSummary], sections: &[ExtensionRef]) -> bool {
+/// a section instead. Uses a pre-built thread index for O(|project.threads|).
+fn project_shown_indexed(
+    project: &Project,
+    index: &HashMap<&str, &ThreadSummary>,
+    sections: &[ExtensionRef],
+) -> bool {
     project.threads.is_empty()
         || project
             .threads
             .iter()
-            .any(|id| threads.iter().any(|t| &t.id == id && !owned_by_section(t, sections)))
+            .any(|id| index.get(id.as_str()).is_some_and(|t| !owned_by_section(t, sections)))
+}
+
+#[cfg(test)]
+fn project_shown(project: &Project, threads: &[ThreadSummary], sections: &[ExtensionRef]) -> bool {
+    let index: HashMap<&str, &ThreadSummary> = threads.iter().map(|t| (t.id.as_str(), t)).collect();
+    project_shown_indexed(project, &index, sections)
 }
 
 /// A group of threads in the list: a project, or the conversations with no
@@ -3208,9 +3257,60 @@ impl<'a> Group<'a> {
     }
 }
 
-/// A group's threads (`ids`), as `threads` has them.
-fn group_rows<'a>(ids: &[String], threads: &'a [ThreadSummary]) -> Vec<&'a ThreadSummary> {
-    ids.iter().filter_map(|id| threads.iter().find(|t| &t.id == id)).collect()
+/// Collect thread IDs that need `thread_activity` / `thread_asked` on the All
+/// tab (skipping collapsed local projects, collapsed remote servers, and
+/// collapsed remote projects unless `searching` is true).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "pure helper taking the All-tab render inputs directly for unit testing"
+)]
+fn all_tab_listed_ids(
+    projectless: Option<&ProjectlessGroup>,
+    projects: &[Project],
+    thread_index: &HashMap<&str, &ThreadSummary>,
+    collapsed: &[String],
+    servers: &[host::RemoteServer],
+    shares: &[Option<host::RemoteShare>],
+    remote_collapsed: &[String],
+    searching: bool,
+) -> Vec<String> {
+    let mut ids = Vec::new();
+    for project in
+        projectless.iter().copied().map(Group::NoProject).chain(projects.iter().map(Group::Project))
+    {
+        let key = project.key();
+        if !searching && collapsed.iter().any(|p| p == key) {
+            continue;
+        }
+        for t in group_rows_indexed(project.threads(), thread_index) {
+            ids.push(t.id.clone());
+        }
+    }
+    for (server, share) in servers.iter().zip(shares) {
+        if !searching && remote_collapsed.contains(&remote::server_collapse_key(&server.id)) {
+            continue;
+        }
+        let Some(share) = share.as_ref() else {
+            continue;
+        };
+        for t in &share.threads {
+            if !searching
+                && remote_collapsed.contains(&remote::project_collapse_key(&server.id, &t.project))
+            {
+                continue;
+            }
+            ids.push(t.summary.id.clone());
+        }
+    }
+    ids
+}
+
+/// A group's threads (`ids`), looked up in a pre-built thread index in O(|ids|).
+fn group_rows_indexed<'a>(
+    ids: &[String],
+    index: &HashMap<&str, &'a ThreadSummary>,
+) -> Vec<&'a ThreadSummary> {
+    ids.iter().filter_map(|id| index.get(id.as_str()).copied()).collect()
 }
 
 /// Whether thread `id` is in the group `key` ([`Group::key`]).
@@ -3278,7 +3378,9 @@ fn drop_thread(dragged: &str, target: &str, edge: DropEdge) {
         return;
     }
     let threads = host::threads();
-    let rows = group_rows(&ids, &threads);
+    let thread_index: HashMap<&str, &ThreadSummary> =
+        threads.iter().map(|t| (t.id.as_str(), t)).collect();
+    let rows = group_rows_indexed(&ids, &thread_index);
     match pin_landing(&rows, &pinned, dragged, target, edge) {
         Some(to) => host::pin_thread(dragged, Some(position(to))),
         None if pinned.iter().any(|p| p == dragged)
@@ -3355,8 +3457,10 @@ fn step_project(project_path: &str, down: bool) {
     // To the next project the list shows: one hidden (its threads all in a
     // section) is stepped over.
     let threads = host::threads();
+    let thread_index: HashMap<&str, &ThreadSummary> =
+        threads.iter().map(|t| (t.id.as_str(), t)).collect();
     let sections = host::extensions(SECTIONS);
-    let shown = |ix: &usize| project_shown(&projects[*ix], &threads, &sections);
+    let shown = |ix: &usize| project_shown_indexed(&projects[*ix], &thread_index, &sections);
     let to =
         if down { (from + 1..projects.len()).find(shown) } else { (0..from).rev().find(shown) };
     if let Some(to) = to {
@@ -5086,6 +5190,125 @@ mod tests {
         assert_eq!(
             first_focus_entry(&entries),
             Some(&Entry::RemotePanel("remote:0123456789abcdef:panel:hal.schedules/pane".into()))
+        );
+    }
+
+    #[test]
+    fn indexed_group_rows_and_project_shown_match_every_project() {
+        let threads: Vec<ThreadSummary> =
+            (0..500).map(|i| thread(&format!("thread-{i:04}"), None)).collect();
+        let projects: Vec<Project> = (0..20)
+            .map(|p| Project {
+                path: format!("/p/{p}"),
+                name: format!("p{p}"),
+                threads: (0..25).map(|j| format!("thread-{:04}", p * 25 + j)).collect(),
+                pinned: Vec::new(),
+                icon: None,
+                icon_picked: false,
+            })
+            .collect();
+        let sections: Vec<ExtensionRef> = Vec::new();
+        let index: HashMap<&str, &ThreadSummary> =
+            threads.iter().map(|t| (t.id.as_str(), t)).collect();
+        let mut total = 0usize;
+        for p in &projects {
+            assert!(project_shown_indexed(p, &index, &sections));
+            let rows = group_rows_indexed(&p.threads, &index);
+            assert_eq!(rows.len(), 25);
+            total += rows.len();
+        }
+        assert_eq!(total, 500);
+    }
+
+    #[test]
+    fn all_tab_listed_ids_skips_collapsed_groups_unless_searching() {
+        let threads = [thread("t-open", None), thread("t-folded", None)];
+        let index: HashMap<&str, &ThreadSummary> =
+            threads.iter().map(|t| (t.id.as_str(), t)).collect();
+        let projects = vec![
+            Project {
+                path: "/open".into(),
+                name: "open".into(),
+                threads: vec!["t-open".into()],
+                pinned: Vec::new(),
+                icon: None,
+                icon_picked: false,
+            },
+            Project {
+                path: "/folded".into(),
+                name: "folded".into(),
+                threads: vec!["t-folded".into()],
+                pinned: Vec::new(),
+                icon: None,
+                icon_picked: false,
+            },
+        ];
+        let server = |id: &str| host::RemoteServer {
+            id: id.into(),
+            name: id.into(),
+            initials: None,
+            state: host::RemoteServerState::Connected,
+            synced: true,
+        };
+        let remote_thread = |id: &str, project: &str| RemoteThread {
+            summary: thread(id, None),
+            server: String::new(),
+            project: project.into(),
+            path: String::new(),
+            branch: None,
+            worktree_status: None,
+            unseen: false,
+        };
+        let servers = vec![server("srv-open"), server("srv-folded")];
+        let shares = vec![
+            Some(host::RemoteShare {
+                projects: Vec::new(),
+                threads: vec![
+                    remote_thread("r-visible", "remote:srv-open:/a"),
+                    remote_thread("r-proj-folded", "remote:srv-open:/b"),
+                ],
+                synced: true,
+            }),
+            Some(host::RemoteShare {
+                projects: Vec::new(),
+                threads: vec![remote_thread("r-srv-folded", "remote:srv-folded:/c")],
+                synced: true,
+            }),
+        ];
+        let collapsed = vec!["/folded".to_owned()];
+        let remote_collapsed = vec![
+            remote::server_collapse_key("srv-folded"),
+            remote::project_collapse_key("srv-open", "remote:srv-open:/b"),
+        ];
+
+        // Not searching: collapsed local project, collapsed server, and collapsed
+        // remote project are all skipped.
+        let listed = all_tab_listed_ids(
+            None,
+            &projects,
+            &index,
+            &collapsed,
+            &servers,
+            &shares,
+            &remote_collapsed,
+            false,
+        );
+        assert_eq!(listed, vec!["t-open", "r-visible"]);
+
+        // Searching: every local and remote thread is included regardless of folds.
+        let searched = all_tab_listed_ids(
+            None,
+            &projects,
+            &index,
+            &collapsed,
+            &servers,
+            &shares,
+            &remote_collapsed,
+            true,
+        );
+        assert_eq!(
+            searched,
+            vec!["t-open", "t-folded", "r-visible", "r-proj-folded", "r-srv-folded"]
         );
     }
 }

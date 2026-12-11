@@ -277,10 +277,11 @@ fn leaving_the_workspace_forgets_the_drag() {
 fn while_something_is_dragged_the_panes_take_no_drops_of_their_own() {
     let t = with_tabs();
     let cx = |dragging| Ctx {
-        catalog: Vec::new(),
+        catalog: &render::EMPTY_CATALOG,
         recent: OnceCell::new(),
         active: OnceCell::new(),
         threads: OnceCell::new(),
+        shared_activity: None,
         activity: OnceCell::from(HashMap::new()),
         projects: OnceCell::new(),
         now: OnceCell::new(),

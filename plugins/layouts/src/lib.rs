@@ -203,13 +203,26 @@ impl Layouts {
 
     /// Set the picker's next tick, unless one is set that's soon enough.
     /// A sooner one replaces a slower one; the slower one then lapses.
-    fn tick_picker(&mut self) {
+    /// Reuses `fetched_threads` when the picker render already loaded them,
+    /// and skips `host::threads()` while a tick is already armed.
+    fn tick_picker(&mut self, fetched_threads: Option<&[ThreadSummary]>) {
         if self.picker_tick.as_ref().is_some_and(|(_, set)| *set == PICKER_TICK_FAST_MS) {
+            return;
+        }
+        if self.picker_tick.is_some() && fetched_threads.is_none() {
             return;
         }
         let now = host::now();
         // Threads last active under a minute ago say so in seconds.
-        let seconds = host::threads()
+        let owned;
+        let threads = match fetched_threads {
+            Some(t) => t,
+            None => {
+                owned = host::threads();
+                &owned
+            }
+        };
+        let seconds = threads
             .iter()
             .any(|t| t.status != ThreadStatus::Running && now.saturating_sub(t.updated_at) < 60);
         let ms = if seconds { PICKER_TICK_FAST_MS } else { PICKER_TICK_MS };
@@ -1162,15 +1175,16 @@ impl Plugin for Layouts {
                 .and_then(|id| self.ws.tiling().render_empty_pane(id, view.width))
                 .unwrap_or_else(div);
         }
-        self.active = host::active_thread();
+        let active = host::active_thread();
+        self.active.clone_from(&active);
         let mut dropped = Vec::new();
-        let mut changed = self.tiling().fix_threads(&mut dropped);
+        let mut changed = self.tiling().fix_threads(active, &mut dropped);
         self.ws.release(&dropped);
         // A thread made active before we loaded (launching with a folder
         // starts one) never reached `on_host_event`: show it now, unless a
         // workspace does.
         if !std::mem::replace(&mut self.started, true)
-            && let Some(thread) = host::active_thread()
+            && let Some(thread) = self.active.clone()
         {
             let reference = Ref::thread(thread).as_string();
             if self.ws.elsewhere(&reference).is_none() {
@@ -1186,29 +1200,58 @@ impl Plugin for Layouts {
         self.publish_accent();
         self.publish_command_states();
         self.ws.tiling_mut().take_tab_list_focus();
+        // Fetch the catalog once and share the O(1) index across tiling and
+        // the workspace bar.
+        let catalog = host::catalog();
+        let catalog_index = tiling::CatalogIndex::new(&catalog);
         // The workspaces' tabs take the title bar (not in focus mode: the
         // pane's own tabs do). That takes a little of the height, which a
         // drag card, scaled down, doesn't show.
         let size = (view.width, view.height);
-        let (layout, cards) = if !self.ws.tiling().in_focus_mode() {
-            let (panes, cards) =
-                self.ws.tiling().render(size, false, self.numbered, self.ws.active_id());
+        let (layout, cards, fetched_threads) = if !self.ws.tiling().in_focus_mode() {
+            // Fetch `thread_activity` once for all workspaces + any dragged-in
+            // reference, and share it between `Tiling::render` and `render_bar`.
+            let references: Vec<String> =
+                self.ws.list.iter().flat_map(|ws| ws.tiling.references()).collect();
+            let ids: std::collections::BTreeSet<&str> = references
+                .iter()
+                .map(String::as_str)
+                .chain(self.ws.tiling().incoming_reference())
+                .filter_map(|r| r.strip_prefix("thread:"))
+                .collect();
+            let activity = thread_activity(ids);
+            let (panes, cards, fetched_threads) = self.ws.tiling().render(
+                size,
+                false,
+                self.numbered,
+                self.ws.active_id(),
+                &catalog_index,
+                Some(&activity),
+            );
             let layout = div()
                 .size_full()
                 .flex_col()
-                .child(self.ws.render_bar(update_button::render(
-                    &host::update_status(),
-                    self.update_card.as_ref(),
-                )))
+                .child(self.ws.render_bar(
+                    &catalog_index,
+                    &activity,
+                    update_button::render(&host::update_status(), self.update_card.as_ref()),
+                ))
                 .child(div().flex_1().min_h_0().child(panes));
-            (layout, cards)
+            (layout, cards, fetched_threads)
         } else {
             tiling::read_conversation_width();
-            self.ws.tiling().render(size, true, self.numbered, self.ws.active_id())
+            self.ws.tiling().render(
+                size,
+                true,
+                self.numbered,
+                self.ws.active_id(),
+                &catalog_index,
+                None,
+            )
         };
         self.publish_drag_cards(&cards);
         if self.ws.tiling().shows_picker() {
-            self.tick_picker();
+            self.tick_picker(fetched_threads.as_deref());
         }
         match self.notice(view.width) {
             Some(notice) => div().relative().size_full().child(layout).child(notice),

@@ -11,6 +11,7 @@
 //! which the tiling layout's pane picker uses too, so both agree.
 
 use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 
 use hal_sdk::{
     interests::{self, Interest, Topic},
@@ -57,10 +58,24 @@ const NEW_THREAD_COMMAND: &str = "hal.sidebar/new-thread";
 /// starts the thread in the pane it places.
 const NEW_THREAD: &str = "thread:new";
 
+/// Cached host entries while the palette modal is open, so arrow-key navigation
+/// and typing reuse the loaded entries without re-fetching from the host.
+struct EntryCache {
+    all: Vec<Entry>,
+    live: Vec<String>,
+    tabs: Vec<Tab>,
+    recent: Vec<String>,
+}
+
 #[derive(Default)]
 struct Palette {
     query: String,
     selected: usize,
+    /// Whether the palette modal is currently open.
+    open: bool,
+    /// Whether `sync_interests` has subscribed, and whether `Topic::Files` was
+    /// included (`None` before the first `sync_interests`).
+    subscribed_files: Option<bool>,
     /// The tab shown (`scopes::ALL` and so on).
     scope: String,
     /// The tabs drawn last, which Tab and Shift+Tab step through.
@@ -94,8 +109,21 @@ struct Palette {
     /// and clicks act on what's on screen without building the list again.
     shown: Vec<Target>,
     shown_recent: Vec<bool>,
-    /// The query changed since `shown` was filled (no render yet).
+    /// Cached rendered row looks for `shown`, reused across selection-only
+    /// re-renders (Up/Down arrow keys).
+    shown_looks: Option<Vec<(Look, bool)>>,
+    /// Cached host entries while open, invalidated on host events and cleared
+    /// on close.
+    entry_cache: Option<EntryCache>,
+    /// Cached paired computers while open, shared between `every_entry` and
+    /// `render` (invalidated on `SERVERS_CHANNEL` and cleared on close).
+    computers: Option<Computers>,
+    /// The query, scope, device, or backing cache changed since `shown` was filled.
     stale: bool,
+    /// Set by the palette's own UI navigation/typing handlers so the next
+    /// `render()` reuses `entry_cache`; renders from topic-only host bumps
+    /// arrive with this false and rebuild fresh.
+    reuse_entries: bool,
 }
 
 #[derive(Clone)]
@@ -219,6 +247,7 @@ enum Mark {
 }
 
 /// What a row shows.
+#[derive(Clone)]
 struct Look {
     title: String,
     mark: Option<Mark>,
@@ -232,6 +261,7 @@ struct Look {
     submenu: bool,
 }
 
+#[derive(Clone)]
 struct Entry {
     look: Look,
     target: Target,
@@ -315,26 +345,114 @@ impl Palette {
         None
     }
 
+    /// Invalidate cached entries and ranked rows (e.g. when threads, catalog,
+    /// plugins, or keybindings change while open).
+    fn invalidate_entries(&mut self) {
+        self.entry_cache = None;
+        self.shown_looks = None;
+        self.stale = true;
+    }
+
+    /// Invalidate only the ranked rows (e.g. query or scope changed).
+    fn invalidate_shown(&mut self) {
+        self.shown_looks = None;
+        self.stale = true;
+    }
+
+    /// Clear all open-session caches (on close, server list change, or a
+    /// topic-only host bump).
+    fn clear_caches(&mut self) {
+        self.entry_cache = None;
+        self.computers = None;
+        self.shown_looks = None;
+        self.stale = true;
+    }
+
+    /// Before rendering, keep `entry_cache` only when this render was triggered
+    /// by the palette's own UI navigation or typing; any topic-only host bump
+    /// arrives with `reuse_entries == false` and rebuilds fresh.
+    fn prepare_render(&mut self) {
+        if !std::mem::take(&mut self.reuse_entries) {
+            self.clear_caches();
+        }
+    }
+
+    /// Close the modal, drop open-session caches, and unsubscribe from
+    /// `Topic::Files`.
+    fn close(&mut self) {
+        self.open = false;
+        self.clear_caches();
+        self.sync_interests();
+        host::close_modal();
+    }
+
+    /// Subscribe to the topics ⌘K reads. `Topic::Files` is only included while
+    /// the palette is open on the Files tab, so file-system activity never
+    /// wakes the palette while closed or on other tabs.
+    fn sync_interests(&mut self) {
+        let want_files = self.open && self.scope == scopes::FILES;
+        if self.subscribed_files == Some(want_files) {
+            return;
+        }
+        self.subscribed_files = Some(want_files);
+        interests::subscribe(&palette_interests(want_files));
+    }
+
+    /// Ensure `self.computers` is populated, reading from the host at most once
+    /// per open session (until invalidated by `SERVERS_CHANNEL`).
+    fn ensure_computers(&mut self) -> &Computers {
+        self.computers.get_or_insert_with(Computers::read)
+    }
+
     /// What the tab shown lists, best first, and the tabs there are.
-    fn entries(&self, cwd: Option<&str>) -> (Vec<Entry>, Vec<Tab>) {
-        let recent = host::recent();
-        let (all, live) = self.every_entry(&recent);
-        let tabs = scopes::tabs(all.iter().map(|e| e.scope.as_str()));
-        let entries = match self.scope.as_str() {
-            scopes::FILES => self.file_entries(cwd, &recent),
-            scopes::ALL => self.rank(all, &recent, &live),
-            scope => {
-                let all = all.into_iter().filter(|e| e.scope == scope).collect();
-                self.rank(all, &recent, &live)
-            }
+    /// Uses `load_entries` only when `self.scope != scopes::FILES` and the
+    /// open-session `entry_cache` is empty.
+    fn entries_with(
+        &mut self,
+        cwd: Option<&str>,
+        load_entries: impl FnOnce(&Self) -> EntryCache,
+        load_files: impl FnOnce(
+            &Self,
+            Option<&str>,
+            Option<&[String]>,
+        ) -> (Vec<Entry>, Option<Vec<Tab>>),
+    ) -> (Vec<Entry>, Vec<Tab>) {
+        if self.scope == scopes::FILES {
+            let cached_recent = self.entry_cache.as_ref().map(|c| c.recent.as_slice());
+            let (entries, derived_tabs) = load_files(self, cwd, cached_recent);
+            let tabs = if !self.tabs.is_empty() {
+                self.tabs.clone()
+            } else if let Some(cache) = &self.entry_cache {
+                cache.tabs.clone()
+            } else {
+                derived_tabs.unwrap_or_else(|| scopes::tabs(std::iter::empty()))
+            };
+            return (entries, tabs);
+        }
+        if self.entry_cache.is_none() {
+            let loaded = load_entries(self);
+            self.entry_cache = Some(loaded);
+        }
+        let Some(cache) = self.entry_cache.as_ref() else {
+            return (Vec::new(), Vec::new());
         };
+        let tabs = cache.tabs.clone();
+        let all: Vec<Entry> = match self.scope.as_str() {
+            scopes::ALL => cache.all.clone(),
+            scope => cache.all.iter().filter(|e| e.scope == scope).cloned().collect(),
+        };
+        let entries = self.rank(all, &cache.recent, &cache.live);
         (entries, tabs)
     }
 
     /// Everything ⌘K lists, in no order, and the threads being worked on
     /// (`util::live_threads`). Of the files, only those you were in lately
     /// (`recent`, the host's list): the Files tab searches the project's.
-    fn every_entry(&self, recent: &[String]) -> (Vec<Entry>, Vec<String>) {
+    fn every_entry(
+        &self,
+        recent: &[String],
+        servers: &[host::RemoteServer],
+    ) -> (Vec<Entry>, Vec<String>) {
         let current = self.current.as_deref();
         let mut all = command_entries();
         let surfaces = host::surfaces();
@@ -356,7 +474,7 @@ impl Palette {
         // statuses from the catalog, where only a few have one.
         let (thread_items, others): (Vec<CatalogItem>, Vec<CatalogItem>) =
             host::catalog().into_iter().partition(|i| i.entry.reference.starts_with("thread:"));
-        let mut statuses: Vec<(String, EntryStatus)> = thread_items
+        let mut statuses: HashMap<String, EntryStatus> = thread_items
             .into_iter()
             .filter_map(|i| {
                 let id = i.entry.reference.strip_prefix("thread:")?.to_owned();
@@ -365,20 +483,16 @@ impl Palette {
             .collect();
         // Only the device chip's threads and panels (commands, layouts and
         // settings are listed on every chip).
-        let servers = host::remote_servers();
-        let device = self.device_now(&servers);
+        let device = self.device_now(servers);
         let mut threads = host::threads();
         threads.retain(|t| device.holds(&t.id));
         threads.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
         let live = util::live_threads(&threads, host::now());
         // Chats with no project work in a folder the app made: no name.
-        let projectless = host::projectless().threads;
+        let projectless: HashSet<String> = host::projectless().threads.into_iter().collect();
         for thread in threads {
             let project = thread_detail(&thread, &projectless);
-            let status = statuses
-                .iter()
-                .position(|(id, _)| *id == thread.id)
-                .map(|ix| statuses.swap_remove(ix).1);
+            let status = statuses.remove(&thread.id);
             let title = thread.title.unwrap_or_else(|| "New thread".into());
             let mut entry = Entry::new(Target::Thread(thread.id), title, project, "message");
             entry.look.status = status;
@@ -397,8 +511,8 @@ impl Palette {
             let activity = hal_sdk::thread_activity(
                 shares.iter().flat_map(|(_, s)| s.threads.iter().map(|t| t.summary.id.as_str())),
             );
-            all.extend(remote_thread_entries(&servers, &computers, &shares, &activity));
-            all.extend(remote_project_entries(&servers, &computers, &shares));
+            all.extend(remote_thread_entries(servers, &computers, &shares, &activity));
+            all.extend(remote_project_entries(servers, &computers, &shares));
         }
         // Everything else a pane can show, on the device chip: as the pane
         // picker lists it.
@@ -520,15 +634,28 @@ impl Palette {
     }
 
     /// The Files tab's list: `scopes::rank_files` over the files of `cwd`
-    /// (the workspace's folder) and the open ones.
-    fn file_entries(&self, cwd: Option<&str>, recent: &[String]) -> Vec<Entry> {
+    /// (the workspace's folder) and the open ones. When `need_tabs` is true
+    /// (opened directly on Files), also derives the tab strip from the fetched
+    /// catalog without calling `every_entry()`.
+    fn file_entries(
+        &self,
+        cwd: Option<&str>,
+        recent: &[String],
+        need_tabs: bool,
+    ) -> (Vec<Entry>, Option<Vec<Tab>>) {
         // A paired computer's files aren't searched from here: one row
         // opens its Files.
         if let Some(tag) = &self.tag {
-            return remote_files(tag).ok().into_iter().collect();
+            let tabs = need_tabs.then(|| {
+                let catalog = host::catalog();
+                tabs_from_catalog(&catalog)
+            });
+            return (remote_files(tag).ok().into_iter().collect(), tabs);
         }
         let query = self.query.trim();
-        let open_files: Vec<String> = host::catalog()
+        let catalog = host::catalog();
+        let tabs = need_tabs.then(|| tabs_from_catalog(&catalog));
+        let open_files: Vec<String> = catalog
             .into_iter()
             .filter_map(|item| {
                 let r = Ref::parse(&item.entry.reference)?;
@@ -543,7 +670,7 @@ impl Palette {
         };
         let current = self.current.as_deref();
         let files = scopes::rank_files(query, cwd, current, recent, &open_files, &project_files);
-        files.into_iter().map(|f| file_entry(&f.path, f.recent, cwd)).collect()
+        (files.into_iter().map(|f| file_entry(&f.path, f.recent, cwd)).collect(), tabs)
     }
 
     /// Open ⌘K on the tab of `scope`.
@@ -554,13 +681,17 @@ impl Palette {
         // workspace's local folder and tag while opening; a command can still
         // switch the workspace behind the modal, which `workspace_moved`
         // catches on the next render or activation.
+        self.clear_caches();
+        self.tabs.clear();
         self.snapshot_workspace();
         self.device = None;
         scope.clone_into(&mut self.scope);
+        self.open = true;
         self.typed.forget();
         self.query.clear();
         self.selected = 0;
         self.stale = true;
+        self.sync_interests();
         host::open_modal("hal.palette/palette", "{}");
         host::set_input_text(INPUT, "");
         // The input exists once the modal has rendered.
@@ -602,7 +733,7 @@ impl Palette {
     fn show_device(&mut self, device: Device) {
         self.device = Some(device);
         self.selected = 0;
-        self.stale = true;
+        self.invalidate_entries();
         host::scroll_to_child(ROWS, 0);
         host::focus_input(INPUT);
     }
@@ -618,7 +749,7 @@ impl Palette {
         }
         self.snapshot_workspace();
         self.selected = 0;
-        self.stale = true;
+        self.clear_caches();
         true
     }
 
@@ -629,20 +760,66 @@ impl Palette {
         }
         scope.clone_into(&mut self.scope);
         self.selected = 0;
-        self.stale = true;
+        self.reuse_entries = true;
+        self.invalidate_shown();
+        self.sync_interests();
         host::scroll_to_child(ROWS, 0);
         host::focus_input(INPUT);
     }
 
-    /// The rows to show, at most [`MAX_ROWS`], each with whether it's in
-    /// "Recent". Remembers what each one does in `shown`.
-    fn fill(&mut self, cwd: Option<&str>) -> Vec<(Look, bool)> {
-        let (entries, tabs) = self.entries(cwd);
+    /// Populate `shown` and `shown_looks` when stale, reusing the cached looks
+    /// across selection-only re-renders (Up/Down arrow keys).
+    fn fill(&mut self, cwd: Option<&str>) {
+        if !self.stale && self.shown_looks.is_some() {
+            return;
+        }
+        self.ensure_computers();
+        let servers: Vec<host::RemoteServer> =
+            self.computers.as_ref().map_or_else(Vec::new, |c| c.servers().to_vec());
+        let need_tabs = self.tabs.is_empty() && self.entry_cache.is_none();
+        self.fill_with(
+            cwd,
+            |this| {
+                let recent = host::recent();
+                let (all, live) = this.every_entry(&recent, &servers);
+                let tabs = scopes::tabs(all.iter().map(|e| e.scope.as_str()));
+                EntryCache { all, live, tabs, recent }
+            },
+            |this, cwd, cached_recent| {
+                let owned;
+                let recent = match cached_recent {
+                    Some(r) => r,
+                    None => {
+                        owned = host::recent();
+                        &owned
+                    }
+                };
+                this.file_entries(cwd, recent, need_tabs)
+            },
+        );
+    }
+
+    /// Pure core of [`Palette::fill`] so tests can verify cache hits and
+    /// invalidation without a host.
+    fn fill_with(
+        &mut self,
+        cwd: Option<&str>,
+        load_entries: impl FnOnce(&Self) -> EntryCache,
+        load_files: impl FnOnce(
+            &Self,
+            Option<&str>,
+            Option<&[String]>,
+        ) -> (Vec<Entry>, Option<Vec<Tab>>),
+    ) {
+        if !self.stale && self.shown_looks.is_some() {
+            return;
+        }
+        let (entries, tabs) = self.entries_with(cwd, load_entries, load_files);
         self.tabs = tabs;
         self.shown.clear();
         self.shown_recent.clear();
         self.stale = false;
-        entries
+        let looks: Vec<(Look, bool)> = entries
             .into_iter()
             .take(MAX_ROWS)
             .map(|Entry { look, target, recent, .. }| {
@@ -650,7 +827,8 @@ impl Palette {
                 self.shown_recent.push(recent);
                 (look, recent)
             })
-            .collect()
+            .collect();
+        self.shown_looks = Some(looks);
     }
 
     /// Run row `ix`: as drawn last, or for what's typed now if that's newer.
@@ -682,7 +860,7 @@ impl Palette {
                 self.show_scope(scopes::FILES);
             }
             target => {
-                host::close_modal();
+                self.close();
                 // The same rule as the ⌘↵ hint's.
                 if let Some(reference) = choose.then(|| target.pane_reference()).flatten() {
                     host::open_choosing(&reference);
@@ -725,11 +903,39 @@ impl Palette {
 
 /// What a thread's row says under its title: its folder's name, or "No
 /// project" for a chat with none (its folder is one the app made).
-fn thread_detail(thread: &ThreadSummary, projectless: &[String]) -> String {
+fn thread_detail(thread: &ThreadSummary, projectless: &HashSet<String>) -> String {
     if projectless.contains(&thread.id) {
         return NO_PROJECT.to_owned();
     }
     thread.cwd.rsplit('/').next().unwrap_or_default().to_owned()
+}
+
+/// Derive palette tabs from the catalog alone (used when opened directly on the
+/// Files tab so `every_entry()` does not have to run just to build the tab strip).
+fn tabs_from_catalog(catalog: &[CatalogItem]) -> Vec<Tab> {
+    let mut found: Vec<&str> = vec![scopes::COMMANDS, scopes::SETTINGS];
+    for item in catalog {
+        found.push(scopes::scope_of(&item.entry.reference, &item.plugin));
+    }
+    scopes::tabs(found)
+}
+
+/// Topics ⌘K subscribes to: `Topic::Files` only while open on the Files tab.
+fn palette_interests(want_files: bool) -> Vec<Interest> {
+    let mut wanted = vec![
+        Interest::all(Topic::Threads),
+        Interest::all(Topic::Catalog),
+        Interest::all(Topic::Keybindings),
+        Interest::all(Topic::Plugins),
+        // Paired computers' lists and states (`remote_computers` reads `Settings`).
+        Interest::all(Topic::Settings),
+        Interest::channels([hal_sdk::remote::SERVERS_CHANNEL]),
+    ];
+    if want_files {
+        // Files matching what's typed in the Files tab (`search_files`).
+        wanted.push(Interest::all(Topic::Files));
+    }
+    wanted
 }
 
 /// How a chat with no project is shown, and found ("no project").
@@ -750,8 +956,26 @@ impl Plugin for Palette {
     }
 
     fn on_host_event(&mut self, event: HostEvent) {
-        if let HostEvent::KeybindingsChanged = event {
-            scopes::forget_tab_keys();
+        match event {
+            HostEvent::KeybindingsChanged => {
+                scopes::forget_tab_keys();
+                self.invalidate_entries();
+            }
+            HostEvent::TurnStarted(_)
+            | HostEvent::TurnFinished(_)
+            | HostEvent::ThreadCreated(_)
+            | HostEvent::ThreadDeleted(_)
+            | HostEvent::ThreadStatusChanged(_)
+            | HostEvent::ActiveThreadChanged(_)
+            | HostEvent::CatalogChanged
+            | HostEvent::PluginsChanged => self.invalidate_entries(),
+            HostEvent::FilesChanged(_) if self.scope == scopes::FILES => {
+                self.invalidate_shown();
+            }
+            HostEvent::ChannelChanged(ch) if ch == hal_sdk::remote::SERVERS_CHANNEL => {
+                self.clear_caches();
+            }
+            _ => {}
         }
     }
 
@@ -759,18 +983,9 @@ impl Plugin for Palette {
         // What the list is made of: threads and the active one (`threads`),
         // their statuses, other panes and what was used last (`catalog`),
         // commands with their keys (`keybindings` and `plugins`), and the
-        // layouts and window panels (`plugins`).
-        interests::subscribe(&[
-            Interest::all(Topic::Threads),
-            Interest::all(Topic::Catalog),
-            Interest::all(Topic::Keybindings),
-            // Files matching what's typed in the Files tab (`search_files`).
-            Interest::all(Topic::Files),
-            Interest::all(Topic::Plugins),
-            // Paired computers' lists and states (`remote_computers` reads `Settings`).
-            Interest::all(Topic::Settings),
-            Interest::channels([hal_sdk::remote::SERVERS_CHANNEL]),
-        ]);
+        // layouts and window panels (`plugins`). `Topic::Files` is only added
+        // while the palette is open on the Files tab (`sync_interests`).
+        self.sync_interests();
         // The list the palette kept itself: hand it to the host, oldest first
         // so the latest ends up in front.
         if let Some(old) = util::restore::<Vec<String>>(host::kv_get(OLD_RECENT_KEY)) {
@@ -782,16 +997,21 @@ impl Plugin for Palette {
     }
 
     fn render(&mut self, _view: &ViewInfo) -> El {
+        self.prepare_render();
         self.workspace_moved();
         let cwd = self.cwd.clone();
-        let looks = self.fill(cwd.as_deref());
-        // The paired computers, read once for the rows' marks and the
-        // device chips.
-        let computers = Computers::read();
-        let chips = devices::chips(&computers, &self.device_now(computers.servers()), |d| {
-            format!("device:{}", d.key())
+        self.fill(cwd.as_deref());
+        // Reuse the cached `Computers` read during `fill` for the rows' marks
+        // and the device chips.
+        self.ensure_computers();
+        let computers_ref = self.computers.as_ref();
+        let chips = computers_ref.and_then(|computers| {
+            devices::chips(computers, &self.device_now(computers.servers()), |d| {
+                format!("device:{}", d.key())
+            })
         });
-        let computers = self.tag.as_ref().map(|_| computers);
+        let row_computers = self.tag.as_ref().and(computers_ref);
+        let looks = self.shown_looks.as_deref().unwrap_or(&[]);
         self.selected = self.selected.min(looks.len().saturating_sub(1));
         let files = self.scope == scopes::FILES;
         let label = (self.tabs.iter().find(|t| t.scope == self.scope))
@@ -800,16 +1020,16 @@ impl Plugin for Palette {
         // Two section headings at most.
         let mut rows = Vec::with_capacity(looks.len() + 2);
         let mut in_recent = false;
-        for (ix, (look, recent)) in looks.into_iter().enumerate() {
-            if recent && ix == 0 {
+        for (ix, (look, recent)) in looks.iter().enumerate() {
+            if *recent && ix == 0 {
                 rows.push(section_label("Recent"));
                 in_recent = true;
-            } else if in_recent && !recent {
+            } else if in_recent && !*recent {
                 rows.push(section_label(rest_label));
                 in_recent = false;
             }
             let opens = self.shown.get(ix).is_some_and(Target::opens_in_pane);
-            rows.push(row(ix, look, ix == self.selected, opens, computers.as_ref()));
+            rows.push(row(ix, look, ix == self.selected, opens, row_computers));
         }
         if rows.is_empty() {
             // Why a paired computer's Files can't be opened (it's offline).
@@ -877,7 +1097,10 @@ impl Plugin for Palette {
         match event {
             UiEvent::Command(c) if c == "open" => self.open_on(scopes::ALL),
             UiEvent::Command(c) if c == "open-file" => self.open_on(scopes::FILES),
-            UiEvent::Timer(t) if t == "focus" => host::focus_input(INPUT),
+            UiEvent::Timer(t) if t == "focus" => {
+                self.reuse_entries = true;
+                host::focus_input(INPUT);
+            }
             UiEvent::InputChanged(state) => {
                 // A tab's word and a colon (`f:`): that tab, the field empty.
                 if let Some(scope) = self.typed.input(&state.text, || &self.tabs) {
@@ -889,7 +1112,8 @@ impl Plugin for Palette {
                 if state.text != self.query {
                     self.query = state.text;
                     self.selected = 0;
-                    self.stale = true;
+                    self.reuse_entries = true;
+                    self.invalidate_shown();
                     host::scroll_to_child(ROWS, 0);
                 }
             }
@@ -911,9 +1135,10 @@ impl Plugin for Palette {
                         "up" | "ctrl-p" => self.selected.saturating_sub(1),
                         _ => (self.selected + 1).min(self.shown.len().saturating_sub(1)),
                     };
+                    self.reuse_entries = true;
                     host::scroll_to_child(ROWS, row_child(&self.shown_recent, self.selected));
                 }
-                "escape" => host::close_modal(),
+                "escape" => self.close(),
                 // Out of a tab typed to: back to All, the word back (no colon).
                 "backspace" if self.query.is_empty() => {
                     if let Some(word) = self.typed.back() {
@@ -1374,7 +1599,7 @@ fn row_child(recent: &[bool], ix: usize) -> u32 {
 
 /// Row `ix`. `opens` says it opens in a pane: selected, it shows the ⌘↵
 /// hint for choosing which, and ⌘-click does that too.
-fn row(ix: usize, entry: Look, selected: bool, opens: bool, computers: Option<&Computers>) -> El {
+fn row(ix: usize, entry: &Look, selected: bool, opens: bool, computers: Option<&Computers>) -> El {
     let mark = match (&entry.mark, computers) {
         (Some(Mark::ThisDevice), _) => Some(remote::this_device_mark()),
         (Some(Mark::Computer(server)), Some(computers)) => computers.mark(server),
@@ -1399,7 +1624,7 @@ fn row(ix: usize, entry: Look, selected: bool, opens: bool, computers: Option<&C
         }))
         // A long title truncates before the hint and key cap are pushed
         // out, as in the pane picker; the mark stays beside it.
-        .child(div().min_w_0().truncate().text_color("text").child(entry.title))
+        .child(div().min_w_0().truncate().text_color("text").child(entry.title.clone()))
         .when_some(mark, |d, mark| d.child(div().flex_none().child(mark)))
         .when(entry.on, |d| d.child(icon("check").size(12.).flex_none().text_color("accent")))
         .child(
@@ -1409,9 +1634,9 @@ fn row(ix: usize, entry: Look, selected: bool, opens: bool, computers: Option<&C
                 .truncate()
                 .text_xs()
                 .text_color("text-faint")
-                .child(entry.detail),
+                .child(entry.detail.clone()),
         )
-        .when_some(entry.status, |d, status| {
+        .when_some(entry.status.as_ref(), |d, status| {
             d.child(
                 div()
                     .flex_none()
@@ -1420,8 +1645,8 @@ fn row(ix: usize, entry: Look, selected: bool, opens: bool, computers: Option<&C
                     .gap(5.)
                     .text_xs()
                     .text_color(status_color(status.kind))
-                    .child(status_mark(&status))
-                    .child(status.label),
+                    .child(status_mark(status))
+                    .child(status.label.clone()),
             )
         })
         .when(selected && opens, |d| {
@@ -1433,7 +1658,7 @@ fn row(ix: usize, entry: Look, selected: bool, opens: bool, computers: Option<&C
                     .child(format!("{} choose pane", hal_sdk::util::mac_or("⌘↵", "cmd-enter"))),
             )
         })
-        .when_some(entry.keys, |d, keys| {
+        .when_some(entry.keys.as_deref(), |d, keys| {
             d.child(
                 div()
                     .flex_none()
@@ -1477,7 +1702,7 @@ mod tests {
             parent: None,
             background: false,
         };
-        let projectless = vec!["chat".to_owned()];
+        let projectless: HashSet<String> = ["chat".to_owned()].into_iter().collect();
         assert_eq!(
             thread_detail(&thread("chat", "/data/scratch/0f3c-uuid"), &projectless),
             "No project"
@@ -1969,5 +2194,132 @@ mod tests {
         );
 
         assert_eq!(resolve_active_cwd(&workspace::Here::Nothing, |_| None), None);
+    }
+
+    #[test]
+    fn open_cache_skips_reloads_on_arrow_keys_and_invalidates_on_events_and_close() {
+        let mut p = Palette {
+            open: true,
+            scope: scopes::ALL.to_owned(),
+            stale: true,
+            ..Palette::default()
+        };
+        let mut loads = 0usize;
+        let sample_cache = || {
+            let entries: Vec<Entry> = (0..10)
+                .map(|i| {
+                    Entry::new(
+                        Target::Command(format!("cmd-{i}")),
+                        format!("Command {i}"),
+                        String::new(),
+                        "terminal",
+                    )
+                })
+                .collect();
+            EntryCache {
+                all: entries,
+                live: Vec::new(),
+                tabs: scopes::tabs([scopes::COMMANDS]),
+                recent: Vec::new(),
+            }
+        };
+
+        // Initial render loads once.
+        p.prepare_render();
+        p.fill_with(
+            None,
+            |_| {
+                loads += 1;
+                sample_cache()
+            },
+            |_, _, _| unreachable!(),
+        );
+        assert_eq!(loads, 1);
+        assert_eq!(p.shown.len(), 10);
+
+        // 100 Up/Down arrow presses set `reuse_entries` and re-render without reloading.
+        for step in 0..100 {
+            p.selected = step % p.shown.len();
+            p.reuse_entries = true;
+            p.prepare_render();
+            p.fill_with(
+                None,
+                |_| {
+                    loads += 1;
+                    sample_cache()
+                },
+                |_, _, _| unreachable!(),
+            );
+        }
+        assert_eq!(loads, 1);
+
+        // A render with no preceding own UI event (e.g. a topic-only bump such as
+        // an auto-title, status mark, or remote sync) invalidates and reloads.
+        p.prepare_render();
+        assert!(p.entry_cache.is_none());
+        p.fill_with(
+            None,
+            |_| {
+                loads += 1;
+                sample_cache()
+            },
+            |_, _, _| unreachable!(),
+        );
+        assert_eq!(loads, 2);
+
+        // Host events also invalidate the entry cache while open.
+        for event in [
+            HostEvent::CatalogChanged,
+            HostEvent::PluginsChanged,
+            HostEvent::ThreadCreated("t1".into()),
+            HostEvent::KeybindingsChanged,
+            HostEvent::ChannelChanged(hal_sdk::remote::SERVERS_CHANNEL.into()),
+        ] {
+            p.on_host_event(event);
+            assert!(p.entry_cache.is_none());
+            assert!(p.shown_looks.is_none());
+            assert!(p.stale);
+            p.reuse_entries = true;
+            p.prepare_render();
+            p.fill_with(
+                None,
+                |_| {
+                    loads += 1;
+                    sample_cache()
+                },
+                |_, _, _| unreachable!(),
+            );
+        }
+        assert_eq!(loads, 7);
+
+        // Clearing caches (as close does) drops entry_cache, computers, and shown_looks.
+        p.clear_caches();
+        assert!(p.entry_cache.is_none());
+        assert!(p.computers.is_none());
+        assert!(p.shown_looks.is_none());
+    }
+
+    #[test]
+    fn files_tab_skips_every_entry_and_scopes_topic_files() {
+        let mut p = Palette {
+            open: true,
+            scope: scopes::FILES.to_owned(),
+            stale: true,
+            ..Palette::default()
+        };
+        let mut file_loads = 0usize;
+        p.fill_with(
+            Some("/repo"),
+            |_| panic!("every_entry must not run on Files tab"),
+            |_, _, _| {
+                file_loads += 1;
+                (vec![file_entry("/repo/src/lib.rs", false, Some("/repo"))], None)
+            },
+        );
+        assert_eq!(file_loads, 1);
+        assert_eq!(p.shown.len(), 1);
+
+        assert!(!palette_interests(false).into_iter().any(|i| i.topic == Topic::Files));
+        assert!(palette_interests(true).into_iter().any(|i| i.topic == Topic::Files));
     }
 }

@@ -13,7 +13,7 @@
 //! still counts as shown (`panes::KEPT_CHANNEL`). "Toggle terminal" hides terminals
 //! without ending them: it parks them until it brings them back.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use hal_sdk::{
     interests::{self, Interest, Topic},
@@ -276,6 +276,13 @@ struct Terminal {
     /// A terminal the user just started, to get the keyboard once a pane
     /// draws it.
     focus_next: Option<String>,
+    /// Views another device mounted (`mounted_elsewhere`), cached per view id
+    /// and pruned on `ViewsChanged`/`PhoneViewsChanged` so desktop renders
+    /// don't call `host::phone_views()` on every frame.
+    elsewhere: BTreeMap<u64, bool>,
+    /// Live non-launcher terminal views whose per-view subscription has been
+    /// narrowed (dropping `Topic::Threads` and `Topic::Views`).
+    narrowed_views: BTreeSet<u64>,
 }
 persist!(Terminal {
     tabs,
@@ -397,10 +404,15 @@ impl Plugin for Terminal {
         let id = Ref::of(view)
             .and_then(|r| r.id_of(Ref::TERMINAL).map(str::to_owned))
             .unwrap_or_default();
+        let remote = *self
+            .elsewhere
+            .entry(view.id)
+            .or_insert_with(|| hal_sdk::remote::mounted_elsewhere(view));
+        let launcher = id == "new";
         // A phone's view of the launcher: no shell here that it can't type
         // into (a paired computer never mounts it: it opens a terminal with
         // `computer-create`).
-        if id == "new" && hal_sdk::remote::mounted_elsewhere(view) {
+        if launcher && remote {
             return div()
                 .size_full()
                 .flex_col()
@@ -413,10 +425,12 @@ impl Plugin for Terminal {
                     "Open a terminal on that computer: here its terminals can only be watched.",
                 );
         }
-        let id = if id == "new" { self.launch(view.id) } else { id };
-        // A paired computer's view pins it: the host does that at mount
-        // (`computer-pin`), knowing which computer it is.
-        let remote = hal_sdk::remote::mounted_elsewhere(view);
+        let id = if launcher { self.launch(view.id) } else { id };
+        // A live non-launcher view reads no `Threads` or `Views` topics once
+        // `elsewhere` is cached, so narrow its render subscription.
+        if !launcher && self.narrowed_views.insert(view.id) {
+            interests::subscribe_view(view.id, &terminal_view_interests());
+        }
         self.take_focus(view.id, &id);
         // The pane picker and ⌘K are a computer's, not a phone's.
         let hint = remote && view.form_factor == FormFactor::Desktop;
@@ -806,17 +820,22 @@ impl Terminal {
             }
             HostEvent::ChannelChanged(name) if name == KEPT_CHANNEL => self.track_shown(),
             HostEvent::PhoneViewsChanged => {
-                self.forget_launched();
-                self.track_shown();
+                let views = host::views();
+                let phone_views = host::phone_views();
+                self.prune_view_caches(&views, &phone_views);
+                self.forget_launched_with(&views, &phone_views);
+                self.track_shown_with(&views, &phone_views);
             }
             HostEvent::ViewsChanged => {
-                self.track_shown();
+                let views = host::views();
+                let phone_views = host::phone_views();
+                self.prune_view_caches(&views, &phone_views);
+                self.track_shown_with(&views, &phone_views);
                 // If a command opened LAUNCHER only to display an error and
                 // revealed an existing launcher instead of mounting a new one,
                 // don't leave this flag stuck for the next brand-new launcher.
                 self.pending_error_opening = false;
-                let views = host::views();
-                self.forget_launched();
+                self.forget_launched_with(&views, &phone_views);
                 if !self.pending_launches.is_empty() {
                     let offscreen = host::offscreen();
                     self.sync_pending_views(&views, &offscreen);
@@ -874,8 +893,7 @@ impl Terminal {
                 }
             }
             HostEvent::ProcessTitle((id, title)) => {
-                if let Some(term) = self.tabs.iter_mut().find(|t| t.id == id) {
-                    term.title = (!title.trim().is_empty()).then_some(title);
+                if self.set_process_title(&id, title) {
                     self.save_session();
                 }
             }
@@ -996,12 +1014,39 @@ impl Terminal {
     /// shell, which the pane then shows instead (once per view). Returns its
     /// id; "" if it couldn't start, and the pane says why. While a launcher
     /// waits for permission or shows an error, it doesn't try again.
-    /// Forget the launchers no view shows any more: this window's, and
-    /// those other devices mounted (`all_views`).
-    fn forget_launched(&mut self) {
+    /// Update a terminal's window title if it changed; returns `true` when
+    /// `save_session()` is needed.
+    fn set_process_title(&mut self, id: &str, title: String) -> bool {
+        let Some(term) = self.tabs.iter_mut().find(|t| t.id == id) else {
+            return false;
+        };
+        let next = (!title.trim().is_empty()).then_some(title);
+        if term.title == next {
+            return false;
+        }
+        term.title = next;
+        true
+    }
+
+    /// Prune per-view caches (`elsewhere`, `narrowed_views`) against the
+    /// already-fetched desktop and remote view snapshots.
+    fn prune_view_caches(&mut self, views: &[ViewEntry], phone_views: &[ViewEntry]) {
+        if self.elsewhere.is_empty() && self.narrowed_views.is_empty() {
+            return;
+        }
+        let alive =
+            |id: &u64| views.iter().any(|v| v.id == *id) || phone_views.iter().any(|v| v.id == *id);
+        self.elsewhere.retain(|id, _| alive(id));
+        self.narrowed_views.retain(alive);
+    }
+
+    /// Forget the launchers no view shows any more, using already-fetched
+    /// desktop and remote view snapshots.
+    fn forget_launched_with(&mut self, views: &[ViewEntry], phone_views: &[ViewEntry]) {
         if !self.launched.is_empty() {
-            let views = hal_sdk::panes::all_views();
-            self.launched.retain(|view, _| views.iter().any(|v| v.id == *view));
+            self.launched.retain(|view, _| {
+                views.iter().any(|v| v.id == *view) || phone_views.iter().any(|v| v.id == *view)
+            });
         }
     }
 
@@ -1504,8 +1549,22 @@ impl Terminal {
             return;
         }
         let shown = Shown::read();
-        let (changed, arm) = self.note_shown(&shown);
-        self.unshown = self.hidden(&shown);
+        self.track_shown_from(&shown);
+    }
+
+    /// [`Self::track_shown`] reusing already-fetched desktop and remote view
+    /// snapshots.
+    fn track_shown_with(&mut self, views: &[ViewEntry], phone_views: &[ViewEntry]) {
+        if self.tabs.is_empty() {
+            return;
+        }
+        let shown = Shown::from_views(views, phone_views);
+        self.track_shown_from(&shown);
+    }
+
+    fn track_shown_from(&mut self, shown: &Shown) {
+        let (changed, arm) = self.note_shown(shown);
+        self.unshown = self.hidden(shown);
         if let Some(round) = arm {
             host::set_timer(REAP_AFTER_MS, &format!("{REAP}{round}"));
         }
@@ -1513,7 +1572,7 @@ impl Terminal {
             self.save_session();
         }
         // A computer's that ended while shown there: its pane there went.
-        for id in self.ended_unshown(&shown) {
+        for id in self.ended_unshown(shown) {
             self.close(&id);
         }
     }
@@ -2172,14 +2231,20 @@ struct Shown {
 
 impl Shown {
     fn read() -> Self {
-        let mine = |views: Vec<ViewEntry>| -> Vec<String> {
-            views.into_iter().filter(|v| v.plugin == ID).map(|v| v.reference).collect()
+        let views = host::views();
+        let phone_views = host::phone_views();
+        Shown::from_views(&views, &phone_views)
+    }
+
+    fn from_views(views: &[ViewEntry], phone_views: &[ViewEntry]) -> Self {
+        let mine = |list: &[ViewEntry]| -> Vec<String> {
+            list.iter().filter(|v| v.plugin == ID).map(|v| v.reference.clone()).collect()
         };
-        let mut here = mine(host::views());
+        let mut here = mine(views);
         here.extend(host::offscreen());
         Shown {
             here: terminal_ids(&here),
-            elsewhere: terminal_ids(&mine(host::phone_views())),
+            elsewhere: terminal_ids(&mine(phone_views)),
             kept: hal_sdk::panes::kept().as_deref().map(terminal_ids),
         }
     }
@@ -2189,6 +2254,12 @@ impl Shown {
             || self.elsewhere.contains(id)
             || self.kept.as_ref().is_some_and(|k| k.contains(id))
     }
+}
+
+/// Per-view render interests for a live non-launcher terminal view once
+/// `elsewhere` is cached: drops `Topic::Threads` and `Topic::Views`.
+fn terminal_view_interests() -> [Interest; 1] {
+    [Interest::all(Topic::Plugins)]
 }
 
 /// The terminal ids among `references` (not the launcher's `new`).
@@ -3360,5 +3431,44 @@ mod workspace_tests {
         // Close the launcher pane (neither on screen nor offscreen): pruned.
         t.sync_pending_views(&[], &[]);
         assert!(t.pending_launches.is_empty());
+    }
+
+    #[test]
+    fn identical_process_titles_do_not_trigger_save_session() {
+        let mut t = Terminal::default();
+        t.tabs.push(Term {
+            id: "term-1".into(),
+            title: Some("zsh".into()),
+            cwd: "/repo".into(),
+            exited: None,
+            created_by: None,
+        });
+        let mut saves = 0usize;
+        for _ in 0..100 {
+            if t.set_process_title("term-1", "zsh".into()) {
+                saves += 1;
+            }
+        }
+        assert_eq!(saves, 0);
+        // A changed title triggers a save, then repeats do not.
+        assert!(t.set_process_title("term-1", "cargo test".into()));
+        assert!(!t.set_process_title("term-1", "cargo test".into()));
+        // Blank title clears it once, then repeats do not.
+        assert!(t.set_process_title("term-1", "   ".into()));
+        assert!(!t.set_process_title("term-1", String::new()));
+    }
+
+    #[test]
+    fn prune_view_caches_drops_closed_views() {
+        let mut t = Terminal::default();
+        t.elsewhere.insert(10, false);
+        t.elsewhere.insert(20, true);
+        t.narrowed_views.insert(10);
+        t.narrowed_views.insert(20);
+        t.prune_view_caches(&[view_entry(10, "pane-1", "terminal:term-1")], &[]);
+        assert_eq!(t.elsewhere.get(&10), Some(&false));
+        assert!(!t.elsewhere.contains_key(&20));
+        assert!(t.narrowed_views.contains(&10));
+        assert!(!t.narrowed_views.contains(&20));
     }
 }

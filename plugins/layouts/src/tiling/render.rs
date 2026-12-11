@@ -2,9 +2,35 @@
 
 use super::*;
 
-pub(super) struct Ctx {
-    /// Everything a pane can show (threads first, most recent first).
-    pub(super) catalog: Vec<CatalogItem>,
+/// O(1) lookup index over a fetched catalog slice, shared across a render.
+#[derive(Default)]
+pub struct CatalogIndex<'a> {
+    pub items: &'a [CatalogItem],
+    by_ref: HashMap<&'a str, &'a CatalogItem>,
+}
+
+impl<'a> CatalogIndex<'a> {
+    pub fn new(items: &'a [CatalogItem]) -> Self {
+        let mut by_ref = HashMap::with_capacity(items.len());
+        for item in items {
+            by_ref.entry(item.entry.reference.as_str()).or_insert(item);
+        }
+        Self { items, by_ref }
+    }
+
+    pub fn get(&self, reference: &str) -> Option<&'a CatalogItem> {
+        self.by_ref.get(reference).copied()
+    }
+}
+
+#[cfg(test)]
+pub(super) static EMPTY_CATALOG: std::sync::LazyLock<CatalogIndex<'static>> =
+    std::sync::LazyLock::new(CatalogIndex::default);
+
+pub(super) struct Ctx<'a> {
+    /// Everything a pane can show (threads first, most recent first), indexed
+    /// by reference for O(1) title/status/icon lookup.
+    pub(super) catalog: &'a CatalogIndex<'a>,
     /// Where the user went lately (`host::recent`) and the active thread
     /// (`thread:<id>`), which pickers list first. Fetched when a picker is
     /// drawn, not on every render.
@@ -13,9 +39,12 @@ pub(super) struct Ctx {
     /// Every thread (`host::threads`), for when each was last active; also
     /// fetched when a picker is drawn.
     pub(super) threads: OnceCell<Vec<ThreadSummary>>,
+    /// Shared activity batch from `Layouts::render` when available, so tiling
+    /// and the workspace bar fetch `thread_activity` only once per render.
+    pub(super) shared_activity: Option<&'a HashMap<String, host::ThreadState>>,
     /// What the threads the panes show are doing, by id
     /// (`host::thread_activity`, local and remote alike): read once, when
-    /// a status is first drawn.
+    /// a status is first drawn and `shared_activity` was not supplied.
     pub(super) activity: OnceCell<HashMap<String, host::ThreadState>>,
     /// The projects (`host::projects`), when a picker asks where "New
     /// thread" goes.
@@ -58,7 +87,7 @@ pub(super) struct Ctx {
     pub(super) dragging: Option<Source>,
 }
 
-impl Ctx {
+impl Ctx<'_> {
     /// Pane `id`'s width in px, once the layout has measured it.
     pub(super) fn width(&self, id: u32) -> Option<f32> {
         self.widths.iter().find_map(|(p, w)| (*p == id).then_some(*w))
@@ -95,6 +124,9 @@ impl Ctx {
     /// What thread `id` is doing, if the panes show it (see
     /// [`Ctx::activity`]).
     pub(super) fn activity_of(&self, id: &str) -> Option<&host::ThreadState> {
+        if let Some(shared) = self.shared_activity {
+            return shared.get(id);
+        }
         self.activity
             .get_or_init(|| {
                 let ids: std::collections::BTreeSet<&str> = (self.open.iter())
@@ -111,7 +143,7 @@ impl Ctx {
     pub(super) fn status(&self, show: &str) -> Option<EntryStatus> {
         match show.strip_prefix("thread:") {
             Some(id) => Statuses::visible(self.activity_of(id).and_then(|a| a.status.clone())),
-            None => Statuses::catalog_status(&self.catalog, show),
+            None => Statuses::catalog_status(self.catalog, show),
         }
     }
 
@@ -144,7 +176,7 @@ impl Ctx {
     }
 
     pub(super) fn title(&self, reference: &str) -> String {
-        title_of_with_panel(&self.catalog, reference, |show| {
+        title_of_with_panel(self.catalog, reference, |show| {
             self.computer_titles
                 .get_or_init(|| {
                     ComputerTitles::read(
@@ -164,25 +196,16 @@ impl Ctx {
 /// anything else's from the catalog. Read once for every reference drawn
 /// together.
 pub struct Statuses<'a> {
-    catalog: &'a [CatalogItem],
-    activity: HashMap<String, host::ThreadState>,
+    catalog: &'a CatalogIndex<'a>,
+    activity: &'a HashMap<String, host::ThreadState>,
 }
 
 impl<'a> Statuses<'a> {
-    /// The statuses of `references` (threads among them), the rest from
-    /// `catalog`.
-    pub fn read<'r>(
-        catalog: &'a [CatalogItem],
-        references: impl IntoIterator<Item = &'r str>,
+    /// Reuse a pre-fetched catalog index and activity map across a render.
+    pub fn from_shared(
+        catalog: &'a CatalogIndex<'a>,
+        activity: &'a HashMap<String, host::ThreadState>,
     ) -> Self {
-        let ids: std::collections::BTreeSet<&str> =
-            references.into_iter().filter_map(|r| r.strip_prefix("thread:")).collect();
-        Statuses { catalog, activity: thread_activity(ids) }
-    }
-
-    /// [`Statuses::read`] with the threads' activity given.
-    #[cfg(test)]
-    pub fn with(catalog: &'a [CatalogItem], activity: HashMap<String, host::ThreadState>) -> Self {
         Statuses { catalog, activity }
     }
 
@@ -194,8 +217,8 @@ impl<'a> Statuses<'a> {
         }
     }
 
-    fn catalog_status(catalog: &[CatalogItem], show: &str) -> Option<EntryStatus> {
-        let item = catalog.iter().find(|i| i.entry.reference == show)?;
+    fn catalog_status(catalog: &CatalogIndex<'_>, show: &str) -> Option<EntryStatus> {
+        let item = catalog.get(show)?;
         Self::visible(item.entry.status.clone())
     }
 
@@ -265,7 +288,7 @@ pub(super) fn header_finished(
 /// What a pane showing `reference` is called: its catalog title, else (for a
 /// remote thread, which isn't in the local catalog) its remote thread title,
 /// else something readable from the reference (never a bare id like "term-2").
-pub fn title_of(catalog: &[CatalogItem], reference: &str) -> String {
+pub fn title_of(catalog: &CatalogIndex<'_>, reference: &str) -> String {
     title_of_with_panel(catalog, reference, |show| {
         host::computer_titles(&[show.to_owned()]).into_iter().next().flatten()
     })
@@ -294,7 +317,7 @@ impl ComputerTitles {
 }
 
 pub(super) fn title_of_with_panel(
-    catalog: &[CatalogItem],
+    catalog: &CatalogIndex<'_>,
     reference: &str,
     computer_title: impl FnOnce(&str) -> Option<String>,
 ) -> String {
@@ -308,14 +331,14 @@ pub(super) fn title_of_with_panel(
 
 /// Pure core for local references and remote conversations.
 pub(super) fn title_of_with(
-    catalog: &[CatalogItem],
+    catalog: &CatalogIndex<'_>,
     reference: &str,
     remote_title: impl FnOnce(&str) -> Option<String>,
 ) -> String {
     if reference.is_empty() {
         return "New pane".into();
     }
-    if let Some(item) = catalog.iter().find(|i| i.entry.reference == reference) {
+    if let Some(item) = catalog.get(reference) {
         return item.entry.title.clone();
     }
     let Some(r) = Ref::parse(reference) else { return reference.to_owned() };
@@ -356,7 +379,7 @@ pub(super) fn mark_of<'a>(reference: &'a str, own: Option<&str>) -> Mark<'a> {
     }
 }
 
-impl Ctx {
+impl Ctx<'_> {
     pub(super) fn computers(&self) -> &hal_sdk::remote::Computers {
         self.computers.get_or_init(hal_sdk::remote::Computers::read)
     }
@@ -398,22 +421,34 @@ impl Ctx {
 impl Tiling {
     /// The layout, `width` × `height` px (0 until it's known), and how
     /// dragging each pane and tab looks (see [`Tiling::drag_cards`]).
+    /// The reference currently being dragged in from elsewhere, if any.
+    pub fn incoming_reference(&self) -> Option<&str> {
+        self.ref_hover.as_ref().map(|drag| drag.reference.as_str())
+    }
+
     /// `titlebar`: its top row doubles as the window's title bar (nothing
     /// is drawn above it). `numbered`: ⌃ is held, so each pane shows the
     /// digit that goes to it. `workspace`: the id of the workspace it is.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "layout render orchestration across ghost, drag, focus-mode, and resize overlays"
+    )]
     pub fn render(
         &self,
         (width, height): (f32, f32),
         titlebar: bool,
         numbered: bool,
         workspace: u32,
-    ) -> (El, Vec<DragCard>) {
+        catalog: &CatalogIndex<'_>,
+        shared_activity: Option<&HashMap<String, host::ThreadState>>,
+    ) -> (El, Vec<DragCard>, Option<Vec<ThreadSummary>>) {
         // The accent marks where ⌘D and ⌘W go.
         let mut cx = Ctx {
-            catalog: host::catalog(),
+            catalog,
             recent: OnceCell::new(),
             active: OnceCell::new(),
             threads: OnceCell::new(),
+            shared_activity,
             activity: OnceCell::new(),
             projects: OnceCell::new(),
             now: OnceCell::new(),
@@ -436,7 +471,8 @@ impl Tiling {
         if self.ghost.is_none()
             && let Some(pane) = self.focus_mode_pane().and_then(|id| self.root.pane(id))
         {
-            return (self.focus_mode_view(pane, width, &mut cx), cards);
+            let el = self.focus_mode_view(pane, width, &mut cx);
+            return (el, cards, cx.threads.into_inner());
         }
         // Choosing where a pane goes: the panes as Enter would leave them,
         // with the ghost's glass on that pane.
@@ -526,7 +562,7 @@ impl Tiling {
             .when_some(zones, |d, zones| {
                 d.child(div().absolute().inset(0.).p(ISLAND_GAP / 2.).child(zones))
             });
-        (el, cards)
+        (el, cards, cx.threads.into_inner())
     }
 
     /// `top`/`left`: the tile touches the window's top edge / left edge.
@@ -859,11 +895,14 @@ impl Tiling {
     /// `width`: the picker's view's width as last laid out (0 before).
     pub fn render_empty_pane(&self, id: u32, width: f32) -> Option<El> {
         let pane = self.root.pane(id).filter(|p| p.show.is_empty())?;
+        let catalog = host::catalog();
+        let catalog_index = CatalogIndex::new(&catalog);
         let cx = Ctx {
-            catalog: host::catalog(),
+            catalog: &catalog_index,
             recent: OnceCell::new(),
             active: OnceCell::new(),
             threads: OnceCell::new(),
+            shared_activity: None,
             activity: OnceCell::new(),
             projects: OnceCell::new(),
             now: OnceCell::new(),
@@ -1602,5 +1641,35 @@ mod tests {
             remote_header_min_w(false, Some(520.), false, false),
             CONVERSATION_CONTROLS_MIN_W
         );
+    }
+
+    #[test]
+    fn catalog_index_lookup_matches_titles_and_statuses() {
+        let catalog: Vec<CatalogItem> = (0..100)
+            .map(|i| CatalogItem {
+                plugin: "hal.test".into(),
+                entry: CatalogEntry {
+                    reference: format!("panel:hal.test/p{i}"),
+                    title: format!("Panel {i}"),
+                    detail: None,
+                    icon: None,
+                    busy: false,
+                    status: Some(EntryStatus { kind: StatusKind::Working, label: String::new() }),
+                    keywords: Vec::new(),
+                    resolves_in_place: false,
+                },
+            })
+            .collect();
+        let index = CatalogIndex::new(&catalog);
+        for i in 80..100 {
+            let r = format!("panel:hal.test/p{i}");
+            assert_eq!(title_of_with(&index, &r, |_| None), format!("Panel {i}"));
+            assert_eq!(
+                Statuses::catalog_status(&index, &r).map(|s| s.kind),
+                Some(StatusKind::Working)
+            );
+        }
+        assert_eq!(title_of_with(&index, "panel:hal.test/missing", |_| None), "missing");
+        assert!(Statuses::catalog_status(&index, "panel:hal.test/missing").is_none());
     }
 }

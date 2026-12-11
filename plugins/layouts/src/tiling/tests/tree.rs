@@ -50,10 +50,11 @@ fn rect(t: &Tiling, id: u32) -> [f32; 4] {
 #[test]
 fn narrow_panes_are_cramped() {
     let cx = Ctx {
-        catalog: Vec::new(),
+        catalog: &render::EMPTY_CATALOG,
         recent: OnceCell::new(),
         active: OnceCell::new(),
         threads: OnceCell::new(),
+        shared_activity: None,
         activity: OnceCell::from(HashMap::new()),
         projects: OnceCell::new(),
         now: OnceCell::new(),

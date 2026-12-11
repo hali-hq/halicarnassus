@@ -545,7 +545,7 @@ impl Tiling {
         let scope = self.scope_for(id);
         let servers = cx.computers().servers();
         let shares = self.remote_shares(id, servers);
-        let mut offer = self.offer(id, cx.catalog.clone(), cx.recent(), &shares, servers);
+        let mut offer = self.offer(id, cx.catalog.items.to_vec(), cx.recent(), &shares, servers);
         offer.no_project = offer.no_project && self.offers_new_chat(id, cx.projects());
         let live = Self::live_threads(cx.threads(), &shares, cx.now());
         let ranking =

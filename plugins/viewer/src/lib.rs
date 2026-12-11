@@ -117,9 +117,16 @@ struct PaneUi {
 }
 
 #[derive(Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent plugin flags (waiting, declined, polling, keys_sent, wrap)"
+)]
 struct Viewer {
     /// Views another device mounted (`mounted_elsewhere`), as first asked.
     elsewhere: BTreeMap<u64, bool>,
+    /// Views whose per-view subscription has already been narrowed (dropping
+    /// `Topic::Views` once their pane slot and `elsewhere` flag are learned).
+    narrowed_views: BTreeSet<u64>,
     previews: preview::Previews,
     /// Open files: absolute path → handle.
     files: BTreeMap<String, u32>,
@@ -199,7 +206,7 @@ impl Plugin for Viewer {
             (path, line)
         };
         let path = path.to_owned();
-        self.panes.learn(view.id);
+        let learned = self.panes.learn(view.id).is_some();
         self.views.insert(view.id, path.clone());
         if !self.keys_sent {
             self.send_keys();
@@ -262,6 +269,16 @@ impl Plugin for Viewer {
         } else {
             None
         };
+        let remote = *self
+            .elsewhere
+            .entry(view.id)
+            .or_insert_with(|| hal_sdk::remote::mounted_elsewhere(view));
+        // Once the view's pane slot and `elsewhere` flag are cached, drop
+        // `Topic::Views` from this view's render subscription so focus changes
+        // elsewhere don't re-render file / Markdown previews.
+        if learned && self.narrowed_views.insert(view.id) {
+            interests::subscribe_view(view.id, &viewer_view_interests());
+        }
         div()
             .size_full()
             .flex_col()
@@ -272,14 +289,7 @@ impl Plugin for Viewer {
                 info.as_ref(),
                 current_lang,
                 lang_menu,
-                Shown {
-                    wrap: self.wrap,
-                    preview: available.then_some(preview),
-                    remote: *self
-                        .elsewhere
-                        .entry(view.id)
-                        .or_insert_with(|| hal_sdk::remote::mounted_elsewhere(view)),
-                },
+                Shown { wrap: self.wrap, preview: available.then_some(preview), remote },
             ))
             .when(goto, |d| d.child(goto_bar(&key)))
             .when(find, |d| d.child(find_bar(view.id, &key, found.as_ref(), case_sensitive)))
@@ -842,6 +852,7 @@ impl Viewer {
         let ours: BTreeSet<u64> = views.iter().filter(|v| v.plugin == ID).map(|v| v.id).collect();
         self.views.retain(|id, _| ours.contains(id));
         self.elsewhere.retain(|id, _| ours.contains(id));
+        self.narrowed_views.retain(|id| ours.contains(id));
         let shown: BTreeSet<String> = views
             .into_iter()
             .filter(|v| v.plugin == ID)
@@ -1214,6 +1225,13 @@ fn location(reference: &str) -> (&str, Option<u64>) {
 }
 
 export_plugin!(Viewer, worker: preview::Reader);
+
+/// Per-view render interests once a viewer pane has learned its slot and
+/// `elsewhere` flag: covers `capability("read-files")` (`Plugins`) and
+/// `keys_for` (`Keybindings`) without waking on unrelated `Views`/focus changes.
+fn viewer_view_interests() -> [Interest; 2] {
+    [Interest::all(Topic::Plugins), Interest::all(Topic::Keybindings)]
+}
 
 #[cfg(test)]
 mod tests {

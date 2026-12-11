@@ -323,7 +323,18 @@ enum Job {
     Diff { dir: String, hash: String, file: usize },
 }
 
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum FocusState {
+    #[default]
+    Unknown,
+    Known(Option<u64>),
+}
+
 #[derive(Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent plugin flags (all-branches, waiting, declined, focus_next)"
+)]
 struct History {
     /// Shared per-repository commit detail/diff caches.
     repos: HashMap<String, RepoCache>,
@@ -358,6 +369,12 @@ struct History {
     /// Launcher views that previously rendered unresolved (empty or remote),
     /// so a later retry knows not to steal focus if another pane is focused.
     waiting_launchers: HashSet<u64>,
+    /// Last known focused view (`HostEvent::FocusChanged`), so pinned repo
+    /// views don't need to call `host::focused_view()` or subscribe to
+    /// `Topic::Views` in `render()`.
+    focused_view: FocusState,
+    /// Pinned repo views whose per-view subscription has been narrowed.
+    narrowed_views: HashSet<u64>,
 }
 
 impl Plugin for History {
@@ -467,12 +484,21 @@ impl Plugin for History {
     }
 
     fn render(&mut self, view: &ViewInfo) -> El {
-        self.panes.learn(view.id);
-        let dir = if is_launcher(view) {
-            match try_resolve_launcher(&mut self.launched, view.id, active_repo) {
+        let learned = self.panes.learn(view.id).is_some();
+        let launcher = is_launcher(view);
+        let dir = if launcher {
+            // Ensure launcher views declare `Topic::Threads` before reading
+            // `active_repo()` even when plugin-wide `declare()` dropped it.
+            interests::subscribe_view(view.id, &launcher_view_interests());
+            let had_waiting = !self.waiting_launchers.is_empty();
+            let outcome = try_resolve_launcher(&mut self.launched, view.id, active_repo);
+            match outcome {
                 LaunchOutcome::AlreadyLaunched(dir) => dir,
                 LaunchOutcome::Resolved(dir) => {
                     let was_waiting = self.waiting_launchers.remove(&view.id);
+                    if had_waiting && self.waiting_launchers.is_empty() {
+                        self.declare();
+                    }
                     // Another device's view stays a launcher showing it:
                     // this Mac's window isn't where it is.
                     if !hal_sdk::remote::mounted_elsewhere(view) {
@@ -482,6 +508,9 @@ impl Plugin for History {
                 }
                 LaunchOutcome::Remote(detail) => {
                     self.waiting_launchers.insert(view.id);
+                    if !had_waiting {
+                        self.declare();
+                    }
                     // In a workspace tagged with another computer's
                     // project, that computer's Git history takes its place.
                     return match hal_sdk::remote::hand_over(view, &view.reference) {
@@ -491,6 +520,9 @@ impl Plugin for History {
                 }
                 LaunchOutcome::Empty => {
                     self.waiting_launchers.insert(view.id);
+                    if !had_waiting {
+                        self.declare();
+                    }
                     return empty_workspace_message();
                 }
             }
@@ -515,10 +547,11 @@ impl Plugin for History {
         if let Some(repo) = self.repos.get_mut(&dir) {
             repo.drawn = true;
             let index = !std::mem::replace(&mut repo.indexed, true);
-            // The list isn't wanted, only `git-changed` for the folder.
+            // Declare `Topic::Files` before `search_files` so the debug
+            // interest check sees the updated subscription on the first render.
             if index {
-                host::search_files(&dir, "", 1);
                 self.declare();
+                host::search_files(&dir, "", 1);
             }
         }
         let key = self.panes.key(view.id);
@@ -561,7 +594,17 @@ impl Plugin for History {
         if needs_kick {
             self.kick(0);
         }
-        self.history(view, &key, &dir)
+        // Snapshot focus before narrowing this pinned repo view's interests,
+        // so `history()` doesn't read `host::focused_view()` under a narrowed
+        // subscription.
+        if self.focused_view == FocusState::Unknown {
+            self.focused_view = FocusState::Known(host::focused_view());
+        }
+        let el = self.history(view, &key, &dir);
+        if !launcher && learned && self.narrowed_views.insert(view.id) {
+            interests::subscribe_view(view.id, &pinned_view_interests());
+        }
+        el
     }
 
     fn render_item(&mut self, view: &ViewInfo, list: &str, key: &str) -> El {
@@ -683,6 +726,18 @@ impl Plugin for History {
             HostEvent::KeybindingsChanged => {
                 self.keys.invalidate();
                 host::request_render();
+            }
+            HostEvent::FocusChanged(id) => {
+                let prev = std::mem::replace(&mut self.focused_view, FocusState::Known(id));
+                let prev_id = match prev {
+                    FocusState::Known(v) => v,
+                    FocusState::Unknown => None,
+                };
+                let affects_us =
+                    |f: Option<u64>| f.is_some_and(|v| self.narrowed_views.contains(&v));
+                if prev != FocusState::Known(id) && (affects_us(prev_id) || affects_us(id)) {
+                    host::request_render();
+                }
             }
             HostEvent::ViewsChanged | HostEvent::PhoneViewsChanged => self.forget_closed(),
             _ => {}
@@ -1215,8 +1270,10 @@ impl History {
     fn forget_closed(&mut self) {
         let views = hal_sdk::panes::all_views();
         self.panes.sync_views(&views, ID);
+        let had_waiting = !self.waiting_launchers.is_empty();
         self.launched.retain(|id, _| views.iter().any(|v| v.id == *id));
         self.waiting_launchers.retain(|id| views.iter().any(|v| v.id == *id));
+        self.narrowed_views.retain(|id| views.iter().any(|v| v.id == *id));
         let offscreen = host::offscreen();
         let before = self.repos.len();
         // Views another device mounted count too (`all_views`), and so do
@@ -1229,8 +1286,11 @@ impl History {
                 || offscreen.contains(&reference)
                 || launched.values().any(|d| d == dir)
         });
+        let waiting_changed = had_waiting != !self.waiting_launchers.is_empty();
         if self.repos.len() != before {
             self.publish();
+            self.declare();
+        } else if waiting_changed {
             self.declare();
         }
     }
@@ -1238,20 +1298,10 @@ impl History {
     /// Say what we care about (`subscribe`); cheap when it's the same as
     /// last time.
     fn declare(&self) {
-        let mut wanted = vec![
-            // A launcher shows the repository of the thread you're in.
-            Interest::all(Topic::Threads),
-            // Histories closed (`ViewsChanged`), and the workspace you're in.
-            Interest::all(Topic::Views),
-            // The user letting us run git (`PluginsChanged`, while `waiting`).
-            Interest::all(Topic::Plugins),
-            // Rebound keys (`KeybindingsChanged`).
-            Interest::all(Topic::Keybindings),
-        ];
-        // The repositories shown moving (`GitChanged`).
-        if self.repos.values().any(|r| r.indexed) {
-            wanted.push(Interest::all(Topic::Files));
-        }
+        let wanted = plugin_interests(
+            !self.waiting_launchers.is_empty(),
+            self.repos.values().any(|r| r.indexed),
+        );
         interests::subscribe(&wanted);
     }
 
@@ -1577,7 +1627,7 @@ impl History {
         } else {
             split(split_id(pane_key), Axis::Vertical, pane.split.clone()).child(log).child(detail)
         };
-        let focused = host::focused_view() == Some(view.id);
+        let focused = self.focused_view == FocusState::Known(Some(view.id));
         let hint_bar = keys::hint_bar(focused, || {
             [
                 (format!("{}{}", keys::label("prev"), keys::label("next")), "commits"),
@@ -2279,6 +2329,45 @@ fn file_name(path: &str) -> &str {
 
 export_plugin!(History);
 
+/// Plugin-wide interests: `Topic::Threads` is only included while at least one
+/// unresolved launcher is waiting for a local workspace thread/project.
+fn plugin_interests(has_waiting_launchers: bool, has_indexed_repos: bool) -> Vec<Interest> {
+    let mut wanted = vec![
+        // Histories closed (`ViewsChanged`), focus tracking (`FocusChanged`).
+        Interest::all(Topic::Views),
+        // The user letting us run git (`PluginsChanged`, while `waiting`).
+        Interest::all(Topic::Plugins),
+        // Rebound keys (`KeybindingsChanged`).
+        Interest::all(Topic::Keybindings),
+    ];
+    if has_waiting_launchers {
+        // An unresolved launcher waits for the workspace's thread/project.
+        wanted.push(Interest::all(Topic::Threads));
+    }
+    if has_indexed_repos {
+        // The repositories shown moving (`GitChanged`).
+        wanted.push(Interest::all(Topic::Files));
+    }
+    wanted
+}
+
+/// Per-view render interests for a pinned repository view once bound.
+fn pinned_view_interests() -> [Interest; 2] {
+    [Interest::all(Topic::Plugins), Interest::all(Topic::Keybindings)]
+}
+
+/// Per-view render interests for a launcher view (reads `active_repo()` and
+/// triggers the initial `search_files` index).
+fn launcher_view_interests() -> [Interest; 5] {
+    [
+        Interest::all(Topic::Threads),
+        Interest::all(Topic::Views),
+        Interest::all(Topic::Plugins),
+        Interest::all(Topic::Keybindings),
+        Interest::all(Topic::Files),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2444,5 +2533,18 @@ mod tests {
             plan_launcher_swap(Some("pane-3"), Some(10), 10, true),
             SwapPlan::ReplaceInPane { slot: "pane-3".into(), focus_arg: true, focus_next: true }
         );
+    }
+
+    #[test]
+    fn plugin_interests_drop_threads_when_not_waiting() {
+        let idle_plugin: Vec<Topic> =
+            plugin_interests(false, false).into_iter().map(|i| i.topic).collect();
+        assert!(!idle_plugin.contains(&Topic::Threads));
+        assert!(!idle_plugin.contains(&Topic::Files));
+
+        let waiting_plugin: Vec<Topic> =
+            plugin_interests(true, true).into_iter().map(|i| i.topic).collect();
+        assert!(waiting_plugin.contains(&Topic::Threads));
+        assert!(waiting_plugin.contains(&Topic::Files));
     }
 }

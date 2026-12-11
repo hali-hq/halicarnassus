@@ -163,10 +163,11 @@ fn a_picker_taking_the_keyboard_makes_its_pane_the_target() {
 /// A header's nodes, in the wire format (its root last).
 fn header_nodes(t: &Tiling, pane: u32, top: bool) -> Vec<hal_sdk::Node> {
     let cx = Ctx {
-        catalog: Vec::new(),
+        catalog: &render::EMPTY_CATALOG,
         recent: OnceCell::new(),
         active: OnceCell::new(),
         threads: OnceCell::new(),
+        shared_activity: None,
         activity: OnceCell::from(HashMap::new()),
         projects: OnceCell::new(),
         now: OnceCell::new(),
@@ -305,10 +306,11 @@ fn focusing_a_pane_keeps_header_and_body_element_ids_stable() {
 
     let children_ids = |focused: u32| -> Vec<Option<String>> {
         let cx = Ctx {
-            catalog: Vec::new(),
+            catalog: &render::EMPTY_CATALOG,
             recent: OnceCell::new(),
             active: OnceCell::new(),
             threads: OnceCell::new(),
+            shared_activity: None,
             activity: OnceCell::from(HashMap::new()),
             projects: OnceCell::new(),
             now: OnceCell::new(),
@@ -353,10 +355,11 @@ fn empty_pane_mounts_the_picker_view_in_its_pane_slot() {
     let mut next = t.next_id;
     t.root.insert(3, Pane::new(11, ""), Axis::Horizontal, false, &mut next);
     let cx = Ctx {
-        catalog: Vec::new(),
+        catalog: &render::EMPTY_CATALOG,
         recent: OnceCell::new(),
         active: OnceCell::new(),
         threads: OnceCell::new(),
+        shared_activity: None,
         activity: OnceCell::from(HashMap::new()),
         projects: OnceCell::new(),
         now: OnceCell::new(),
@@ -389,10 +392,11 @@ fn empty_pane_mounts_the_picker_view_in_its_pane_slot() {
     // Inside the mounted picker view, clicking blank background keeps the
     // arrow cursor and stops propagation so the filter input isn't blurred.
     let picker_cx = Ctx {
-        catalog: Vec::new(),
+        catalog: &render::EMPTY_CATALOG,
         recent: OnceCell::from(Vec::new()),
         active: OnceCell::from(None),
         threads: OnceCell::from(Vec::new()),
+        shared_activity: None,
         activity: OnceCell::from(HashMap::new()),
         projects: OnceCell::from(Vec::new()),
         now: OnceCell::from(0),
@@ -430,10 +434,11 @@ fn tab_strip_empty_space_focuses_its_pane_with_the_arrow_cursor() {
     p.add_tab("panel:hal.files/files");
     t.root.insert(3, p, Axis::Horizontal, false, &mut next);
     let cx = Ctx {
-        catalog: Vec::new(),
+        catalog: &render::EMPTY_CATALOG,
         recent: OnceCell::new(),
         active: OnceCell::new(),
         threads: OnceCell::new(),
+        shared_activity: None,
         activity: OnceCell::from(HashMap::new()),
         projects: OnceCell::new(),
         now: OnceCell::new(),

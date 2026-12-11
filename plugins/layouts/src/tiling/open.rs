@@ -154,12 +154,60 @@ impl Tiling {
     /// unless another pane shows it, else the most recent local thread no
     /// pane shows. Returns whether any changed. Every reference the hidden
     /// tabs it closes held goes in `dropped`: the only history it discards.
-    pub fn fix_threads(&mut self, dropped: &mut Vec<String>) -> bool {
-        let threads = host::threads();
-        let active = host::active_thread();
+    pub fn fix_threads(&mut self, active: Option<String>, dropped: &mut Vec<String>) -> bool {
         // A new remote thread's draft that started its thread: show that.
         let started = self.move_started_drafts(hal_sdk::remote::draft_thread);
-        self.repair_threads(threads, active, host::thread_presence, dropped) || started
+        self.repair_threads_lazy(
+            |id| host::thread(id).is_some(),
+            host::threads,
+            active,
+            host::thread_presence,
+            dropped,
+        ) || started
+    }
+
+    /// Check shown panes and hidden tabs with `local_exists` first, and only
+    /// call `load_threads` (`host::threads()`) if at least one pane or hidden
+    /// tab actually needs repair.
+    pub(super) fn repair_threads_lazy(
+        &mut self,
+        local_exists: impl Fn(&str) -> bool,
+        load_threads: impl FnOnce() -> Vec<ThreadSummary>,
+        active: Option<String>,
+        presence: impl Fn(&str) -> host::Existence,
+        dropped: &mut Vec<String>,
+    ) -> bool {
+        let needs_repair = self.pane_ids().into_iter().any(|id| {
+            let Some(p) = self.root.pane(id) else {
+                return false;
+            };
+            let ref_broken = |show: &str, allow_empty: bool| {
+                if hal_sdk::is_remote(show) && matches!(presence(show), host::Existence::Forgotten)
+                {
+                    return true;
+                }
+                let Some(tid) = show.strip_prefix("thread:") else {
+                    return false;
+                };
+                if tid.is_empty() {
+                    return !allow_empty;
+                }
+                if hal_sdk::is_remote(tid) {
+                    matches!(presence(tid), host::Existence::Removed | host::Existence::Forgotten)
+                } else {
+                    !local_exists(tid)
+                }
+            };
+            if ref_broken(&p.show, false) {
+                return true;
+            }
+            p.tabs.iter().any(|tab| ref_broken(&tab.show, true))
+        });
+        if !needs_repair {
+            return false;
+        }
+        let threads = load_threads();
+        self.repair_threads(threads, active, presence, dropped)
     }
 
     /// Panes and tabs showing a new remote thread's draft whose first

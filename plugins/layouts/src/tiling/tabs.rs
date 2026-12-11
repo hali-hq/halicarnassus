@@ -517,12 +517,13 @@ impl Tiling {
             return (0..p.tab_count()).collect();
         }
         let catalog = host::catalog();
+        let catalog_index = CatalogIndex::new(&catalog);
         let computers = OnceCell::new();
         let titles = super::render::ComputerTitles::read(p.tab_shows());
         tab_list_rows_with(
             p,
             q,
-            |show| super::render::title_of_with_panel(&catalog, show, |r| titles.get(r)),
+            |show| super::render::title_of_with_panel(&catalog_index, show, |r| titles.get(r)),
             |show| {
                 hal_sdk::remote::pane_server(show).and_then(|_| {
                     let computers = computers.get_or_init(hal_sdk::remote::Computers::read);

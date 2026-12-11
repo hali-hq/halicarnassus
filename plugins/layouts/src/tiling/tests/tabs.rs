@@ -254,10 +254,11 @@ fn tab_strip_tooltips_show_cmd_digits_up_to_ten() {
     pane.id = 3;
     *t.root.pane_mut(3).unwrap() = pane.clone();
     let cx = Ctx {
-        catalog: Vec::new(),
+        catalog: &render::EMPTY_CATALOG,
         recent: OnceCell::new(),
         active: OnceCell::new(),
         threads: OnceCell::new(),
+        shared_activity: None,
         activity: OnceCell::from(HashMap::new()),
         projects: OnceCell::new(),
         now: OnceCell::new(),
@@ -301,12 +302,13 @@ fn a_new_tab_goes_at_the_end_of_the_strip() {
     }
 }
 
-fn empty_ctx(widths: Vec<(u32, f32)>) -> Ctx {
+fn empty_ctx(widths: Vec<(u32, f32)>) -> Ctx<'static> {
     Ctx {
-        catalog: Vec::new(),
+        catalog: &render::EMPTY_CATALOG,
         recent: OnceCell::new(),
         active: OnceCell::new(),
         threads: OnceCell::new(),
+        shared_activity: None,
         activity: OnceCell::from(HashMap::new()),
         projects: OnceCell::new(),
         now: OnceCell::new(),
@@ -543,12 +545,14 @@ fn a_tab_takes_a_thread_status_from_the_activity_and_the_rest_from_the_catalog()
         },
     };
     // The catalog's thread entry is ignored: the activity says it all.
-    let mut cx = empty_ctx(Vec::new());
-    cx.catalog = vec![
+    let items = vec![
         item("thread:a", StatusKind::Background),
         item("terminal:1", StatusKind::Failed),
         item("terminal:2", StatusKind::Info),
     ];
+    let catalog_index = CatalogIndex::new(&items);
+    let mut cx = empty_ctx(Vec::new());
+    cx.catalog = &catalog_index;
     let (id, mut state) = activity(REMOTE, 0, false);
     state.status = Some(EntryStatus { kind: StatusKind::Working, label: "Working".into() });
     let (a, mut local) = activity("a", 0, false);

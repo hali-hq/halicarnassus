@@ -39,7 +39,7 @@ use hal_sdk::{
 
 use crate::{
     TITLEBAR_H,
-    tiling::{GHOST_INPUT, How, Landed, Statuses, Tiling},
+    tiling::{CatalogIndex, GHOST_INPUT, How, Landed, Statuses, Tiling},
     title_row_left, title_row_right,
 };
 
@@ -733,12 +733,13 @@ impl Workspaces {
     /// what `hal open --workspace/--pane` can aim at.
     pub fn describe(&self) -> String {
         let catalog = host::catalog();
+        let catalog_index = CatalogIndex::new(&catalog);
         let places = Places::read();
         let mut out =
             vec!["Workspaces (* on screen; → the pane `hal open` uses there):".to_owned()];
         for (ix, ws) in self.list.iter().enumerate() {
             let mark = if ix == self.active { '*' } else { ' ' };
-            out.push(format!("{mark} {}  {}", ix + 1, self.title(ix, &catalog, &places)));
+            out.push(format!("{mark} {}  {}", ix + 1, self.title(ix, &catalog_index, &places)));
             let target = ws.tiling.open_target();
             for pane in ws.tiling.panes() {
                 let arrow = if target == Some(pane.id) { '→' } else { ' ' };
@@ -1127,7 +1128,7 @@ impl Workspaces {
 
     /// What workspace `ix`'s tab says: its name, else its project's, else
     /// what its focused pane shows.
-    fn title(&self, ix: usize, catalog: &[CatalogItem], places: &Places) -> String {
+    fn title(&self, ix: usize, catalog: &CatalogIndex<'_>, places: &Places) -> String {
         self.label(ix, places).unwrap_or_else(|| self.list[ix].tiling.command_title(catalog))
     }
 
@@ -1170,19 +1171,27 @@ impl Workspaces {
             .min_by_key(|s| rank(s.kind))
     }
 
+    /// Whether `render_bar` needs `Places::read()` and `all_project_settings()`.
+    pub(crate) fn bar_needs_places(&self) -> bool {
+        self.menu.is_some() || self.list.iter().any(|ws| ws.project.is_some())
+    }
+
     /// The tab bar, in the title bar beside the traffic lights. It has no
     /// line under it: the gap above the panes sets them apart. `trailing`
     /// goes at its right end (the update button).
-    pub fn render_bar(&self, trailing: Option<El>) -> El {
-        let catalog = host::catalog();
-        let places = Places::read();
-        let prefs = host::all_project_settings();
-        let references: Vec<String> =
-            self.list.iter().flat_map(|ws| ws.tiling.references()).collect();
-        let statuses = Statuses::read(&catalog, references.iter().map(String::as_str));
+    pub fn render_bar(
+        &self,
+        catalog: &CatalogIndex<'_>,
+        activity: &std::collections::HashMap<String, host::ThreadState>,
+        trailing: Option<El>,
+    ) -> El {
+        let needs_places = self.bar_needs_places();
+        let places = if needs_places { Places::read() } else { Places::with(Vec::new()) };
+        let prefs = if needs_places { host::all_project_settings() } else { Vec::new() };
+        let statuses = Statuses::from_shared(catalog, activity);
         let mut tabs = div().flex_row().items_center().gap(2.).min_w_0().overflow_hidden();
         for ix in 0..self.list.len() {
-            tabs = tabs.child(self.tab(ix, &catalog, &statuses, &places, &prefs));
+            tabs = tabs.child(self.tab(ix, catalog, &statuses, &places, &prefs));
         }
         div()
             .h(TITLEBAR_H)
@@ -1224,8 +1233,8 @@ impl Workspaces {
     fn tab(
         &self,
         ix: usize,
-        catalog: &[CatalogItem],
-        statuses: &Statuses,
+        catalog: &CatalogIndex<'_>,
+        statuses: &Statuses<'_>,
         places: &Places,
         prefs: &[(String, ProjectSettings)],
     ) -> El {
@@ -1325,7 +1334,7 @@ impl Workspaces {
 
     /// Pane: Move to another workspace…'s list: the other workspaces, then
     /// a new one. ↑ ↓ and Enter, or a click; Escape closes it.
-    fn mover_menu(&self, catalog: &[CatalogItem], places: &Places) -> El {
+    fn mover_menu(&self, catalog: &CatalogIndex<'_>, places: &Places) -> El {
         let picked = self.mover.map_or(0, |(_, p)| p);
         let mut menu = ui::menu_frame(OverlayAnchor::BelowLeft, "ws-close-mover")
             .id("ws-mover-menu")
@@ -1655,8 +1664,9 @@ mod tests {
             subthreads_waiting: None,
         };
         let badge = |states: &[(&str, StatusKind)]| {
+            let empty = CatalogIndex::default();
             let activity = states.iter().map(|&(id, k)| (id.to_owned(), state(k))).collect();
-            w.badge(0, &Statuses::with(&[], activity)).map(|s| s.kind)
+            w.badge(0, &Statuses::from_shared(&empty, &activity)).map(|s| s.kind)
         };
         let mut states = [
             ("a", StatusKind::Background),
@@ -2199,12 +2209,20 @@ mod tests {
         }
         let tooltip = |ix: usize| {
             let click = action("ws-go", w.list[ix].id);
-            w.tab(ix, &[], &Statuses::with(&[], Default::default()), &Places::with(Vec::new()), &[])
-                .into_nodes()
-                .into_iter()
-                .find(|n| n.on.iter().any(|h| h.event == EventKind::Click && h.action == click))
-                .and_then(|n| n.tooltip)
-                .unwrap()
+            let empty = CatalogIndex::default();
+            let activity = std::collections::HashMap::new();
+            w.tab(
+                ix,
+                &empty,
+                &Statuses::from_shared(&empty, &activity),
+                &Places::with(Vec::new()),
+                &[],
+            )
+            .into_nodes()
+            .into_iter()
+            .find(|n| n.on.iter().any(|h| h.event == EventKind::Click && h.action == click))
+            .and_then(|n| n.tooltip)
+            .unwrap()
         };
         assert_eq!(tooltip(0), "W1  ⇧⌘1");
         assert_eq!(tooltip(8), "W9  ⇧⌘9");
@@ -2216,10 +2234,18 @@ mod tests {
     fn single_workspace_tab_omits_close_button_until_multiple_exist() {
         let has_close = |w: &Workspaces, ix: usize| {
             let close = action("ws-close", w.list[ix].id);
-            w.tab(ix, &[], &Statuses::with(&[], Default::default()), &Places::with(Vec::new()), &[])
-                .into_nodes()
-                .into_iter()
-                .any(|n| n.on.iter().any(|h| h.event == EventKind::Click && h.action == close))
+            let empty = CatalogIndex::default();
+            let activity = std::collections::HashMap::new();
+            w.tab(
+                ix,
+                &empty,
+                &Statuses::from_shared(&empty, &activity),
+                &Places::with(Vec::new()),
+                &[],
+            )
+            .into_nodes()
+            .into_iter()
+            .any(|n| n.on.iter().any(|h| h.event == EventKind::Click && h.action == close))
         };
         let mut w = Workspaces::default();
         assert!(!w.has_tabs());
@@ -2344,5 +2370,19 @@ mod tests {
         assert_eq!(layout(&w), before);
         assert_eq!(w.active, 0);
         assert!(w.list[0].tiling.is_focused(b));
+    }
+
+    #[test]
+    fn bar_needs_places_only_when_tagged_or_menu_open() {
+        let mut w = Workspaces::default();
+        assert!(!w.bar_needs_places());
+
+        w.menu = Some((w.list[0].id, None));
+        assert!(w.bar_needs_places());
+        w.menu = None;
+        assert!(!w.bar_needs_places());
+
+        w.list[0].project = Some("/Users/me/app".into());
+        assert!(w.bar_needs_places());
     }
 }

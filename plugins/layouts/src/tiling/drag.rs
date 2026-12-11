@@ -563,11 +563,7 @@ impl Tiling {
         }
         let card = |payload, show: &str, name: Option<&str>, w, h| {
             let title = name.map_or_else(|| cx.title(show), str::to_owned);
-            let icon = cx
-                .catalog
-                .iter()
-                .find(|i| i.entry.reference == show)
-                .and_then(|i| i.entry.icon.clone());
+            let icon = cx.catalog.get(show).and_then(|i| i.entry.icon.clone());
             DragCard { payload, icon, title, width: w, height: h }
         };
         let mut cards = Vec::new();
