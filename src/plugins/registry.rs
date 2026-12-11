@@ -130,19 +130,27 @@ pub struct LoadedBuild {
 
 impl PluginEntry {
     /// Note what its command `name` says now (`set-command-state`). A name
-    /// its manifest doesn't have is a mistake: logged, not kept.
-    fn set_command_state(&mut self, name: &str, state: &t::CommandState) {
+    /// its manifest doesn't have is a mistake: logged, not kept. Returns
+    /// whether the stored state changed.
+    fn set_command_state(&mut self, name: &str, state: &t::CommandState) -> bool {
         if !self.manifest.as_ref().is_some_and(|m| m.commands.iter().any(|c| c.name == name)) {
             plugin_log!(
                 self.key,
                 "[plugins] {}: set-command-state for “{name}”, which isn't one of its commands",
                 self.key
             );
-            return;
+            return false;
         }
         match self.command_states.iter_mut().find(|(n, _)| n == name) {
-            Some((_, old)) => old.clone_from(state),
-            None => self.command_states.push((name.to_owned(), state.clone())),
+            Some((_, old)) if old.title == state.title && old.on == state.on => false,
+            Some((_, old)) => {
+                old.clone_from(state);
+                true
+            }
+            None => {
+                self.command_states.push((name.to_owned(), state.clone()));
+                true
+            }
         }
     }
 
@@ -224,7 +232,10 @@ impl PluginEntry {
         let crash = || {
             self.instance.as_ref().and_then(|i| i.try_borrow().ok()?.poisoned().map(str::to_owned))
         };
-        self.error.clone().filter(|_| !quiet).or_else(crash)
+        if !quiet && let Some(err) = &self.error {
+            return Some(err.clone());
+        }
+        crash()
     }
 
     /// Its source has changes the running build doesn't: edited since that
@@ -700,6 +711,40 @@ pub struct PluginRegistry {
     /// The active thread's folder: scoped project plugins offer their
     /// panels and commands only inside their project.
     pub active_cwd: Option<PathBuf>,
+    /// Cached indices of loaded, ready entries in load order (with user copies
+    /// overriding built-ins), keyed by a fast stamp of `entries`.
+    pub(crate) active_cache: std::cell::RefCell<ActiveCache>,
+}
+
+#[derive(Default)]
+pub(crate) struct ActiveCache {
+    stamp: u64,
+    valid: bool,
+    indices: Vec<usize>,
+}
+
+struct ActiveEntriesIter<'a> {
+    entries: &'a [PluginEntry],
+    disabled: &'a std::collections::BTreeSet<String>,
+    cache: std::cell::Ref<'a, ActiveCache>,
+    pos: usize,
+}
+
+impl<'a> Iterator for ActiveEntriesIter<'a> {
+    type Item = &'a PluginEntry;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        while self.pos < self.cache.indices.len() {
+            let idx = self.cache.indices[self.pos];
+            self.pos += 1;
+            let entry = &self.entries[idx];
+            if self.disabled.is_empty() || entry.id().is_some_and(|id| !self.disabled.contains(id))
+            {
+                return Some(entry);
+            }
+        }
+        None
+    }
 }
 
 impl Global for PluginRegistry {}
@@ -907,16 +952,70 @@ impl PluginRegistry {
         Some(self.copy_of(found).unwrap_or(found))
     }
 
+    /// Index of the installed entry for `id` (same selection rule as [`Self::installed`]).
+    fn installed_index(&self, id: &str) -> Option<usize> {
+        let mut candidates = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.id() == Some(id) && e.instance.is_some());
+        let first = candidates.next()?;
+        Some(
+            std::iter::once(first)
+                .chain(candidates)
+                .find(|(_, e)| e.origin == Origin::User)
+                .unwrap_or(first)
+                .0,
+        )
+    }
+
+    /// Cheap O(P) stamp of `self.entries` covering every field that affects
+    /// which entries are installed and ready.
+    fn active_stamp(&self) -> u64 {
+        use std::hash::{Hash as _, Hasher as _};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.entries.len().hash(&mut hasher);
+        for e in &self.entries {
+            e.instance.is_some().hash(&mut hasher);
+            e.setup.ready().hash(&mut hasher);
+            (e.origin as u8).hash(&mut hasher);
+            e.serial.hash(&mut hasher);
+            e.id().hash(&mut hasher);
+        }
+        hasher.finish()
+    }
+
     /// Every plugin id with a loaded instance, in load order.
     fn active_entries<'a>(&'a self, config: &'a UiConfig) -> impl Iterator<Item = &'a PluginEntry> {
-        let mut seen = std::collections::HashSet::new();
-        self.entries.iter().filter_map(move |e| {
-            let id = e.id()?;
-            if !seen.insert(id) {
-                return None;
+        let stamp = self.active_stamp();
+        let needs_rebuild = {
+            let cache = self.active_cache.borrow();
+            !cache.valid || cache.stamp != stamp
+        };
+        if needs_rebuild {
+            let mut cache = self.active_cache.borrow_mut();
+            cache.indices.clear();
+            let mut seen = std::collections::HashSet::with_capacity(self.entries.len());
+            for e in &self.entries {
+                let Some(id) = e.id() else { continue };
+                if !seen.insert(id) {
+                    continue;
+                }
+                if let Some(ix) = self.installed_index(id)
+                    && self.entries[ix].setup.ready()
+                {
+                    cache.indices.push(ix);
+                }
             }
-            self.active(id, config)
-        })
+            cache.stamp = stamp;
+            cache.valid = true;
+        }
+        ActiveEntriesIter {
+            entries: &self.entries,
+            disabled: &config.disabled,
+            cache: self.active_cache.borrow(),
+            pos: 0,
+        }
     }
 
     /// Whether `entry` is in scope for the active thread (see `PluginEntry::serves`).
@@ -939,6 +1038,16 @@ impl PluginRegistry {
             let entry = self.active(&qualified[..at], config).filter(|e| self.in_scope(e))?;
             surface_in(entry.manifest.as_ref()?, qualified)
         })
+    }
+
+    /// Like [`Self::find_surface`], excluding phone-only panels (matching
+    /// `surfaces_with`, without allocating).
+    pub(super) fn find_mac_surface<'a>(
+        &'a self,
+        config: &UiConfig,
+        qualified: &str,
+    ) -> Option<(bool, &'a t::SurfaceInfo)> {
+        self.find_surface(config, qualified).filter(|&(is_layout, s)| on_mac(is_layout, s))
     }
 
     /// The panel `qualified` ("<plugin-id>/<panel>") names, for a view shown
@@ -1790,7 +1899,7 @@ fn open_through_layout(
     let _called_for = super::storm::CalledFor::new(method);
     let answer = call(&plugin, cx, |p, s| p.call_call(s, method, &args, &caller));
     match answer {
-        Ok(Ok(_)) => bump_epoch(cx),
+        Ok(Ok(_)) => interests::bump(Change::plugin(plugin), cx),
         Ok(Err(_)) => open(reference, fallback, from, cx),
         Err(why) => {
             plugin_log!(plugin, "[plugins] {plugin} failed {method} {reference}: {why}");
@@ -1835,7 +1944,9 @@ pub fn open_near(
         args.push("--focus".into());
     }
     let landed = call_layout("open-at", &args, cx)?;
-    bump_epoch(cx);
+    if let Some((plugin, _)) = layout_surface(cx) {
+        interests::bump(Change::plugin(plugin), cx);
+    }
     Ok(landed)
 }
 
@@ -2104,7 +2215,7 @@ pub fn show_instead(old: String, new: String, from: &str, cx: &mut App) {
     let args = [old, new.clone()];
     let _called_for = super::storm::CalledFor::new("show-instead");
     match call(&plugin, cx, |p, s| p.call_call(s, "show-instead", &args, &caller)) {
-        Ok(Ok(_)) => bump_epoch(cx),
+        Ok(Ok(_)) => interests::bump(Change::plugin(plugin), cx),
         _ => open(new, t::Placement::Beside, from, cx),
     }
 }
@@ -2123,7 +2234,7 @@ pub fn replace_in_pane(slot: &str, old: &str, new: &str, cx: &mut App) -> bool {
         Ok(Ok(_))
     );
     if done {
-        bump_epoch(cx);
+        interests::bump(Change::plugin(plugin), cx);
     }
     done
 }
@@ -2142,7 +2253,7 @@ pub fn terminal_created(slot: &str, old: &str, new: &str, cx: &mut App) -> bool 
         Ok(Ok(_))
     );
     if done {
-        bump_epoch(cx);
+        interests::bump(Change::plugin(plugin), cx);
     }
     done
 }
@@ -2886,7 +2997,7 @@ pub(super) fn load_history(id: String, cx: &mut App) {
 }
 
 /// Whose views must render again after an effect is applied.
-enum Reach {
+enum Reach<'a> {
     /// No one's: it changes nothing a plugin's render reads, or its handler
     /// re-renders for a change itself.
     Nothing,
@@ -2895,6 +3006,8 @@ enum Reach {
     Own,
     /// The plugins that care about these.
     Topics(Topics),
+    /// The plugins that care about these thread topics for one thread.
+    Thread(Topics, &'a str),
     /// Everyone's.
     Everything,
 }
@@ -2908,7 +3021,8 @@ enum Reach {
 /// redrawing what it changes itself: anything wider and each render asks for
 /// the next. `render_requests_are_quiet` in the tests lists those; add a new
 /// one there too. The match has no `_` arm, so a new effect can't skip this.
-fn reach(effect: &Effect) -> Reach {
+#[expect(clippy::too_many_lines, reason = "exhaustive match over every Effect variant")]
+fn reach(effect: &Effect) -> Reach<'_> {
     match effect {
         Effect::RecheckRequirements
         | Effect::PublishCatalog(_)
@@ -3026,22 +3140,51 @@ fn reach(effect: &Effect) -> Reach {
         | Effect::DismissNotification(_)
         | Effect::SetMentionables(_)
         // `recent::visit` tells those who care.
-        | Effect::Visit(_) => Reach::Own,
+        | Effect::Visit(_)
+        // The menu bar updates via `menus::refresh_soon`; the caller may draw
+        // its own state too.
+        | Effect::SetCommandState(..) => Reach::Own,
         Effect::Changed(topics) => Reach::Topics(*topics),
         Effect::ProvidersChanged { .. } => Reach::Topics(Topics::of(Topic::Models)),
+        Effect::ScopeCommands(..) => {
+            Reach::Topics(Topics::of(Topic::Keybindings).with(Topic::Plugins))
+        }
+        Effect::SetKeybinding(..) => Reach::Topics(Topics::of(Topic::Keybindings)),
+        Effect::FocusView(..)
+        | Effect::FocusViewItself(..)
+        | Effect::OpenModal(..)
+        | Effect::OpenFullscreen(..)
+        | Effect::OpenBlocking(..)
+        | Effect::CloseModal
+        | Effect::SetWorkspaceContext(..) => Reach::Topics(Topics::of(Topic::Views)),
+        Effect::ToggleExpanded(thread, _) => {
+            Reach::Thread(Topics::of(Topic::ThreadItems), thread.as_str())
+        }
+        Effect::Send { thread, .. }
+        | Effect::QueueMessage { thread, .. }
+        | Effect::SendQueued(thread, _)
+        | Effect::Unqueue(thread, _)
+        | Effect::Interrupt(thread)
+        | Effect::StopTask(thread, _)
+        | Effect::SetModel(thread, _)
+        | Effect::SetEffort(thread, _)
+        | Effect::SetAccount(thread, _)
+        | Effect::SetModelAndAccount { thread, .. }
+        | Effect::SetThreadEnv(thread, _)
+        | Effect::SetMode(thread, _)
+        | Effect::RenameThread(thread, _)
+        | Effect::AnswerPermission { thread, .. }
+        | Effect::AnswerQuestion { thread, .. } => {
+            Reach::Thread(Topics::of(Topic::Threads).with(Topic::ThreadItems), thread.as_str())
+        }
         // No `_` arm: a new effect must be placed in one of these by hand.
         Effect::ActivateNotification(..)
-        | Effect::AnswerPermission { .. }
-        | Effect::AnswerQuestion { .. }
         | Effect::ArchiveThread(..)
         | Effect::Close(..)
-        | Effect::CloseModal
         | Effect::CreatePlugin(..)
         | Effect::CustomizePlugin(..)
         | Effect::DeleteThread(..)
         | Effect::Extend(..)
-        | Effect::FocusView(..)
-        | Effect::FocusViewItself(..)
         | Effect::ForkThread(..)
         | Effect::ForkThreadAt { .. }
         | Effect::ImportCreate(..)
@@ -3049,7 +3192,6 @@ fn reach(effect: &Effect) -> Reach {
         | Effect::ImportRefresh
         | Effect::ImportsChanged
         | Effect::InstallToolchain
-        | Effect::Interrupt(..)
         | Effect::MergePluginUpdate(..)
         | Effect::MoveProject(..)
         | Effect::MoveThread(..)
@@ -3066,45 +3208,60 @@ fn reach(effect: &Effect) -> Reach {
         | Effect::Open(..)
         | Effect::OpenChoosing(..)
         | Effect::OpenFolder
-        | Effect::OpenFullscreen(..)
-        | Effect::OpenBlocking(..)
         | Effect::OpenInTab(..)
         | Effect::OpenNavigate(..)
-        | Effect::OpenModal(..)
-        | Effect::QueueMessage { .. }
         | Effect::ReloadPlugin(..)
         | Effect::RemoveToolchain
-        | Effect::RenameThread(..)
         | Effect::ResetPlugin(..)
         | Effect::RunCommand(..)
-        | Effect::ScopeCommands(..)
         | Effect::SelectThread(..)
-        | Effect::Send { .. }
-        | Effect::SendQueued(..)
         | Effect::SetAppIcon(..)
         | Effect::SetBlur(..)
-        | Effect::SetCommandState(..)
-        | Effect::SetEffort(..)
-        | Effect::SetAccount(..)
-        | Effect::SetModelAndAccount { .. }
-        | Effect::SetThreadEnv(..)
-        | Effect::SetKeybinding(..)
         | Effect::SetLayout(..)
-        | Effect::SetMode(..)
-        | Effect::SetModel(..)
         | Effect::SetModifierHint(..)
         | Effect::SetPluginEnabled(..)
         | Effect::SetPluginLiveReload(..)
         | Effect::SetTheme(..)
         | Effect::SetToastPanel(..)
-        | Effect::SetWorkspaceContext(..)
         | Effect::StartThread { .. }
-        | Effect::StopTask(..)
-        | Effect::ToggleExpanded(..)
         | Effect::UnarchiveThread(..)
-        | Effect::Unqueue(..)
         | Effect::WorktreeThread { .. } => Reach::Everything,
     }
+}
+
+/// Merge the `Reach` of local effects into a single [`Change`].
+fn merge_effect_change<'a>(plugin_id: &str, effects: impl Iterator<Item = &'a Effect>) -> Change {
+    let mut change = Change::default();
+    // `None`: no thread topic yet; `Some(Some(id))`: all thread topics target
+    // `id`; `Some(None)`: at least one thread topic targets all/multiple threads.
+    let mut thread_scope: Option<Option<&str>> = None;
+    for effect in effects {
+        match reach(effect) {
+            Reach::Nothing => continue,
+            Reach::Own => {}
+            Reach::Topics(topics) => {
+                change.topics = change.topics.union(topics);
+                if topics.contains(Topic::Threads) || topics.contains(Topic::ThreadItems) {
+                    thread_scope = Some(None);
+                }
+            }
+            Reach::Thread(topics, id) => {
+                change.topics = change.topics.union(topics);
+                thread_scope = Some(match thread_scope {
+                    None => Some(id),
+                    Some(Some(prev)) if prev == id => Some(prev),
+                    _ => None,
+                });
+            }
+            Reach::Everything => {
+                change.topics = Topics::ALL;
+                thread_scope = Some(None);
+            }
+        }
+        change.plugin = Some(plugin_id.to_owned());
+    }
+    change.thread = thread_scope.flatten().map(str::to_owned);
+    change
 }
 
 pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
@@ -3127,16 +3284,7 @@ fn apply_effects_for(plugin_id: &str, effects: Vec<Effect>, thread: Option<&str>
         })
         .collect();
     let local = || effects.iter().filter(|(_, r)| *r == Route::Local).map(|(e, _)| e);
-    let mut change = Change::default();
-    for effect in local() {
-        match reach(effect) {
-            Reach::Nothing => continue,
-            Reach::Own => {}
-            Reach::Topics(topics) => change.topics = change.topics.union(topics),
-            Reach::Everything => change.topics = Topics::ALL,
-        }
-        change.plugin = Some(plugin_id.to_owned());
-    }
+    let mut change = merge_effect_change(plugin_id, local());
     if change.plugin.is_some() && trace_epoch() {
         let kinds: Vec<String> = local()
             .filter(|e| !matches!(reach(e), Reach::Nothing))
@@ -3425,17 +3573,22 @@ fn apply_effects_for(plugin_id: &str, effects: Vec<Effect>, thread: Option<&str>
                     }
                     changed
                 });
-                if changed {
+                if changed && cx.global::<PluginRegistry>().ready {
                     rebind_keys(cx);
                 }
             }
             // ⌘K and `hal commands` read it when they list commands.
             Effect::SetCommandState(name, state) => {
-                cx.update_global::<PluginRegistry, _>(|registry, _| {
+                let changed = cx.update_global::<PluginRegistry, _>(|registry, _| {
+                    let mut changed = false;
                     for entry in registry.entries.iter_mut().filter(|e| e.id() == Some(plugin_id)) {
-                        entry.set_command_state(&name, &state);
+                        changed |= entry.set_command_state(&name, &state);
                     }
+                    changed
                 });
+                if changed {
+                    change.topics = change.topics.with(Topic::Keybindings);
+                }
                 // The menu bar shows commands' titles and ticks too.
                 super::menus::refresh_soon(cx);
             }
@@ -3984,6 +4137,132 @@ pub(crate) mod tests {
                 }
             }
         });
+    }
+
+    #[test]
+    fn narrowed_effects_mark_only_concerned_topics_and_threads() {
+        use super::super::interests::Declared;
+        use wit::hal::plugin::host::{Interest, Topic};
+
+        let conv_a = Declared::new(&[Interest {
+            topic: Topic::ThreadItems,
+            threads: Some(vec!["thread-a".into()]),
+            channels: None,
+        }]);
+        let conv_b = Declared::new(&[Interest {
+            topic: Topic::ThreadItems,
+            threads: Some(vec!["thread-b".into()]),
+            channels: None,
+        }]);
+        let files =
+            Declared::new(&[Interest { topic: Topic::Files, threads: None, channels: None }]);
+        let views =
+            Declared::new(&[Interest { topic: Topic::Views, threads: None, channels: None }]);
+
+        // ToggleExpanded only wakes ThreadItems for that specific thread.
+        let toggle = [Effect::ToggleExpanded("thread-a".into(), 7)];
+        let change = merge_effect_change("hal.conversation", toggle.iter());
+        assert!(conv_a.wants(&change));
+        assert!(!conv_b.wants(&change));
+        assert!(!files.wants(&change));
+        assert!(!views.wants(&change));
+
+        // Thread-targeted effects wake Threads/ThreadItems for that thread only.
+        let send = [Effect::RenameThread("thread-a".into(), "New title".into())];
+        let change = merge_effect_change("hal.sidebar", send.iter());
+        assert!(conv_a.wants(&change));
+        assert!(!conv_b.wants(&change));
+        assert!(!files.wants(&change));
+
+        // Two different threads in one batch widen the thread scope to None.
+        let both = [
+            Effect::ToggleExpanded("thread-a".into(), 1),
+            Effect::ToggleExpanded("thread-b".into(), 2),
+        ];
+        let change = merge_effect_change("hal.conversation", both.iter());
+        assert!(conv_a.wants(&change));
+        assert!(conv_b.wants(&change));
+        assert!(!files.wants(&change));
+
+        // SetCommandState is Reach::Own (no unrelated topics unless state changed).
+        assert!(matches!(
+            reach(&Effect::SetCommandState(
+                "toggle".into(),
+                t::CommandState { title: None, on: None }
+            )),
+            Reach::Own
+        ));
+
+        // ScopeCommands wakes both Keybindings and Plugins; SetKeybinding only Keybindings.
+        let plugins_only =
+            Declared::new(&[Interest { topic: Topic::Plugins, threads: None, channels: None }]);
+        let keybindings_only =
+            Declared::new(&[Interest { topic: Topic::Keybindings, threads: None, channels: None }]);
+        let scope_change = merge_effect_change(
+            "hal.browser",
+            std::iter::once(&Effect::ScopeCommands(vec!["back".into()])),
+        );
+        assert!(plugins_only.wants(&scope_change));
+        assert!(keybindings_only.wants(&scope_change));
+        assert!(!files.wants(&scope_change));
+        let kb_change = merge_effect_change(
+            "hal.settings",
+            std::iter::once(&Effect::SetKeybinding("hal.browser/back".into(), None)),
+        );
+        assert!(keybindings_only.wants(&kb_change));
+        assert!(!plugins_only.wants(&kb_change));
+
+        // FocusView / OpenModal / CloseModal only wake Topic::Views.
+        for effect in [
+            Effect::FocusView(1),
+            Effect::FocusViewItself(1),
+            Effect::OpenModal("hal.settings/settings".into(), "{}".into()),
+            Effect::CloseModal,
+        ] {
+            let change = merge_effect_change("hal.layouts", std::iter::once(&effect));
+            assert!(views.wants(&change), "{effect:?}");
+            assert!(!files.wants(&change), "{effect:?}");
+            assert!(!conv_a.wants(&change), "{effect:?}");
+        }
+    }
+
+    #[test]
+    fn set_command_state_reports_whether_state_changed() {
+        let mut e = entry("layouts", Origin::Builtin, "hal.layouts");
+        e.manifest.as_mut().unwrap().commands.push(t::CommandInfo {
+            name: "toggle".into(),
+            title: "Toggle".into(),
+            keys: None,
+            keywords: Vec::new(),
+            form_factors: Vec::new(),
+        });
+        let on = t::CommandState { title: Some("Hide".into()), on: Some(true) };
+        let off = t::CommandState { title: Some("Show".into()), on: Some(false) };
+        assert!(e.set_command_state("toggle", &on), "first set changes state");
+        assert!(!e.set_command_state("toggle", &on), "identical state is a no-op");
+        assert!(e.set_command_state("toggle", &off), "different state changes");
+        assert!(!e.set_command_state("unknown", &off), "unknown command is ignored");
+    }
+
+    #[test]
+    fn active_entries_cache_tracks_mutations() {
+        let mut reg = registry(
+            (0..35)
+                .map(|i| entry(&format!("plugin-{i}"), Origin::Builtin, &format!("hal.plugin-{i}")))
+                .collect(),
+        );
+        let config = UiConfig::default();
+        assert_eq!(reg.active_entries(&config).count(), 0);
+        assert!(reg.active_cache.borrow().valid);
+        let stamp_before = reg.active_cache.borrow().stamp;
+        // Repeated call reuses cache with identical stamp.
+        assert_eq!(reg.active_entries(&config).count(), 0);
+        assert_eq!(reg.active_cache.borrow().stamp, stamp_before);
+
+        // Mutating entries invalidates the stamp automatically.
+        reg.entries.push(entry("extra", Origin::User, "user.extra"));
+        assert_eq!(reg.active_entries(&config).count(), 0);
+        assert_ne!(reg.active_cache.borrow().stamp, stamp_before);
     }
 
     #[test]

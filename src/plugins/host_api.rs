@@ -3127,33 +3127,156 @@ fn background_tasks(thread: &Thread) -> Vec<t::BackgroundTask> {
 /// changes, so may what plugins draw of it. The running turn's elapsed time
 /// changes by itself, so only whether there is one counts.
 pub fn thread_signature(thread: &Thread, cx: &App) -> u64 {
-    use std::{fmt::Write as _, hash::Hasher as _};
+    use std::hash::{Hash as _, Hasher as _};
 
-    /// Hashes what's written to it, without keeping it.
-    struct HashWriter(std::collections::hash_map::DefaultHasher);
-    impl std::fmt::Write for HashWriter {
-        fn write_str(&mut self, s: &str) -> std::fmt::Result {
-            self.0.write(s.as_bytes());
-            Ok(())
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+
+    // Thread summary & info fields (hashed directly from borrowed `&Thread`
+    // without allocating WIT structs or `Debug`-formatting).
+    thread.id.hash(&mut hasher);
+    thread.title.as_deref().hash(&mut hasher);
+    thread.cwd.hash(&mut hasher);
+    match thread.status {
+        ThreadStatus::Idle => 0u8,
+        ThreadStatus::Running => 1u8,
+    }
+    .hash(&mut hasher);
+    thread.updated_at.hash(&mut hasher);
+    // Catalog and settings changes publish their own topics. This signature
+    // tracks the thread's stored selection.
+    thread.model.as_deref().hash(&mut hasher);
+    thread.resolved_model.as_deref().hash(&mut hasher);
+    thread.effort.as_deref().hash(&mut hasher);
+    thread.account.as_deref().hash(&mut hasher);
+    thread.env.hash(&mut hasher);
+    match thread.mode {
+        PermissionMode::Auto => 0u8,
+        PermissionMode::Ask => 1u8,
+        PermissionMode::AcceptEdits => 2u8,
+        PermissionMode::Plan => 3u8,
+        PermissionMode::FullAccess => 4u8,
+    }
+    .hash(&mut hasher);
+    thread.total_cost.to_bits().hash(&mut hasher);
+    (thread.turn_started.is_some() && thread.is_running()).hash(&mut hasher);
+
+    match &thread.context {
+        None => 0u8.hash(&mut hasher),
+        Some(c) => {
+            1u8.hash(&mut hasher);
+            c.categories.len().hash(&mut hasher);
+            for s in &c.categories {
+                s.id.hash(&mut hasher);
+                s.name.hash(&mut hasher);
+                s.tokens.hash(&mut hasher);
+                match s.kind {
+                    ContextKind::Used => 0u8,
+                    ContextKind::Buffer => 1u8,
+                    ContextKind::Free => 2u8,
+                }
+                .hash(&mut hasher);
+            }
+            c.total_tokens.hash(&mut hasher);
+            c.max_tokens.hash(&mut hasher);
+            c.auto_compact_at.hash(&mut hasher);
+            c.message_parts.hash(&mut hasher);
         }
     }
 
-    // Catalog and settings changes publish their own topics. This signature
-    // tracks the thread's stored selection.
-    let mut info = thread_info(thread, thread.model.clone());
-    info.turn_elapsed_ms = info.turn_elapsed_ms.map(|_| 0);
-    let reports: Vec<_> = thread.tasks.all().iter().map(|task| &task.report).collect();
-    let mut hash = HashWriter(Default::default());
-    // Writing to a hasher can't fail.
-    let _ = write!(
-        hash,
-        "{:?}{info:?}{:?}{:?}{reports:?}{}",
-        thread_summary(thread),
-        work_location(thread, cx),
-        background_tasks(thread),
-        thread.finished_unseen(),
-    );
-    hash.0.finish()
+    thread.needs_user().hash(&mut hasher);
+    thread.pending_question().hash(&mut hasher);
+    thread.plugin_source.as_deref().hash(&mut hasher);
+    thread.session_id.as_deref().hash(&mut hasher);
+
+    thread.outbox.len().hash(&mut hasher);
+    for o in &thread.outbox {
+        o.id.hash(&mut hasher);
+        o.text.hash(&mut hasher);
+        o.attachments.len().hash(&mut hasher);
+        match o.state {
+            crate::thread::OutgoingState::Steering => 0u8,
+            crate::thread::OutgoingState::Queued => 1u8,
+        }
+        .hash(&mut hasher);
+    }
+
+    match thread.cache {
+        None => 0u8.hash(&mut hasher),
+        Some(c) => {
+            1u8.hash(&mut hasher);
+            c.expires_at().hash(&mut hasher);
+            c.ttl_secs.hash(&mut hasher);
+        }
+    }
+
+    match &thread.parent {
+        None => 0u8.hash(&mut hasher),
+        Some(thread::ThreadParent::Thread(id)) => {
+            1u8.hash(&mut hasher);
+            id.hash(&mut hasher);
+        }
+        Some(thread::ThreadParent::Plugin(id)) => {
+            2u8.hash(&mut hasher);
+            id.hash(&mut hasher);
+        }
+    }
+
+    thread.instructions.as_deref().hash(&mut hasher);
+    thread.rules.allow.hash(&mut hasher);
+    thread.rules.deny.hash(&mut hasher);
+    thread.rules.ask.hash(&mut hasher);
+    thread.background().hash(&mut hasher);
+    thread.unread_from().hash(&mut hasher);
+
+    // Work location fields.
+    crate::worktree_status::of(thread, cx).hash(&mut hasher);
+    thread.work_dir().hash(&mut hasher);
+    match &thread.checkout {
+        None => 0u8.hash(&mut hasher),
+        Some(c) => {
+            1u8.hash(&mut hasher);
+            c.root.hash(&mut hasher);
+            c.branch.as_deref().hash(&mut hasher);
+            c.commit.as_deref().hash(&mut hasher);
+            c.is_linked().hash(&mut hasher);
+        }
+    }
+
+    // Background tasks and reports.
+    let tasks = thread.tasks.all();
+    tasks.len().hash(&mut hasher);
+    for task in tasks {
+        task.id.hash(&mut hasher);
+        task.kind.hash(&mut hasher);
+        match &task.call {
+            None => 0u8.hash(&mut hasher),
+            Some((item, name)) => {
+                1u8.hash(&mut hasher);
+                item.hash(&mut hasher);
+                name.hash(&mut hasher);
+            }
+        }
+        task.description.hash(&mut hasher);
+        task.background.hash(&mut hasher);
+        task.status.as_str().hash(&mut hasher);
+        task.started_at.hash(&mut hasher);
+        task.ended_at.hash(&mut hasher);
+        task.output_file.hash(&mut hasher);
+        task.summary.as_deref().hash(&mut hasher);
+        match &task.progress {
+            None => 0u8.hash(&mut hasher),
+            Some(p) => {
+                1u8.hash(&mut hasher);
+                p.tokens.hash(&mut hasher);
+                p.tool_uses.hash(&mut hasher);
+                p.last_tool.as_deref().hash(&mut hasher);
+            }
+        }
+        task.report.as_deref().hash(&mut hasher);
+    }
+
+    thread.finished_unseen().hash(&mut hasher);
+    hasher.finish()
 }
 
 fn thread_info(t: &Thread, model: Option<String>) -> t::ThreadInfo {
@@ -3586,6 +3709,65 @@ mod tests {
 
     fn loads(host: &HostState) -> usize {
         host.effects.iter().filter(|e| matches!(e, Effect::LoadHistory(id) if id == "cold")).count()
+    }
+
+    #[test]
+    fn thread_signature_tracks_key_fields_and_ignores_turn_elapsed_time() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let (app, thread) = cold_thread(&dir);
+        app.update(|cx| {
+            let sig = |cx: &App| thread_signature(thread.read(cx), cx);
+            let base = sig(cx);
+            assert_eq!(base, sig(cx), "deterministic for unchanged thread");
+
+            thread.update(cx, |t, _| t.title = Some("Renamed".into()));
+            let after_title = sig(cx);
+            assert_ne!(base, after_title);
+
+            thread.update(cx, |t, _| t.model = Some("claude-sonnet-4-5".into()));
+            let after_model = sig(cx);
+            assert_ne!(after_title, after_model);
+
+            thread.update(cx, |t, _| t.effort = Some("high".into()));
+            let after_effort = sig(cx);
+            assert_ne!(after_model, after_effort);
+
+            thread.update(cx, |t, _| t.account = Some("work".into()));
+            let after_account = sig(cx);
+            assert_ne!(after_effort, after_account);
+
+            thread.update(cx, |t, _| {
+                t.env.insert("FOO".into(), "bar".into());
+            });
+            let after_env = sig(cx);
+            assert_ne!(after_account, after_env);
+
+            thread.update(cx, |t, _| t.mode = PermissionMode::FullAccess);
+            let after_mode = sig(cx);
+            assert_ne!(after_env, after_mode);
+
+            thread.update(cx, |t, _| t.total_cost = 0.25);
+            let after_cost = sig(cx);
+            assert_ne!(after_mode, after_cost);
+
+            thread.update(cx, |t, _| t.rules.allow.push("Read".into()));
+            let after_rules = sig(cx);
+            assert_ne!(after_cost, after_rules);
+
+            // Elapsed time within a running turn does not change the signature.
+            thread.update(cx, |t, _| {
+                t.status = ThreadStatus::Running;
+                t.turn_started = Some(std::time::Instant::now());
+            });
+            let running_a = sig(cx);
+            assert_ne!(after_rules, running_a);
+            thread.update(cx, |t, _| {
+                t.turn_started =
+                    std::time::Instant::now().checked_sub(std::time::Duration::from_secs(5));
+            });
+            assert_eq!(running_a, sig(cx), "elapsed turn time must not churn signature");
+        });
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// `thread-items-of` on a cold thread: "not yet" and one background load

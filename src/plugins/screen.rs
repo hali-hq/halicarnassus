@@ -115,6 +115,14 @@ pub struct Screen {
     /// content didn't change is reused from the frame before without
     /// rendering, so it can't report itself.
     drawing_top: Vec<WeakEntity<PluginView>>,
+    /// The top-level view ids from the last committed frame, so `commit_frame`
+    /// can tell when a modal/toast/layout was added or removed even if no
+    /// remaining `PluginView` re-rendered.
+    last_top: Vec<gpui::EntityId>,
+    /// Whether any `PluginView` rendered or frame state changed since the last
+    /// `commit_frame`. When false and `drawing_top` matches `last_top`,
+    /// `commit_frame` skips `collect_frame`.
+    dirty: bool,
     /// Counts the frames the root has begun (see [`frame`]).
     frame: u64,
     /// As of the last finished frame: what `views` returns.
@@ -175,6 +183,12 @@ pub fn begin_frame(window: &Window, cx: &mut App) {
 /// The root drew top-level view `view` (the layout, the modal…) this frame.
 pub fn drew_top(view: &gpui::Entity<PluginView>, cx: &mut App) {
     cx.default_global::<Screen>().drawing_top.push(view.downgrade());
+}
+
+/// A `PluginView` rendered (or frame state changed): the next `commit_frame`
+/// must rebuild its view snapshot.
+pub fn mark_dirty(cx: &mut App) {
+    cx.default_global::<Screen>().dirty = true;
 }
 
 /// The frame being drawn, or the last one drawn between frames: a number
@@ -315,24 +329,58 @@ fn collect_frame(cx: &App) -> Frame {
     frame
 }
 
-fn commit_frame(window: &mut Window, cx: &mut App) {
-    let focused = window.focused(cx);
-    let frame = collect_frame(cx);
-    let screen = cx.default_global::<Screen>();
-    screen.focusables = frame.focusables;
-    screen.own = frame.own;
-    screen.popups = frame.popups;
+#[cfg(test)]
+thread_local! {
+    static COLLECT_FRAME_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn record_last_focused(
+    focusables: &HashMap<u64, Vec<FocusHandle>>,
+    last_focused: &mut HashMap<u64, FocusHandle>,
+    views: &[ViewRecord],
+    focused: Option<FocusHandle>,
+) {
     // Remember the focused widget for its view and every view around it.
     let owner = focused
         .as_ref()
-        .and_then(|f| screen.focusables.iter().find(|(_, hs)| hs.contains(f)).map(|(id, _)| *id));
+        .and_then(|f| focusables.iter().find(|(_, hs)| hs.contains(f)).map(|(id, _)| *id));
     if let (Some(handle), Some(owner)) = (focused, owner) {
-        for id in lineage(&frame.views, owner) {
-            screen.last_focused.insert(id, handle.clone());
+        for id in lineage(views, owner) {
+            last_focused.insert(id, handle.clone());
         }
     }
+}
+
+fn commit_frame(window: &mut Window, cx: &mut App) {
+    let focused = window.focused(cx);
+    let (needs_collect, layout_said_changed) = {
+        let screen = cx.default_global::<Screen>();
+        let same_top = screen.drawing_top.len() == screen.last_top.len()
+            && screen
+                .drawing_top
+                .iter()
+                .zip(screen.last_top.iter())
+                .all(|(w, id)| w.entity_id() == *id);
+        let dirty = std::mem::take(&mut screen.dirty);
+        let layout_said = std::mem::take(&mut screen.layout_said_changed);
+        (dirty || layout_said || !same_top, layout_said)
+    };
+    if !needs_collect {
+        let screen = cx.default_global::<Screen>();
+        record_last_focused(&screen.focusables, &mut screen.last_focused, &screen.views, focused);
+        return;
+    }
+    #[cfg(test)]
+    COLLECT_FRAME_COUNT.with(|c| c.set(c.get() + 1));
+    let frame = collect_frame(cx);
+    let screen = cx.default_global::<Screen>();
+    screen.last_top.clear();
+    screen.last_top.extend(screen.drawing_top.iter().map(|w| w.entity_id()));
+    screen.focusables = frame.focusables;
+    screen.own = frame.own;
+    screen.popups = frame.popups;
+    record_last_focused(&screen.focusables, &mut screen.last_focused, &frame.views, focused);
     screen.last_focused.retain(|id, _| frame.views.iter().any(|v| v.id == *id));
-    let layout_said_changed = std::mem::take(&mut screen.layout_said_changed);
     if frame.views == screen.views && !layout_said_changed {
         return;
     }
@@ -705,8 +753,11 @@ pub fn set_offscreen(plugin: &str, mut references: Vec<String>, cx: &mut App) {
     }
     screen.layout_said_changed = true;
     cx.refresh_windows();
-    // Plugins read it (`offscreen`); `apply_effects` leaves this to us.
-    registry::bump_epoch(cx);
+    // Plugins read it (`offscreen`, under `Topic::Views`); `apply_effects` leaves this to us.
+    super::interests::bump(
+        super::interests::Change::topic(super::runtime::wit::hal::plugin::host::Topic::Views),
+        cx,
+    );
 }
 
 /// What the current layout keeps shown off screen (sorted). A layout that
@@ -1360,6 +1411,34 @@ fn restore_focus(window: &mut Window, cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn commit_frame_skips_collect_on_clean_frames(cx: &mut gpui::TestAppContext) {
+        let window = cx.add_empty_window();
+        window.update(|window, cx| {
+            COLLECT_FRAME_COUNT.with(|c| c.set(0));
+            // First clean commit with empty drawing_top == last_top skips collect_frame.
+            for _ in 0..1_000 {
+                commit_frame(window, cx);
+            }
+            assert_eq!(
+                COLLECT_FRAME_COUNT.with(|c| c.get()),
+                0,
+                "1,000 clean frames must trigger 0 collect_frame rebuilds"
+            );
+
+            // Marking dirty (as PluginView::render does) triggers exactly one rebuild.
+            mark_dirty(cx);
+            commit_frame(window, cx);
+            assert_eq!(COLLECT_FRAME_COUNT.with(|c| c.get()), 1);
+
+            // Subsequent clean frames skip again.
+            for _ in 0..10 {
+                commit_frame(window, cx);
+            }
+            assert_eq!(COLLECT_FRAME_COUNT.with(|c| c.get()), 1);
+        });
+    }
 
     #[test]
     fn thread_status_separates_turn_state_from_background_work() {

@@ -156,8 +156,12 @@ pub fn set(plugin_id: &str, mut menus: Vec<h::Menu>, cx: &mut App) {
 }
 
 /// `refresh` once the changes being made now are done (several effects in a
-/// row, the keys being bound again).
+/// row, the keys being bound again). Skipped during startup before plugins are
+/// ready; `plugins_changed` builds the full bar once they all load.
 pub fn refresh_soon(cx: &mut App) {
+    if !cx.try_global::<PluginRegistry>().is_some_and(|r| r.ready) {
+        return;
+    }
     let shown = cx.default_global::<Shown>();
     if shown.pending {
         return;
@@ -489,5 +493,26 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[gpui::test]
+    fn refresh_soon_is_gated_on_registry_ready(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(UiConfig::default());
+            cx.set_global(PluginRegistry::default());
+            assert!(!cx.global::<PluginRegistry>().ready);
+
+            // Suppressed while plugins are still loading at startup.
+            refresh_soon(cx);
+            assert!(
+                !cx.try_global::<Shown>().is_some_and(|s| s.pending),
+                "refresh_soon must not schedule while !ready"
+            );
+
+            // Runs once startup finishes and ready is true.
+            cx.global_mut::<PluginRegistry>().ready = true;
+            refresh_soon(cx);
+            assert!(cx.global::<Shown>().pending, "refresh_soon must schedule once ready");
+        });
     }
 }

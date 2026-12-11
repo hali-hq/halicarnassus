@@ -361,7 +361,7 @@ pub fn set_webview(plugin: &str, id: String, handle: Option<u32>, cx: &mut App) 
     shown.set(plugin, id, handle);
     // Not in the plugin's nodes: its views draw it again even though those
     // didn't change.
-    cx.refresh_windows();
+    notify_views_of(plugin, cx);
 }
 
 /// `backdrop-blur` requests: the glass behind a node.
@@ -376,7 +376,7 @@ pub fn set_backdrop(plugin: &str, id: String, spec: Option<t::BackdropSpec>, cx:
     cx.default_global::<Backdrops>().0.set(plugin, id, spec);
     // Not in the plugin's nodes: its views draw again even though those
     // didn't change, so the glass goes on (or comes off).
-    cx.refresh_windows();
+    notify_views_of(plugin, cx);
 }
 
 thread_local! {
@@ -2584,11 +2584,15 @@ impl PluginView {
         if cx.default_global::<NodeReveals>().0.take(&self.plugin, id).is_none() {
             return el;
         }
+        let view = cx.weak_entity();
         let measure = canvas(
             move |bounds, _, cx| {
+                let view = view.clone();
                 cx.defer(move |cx| {
                     scroller.reveal(bounds);
-                    cx.refresh_windows();
+                    if let Some(view) = view.upgrade() {
+                        view.update(cx, |_, cx| cx.notify());
+                    }
                 });
             },
             |_, (), _, _| {},
@@ -4097,6 +4101,7 @@ impl Render for PluginView {
         self.fences_seen.clear();
         // Forget the blocks nothing drew since the last render (rows included).
         self.fence_memo.retain(|_, memo| std::mem::take(&mut memo.used));
+        screen::mark_dirty(cx);
         for scroll in self.scrolls.values_mut() {
             scroll.drawn = false;
         }

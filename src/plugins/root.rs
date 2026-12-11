@@ -1521,9 +1521,7 @@ fn modal_layer(
 ) -> AnyElement {
     let surface = cx
         .global::<PluginRegistry>()
-        .surfaces_with(cx.global::<super::config::UiConfig>())
-        .into_iter()
-        .find(|s| s.id == opened.panel);
+        .find_mac_surface(cx.global::<super::config::UiConfig>(), &opened.panel);
     let card = |d: gpui::Stateful<gpui::Div>| {
         d.rounded(px(14.))
             .bg(theme::surface_raised())
@@ -1541,7 +1539,7 @@ fn modal_layer(
     let computer = registry::computer_settings(&opened.panel);
     let window = match &computer {
         Some(_) => Some(t::WindowSize::Dialog),
-        None => surface.as_ref().and_then(|s| s.window),
+        None => surface.and_then(|(is_layout, s)| (!is_layout).then_some(s.window).flatten()),
     };
     let (frame, top) = match window {
         _ if opened.fullscreen => {
@@ -1563,7 +1561,7 @@ fn modal_layer(
                     let name = crate::computers::panels::server_name(&remote.server, cx);
                     (panels.unwrap_or_else(|| "Settings".to_owned()), Some(computer_chip(name)))
                 }
-                None => (surface.map(|s| s.title).unwrap_or_default(), None),
+                None => (surface.map(|(_, s)| s.title.clone()).unwrap_or_default(), None),
             };
             let frame = card(frame.w((viewport.width * 0.9).min(px(860.))).h(height))
                 .child(
