@@ -408,6 +408,9 @@
     <string name="hub_in_bar">In bottom bar</string>
     <string name="hub_in_more">In More menu</string>
     <string name="hub_reset_tabs">Reset to default</string>
+    <string name="hub_threads_options">Threads</string>
+    <string name="hub_show_workers">Show background workers</string>
+    <string name="hub_show_workers_body">In Now, under the thread that started them. Workers that wait on you always show.</string>
     <string name="hub_move_up">Move %1$s up</string>
     <string name="hub_move_down">Move %1$s down</string>
     <string name="hub_search_threads">Search threads…</string>

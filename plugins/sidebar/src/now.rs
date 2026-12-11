@@ -175,10 +175,14 @@ pub(super) struct Grouped<'a, 'b> {
 /// Sorts `candidates` into the tab's buckets. A background subthread gets
 /// no row of its own unless it needs the user: while it runs, it puts its
 /// coordinator (see [`rolls_up_to`]) in "Working" with a count.
+/// `show_workers`: false hides every background subthread that doesn't wait
+/// on the user, one whose coordinator isn't listed too (the views then
+/// leave out the rows nested under a coordinator as well).
 pub(super) fn group<'a, 'b>(
     candidates: &'b [Candidate<'a>],
     activity: &HashMap<String, host::ThreadState>,
     today: u64,
+    show_workers: bool,
 ) -> Grouped<'a, 'b> {
     let by_id: HashMap<&str, &'a ThreadSummary> =
         candidates.iter().map(|c| (c.thread.id.as_str(), c.thread)).collect();
@@ -202,8 +206,14 @@ pub(super) fn group<'a, 'b>(
     let runs = |t: &&ThreadSummary| works(activity.get(&t.id));
     let mut groups: [Vec<&Candidate>; 5] = Default::default();
     let mut older = 0;
+    let hidden = |c: &Candidate<'_>| {
+        !show_workers
+            && c.thread.background
+            && matches!(c.thread.parent, Some(ThreadParent::Thread(_)))
+            && activity.get(&c.thread.id).is_none_or(|s| s.need().is_none())
+    };
     for c in candidates {
-        if rolled.contains(c.thread.id.as_str()) {
+        if rolled.contains(c.thread.id.as_str()) || hidden(c) {
             continue;
         }
         let mut place =
@@ -226,6 +236,16 @@ pub(super) fn group<'a, 'b>(
         g.sort_by_key(|c| std::cmp::Reverse(c.thread.updated_at));
     }
     Grouped { groups, older, workers }
+}
+
+/// The workers nested under a row in `bucket`: its `live` ones while it's
+/// in "Working" and the workers show, else none.
+pub(super) fn nested<'s, 'a>(
+    bucket: Bucket,
+    live: &'s [&'a ThreadSummary],
+    show_workers: bool,
+) -> &'s [&'a ThreadSummary] {
+    if bucket == Bucket::Working && show_workers { live } else { &[] }
 }
 
 /// A row's second line: its place (its project with all projects, the
@@ -341,6 +361,8 @@ pub(super) struct Now<'a> {
     pub highlighted: Option<&'a str>,
     pub cursor: Option<&'a Entry>,
     pub now: u64,
+    /// List the background workers under their coordinators ([`group`]).
+    pub show_workers: bool,
     /// Each row's [`Decor`], by the key its hover and menu go by (its id,
     /// or [`nested_key`] for a waiting worker's copy under its coordinator).
     pub decorate: &'a dyn Fn(&ThreadSummary, &str) -> Decor,
@@ -350,7 +372,8 @@ pub(super) struct Now<'a> {
 /// other projects, which stays below the list.
 pub(super) fn now_list(mut list: El, now: &Now<'_>) -> (El, Vec<(Entry, usize)>, Option<El>) {
     let today = start_of_today(now.now, host::utc_offset());
-    let Grouped { groups, older, workers } = group(&now.candidates, now.activity, today);
+    let Grouped { groups, older, workers } =
+        group(&now.candidates, now.activity, today, now.show_workers);
     let mut entries = Vec::new();
     let empty = groups.iter().all(Vec::is_empty);
     for ((bucket, heading, color), rows) in Bucket::LISTED.iter().zip(&groups) {
@@ -365,7 +388,8 @@ pub(super) fn now_list(mut list: El, now: &Now<'_>) -> (El, Vec<(Entry, usize)>,
                 live.iter().copied().filter(|t| works(now.activity.get(&t.id))).collect();
             section = section.child(now_row(c, *bucket, &running, now, now.cursor == Some(&entry)));
             entries.push((entry, 0));
-            if *bucket != Bucket::Working || live.is_empty() {
+            let live = nested(*bucket, live, now.show_workers);
+            if live.is_empty() {
                 continue;
             }
             // Its workers, one level under it, on a thin line.
@@ -775,7 +799,7 @@ mod tests {
             .iter()
             .map(|t| Candidate { thread: t, project: "orbit", asked: false, tasks: Tasks::None })
             .collect();
-        let Grouped { groups, older, workers } = group(&candidates, &activity, today);
+        let Grouped { groups, older, workers } = group(&candidates, &activity, today, true);
         let ids = |ix: usize| groups[ix].iter().map(|c| c.thread.id.as_str()).collect::<Vec<_>>();
         // A background subthread waiting still needs you.
         assert_eq!(ids(0), ["waits"]);
@@ -795,13 +819,22 @@ mod tests {
         threads: &[ThreadSummary],
         states: &[(&str, bool, bool, bool)],
     ) -> (Vec<Vec<String>>, HashMap<String, usize>) {
+        rolled_showing(threads, states, true)
+    }
+
+    /// [`rolled`], with the background workers shown or hidden.
+    fn rolled_showing(
+        threads: &[ThreadSummary],
+        states: &[(&str, bool, bool, bool)],
+        show_workers: bool,
+    ) -> (Vec<Vec<String>>, HashMap<String, usize>) {
         let activity: HashMap<String, host::ThreadState> =
             states.iter().map(|&(id, r, w, u)| (id.to_owned(), state(r, w, u))).collect();
         let candidates: Vec<Candidate> = threads
             .iter()
             .map(|t| Candidate { thread: t, project: "orbit", asked: false, tasks: Tasks::None })
             .collect();
-        let g = group(&candidates, &activity, 0);
+        let g = group(&candidates, &activity, 0, show_workers);
         let ids = g
             .groups
             .iter()
@@ -843,6 +876,46 @@ mod tests {
         let (ids, workers) = rolled(&threads, &[]);
         assert_eq!(ids[4], ["mine", "coord"]);
         assert!(workers.is_empty());
+    }
+
+    #[test]
+    fn hidden_workers_leave_only_the_waiting_ones_and_the_coordinators_count() {
+        let threads = [
+            thread("coord", 10, None, false),
+            thread("asks", 11, Some("coord"), true),
+            thread("runs", 12, Some("coord"), true),
+            thread("done", 13, Some("coord"), true),
+            // Its coordinator archived: it would keep a row of its own.
+            thread("orphan", 14, Some("gone"), true),
+            thread("fork", 15, Some("coord"), false),
+        ];
+        let states = [
+            ("asks", true, true, false),
+            ("runs", true, false, false),
+            ("done", false, false, true),
+            ("orphan", true, false, false),
+            ("fork", false, false, true),
+        ];
+        let (shown, shown_workers) = rolled_showing(&threads, &states, true);
+        assert_eq!(shown[3], ["orphan", "coord"]);
+        let (ids, workers) = rolled_showing(&threads, &states, false);
+        // The waiting worker still needs you.
+        assert_eq!(ids[0], ["asks"]);
+        // The fork the user made is no worker: still finished, unseen.
+        assert_eq!(ids[2], ["fork"]);
+        // The coordinator still works, with the same count; the orphan is gone.
+        assert_eq!(ids[3], ["coord"]);
+        assert_eq!(workers, shown_workers);
+        assert!(ids.iter().flatten().all(|id| id != "runs" && id != "done" && id != "orphan"));
+    }
+
+    #[test]
+    fn nested_worker_rows_show_only_under_working_and_while_shown() {
+        let w = thread("w1", 5, Some("c"), true);
+        let live = [&w];
+        assert_eq!(nested(Bucket::Working, &live, true).len(), 1);
+        assert!(nested(Bucket::Working, &live, false).is_empty(), "hidden");
+        assert!(nested(Bucket::NeedsYou, &live, true).is_empty());
     }
 
     #[test]
@@ -903,6 +976,7 @@ mod tests {
             highlighted: None,
             cursor: None,
             now: 65,
+            show_workers: true,
             decorate: &decorate,
         };
         let c = Candidate { thread: &t, project: "orbit", asked: false, tasks: Tasks::None };
@@ -966,6 +1040,7 @@ mod tests {
             highlighted: None,
             cursor: None,
             now: 65,
+            show_workers: true,
             decorate: &decorate,
         };
         let row = format!("{:?}", worker_row(&w, &now, false, false));
@@ -1010,7 +1085,7 @@ mod tests {
                 tasks: Tasks::None,
             })
             .collect();
-        let Grouped { groups, .. } = group(&candidates, &activity, 0);
+        let Grouped { groups, .. } = group(&candidates, &activity, 0, true);
         let ids = |ix: usize| groups[ix].iter().map(|c| c.thread.id.as_str()).collect::<Vec<_>>();
         assert_eq!(ids(1), ["asked-unseen", "asked"]);
         assert!(ids(2).is_empty());
@@ -1088,6 +1163,7 @@ mod tests {
             highlighted: None,
             cursor: None,
             now: 65,
+            show_workers: true,
             decorate: &decorate,
         };
         let tasks = Tasks::of(activity.get("t1"), Some(&|| (0, 1)));
@@ -1116,12 +1192,12 @@ mod tests {
 
     #[test]
     fn an_empty_scope_and_a_quiet_one_list_nothing() {
-        let Grouped { groups, older, .. } = group(&[], &HashMap::new(), 0);
+        let Grouped { groups, older, .. } = group(&[], &HashMap::new(), 0, true);
         assert!(groups.iter().all(Vec::is_empty));
         assert_eq!(older, 0);
         let t = thread("old", 1, None, false);
         let candidates = [Candidate { thread: &t, project: "p", asked: false, tasks: Tasks::None }];
-        let Grouped { groups, older, .. } = group(&candidates, &HashMap::new(), 100);
+        let Grouped { groups, older, .. } = group(&candidates, &HashMap::new(), 100, true);
         assert!(groups.iter().all(Vec::is_empty));
         assert_eq!(older, 1);
     }

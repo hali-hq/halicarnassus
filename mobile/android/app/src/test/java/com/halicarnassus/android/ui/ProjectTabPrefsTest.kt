@@ -87,6 +87,17 @@ class ProjectTabPrefsTest {
     }
 
     @Test
+    fun backgroundWorkersAreHiddenUntilShownAndThatSurvivesARestart() {
+        val backing = mutableMapOf<String, String>()
+        val first = prefs(backing)
+        assertFalse(first.showWorkers(first.values.value))
+        first.setShowWorkers(true)
+        assertTrue(prefs(backing).let { it.showWorkers(it.values.value) })
+        first.setShowWorkers(false)
+        assertTrue("hidden is the default: nothing stored", backing.isEmpty())
+    }
+
+    @Test
     fun theDefaultOrderAndRecentSortAreNotStored() {
         val backing = mutableMapOf<String, String>()
         val p = prefs(backing)

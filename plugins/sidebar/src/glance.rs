@@ -52,6 +52,9 @@ pub(super) struct Glance {
     pub questions: HashMap<String, u64>,
     /// The tick timer set (its token), while a running row is drawn.
     pub ticking: Option<String>,
+    /// The keys that show or hide the background workers (the sidebar's
+    /// `workers` key, as bound when the window opened).
+    pub workers_keys: Vec<String>,
     /// The list as last built. Built again when the threads or what they
     /// do changed; a change to their items alone only reads the lines again.
     built: Option<Built>,
@@ -97,23 +100,29 @@ pub(super) enum Act {
     Close,
     /// The selection moved (redraw).
     Moved,
+    /// Show the background workers, or hide them.
+    ToggleWorkers,
     Nothing,
 }
 
 impl Glance {
     /// The keys the field takes for the list: the digits and ⌫ only while
     /// it's empty, so they still type a filter.
-    pub fn intercepted(&self) -> Vec<&'static str> {
+    pub fn intercepted(&self) -> Vec<&str> {
         let mut keys = vec!["up", "down", "enter", "cmd-enter", "escape", "cmd-j"];
         if self.query.is_empty() {
             keys.extend(["backspace", "1", "2", "3", "4", "5", "6", "7", "8", "9"]);
         }
+        keys.extend(self.workers_keys.iter().map(String::as_str));
         keys
     }
 
     /// What `key`, pressed in the field, does.
     pub fn key(&mut self, key: &str) -> Act {
         let row = |ix: usize| self.rows.get(ix).cloned();
+        if self.workers_keys.iter().any(|k| k == key) {
+            return Act::ToggleWorkers;
+        }
         match key {
             "up" => {
                 self.selected = self.selected.saturating_sub(1);
@@ -339,9 +348,26 @@ fn heading(ix: usize, count: usize) -> El {
         .child(div().text_color("text-faint").child(count.to_string()))
 }
 
+/// The footer's hint for the workers' key: its key and what it does now.
+pub(super) fn workers_hint(keys: &[String], shown: bool) -> Option<(String, &'static str)> {
+    let key = keys.first()?;
+    Some((util::pretty_keys(key), if shown { "hide workers" } else { "show workers" }))
+}
+
 /// The window: the field and the counts, the groups, the key hints.
-fn window(glance: &Glance, counts: &str, body: Vec<El>) -> El {
+/// `shown`: whether the background workers are listed.
+fn window(glance: &Glance, counts: &str, body: Vec<El>, shown: bool) -> El {
     let hints = [("↵", "open"), ("⌘↵", "open in a pane"), ("1–9", "jump"), ("⌫", "dismiss")];
+    let workers = workers_hint(&glance.workers_keys, shown).map(|(k, what)| {
+        div()
+            .flex_row()
+            .items_center()
+            .gap(4.)
+            .hover(|s| s.text_color("text-muted"))
+            .on_click("toggle-workers")
+            .child(key_hint(&k))
+            .child(what)
+    });
     div()
         .w_full()
         .max_h(560.)
@@ -382,6 +408,7 @@ fn window(glance: &Glance, counts: &str, body: Vec<El>) -> El {
                 .children(hints.iter().map(|(k, what)| {
                     div().flex_row().items_center().gap(4.).child(key_hint(k)).child(*what)
                 }))
+                .children(workers)
                 .child(div().flex_1())
                 .child(
                     div().flex_row().items_center().gap(4.).child(key_hint("⌘J")).child("closes"),
@@ -415,7 +442,7 @@ impl super::Sidebar {
             host::close_modal();
             return;
         }
-        self.glance = Glance::default();
+        self.glance = Glance { workers_keys: host::keys_for("workers"), ..Glance::default() };
         host::open_modal(&format!("hal.sidebar/{PANEL}"), "{}");
         host::set_input_text(INPUT, "");
         // The field exists once the window has drawn.
@@ -474,6 +501,7 @@ impl super::Sidebar {
             Act::Clear(id, Bucket::Finished) => host::mark_seen(&id),
             Act::Close => host::close_modal(),
             Act::Moved => scroll_to(self.glance.selected),
+            Act::ToggleWorkers => self.set_show_workers(!self.show_workers),
             Act::Clear(..) | Act::Nothing => {}
         }
     }
@@ -531,7 +559,7 @@ impl super::Sidebar {
             .collect();
         let now = host::now();
         let today = super::now::start_of_today(now, host::utc_offset());
-        let grouped = super::now::group(&candidates, &activity, today);
+        let grouped = super::now::group(&candidates, &activity, today, self.show_workers);
         let counts = [(0, "need you"), (1, "asked"), (3, "working"), (2, "new")]
             .iter()
             .filter(|(g, _)| !grouped.groups[*g].is_empty())
@@ -552,18 +580,12 @@ impl super::Sidebar {
                 .then(|| host::thread(id)?.turn_elapsed_ms)
                 .flatten()
                 .map(|ms| (ms, now));
-            let workers = if bucket == Bucket::Working {
-                grouped.workers.get(id).map_or_else(Vec::new, |w| {
-                    w.iter()
-                        .filter(|t| runs(&t.id))
-                        .map(|t| {
-                            (t.id.clone(), t.title.clone().unwrap_or_else(|| "New thread".into()))
-                        })
-                        .collect()
-                })
-            } else {
-                Vec::new()
-            };
+            let live = grouped.workers.get(id).map_or(&[][..], Vec::as_slice);
+            let workers = super::now::nested(bucket, live, self.show_workers)
+                .iter()
+                .filter(|t| runs(&t.id))
+                .map(|t| (t.id.clone(), t.title.clone().unwrap_or_else(|| "New thread".into())))
+                .collect();
             Listed {
                 id: id.to_owned(),
                 title: c.thread.title.clone().unwrap_or_else(|| "New thread".into()),
@@ -601,7 +623,7 @@ impl super::Sidebar {
         interests::subscribe_view(view.id, &wanted);
         self.build_glance();
         let Some(built) = self.glance.built.take() else {
-            return window(&self.glance, "", Vec::new());
+            return window(&self.glance, "", Vec::new(), self.show_workers);
         };
         let words: Vec<String> =
             self.glance.query.split_whitespace().map(str::to_lowercase).collect();
@@ -639,7 +661,7 @@ impl super::Sidebar {
             host::set_timer(60_000, &token);
             self.glance.ticking = Some(token);
         }
-        let drawn = window(&self.glance, &built.counts, body);
+        let drawn = window(&self.glance, &built.counts, body, self.show_workers);
         self.glance.built = Some(built);
         drawn
     }

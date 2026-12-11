@@ -44,6 +44,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.input.TextFieldLineLimits
@@ -70,6 +71,8 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.SnackbarResult
@@ -223,6 +226,8 @@ fun ProjectHubScreen(
     val expandedThreads by remember(tabPrefs, machine.hostId) {
         tabPrefs.expandedThreadsFlow(machine.hostId)
     }.collectAsStateWhileVisible(initialValue = initialExpanded)
+    val showWorkers by remember(tabPrefs) { tabPrefs.showWorkersFlow() }
+        .collectAsStateWhileVisible(initialValue = tabPrefs.showWorkers(tabPrefs.values.value))
     val initialView = remember(tabPrefs, machine.hostId, project) {
         tabPrefs.view(tabPrefs.values.value, machine.hostId, project)
     }
@@ -522,6 +527,7 @@ fun ProjectHubScreen(
                                     view = threadsView,
                                     onSelectView = selectView,
                                     isDismissed = isDismissed,
+                                    showWorkers = showWorkers,
                                 )
                             }
                         } else {
@@ -631,6 +637,7 @@ fun ProjectHubScreen(
             itemsByKey = tabItemsByKey,
             onChange = { tabPrefs.setOrder(machine.hostId, project, it, defaultOrder) },
             onDismiss = { showCustomize = false },
+            extra = { ShowWorkersRow(showWorkers, tabPrefs::setShowWorkers) },
         )
     }
     if (showSort) {
@@ -801,6 +808,8 @@ private fun ThreadsTab(
     onSelectView: (ThreadsView) -> Unit,
     /** Whether a thread's question was dismissed on this phone. */
     isDismissed: (ThreadInfo) -> Boolean,
+    /** Whether Now lists the background workers. */
+    showWorkers: Boolean,
 ) {
     val colors = HalTheme.colors
     val search = rememberTextFieldState()
@@ -823,8 +832,8 @@ private fun ThreadsTab(
     val rows = remember(allRows, query, sort, now, expandedThreads) {
         if (now) emptyList() else hubThreadRows(allRows, query, sort, expandedThreads)
     }
-    val nowList = remember(allRows, query, now, isDismissed) {
-        if (now) nowRows(allRows, query, startOfToday(), isDismissed) else null
+    val nowList = remember(allRows, query, now, isDismissed, showWorkers) {
+        if (now) nowRows(allRows, query, startOfToday(), isDismissed, showWorkers) else null
     }
     val drafts = remember(newThreadDrafts, query) { hubDraftRows(newThreadDrafts, query) }
     // Under the navigation bar, or the keyboard while searching, whichever is taller.
@@ -1488,6 +1497,53 @@ internal fun SheetRow(
             modifier = Modifier.weight(1f),
         )
         trailing?.invoke()
+    }
+}
+
+/** The Customize sheet's switch: whether the Threads tab's Now view lists background workers. */
+@Composable
+private fun ShowWorkersRow(checked: Boolean, onChange: (Boolean) -> Unit) {
+    val colors = HalTheme.colors
+    val view = LocalView.current
+    Text(
+        stringResource(R.string.hub_threads_options).uppercase(),
+        style = MaterialTheme.typography.labelSmall,
+        fontWeight = FontWeight.SemiBold,
+        color = colors.textFaint,
+        modifier = Modifier.padding(start = 4.dp, top = 14.dp),
+    )
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clip(HalTheme.shapes.control)
+            .toggleable(value = checked, role = Role.Switch) {
+                HalHaptics.click(view)
+                onChange(it)
+            }
+            .heightIn(min = 56.dp)
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(stringResource(R.string.hub_show_workers), style = MaterialTheme.typography.bodyLarge, color = colors.text)
+            Text(
+                stringResource(R.string.hub_show_workers_body),
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.textMuted,
+            )
+        }
+        Switch(
+            checked = checked,
+            onCheckedChange = null,
+            colors = SwitchDefaults.colors(
+                checkedThumbColor = colors.appBg,
+                checkedTrackColor = colors.accent,
+                uncheckedThumbColor = colors.textFaint,
+                uncheckedTrackColor = colors.surfaceHover,
+                uncheckedBorderColor = colors.border,
+            ),
+        )
     }
 }
 

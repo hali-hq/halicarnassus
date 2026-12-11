@@ -44,6 +44,9 @@ const REMOTE_COLLAPSED_KEY: &str = "remote-collapsed";
 const DISMISSED_KEY: &str = "dismissed-asks";
 /// What an unreleased build saved: which threads asked. The host says now.
 const OLD_ASKED_KEY: &str = "asked-threads";
+/// `host::kv_*`: "1" while the background workers show in Now and At a
+/// glance. Unset: they're hidden, but for the ones that wait on the user.
+const WORKERS_KEY: &str = "show-workers";
 /// The thread list's scrolling box, for `scroll_to_child`.
 const LIST: &str = "sidebar-scroll";
 /// The "Now" tab's scrolling box.
@@ -67,7 +70,7 @@ const NO_PROJECT_ICON: &str = "no-project-folder";
 /// Keys the thread list takes while it has the keyboard itself (Sidebar:
 /// Focus the thread list, or a click in it): (name, title, defaults).
 /// Rebindable in Settings › Keybindings.
-const KEYS: [(&str, &str, &[&str]); 12] = [
+const KEYS: [(&str, &str, &[&str]); 13] = [
     ("next", "Sidebar: Next row", &["down", "j"]),
     ("prev", "Sidebar: Previous row", &["up", "k"]),
     ("open", "Sidebar: Open the thread, or fold the project", &["enter", "o"]),
@@ -84,6 +87,7 @@ const KEYS: [(&str, &str, &[&str]); 12] = [
     ("move", "Sidebar: Move the thread to another project", &["m"]),
     ("archive", "Sidebar: Archive the thread or project", &["backspace", "delete"]),
     ("leave", "Sidebar: Back to the active thread", &["escape"]),
+    ("workers", "Sidebar: Show or hide background workers in Now", &["cmd-shift-b"]),
 ];
 
 /// A row of the thread list the keyboard can be on.
@@ -135,6 +139,10 @@ impl Entry {
 }
 
 #[derive(Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent view flags of the sidebar, not one state"
+)]
 struct Sidebar {
     scope: scope::Scope,
     /// The timer set to draw the threads' ages ("5m") again, by token.
@@ -201,6 +209,8 @@ struct Sidebar {
     questions: HashMap<String, u64>,
     /// "At a glance" (⌘J), while it's open.
     glance: glance::Glance,
+    /// Now and At a glance list the background workers ([`WORKERS_KEY`]).
+    show_workers: bool,
     /// Whether `Topic::Catalog` is currently in our declared interests (only
     /// while at least one paired computer is listed, so local catalog changes
     /// don't redraw the sidebar when no computer is paired).
@@ -281,6 +291,10 @@ impl Plugin for Sidebar {
                 glance::PANEL,
                 &["glance", "overview", "active", "threads", "needs you", "working", "status"],
             )
+            .command("show-workers", "Show background workers", None)
+            .command("hide-workers", "Hide background workers", None)
+            .command_keywords("show-workers", &["workers", "subthreads", "background", "now"])
+            .command_keywords("hide-workers", &["workers", "subthreads", "background", "now"])
             .command("move-thread", "Thread: Move to another project…", None)
             // Moving a thread changes where its sessions run.
             .capability("threads");
@@ -317,6 +331,7 @@ impl Plugin for Sidebar {
             .unwrap_or_default();
         self.scope.load();
         self.asks = asks::Asks::load(host::kv_get(DISMISSED_KEY).as_deref());
+        self.show_workers = workers_shown(host::kv_get(WORKERS_KEY).as_deref());
         if host::kv_get(OLD_ASKED_KEY).is_some() {
             host::kv_set(OLD_ASKED_KEY, None);
         }
@@ -1015,6 +1030,7 @@ impl Plugin for Sidebar {
                     highlighted: highlighted_thread,
                     cursor: cursor.as_ref(),
                     now,
+                    show_workers: self.show_workers,
                     decorate: &decorate,
                 },
             );
@@ -1339,6 +1355,9 @@ impl Plugin for Sidebar {
             "scope-all" => self.scope.choose(false),
             glance::PANEL => self.toggle_glance(),
             "glance-open" => self.glance_act(glance::Act::Open(arg.to_owned(), false)),
+            "toggle-workers" => self.set_show_workers(!self.show_workers),
+            "show-workers" => self.set_show_workers(true),
+            "hide-workers" => self.set_show_workers(false),
             "glance-open-choosing" => self.glance_act(glance::Act::Open(arg.to_owned(), true)),
             "scope-follow" => self.scope.choose(true),
             scope::FOLLOW => self.scope.toggle(),
@@ -1819,6 +1838,13 @@ impl Sidebar {
 
     /// A key the thread list took (`set_view_keys`).
     fn key(&mut self, name: &str) {
+        if name == "workers" {
+            // Only Now lists them: in All threads nothing would change.
+            if self.now_shown {
+                self.set_show_workers(!self.show_workers);
+            }
+            return;
+        }
         if name == "leave" {
             // View keys come before Esc closing a popup: close ours first.
             if self.menu.take().is_none()
@@ -2043,7 +2069,7 @@ impl Sidebar {
                 format!("{}{} move", key("prev"), key("next")),
                 format!("{} open", key("open")),
             ],
-            _ => thread_hint_keys(self.now_shown)
+            _ => thread_hint_keys(self.now_shown, self.show_workers)
                 .into_iter()
                 .map(|(keys, what)| {
                     format!("{} {what}", keys.iter().map(|k| key(k)).collect::<String>())
@@ -2070,9 +2096,12 @@ impl Sidebar {
 
 /// The keys a local thread's hint line names, with what they do. "Now" has
 /// no folds and no projects to start a thread in.
-fn thread_hint_keys(now: bool) -> Vec<(&'static [&'static str], &'static str)> {
+fn thread_hint_keys(now: bool, workers: bool) -> Vec<(&'static [&'static str], &'static str)> {
     let mut hints: Vec<(&'static [&'static str], &'static str)> =
         vec![(&["prev", "next"], "move"), (&["open"], "open")];
+    if now {
+        hints.push((&["workers"], if workers { "hide workers" } else { "show workers" }));
+    }
     if !now {
         hints.push((&["fold", "unfold"], "fold"));
     }
@@ -2085,6 +2114,16 @@ fn thread_hint_keys(now: bool) -> Vec<(&'static [&'static str], &'static str)> {
         hints.push((&["new-in"], "new"));
     }
     hints
+}
+
+/// What [`WORKERS_KEY`] holds for `show`: nothing for the default (hidden).
+fn saved_workers(show: bool) -> Option<&'static str> {
+    show.then_some("1")
+}
+
+/// Whether [`WORKERS_KEY`]'s `saved` value shows the workers.
+fn workers_shown(saved: Option<&str>) -> bool {
+    saved == Some("1")
 }
 
 /// Hand the keyboard back to the workspace's thread pane (if shown on screen).
@@ -2759,6 +2798,14 @@ impl Sidebar {
             )
         };
         host::kv_set(DISMISSED_KEY, self.asks.saved(&gone).as_deref());
+    }
+
+    /// Show the background workers in Now and At a glance, or hide them,
+    /// and remember it.
+    fn set_show_workers(&mut self, show: bool) {
+        self.show_workers = show;
+        host::kv_set(WORKERS_KEY, saved_workers(show));
+        self.glance.invalidate();
     }
 
     fn save_remote_collapsed(&self) {
@@ -4609,12 +4656,32 @@ mod tests {
 
     #[test]
     fn now_hints_name_rename_and_move_but_no_folds() {
-        let what = |now| thread_hint_keys(now).into_iter().map(|(_, w)| w).collect::<Vec<_>>();
-        assert_eq!(what(true), ["move", "open", "rename", "move to project", "archive"]);
+        let what =
+            |now| thread_hint_keys(now, false).into_iter().map(|(_, w)| w).collect::<Vec<_>>();
+        assert_eq!(
+            what(true),
+            ["move", "open", "show workers", "rename", "move to project", "archive"]
+        );
+        assert!(thread_hint_keys(true, true).iter().any(|(_, w)| *w == "hide workers"));
         assert_eq!(
             what(false),
             ["move", "open", "fold", "rename", "move to project", "archive", "new"]
         );
+    }
+
+    #[test]
+    fn the_workers_key_does_nothing_in_all_threads() {
+        let mut sidebar = Sidebar { now_shown: false, ..Sidebar::default() };
+        sidebar.key("workers");
+        assert!(!sidebar.show_workers);
+    }
+
+    #[test]
+    fn the_workers_setting_is_saved_and_hidden_by_default() {
+        assert!(!workers_shown(None), "hidden until the user shows them");
+        assert!(workers_shown(saved_workers(true)));
+        assert!(!workers_shown(saved_workers(false)));
+        assert_eq!(saved_workers(false), None);
     }
 
     #[test]

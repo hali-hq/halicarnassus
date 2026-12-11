@@ -60,6 +60,8 @@ data class NowList(
  *
  * A background subthread gets no row of its own unless it waits on the user:
  * it rolls up into the nearest thread above it that isn't one (its coordinator).
+ * With [showWorkers] off, no worker shows at all, nested or on its own, but for
+ * one that waits on the user; its coordinator still counts as working.
  */
 fun nowRows(
     project: ProjectInfo,
@@ -67,7 +69,8 @@ fun nowRows(
     query: String,
     today: Long,
     dismissed: (ThreadInfo) -> Boolean = { false },
-): NowList = nowRows(threadRows(project, all), query, today, dismissed)
+    showWorkers: Boolean = true,
+): NowList = nowRows(threadRows(project, all), query, today, dismissed, showWorkers)
 
 /** [nowRows] over an already-computed [tree] (from [threadRows]). */
 fun nowRows(
@@ -75,6 +78,7 @@ fun nowRows(
     query: String,
     today: Long,
     dismissed: (ThreadInfo) -> Boolean = { false },
+    showWorkers: Boolean = true,
 ): NowList {
     val byId = tree.associateBy { it.thread.id }
     fun rollsUpTo(thread: ThreadInfo): String? {
@@ -107,6 +111,7 @@ fun nowRows(
     for (row in tree) {
         val t = row.thread
         if (t.id in rolled || !threadMatches(t, query)) continue
+        if (!showWorkers && t.background && parentThreadId(t) != null && !t.needsInput) continue
         val group = when {
             t.needsInput -> NowGroup.NEEDS_YOU
             isAsked(t, dismissed) -> NowGroup.ASKED
@@ -123,7 +128,7 @@ fun nowRows(
             groups.getValue(g).takeIf { it.isNotEmpty() }?.let { rows -> g to rows.sortedByDescending { it.thread.updatedAt } }
         },
         older = older,
-        workers = groups.getValue(NowGroup.WORKING).mapNotNull { row ->
+        workers = if (!showWorkers) emptyMap() else groups.getValue(NowGroup.WORKING).mapNotNull { row ->
             live[row.thread.id]?.let { w -> row.thread.id to w.sortedByDescending { it.updatedAt } }
         }.toMap(),
     )

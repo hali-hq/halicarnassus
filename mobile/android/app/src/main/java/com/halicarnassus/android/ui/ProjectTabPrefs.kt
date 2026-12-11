@@ -108,6 +108,10 @@ class ProjectTabPrefs(
     fun sortFlow(): Flow<ThreadSort> =
         values.map { sort(it) }.distinctUntilChanged()
 
+    /** Narrow slice flow for [showWorkers]. */
+    fun showWorkersFlow(): Flow<Boolean> =
+        values.map { showWorkers(it) }.distinctUntilChanged()
+
     /** Narrow slice flow for [expandedThreads] on [hostId]. */
     fun expandedThreadsFlow(hostId: String): Flow<Set<String>> =
         values.map { expandedThreads(it, hostId) }.distinctUntilChanged()
@@ -150,6 +154,11 @@ class ProjectTabPrefs(
 
     fun setSort(sort: ThreadSort) = put(KEY_SORT, sort.key.takeIf { sort != ThreadSort.RECENT })
 
+    /** Whether the Now view lists background workers (on this phone; hidden unless picked). */
+    fun showWorkers(values: Map<String, String>): Boolean = values[KEY_SHOW_WORKERS] == "1"
+
+    fun setShowWorkers(show: Boolean) = put(KEY_SHOW_WORKERS, "1".takeIf { show })
+
     fun lastProject(hostId: String): String? = _values.value[lastKey(hostId)]
 
     fun setLastProject(hostId: String, project: String?) = put(lastKey(hostId), project)
@@ -189,6 +198,7 @@ class ProjectTabPrefs(
     companion object {
         private const val PREFS = "hal_project_tabs"
         private const val KEY_SORT = "thread_sort"
+        private const val KEY_SHOW_WORKERS = "show_workers"
         private const val ORDER = "order:"
         private const val APP_ORDER = "app_order:"
         private const val THREAD_ORDER = "thread_order:"

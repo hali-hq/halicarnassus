@@ -28,10 +28,16 @@ class NowRowsTest {
         mode = null, context = null, outbox = emptyList(),
     )
 
-    private fun now(vararg threads: ThreadInfo, query: String = "", today: Long = 100, dismissed: (ThreadInfo) -> Boolean = { false }): NowList {
+    private fun now(
+        vararg threads: ThreadInfo,
+        query: String = "",
+        today: Long = 100,
+        dismissed: (ThreadInfo) -> Boolean = { false },
+        showWorkers: Boolean = true,
+    ): NowList {
         val all = threads.associateBy { it.id }
         val project = ProjectInfo(path = "/p", name = "p", icon = null, threads = threads.map { it.id }, git = null)
-        return nowRows(project, all, query, today, dismissed)
+        return nowRows(project, all, query, today, dismissed, showWorkers)
     }
 
     private fun NowList.ids(): List<Pair<NowGroup, List<String>>> = groups.map { (g, rows) -> g to rows.map { it.thread.id } }
@@ -97,6 +103,33 @@ class NowRowsTest {
             list.ids(),
         )
         assertEquals(0, list.older)
+    }
+
+    @Test
+    fun hiddenWorkersLeaveOnlyTheWaitingOnesAndTheCoordinatorWorking() {
+        val threads = arrayOf(
+            thread("coord", updatedAt = 150),
+            thread("run", parent = "coord", running = true, background = true),
+            thread("ask", parent = "coord", needsInput = true, background = true),
+            thread("done", parent = "coord", unseen = true, background = true, updatedAt = 150),
+            // Its coordinator isn't listed: it would keep a row of its own.
+            thread("orphan", parent = "gone", running = true, background = true),
+            thread("fork", parent = "coord", unseen = true),
+        )
+        val hidden = now(*threads, showWorkers = false)
+        assertEquals(
+            listOf(
+                NowGroup.NEEDS_YOU to listOf("ask"),
+                NowGroup.WORKING to listOf("coord"),
+                NowGroup.FINISHED to listOf("fork"),
+            ),
+            hidden.ids(),
+        )
+        assertEquals(emptyMap<String, List<ThreadInfo>>(), hidden.workers)
+        // Shown again: nested under the coordinator, and the orphan has its row back.
+        val shown = now(*threads)
+        assertEquals(listOf("run", "ask"), shown.workers["coord"]?.map { it.id })
+        assertTrue(shown.ids().any { (g, ids) -> g == NowGroup.WORKING && "orphan" in ids })
     }
 
     @Test

@@ -7,6 +7,7 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.WindowInsets
@@ -275,6 +276,8 @@ internal fun CustomizeTabsSheet(
     itemsByKey: Map<String, FloatingTabItem>,
     onChange: (List<String>) -> Unit,
     onDismiss: () -> Unit,
+    /** More options below the tabs (the Project Hub's Threads options). */
+    extra: (@Composable ColumnScope.() -> Unit)? = null,
 ) {
     val colors = HalTheme.colors
     val view = LocalView.current
@@ -352,6 +355,7 @@ internal fun CustomizeTabsSheet(
                 )
             }
         }
+        extra?.invoke(this)
     }
 }
 

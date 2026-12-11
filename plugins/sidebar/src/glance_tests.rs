@@ -41,6 +41,20 @@ fn keys_move_open_jump_clear_and_close() {
 }
 
 #[test]
+fn the_workers_key_toggles_them_and_the_footer_says_which() {
+    let mut g =
+        Glance { workers_keys: vec!["cmd-shift-b".into()], ..glance(&[("a", Bucket::Working)]) };
+    assert!(g.intercepted().contains(&"cmd-shift-b"));
+    g.query = "sync".into();
+    assert!(g.intercepted().contains(&"cmd-shift-b"), "a modifier key, so it never types");
+    assert_eq!(g.key("cmd-shift-b"), Act::ToggleWorkers);
+    assert_eq!(workers_hint(&g.workers_keys, false).map(|h| h.1), Some("show workers"));
+    assert_eq!(workers_hint(&g.workers_keys, true).map(|h| h.1), Some("hide workers"));
+    // Unbound in Settings: no key, no hint.
+    assert_eq!(workers_hint(&[], false), None);
+}
+
+#[test]
 fn an_empty_window_does_nothing_on_keys() {
     let mut g = Glance::default();
     for key in ["enter", "cmd-enter", "backspace", "1", "down", "up"] {
