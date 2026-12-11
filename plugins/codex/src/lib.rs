@@ -46,6 +46,7 @@ use hal_sdk::{
         self, AttemptState, Source,
         emit::{self as allowance_emit, Begun, Emitter, Record},
     },
+    cli_update::{self, CliUpdate},
     json::Value,
     process::{self, Lines, Spawn},
     token_setting::{self, Handled, TokenSetting},
@@ -513,6 +514,8 @@ impl Default for AutoCompact {
 }
 #[derive(Default)]
 struct Codex {
+    /// Runs `codex update` at launch, daily and on request.
+    cli: CliUpdate,
     queries: Queries,
     /// Folders where imported skills couldn't be taken off again
     /// ([`skills::Next::Failed`]): their processes start without imports
@@ -2256,6 +2259,11 @@ impl Plugin for Codex {
                 "Auto-compact",
                 "codex auto compact autocompact context window size limit tokens summarize",
             )
+            .setting(
+                cli_update::SETTING,
+                "CLI updates",
+                "codex cli update upgrade version auto-update latest",
+            )
             .command(TOGGLE, "Codex: Turn on or off", None)
             .build()
     }
@@ -2272,6 +2280,8 @@ impl Plugin for Codex {
         self.load_sessions();
         host::sliders(&[self.compact.0.slider()]);
         self.compact.0.load();
+        self.cli = CliUpdate::new("Codex", "codex", "command -v codex");
+        self.cli.init();
         Queries::recover_imports();
         host::extend(&[settings_subsection(
             SETTINGS_PROVIDERS,
@@ -2387,6 +2397,7 @@ impl Plugin for Codex {
             return;
         }
         match event {
+            UiEvent::Timer(token) if self.cli.timer(&token, self.enabled) => {}
             UiEvent::Timer(id) if id == QUOTA_CHECK => {
                 if self.quota_stale() {
                     self.refresh_quota();
@@ -2414,6 +2425,7 @@ impl Plugin for Codex {
                 }
                 "enabled:on" => drop(self.set_enabled(true)),
                 "enabled:off" => drop(self.set_enabled(false)),
+                cli_update::ACTION if self.enabled => self.cli.run(),
                 "login" | "device-login"
                     if self.enabled
                         && self.queries.login
@@ -2462,6 +2474,9 @@ impl Plugin for Codex {
             HostEvent::ProcessOutput((id, _)) if id == QUOTA => self.quota_output(),
             HostEvent::ProcessExited((id, _)) if id == QUOTA => self.quota_exited(),
             HostEvent::ProcessExited((id, code)) if id == DETECT => self.detected(code),
+            HostEvent::ProcessExited((id, code)) if id == cli_update::PROCESS => {
+                self.cli.exited(code)
+            }
             HostEvent::ProcessOutput((id, _)) if self.sessions.contains_key(&id) => self.read(&id),
             HostEvent::ProcessExited((id, code)) if self.sessions.contains_key(&id) => {
                 self.read(&id);
@@ -2642,6 +2657,7 @@ impl Codex {
                  after the change.",
             ))
             .child(self.compact.0.row())
+            .when(self.enabled, |d| d.child(div().h(6.)).child(self.cli.section(hl)))
     }
 
     /// What the probe found, with a button to look again.

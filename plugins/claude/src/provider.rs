@@ -7,7 +7,7 @@ use setup::{Owner, SKILLS_DIR, imports_answer};
 
 // Respect an explicit CLI override and installations made before the login
 // shell PATH included ~/.local/bin. No user-controlled text is shell code.
-const LOCATE: &str = r#"if [ -n "${CLAUDE_BIN:-}" ]; then command -v "$CLAUDE_BIN"; exit; fi
+pub(super) const LOCATE: &str = r#"if [ -n "${CLAUDE_BIN:-}" ]; then command -v "$CLAUDE_BIN"; exit; fi
 command -v claude && exit
 for path in "$HOME/.local/bin/claude" "$HOME/.claude/local/claude" /opt/homebrew/bin/claude /usr/local/bin/claude; do
     if [ -x "$path" ] && [ -f "$path" ]; then printf '%s\n' "$path"; exit; fi

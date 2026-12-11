@@ -55,6 +55,7 @@ use hal_sdk::{
         StartRequest,
     },
     allowance::{self, Source, emit::Emitter},
+    cli_update::{self, CliUpdate},
     import as hal_import,
     json::Value,
     process::{self, Lines, Output, Spawn},
@@ -826,6 +827,8 @@ persist!(ImportRecovery { offers, loading, list_in_flight });
 
 #[derive(Default)]
 struct Antigravity {
+    /// Runs `agy update` at launch, daily and on request.
+    cli: CliUpdate,
     sessions: BTreeMap<String, Sess>,
     lines: BTreeMap<String, Lines>,
     /// The model probe's output so far, and anything it said that isn't JSON.
@@ -3233,6 +3236,11 @@ impl Plugin for Antigravity {
                 "Models in the picker",
                 "antigravity gemini hide show model list picker",
             )
+            .setting(
+                cli_update::SETTING,
+                "CLI updates",
+                "antigravity agy cli update upgrade version auto-update latest",
+            )
             .command(TOGGLE, "Antigravity: Turn on or off", None)
             .build()
     }
@@ -3255,6 +3263,8 @@ impl Plugin for Antigravity {
         self.stop_quota();
         self.allowance = Emitter::load();
         self.stop_project_probes();
+        self.cli = CliUpdate::new(NAME, "agy", "command -v agy");
+        self.cli.init();
         self.auth_method = host::kv_get(AUTH_METHOD_KEY)
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| acp::DEFAULT_AUTH_METHOD.to_owned());
@@ -3362,6 +3372,7 @@ impl Plugin for Antigravity {
                     self.prep_next(&owner, next);
                 }
             }
+            UiEvent::Timer(token) if self.cli.timer(&token, self.enabled) => {}
             UiEvent::Timer(token) if token == QUOTA_CHECK => {
                 if self.quota_stale() {
                     self.refresh_quota();
@@ -3387,6 +3398,7 @@ impl Plugin for Antigravity {
                 "enabled:on" => drop(self.set_enabled(true)),
                 "enabled:off" => drop(self.set_enabled(false)),
                 "look-again" => self.look(),
+                cli_update::ACTION if self.enabled => self.cli.run(),
                 "login" => self.open_terminal_login(),
                 _ if let Some(method) = a.strip_prefix("auth:") => self.set_auth_method(method),
                 _ => {}
@@ -3423,6 +3435,9 @@ impl Plugin for Antigravity {
             HostEvent::ProcessOutput((id, _)) if id == QUOTA => self.quota_output(),
             HostEvent::ProcessExited((id, code)) if id == QUOTA => self.quota_exited(code),
             HostEvent::ProcessExited((id, code)) if id == DETECT => self.detected(code),
+            HostEvent::ProcessExited((id, code)) if id == cli_update::PROCESS => {
+                self.cli.exited(code)
+            }
             HostEvent::ProcessExited((id, _)) if skills::is_helper(&id) => self.helper_exited(&id),
             HostEvent::ProcessOutput((id, _)) if skills::is_helper(&id) => {}
             HostEvent::ProcessOutput((id, _)) if self.sessions.contains_key(&id) => self.read(&id),
@@ -3591,6 +3606,7 @@ impl Antigravity {
                 let panel = Ref::panel(format!("{COMPOSER}/models")).as_string();
                 d.child(div().h(6.)).child(mount(panel, "models", props).h_auto().flex_none())
             })
+            .when(self.enabled, |d| d.child(div().h(6.)).child(self.cli.section(hl)))
     }
 
     /// What the probe found, with Log in (when unauthenticated) and Look again.

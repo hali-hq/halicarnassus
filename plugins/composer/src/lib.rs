@@ -567,10 +567,10 @@ impl Plugin for Composer {
             .setting("at-menu", "What @ lists", "mention threads files issues completion menu")
             // Mounted in each provider's tab in Settings › Providers.
             .panel(MODELS_PANEL, "Models in the picker")
-            // A part of the conversation (another computer draws its own,
-            // sending through the thread API) and a part of Settings.
+            // A part of the conversation: another computer draws its own,
+            // sending through the thread API. The models panel is a part of
+            // Settings, which a paired computer shows too.
             .not_on_computers(COMPOSER_PANEL)
-            .not_on_computers(MODELS_PANEL)
             .embedded(COMPOSER_PANEL)
             .embedded(MODELS_PANEL)
             .command("focus", "Focus composer", Some("cmd-l"))

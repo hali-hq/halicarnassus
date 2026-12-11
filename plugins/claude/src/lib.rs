@@ -168,6 +168,8 @@ fn account_source(
 
 #[derive(Default)]
 struct Claude {
+    /// Runs `claude update` at launch, daily and on request.
+    cli: hal_sdk::cli_update::CliUpdate,
     enabled: bool,
     discovery: provider::Discovery,
     settings: settings::Settings,
@@ -1171,6 +1173,8 @@ impl Plugin for Claude {
         self.imports_base = Some(format!("{}/claude-imports", host::app_info().data_dir))
             .filter(|base| base.starts_with('/') && !base.contains("/../"));
         self.init_provider();
+        self.cli = hal_sdk::cli_update::CliUpdate::new("Claude Code", "claude", provider::LOCATE);
+        self.cli.init();
         self.forget_helpers();
         // What happened while no instance was running (a crash, a reload).
         for info in process::list() {
@@ -1209,7 +1213,7 @@ impl Plugin for Claude {
         match view.surface.as_str() {
             "settings" => {
                 self.settings.compact.seen(view.id);
-                self.settings.render(highlighted_setting(view).as_deref(), self.enabled)
+                self.settings.render(highlighted_setting(view).as_deref(), self.enabled, &self.cli)
             }
             _ => div(),
         }
@@ -1217,6 +1221,9 @@ impl Plugin for Claude {
 
     fn handle(&mut self, _view: Option<&ViewInfo>, event: UiEvent) {
         if let UiEvent::Timer(token) = &event {
+            if self.cli.timer(token, self.enabled) {
+                return;
+            }
             if token.starts_with("provider-probe-") {
                 return self.finish_probe(token);
             }
@@ -1226,6 +1233,14 @@ impl Plugin for Claude {
             if let Some(id) = token.strip_prefix(setup::PREP_TIMEOUT) {
                 return self.prep_timed_out(id);
             }
+        }
+        if let UiEvent::Action(action) = &event
+            && action == hal_sdk::cli_update::ACTION
+        {
+            if self.enabled {
+                self.cli.run();
+            }
+            return;
         }
         if let UiEvent::Action(action) = &event
             && let Some(value) = action.strip_prefix("claude-enabled:")
@@ -1244,6 +1259,9 @@ impl Plugin for Claude {
         }
         match event {
             HostEvent::ProcessExited((id, code)) if self.helper_exited(&id, code) => {}
+            HostEvent::ProcessExited((id, code)) if id == hal_sdk::cli_update::PROCESS => {
+                self.cli.exited(code);
+            }
             HostEvent::ProcessExited((id, code)) if id.starts_with(session_copy::PREFIX) => {
                 session_copy::finish(&id, code);
             }

@@ -1,6 +1,7 @@
 //! Settings contributed by the Claude Code provider.
 
 use hal_sdk::{
+    cli_update::{self, CliUpdate},
     env_vars,
     token_setting::{self, Handled, TokenSetting},
     *,
@@ -93,6 +94,11 @@ pub(super) fn manifest(builder: ManifestBuilder) -> ManifestBuilder {
             "compact",
             "Compact before the cache expires",
             "prompt cache expire expiry idle compact summary cost tokens",
+        )
+        .setting(
+            cli_update::SETTING,
+            "CLI updates",
+            "claude code cli update upgrade version auto-update latest",
         )
 }
 
@@ -327,7 +333,7 @@ impl Settings {
                 d.child(text(err).text_xs().text_color("danger"))
             })
     }
-    pub(super) fn render(&self, hl: Option<&str>, claude_on: bool) -> El {
+    pub(super) fn render(&self, hl: Option<&str>, claude_on: bool, cli: &CliUpdate) -> El {
         let one_hour = host::kv_get("cache-1h").as_deref() == Some("on");
         div()
             .size_full()
@@ -428,6 +434,7 @@ impl Settings {
                 // is the whole scrolling column.
                 d.child(div().h(6.)).child(mount(panel, "idle-compact", props).h_auto().flex_none())
             })
+            .when(claude_on, |d| d.child(div().h(6.)).child(cli.section(hl)))
     }
 }
 

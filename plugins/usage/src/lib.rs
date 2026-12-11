@@ -236,8 +236,7 @@ impl Plugin for UsagePlugin {
             // A line in the conversation's Session section, for its thread.
             .embedded(SUMMARY)
             .panel(CARD, "Token usage: allowance card")
-            // Embedded in Settings › Providers, not a pane.
-            .not_on_computers(CARD)
+            // Embedded in Settings › Providers (a paired computer's too), not a pane.
             .embedded(CARD)
             .command("open-pane", PANE_TITLE, Some("alt-cmd-u"))
             .command_keywords(
