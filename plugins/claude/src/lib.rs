@@ -14,11 +14,13 @@ mod hal_settings;
 mod imports;
 mod protocol;
 mod provider;
+mod session_copy;
 mod settings;
 mod setup;
+mod transcript;
 mod usage;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use hal_sdk::{
     agent::{self, Command, Event, ProviderInfo, Request, StartRequest},
@@ -93,8 +95,35 @@ struct Sess {
     restarting: bool,
     /// The account it runs on (its models are that account's).
     account: String,
+    /// The config folder it runs in (absolute): its transcript is there.
+    config_dir: String,
+    /// Claude Code's id for it, and the folder it started in
+    /// (`Event::SessionInfo`): what its transcript is found by.
+    claude_session: String,
+    started_in: String,
+    /// Its transcript, once found, and its size at the last read (see
+    /// `transcript`).
+    transcript: Option<String>,
+    transcript_size: u64,
+    /// The folder last reported with `Event::WorkDir`.
+    work_dir: Option<String>,
 }
-persist!(Sess { offset, next_request, prep, held, deferred, relaunch, restarting, account });
+persist!(Sess {
+    offset,
+    next_request,
+    prep,
+    held,
+    deferred,
+    relaunch,
+    restarting,
+    account,
+    config_dir,
+    claude_session,
+    started_in,
+    transcript,
+    transcript_size,
+    work_dir
+});
 
 /// One account's usage: the check running now, the last report and when it
 /// was read (Unix seconds), and why the last check failed.
@@ -161,6 +190,10 @@ struct Claude {
     helpers: BTreeMap<String, (Option<Owner>, Op)>,
     /// The last helper's number.
     helper_seq: u64,
+    /// Sessions whose transcript the worker is reading, and those to read
+    /// again once it's done (see `transcript`).
+    reading: BTreeSet<String>,
+    read_again: BTreeSet<String>,
 }
 
 /// Write one message (a line of JSON) to a session's CLI.
@@ -174,6 +207,28 @@ fn emit(session: &str, events: &[Event]) {
     {
         host::log(&format!("[claude] events for {session}: {err}"));
     }
+}
+
+/// The config folder a session runs in, absolute: its account's (`dir`),
+/// else the one its state records, else the CLI's default (the thread's
+/// `CLAUDE_CONFIG_DIR`, else `~/.claude`).
+fn config_dir(dir: &str, config: &StartRequest, home: &str) -> String {
+    let recorded = config
+        .session_state
+        .as_ref()
+        .and_then(|s| s.get(session_copy::STATE_KEY))
+        .and_then(Value::as_str);
+    let dir = Some(dir)
+        .filter(|d| !d.is_empty())
+        .or(recorded)
+        .or_else(|| config.env.get("CLAUDE_CONFIG_DIR").map(String::as_str))
+        .unwrap_or("~/.claude");
+    match dir.strip_prefix('~') {
+        Some(rest) if rest.is_empty() || rest.starts_with('/') => format!("{home}{rest}"),
+        _ => dir.to_owned(),
+    }
+    .trim_end_matches('/')
+    .to_owned()
 }
 
 /// Flags for a Claude stream-json session.
@@ -473,7 +528,14 @@ impl Claude {
             .resolve(config.account.as_deref())
             .map(|a| a.id.clone())
             .unwrap_or_default();
-        let sess = Sess { prep: prep.map(|(prep, _)| prep), relaunch, account, ..Sess::default() };
+        let config_dir = config_dir(&prefs.config_dir, config, &host::home_dir());
+        let sess = Sess {
+            prep: prep.map(|(prep, _)| prep),
+            relaunch,
+            account,
+            config_dir,
+            ..Sess::default()
+        };
         let old = self.sessions.insert(id.to_owned(), sess);
         if old.is_some_and(|s| s.prep.is_some()) {
             self.sweep_imports();
@@ -493,6 +555,101 @@ impl Claude {
         }
         self.save();
         Ok(())
+    }
+
+    /// Keep up with where session `id` works: note Claude's session id as
+    /// it reports it, and read the transcript's end after tool results and
+    /// at the end of a turn (see `transcript`).
+    fn follow_folder(&mut self, id: &str, events: &[Event]) {
+        let Some(sess) = self.sessions.get_mut(id) else { return };
+        let mut read = false;
+        let mut dirty = false;
+        for event in events {
+            match event {
+                Event::SessionInfo { session_id, cwd, .. }
+                    if *session_id != sess.claude_session =>
+                {
+                    // A new session (`/clear`, a fork): a new transcript.
+                    sess.claude_session.clone_from(session_id);
+                    sess.started_in = cwd.clone().unwrap_or_default();
+                    sess.transcript = None;
+                    sess.transcript_size = 0;
+                    sess.work_dir = None;
+                    dirty = true;
+                }
+                Event::ToolResults { .. } | Event::Result(_) => read = true,
+                _ => {}
+            }
+        }
+        if dirty {
+            self.save();
+        }
+        if read {
+            self.read_transcript(id);
+        }
+    }
+
+    /// Have the worker read session `id`'s transcript, or once more after
+    /// the read under way.
+    fn read_transcript(&mut self, id: &str) {
+        if self.reading.contains(id) {
+            self.read_again.insert(id.to_owned());
+            return;
+        }
+        let Some(sess) = self.sessions.get(id).filter(|s| !s.claude_session.is_empty()) else {
+            return;
+        };
+        let ask = transcript::Ask {
+            session: id.to_owned(),
+            config_dir: sess.config_dir.clone(),
+            claude_session: sess.claude_session.clone(),
+            cwd: sess.started_in.clone(),
+            path: sess.transcript.clone(),
+            size: sess.transcript_size,
+        };
+        match transcript::post(&ask) {
+            Ok(()) => {
+                self.reading.insert(id.to_owned());
+            }
+            Err(err) => host::log(&format!("[claude] couldn't read {id}'s transcript: {err}")),
+        }
+    }
+
+    /// The worker read a transcript: keep its path, report a moved folder,
+    /// and read again if asked meanwhile.
+    fn transcript_read(&mut self, found: transcript::Found) {
+        let id = found.session.clone();
+        if let Some(moved) = self.take_found(found) {
+            emit(&id, &[moved]);
+        }
+        if self.read_again.remove(&id) {
+            self.read_transcript(&id);
+        }
+    }
+
+    /// Keep what the worker found for a session: its transcript's path and
+    /// size, and its folder, which is an `Event::WorkDir` to report when it
+    /// changed. An answer about an earlier Claude session (a read under way
+    /// across `/clear`) is dropped.
+    fn take_found(&mut self, found: transcript::Found) -> Option<Event> {
+        self.reading.remove(&found.session);
+        let sess = self
+            .sessions
+            .get_mut(&found.session)
+            .filter(|s| s.claude_session == found.claude_session)?;
+        let mut dirty = sess.transcript != found.path;
+        sess.transcript = found.path;
+        // The size changes with every read: kept in memory, saved with the rest.
+        sess.transcript_size = found.size;
+        let moved = found.cwd.filter(|c| sess.work_dir.as_ref() != Some(c));
+        if let Some(cwd) = &moved {
+            sess.work_dir = Some(cwd.clone());
+            dirty = true;
+        }
+        if dirty {
+            self.save();
+        }
+        moved.map(|path| Event::WorkDir { path })
     }
 
     fn control(&mut self, id: &str, label: &str, request: Value) -> Result<(), String> {
@@ -625,6 +782,7 @@ impl Claude {
                 }
             }
         }
+        self.follow_folder(id, &events);
         emit(id, &events);
         if !answers.is_empty() {
             let owner = Owner::Session(id.to_owned());
@@ -980,7 +1138,8 @@ impl Plugin for Claude {
             manifest(ID, "Claude Code")
                 .description("Runs threads on Claude Code")
                 .capability("agent-provider")
-                .capability("process"),
+                .capability("process")
+                .capability("read-files"),
         )
         .build()
     }
@@ -1016,6 +1175,14 @@ impl Plugin for Claude {
             if info.id.starts_with("usage") {
                 process::kill(&info.id);
                 process::forget(&info.id);
+                continue;
+            }
+            // A copy that finished while no instance ran: answer it (its
+            // exit comes later otherwise).
+            if info.id.starts_with(session_copy::PREFIX) {
+                if !info.running {
+                    session_copy::finish(&info.id, info.exit_code);
+                }
                 continue;
             }
             if !self.sessions.contains_key(&info.id) {
@@ -1073,6 +1240,19 @@ impl Plugin for Claude {
         }
         match event {
             HostEvent::ProcessExited((id, code)) if self.helper_exited(&id, code) => {}
+            HostEvent::ProcessExited((id, code)) if id.starts_with(session_copy::PREFIX) => {
+                session_copy::finish(&id, code);
+            }
+            HostEvent::WorkerMessage((name, message)) if name == transcript::WORKER => {
+                if let Some(found) = transcript::parse(&message) {
+                    self.transcript_read(found);
+                }
+            }
+            HostEvent::WorkerError((name, error)) if name == transcript::WORKER => {
+                host::log(&format!("[claude] transcript reader: {error}"));
+                self.reading.clear();
+                self.read_again.clear();
+            }
             HostEvent::ProcessExited((id, code)) if id.starts_with("utility-") => {
                 hal_sdk::utility::exited(&id, code, utility_text);
             }
@@ -1154,9 +1334,21 @@ impl Plugin for Claude {
             )?;
             return Ok(String::new());
         }
+        if let Some(prepare) = agent::PrepareRequest::parse(method, &args) {
+            let (request, prepare) = prepare?;
+            // Copy into the account's folder in the background, then answer.
+            let target = accounts::Accounts::load().dir(prepare.account.as_deref());
+            session_copy::start(&request, &prepare, &target)?;
+            return Ok(String::new());
+        }
         match Request::parse(method, &args) {
             Some(Ok(Request::Start { session, config })) => self.start(&session, &config)?,
             Some(Ok(Request::Command { session, command })) => self.command(&session, command)?,
+            // Not a session: an `agent.prepare` request the host is done with.
+            Some(Ok(Request::Stop { session })) if !self.sessions.contains_key(&session) => {
+                session_copy::stop(&session);
+                self.stop(&session);
+            }
             Some(Ok(Request::Stop { session })) => self.stop(&session),
             Some(Err(err)) => return Err(err),
             None if method == agent::DETECT => self.detect(),
@@ -1176,7 +1368,7 @@ impl Plugin for Claude {
     }
 }
 
-export_plugin!(Claude);
+export_plugin!(Claude, worker: transcript::Reader);
 
 #[cfg(test)]
 mod tests {
@@ -1282,6 +1474,70 @@ mod tests {
         // A resumed session goes back into its own.
         config.resume = Some("s".to_owned());
         assert!(!command(&config).iter().any(|a| a == "--worktree"));
+    }
+
+    #[test]
+    fn a_session_runs_in_its_accounts_folder_else_the_recorded_one() {
+        let mut config = StartRequest::default();
+        assert_eq!(config_dir("~/.claude-work/", &config, "/Users/me"), "/Users/me/.claude-work");
+        assert_eq!(config_dir("", &config, "/Users/me"), "/Users/me/.claude");
+        config.env.insert("CLAUDE_CONFIG_DIR".into(), "/Volumes/c".into());
+        assert_eq!(config_dir("", &config, "/Users/me"), "/Volumes/c");
+        config.session_state = Value::parse(r#"{"config_dir":"/Users/me/.claude-a"}"#);
+        assert_eq!(config_dir("", &config, "/Users/me"), "/Users/me/.claude-a");
+        assert_eq!(config_dir("/b", &config, "/Users/me"), "/b");
+    }
+
+    /// Tool results while a read is under way ask for one more; a new
+    /// Claude session forgets the old transcript; a folder is reported once.
+    #[test]
+    fn the_folder_is_followed_one_read_at_a_time() {
+        state::reset();
+        let mut plugin = Claude::default();
+        plugin.sessions.insert(
+            "s0".into(),
+            Sess {
+                claude_session: "c1".into(),
+                transcript: Some("/c/projects/-p/c1.jsonl".into()),
+                ..Sess::default()
+            },
+        );
+        plugin.reading.insert("s0".into());
+        let results = Event::ToolResults { parent_tool_use_id: None, results: Vec::new() };
+        plugin.follow_folder("s0", std::slice::from_ref(&results));
+        assert!(plugin.read_again.contains("s0"));
+
+        let found = |cwd: &str| transcript::Found {
+            session: "s0".into(),
+            claude_session: "c1".into(),
+            path: Some("/c/projects/-p/c1.jsonl".into()),
+            size: 10,
+            cwd: Some(cwd.into()),
+        };
+        assert_eq!(
+            plugin.take_found(found("/p/sub")),
+            Some(Event::WorkDir { path: "/p/sub".into() })
+        );
+        assert!(!plugin.reading.contains("s0"));
+        assert_eq!(plugin.take_found(found("/p/sub")), None, "only when it moves");
+
+        let info = Event::SessionInfo {
+            session_id: "c2".into(),
+            cwd: Some("/p".into()),
+            model: None,
+            permission_mode: None,
+            skills: Vec::new(),
+        };
+        plugin.reading.insert("s0".into());
+        plugin.follow_folder("s0", &[info, results]);
+        assert!(plugin.read_again.contains("s0"), "the new session's read follows");
+        let sess = &plugin.sessions["s0"];
+        assert_eq!((sess.claude_session.as_str(), sess.started_in.as_str()), ("c2", "/p"));
+        assert_eq!((sess.transcript.as_ref(), sess.work_dir.as_ref()), (None, None));
+        // The read under way was about the old session: its answer is dropped.
+        assert_eq!(plugin.take_found(found("/p/old")), None);
+        let sess = &plugin.sessions["s0"];
+        assert_eq!((sess.transcript.as_ref(), sess.transcript_size), (None, 0));
     }
 
     #[test]

@@ -2318,6 +2318,7 @@ impl Antigravity {
             note,
             models: models.clone(),
             echoes: true,
+            prepares: false,
             off: !self.enabled,
             installed: self.installed,
             imports_skills: true,

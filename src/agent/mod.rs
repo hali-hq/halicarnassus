@@ -8,6 +8,6 @@ pub mod utility;
 
 pub use protocol::{
     AgentCommand, AgentEvent, BlockKind, CommandInfo, ContentBlock, ContextKind, ContextUsage,
-    Delta, ModelInfo, PermissionMode, PermissionRequest, TaskEvent, TurnResult,
+    Delta, ModelInfo, PermissionMode, PermissionRequest, PrepareRequest, TaskEvent, TurnResult,
 };
 pub use session::{AgentSession, CLAUDE, HalIntegration, StartConfig};

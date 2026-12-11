@@ -110,6 +110,10 @@ pub struct ProviderInfo {
     /// `cwd` and resumes the conversation by its session id. With a reason,
     /// a thread that has started is refused with it.
     pub cant_move: Option<String>,
+    /// You answer `agent.prepare` ([`PrepareRequest::parse`]): the app asks you
+    /// to make a session resumable on an account before it resumes it or
+    /// moves it there. Without it, the app does nothing first.
+    pub prepares: bool,
 }
 persist!(ProviderInfo {
     name,
@@ -124,7 +128,8 @@ persist!(ProviderInfo {
     off,
     installed,
     imports_skills,
-    cant_move
+    cant_move,
+    prepares
 });
 
 /// A model you offer.
@@ -223,6 +228,46 @@ impl Request {
             "agent.stop" => session().map(|session| Request::Stop { session }),
             _ => return None,
         })
+    }
+}
+
+/// The `call` method a provider that [`ProviderInfo::prepares`] answers:
+/// make a session resumable on an account before the app resumes it or
+/// moves it there. Read it with [`PrepareRequest::parse`].
+pub const PREPARE: &str = "agent.prepare";
+
+/// What `agent.prepare` asks for. Answer on its request id with
+/// [`Event::SessionState`] (the session's new state) or
+/// [`Event::CommandFailed`] (why not, in a phrase for the user). The app
+/// sends `agent.stop` for the request id once it has an answer or gives up.
+/// The request id is the app's own, not one of your sessions: treat it as
+/// an opaque name.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PrepareRequest {
+    /// The session to resume (the `session_id` you reported in [`Event::SessionInfo`]).
+    pub resume: String,
+    /// The account it will run on; `None`: the default.
+    pub account: Option<String>,
+    /// The last [`Event::SessionState`] you sent for it.
+    pub session_state: Option<Value>,
+}
+persist!(PrepareRequest { resume, account, session_state });
+
+impl PrepareRequest {
+    /// Read an `agent.prepare` call: its request id and what to prepare.
+    /// `None` for another method.
+    pub fn parse(method: &str, args: &[String]) -> Option<Result<(String, Self), String>> {
+        if method != PREPARE {
+            return None;
+        }
+        Some((|| {
+            let [request, json] = args else {
+                return Err("agent.prepare: expected a request id and a request".to_owned());
+            };
+            let value = Value::parse(json).ok_or("agent.prepare: not JSON")?;
+            let prepare = Self::from_json(&value).ok_or("agent.prepare: not a prepare request")?;
+            Ok((request.clone(), prepare))
+        })())
     }
 }
 
@@ -1521,6 +1566,10 @@ mod tests {
         assert_eq!(ImportedSkills::from_probe(&probe[..1]), None);
     }
 
+    fn prepare_args_without_json() -> Vec<String> {
+        vec!["prepare-1".to_owned()]
+    }
+
     #[test]
     fn reads_the_hosts_start_request() {
         let args = vec!["s1".to_owned(), include_str!("../tests/agent-start.json").to_owned()];
@@ -1539,6 +1588,21 @@ mod tests {
         assert!(config.hal.rules.allow.is_empty(), "left out when empty");
         assert_eq!(config.hal.preapproved, ["thread list"]);
         assert_eq!(Request::parse("other", &args), None);
+        let prepare =
+            vec!["prepare-1".to_owned(), include_str!("../tests/agent-prepare.json").to_owned()];
+        assert_eq!(Request::parse(PREPARE, &prepare), None, "not one of those");
+        let Some(Ok((request, prepare))) = PrepareRequest::parse(PREPARE, &prepare) else {
+            panic!("not a prepare request");
+        };
+        assert_eq!((request.as_str(), prepare.resume.as_str()), ("prepare-1", "s"));
+        assert_eq!(prepare.account.as_deref(), Some("work"));
+        let dir = prepare.session_state.as_ref().and_then(|s| s.get("config_dir"));
+        assert_eq!(dir.and_then(Value::as_str), Some("/c"));
+        assert!(matches!(
+            PrepareRequest::parse(PREPARE, &prepare_args_without_json()),
+            Some(Err(_))
+        ));
+        assert_eq!(PrepareRequest::parse("agent.start", &args), None);
         assert!(matches!(Request::parse("agent.command", &args[..1]), Some(Err(_))));
     }
 }

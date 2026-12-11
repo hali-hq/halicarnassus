@@ -7,7 +7,9 @@
 //!
 //! - `agent.start [session, start-request]` starts an agent for a thread;
 //! - `agent.command [session, command]` passes on an [`AgentCommand`];
-//! - `agent.stop [session]`: the thread is done with it.
+//! - `agent.stop [session]`: the thread is done with it;
+//! - `agent.prepare [request, prepare-request]`: make a session resumable
+//!   on an account before a thread resumes or moves it ([`prepare`]).
 //!
 //! The plugin answers with events, `agent-emit(session, [event, …])`, at any
 //! time. A session id names one agent the host asked for; the plugin keeps
@@ -39,7 +41,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::protocol::{
-    AgentCommand, AgentEvent, DeliveryOrigin, ModelInfo, ProviderInfo, StartRequest,
+    AgentCommand, AgentEvent, DeliveryOrigin, ModelInfo, PrepareRequest, ProviderInfo, StartRequest,
 };
 use crate::plugins::{registry, runtime::t};
 
@@ -85,6 +87,11 @@ static ORPHANS: LazyLock<Mutex<HashMap<String, Orphaned>>> = LazyLock::new(Defau
 
 /// Sessions the host is done with: their late events are refused, not kept.
 static ENDED: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
+
+/// The start of an `agent.prepare` request's id: short-lived, like
+/// `utility-` ones, so its late events are just dropped. The host's own:
+/// providers treat request ids as opaque.
+const PREPARE_PREFIX: &str = "prepare-";
 
 /// Commands on their way to plugins (see [`init`]).
 static OUTBOX: OnceLock<UnboundedSender<Delivery>> = OnceLock::new();
@@ -395,7 +402,7 @@ pub fn emit(plugin: &str, session: &str, events: &str) -> Result<(), String> {
             }
             // Utility calls aren't adopted after a restart. An old completion
             // must not leave an orphan waiting for a conversation to claim it.
-            if session.starts_with("utility-") {
+            if session.starts_with("utility-") || session.starts_with(PREPARE_PREFIX) {
                 return Ok(());
             }
             // Not adopted yet (the app just restarted in place).
@@ -630,6 +637,72 @@ pub fn imports_skills(id: &str) -> bool {
     lock(&PROVIDERS).get(id).is_some_and(|p| p.imports_skills)
 }
 
+/// Whether provider `id` answers `agent.prepare` ([`ProviderInfo::prepares`]).
+pub fn prepares(id: &str) -> bool {
+    lock(&PROVIDERS).get(id).is_some_and(|p| p.prepares)
+}
+
+/// Whether a session of provider `id` is made resumable on its account
+/// before it resumes or moves: by the provider (`agent.prepare`), or by the
+/// host for Claude, whose older plugin doesn't prepare. Remove the Claude
+/// case with `claude_settings`.
+pub fn prepares_first(id: &str) -> bool {
+    prepares(id) || id == super::CLAUDE
+}
+
+/// How long [`prepare`] waits for the provider's answer.
+const PREPARE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
+/// Ask provider `plugin` to make `request.resume` resumable on
+/// `request.account` (`agent.prepare`), for thread `thread`. Resolves to
+/// the session's new state, or why it can't be (the provider's own words, a
+/// failed call, or no answer within [`PREPARE_TIMEOUT`]). Nothing waits on
+/// the main thread; the request ends (`agent.stop`) once it resolves.
+pub fn prepare(
+    plugin: &str,
+    thread: &str,
+    request: &PrepareRequest,
+    cx: &App,
+) -> gpui::Task<Result<Value, String>> {
+    let name = name(Some(plugin));
+    let opened = PluginSession::prepare(plugin, thread, request);
+    let timer = cx.background_executor().timer(PREPARE_TIMEOUT);
+    cx.background_executor().spawn(async move {
+        let (session, events) = opened.map_err(|err| format!("{err:#}"))?;
+        wait_prepared(session, events, timer, &name).await
+    })
+}
+
+/// The first answer on an `agent.prepare` request's route, or `timer`
+/// running out first; the route goes either way.
+async fn wait_prepared(
+    session: PluginSession,
+    mut events: UnboundedReceiver<AgentEvent>,
+    timer: impl std::future::Future<Output = ()> + Unpin,
+    name: &str,
+) -> Result<Value, String> {
+    let answer = futures::future::select(events.next(), timer).await;
+    drop(session);
+    match answer {
+        futures::future::Either::Left((Some(event), _)) => prepared(event),
+        futures::future::Either::Left((None, _)) => Err(format!("{name} stopped")),
+        futures::future::Either::Right(_) => {
+            Err(format!("{name} didn't answer within {} minutes", PREPARE_TIMEOUT.as_secs() / 60))
+        }
+    }
+}
+
+/// What a provider's first answer to `agent.prepare` means.
+fn prepared(event: AgentEvent) -> Result<Value, String> {
+    match event {
+        AgentEvent::SessionState { state } => Ok(state),
+        AgentEvent::CommandFailed { error, .. } | AgentEvent::DeliveryFailed { error, .. } => {
+            Err(error)
+        }
+        other => Err(format!("an unexpected answer ({other:?})")),
+    }
+}
+
 pub fn available(id: &str, cx: &App) -> bool {
     ready(id, cx) && lock(&PROVIDERS).get(id).is_some_and(|p| !p.off && p.available)
 }
@@ -755,6 +828,28 @@ impl PluginSession {
             what: "utility completion".into(),
             origin: None,
         })?;
+        Ok((session, rx))
+    }
+
+    /// Open a route for an `agent.prepare` request and queue it (see [`prepare`]).
+    fn prepare(
+        plugin: &str,
+        thread: &str,
+        request: &PrepareRequest,
+    ) -> anyhow::Result<(Self, UnboundedReceiver<AgentEvent>)> {
+        let caller = t::Caller {
+            plugin: None,
+            thread: Some(thread.to_owned()),
+            cwd: std::env::temp_dir().to_string_lossy().into_owned(),
+        };
+        let id = format!("{PREPARE_PREFIX}{}", uuid::Uuid::new_v4());
+        let (session, rx) = Self::open(plugin, id, caller, Vec::new(), 0, false);
+        session.queue(
+            "agent.prepare",
+            serde_json::to_string(request)?,
+            "agent.prepare".into(),
+            None,
+        )?;
         Ok((session, rx))
     }
 
@@ -906,7 +1001,7 @@ impl Drop for PluginSession {
     /// The thread is done with it: the plugin can end the agent.
     fn drop(&mut self) {
         lock(&ROUTES).remove(&self.id);
-        if !self.id.starts_with("utility-") {
+        if !self.id.starts_with("utility-") && !self.id.starts_with(PREPARE_PREFIX) {
             lock(&ENDED).insert(self.id.clone());
         }
         if let Err(err) = self.queue("agent.stop", String::new(), "agent.stop".into(), None) {
@@ -938,6 +1033,49 @@ pub fn unload_for_test(plugin: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_prepare_answer_is_the_new_state_or_why_not() {
+        let state = serde_json::json!({"config_dir": "/c"});
+        assert_eq!(prepared(AgentEvent::SessionState { state: state.clone() }), Ok(state));
+        let failed =
+            AgentEvent::CommandFailed { command: "agent.prepare".into(), error: "gone".into() };
+        assert_eq!(prepared(failed), Err("gone".into()));
+        assert!(prepared(AgentEvent::Exited { code: None }).is_err());
+    }
+
+    /// The provider's answer on the request's route resolves the wait, and
+    /// the route goes; a provider that doesn't answer in time is an error.
+    #[gpui::test]
+    async fn a_prepare_waits_for_the_answer_on_its_route(cx: &mut gpui::TestAppContext) {
+        let open = |id: &str| {
+            let caller = t::Caller { plugin: None, thread: None, cwd: "/tmp".into() };
+            PluginSession::open("test.prep", id.to_owned(), caller, Vec::new(), 0, false)
+        };
+        let id = format!("{PREPARE_PREFIX}answered");
+        let (session, events) = open(&id);
+        let never = futures::future::pending::<()>();
+        let wait = cx.background_executor.spawn(wait_prepared(session, events, never, "Prep"));
+        emit("test.prep", &id, r#"[{"type":"session_state","state":{"config_dir":"/b"}}]"#)
+            .unwrap();
+        assert_eq!(wait.await, Ok(serde_json::json!({"config_dir": "/b"})));
+        assert!(!lock(&ROUTES).contains_key(&id), "the route goes with the answer");
+
+        let id = format!("{PREPARE_PREFIX}silent");
+        let (session, events) = open(&id);
+        let timed_out = wait_prepared(session, events, futures::future::ready(()), "Prep").await;
+        assert!(timed_out.is_err_and(|why| why.starts_with("Prep didn't answer")));
+        assert!(!lock(&ROUTES).contains_key(&id));
+    }
+
+    /// A late answer to a request the host gave up on (or one from before a
+    /// restart) is dropped, not kept for a thread that never claims it.
+    #[test]
+    fn a_late_prepare_answer_is_dropped() {
+        let id = format!("{PREPARE_PREFIX}late");
+        emit("hal.claude", &id, r#"[{"type":"session_state","state":{}}]"#).unwrap();
+        assert!(!lock(&ORPHANS).contains_key(&id));
+    }
 
     #[test]
     fn qualified_model_ids_survive_missing_providers() {

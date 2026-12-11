@@ -101,8 +101,20 @@ to that thread provider’s fast model. Antigravity advertises Gemini Hydrogen f
   The host's `src/claude/integration.rs` only feeds the deprecated `HalTools.claude_settings`
   and writes the same `plugin.json` for older plugins, until that field goes.
 - Saved sessions carry their provider and its resume token. Hal recognizes older Claude
-  sessions, including pending worktree requests, and uses the saved Claude config folder
-  when relocating their transcripts.
+  sessions, including pending worktree requests.
+- **Preparing a resume (#668).** A provider that says `prepares` gets
+  `agent.prepare [request, {resume, account, session_state}]` before a thread resumes its
+  session on an account, or moves it to another account. Messages wait in the outbox
+  meanwhile. It answers on the request id with `session_state` (the new state) or
+  `command_failed` (why not); the host waits up to 5 minutes, then sends `agent.stop` for
+  the request. Only on success does the host record the state, commit the account and write
+  the move divider. `hal.claude` copies the session into the account's config folder with a
+  shell helper process. An older `hal.claude` that doesn't prepare gets the host's copy
+  (`src/claude/config_dir.rs`) until `claude_settings` goes.
+- **The thread's folder** comes from the provider's `work_dir` event. `hal.claude` reads the
+  end of each session's transcript in a worker (`read-files`) after tool results and at the
+  end of a turn, one read per session at a time; the host no longer reads Claude's
+  transcript.
 - **Tool rendering:** `ui::tool_summary` and the conversation plugin know Claude's tool
   names. Providers map their items onto them where the meaning matches:
   - Codex `commandExecution` → `Bash {command}`

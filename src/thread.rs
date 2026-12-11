@@ -596,6 +596,13 @@ pub enum ThreadEvent {
     ModeChosen(PermissionMode),
 }
 
+/// What a session was last made resumable on ([`Thread::prepare_resume`]).
+#[derive(Debug, PartialEq)]
+struct Prepared {
+    /// Its account (`Thread::account_id`).
+    account: Option<String>,
+}
+
 /// The skills looked for for a thread's next process (`crate::skills`), and
 /// what for: they're used only by a process started soon after, by that
 /// provider, in that folder.
@@ -662,10 +669,8 @@ pub struct Thread {
     /// Its agent is told so whenever a session starts (see [`move_note`]):
     /// paths earlier in the conversation may point there.
     began_in: Option<PathBuf>,
-    /// The git checkout `work_dir()` is in (see [`Thread::refresh_location`]).
+    /// The git checkout `work_dir()` is in (see [`Thread::refresh_checkout`]).
     pub checkout: Option<git::Checkout>,
-    /// The session's transcript file, once found.
-    transcript: Option<PathBuf>,
     /// Git is making the worktree this thread moved into
     /// ([`Thread::move_to_new_worktree`]): the folder it was in before.
     /// Messages wait in the outbox until the worktree is there.
@@ -687,13 +692,13 @@ pub struct Thread {
     /// above turn it on.
     #[cfg(test)]
     check_folder: bool,
-    /// The session's transcript is being brought into the current Claude
-    /// config folder in the background (see [`Thread::prepare_resume`]): the
+    /// The provider is making the session resumable on the thread's account
+    /// (see [`Thread::prepare_resume`]): the
     /// outbox id of the message that will start it. Others wait behind it.
     resume_pending: Option<u64>,
-    /// The Claude config folder the session's transcript was last brought
-    /// into, for the process [`Thread::start_session`] starts next.
-    resume_prepared: Option<PathBuf>,
+    /// The account the session was last made resumable on, for the process
+    /// [`Thread::start_session`] starts next.
+    resume_prepared: Option<Prepared>,
     /// The skills for the next process are being looked for
     /// ([`Thread::prepare_skills`]): the outbox id of the message that will
     /// start it. Others wait behind it.
@@ -925,8 +930,6 @@ pub struct Thread {
 
     _events: Option<Task<()>>,
     _ticker: Option<Task<()>>,
-    /// The running [`Thread::refresh_location`].
-    _location: Option<Task<()>>,
     /// The running [`Thread::refresh_checkout`].
     _checkout: Option<Task<()>>,
 }
@@ -1135,7 +1138,6 @@ impl Thread {
             work_dir: None,
             moved_from: None,
             began_in: None,
-            transcript: None,
             worktree_pending: None,
             worktree_naming: None,
             folder_pending: None,
@@ -1236,7 +1238,6 @@ impl Thread {
             streamed: HashMap::new(),
             _events: None,
             _ticker: None,
-            _location: None,
             _checkout: None,
         }
     }
@@ -1860,49 +1861,6 @@ impl Thread {
 
     pub fn work_dir(&self) -> &Path {
         Self::resolve_work_dir(self.work_dir.as_deref(), &self.cwd)
-    }
-
-    /// Catch up with where the session is working (the end of its
-    /// transcript) and that folder's branch, which a tool call may have
-    /// changed. Finding and reading the transcript (a scan of the config
-    /// folder's projects, then its last 128 KB) runs in the background; a
-    /// newer call replaces one still running.
-    pub fn refresh_location(&mut self, cx: &mut Context<Self>) {
-        if self.provider.as_deref() != Some(agent::CLAUDE) {
-            self.refresh_checkout(false, cx);
-            return;
-        }
-        let session = self.session_id.clone();
-        let known = self.transcript.clone();
-        let config = self.claude_config_dir().unwrap_or_else(|| self.claude_dir(cx));
-        self._location = Some(cx.spawn(async move |this, cx| {
-            let lookup = session.clone();
-            let (transcript, dir) = cx
-                .background_spawn(async move {
-                    let transcript = known
-                        .filter(|t| t.is_file())
-                        .or_else(|| config_dir::find_session(&config, lookup.as_deref()?));
-                    let dir = transcript.as_deref().and_then(config_dir::transcript_cwd);
-                    (transcript, dir)
-                })
-                .await;
-            // The thread may be gone; nothing to bring up to date then.
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "fails only once the thread is gone"
-            )]
-            let _ = this.update(cx, |thread, cx| {
-                // A new session started meanwhile: this transcript is stale.
-                if thread.session_id != session {
-                    return;
-                }
-                thread.transcript = transcript;
-                match dir {
-                    Some(dir) => thread.set_work_dir(dir, cx),
-                    None => thread.refresh_checkout(false, cx),
-                }
-            });
-        }));
     }
 
     fn set_work_dir(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
@@ -3269,94 +3227,104 @@ impl Thread {
         accounts::dir_for(self.account_id(cx).as_deref(), cx)
     }
 
-    /// The Claude session a new process would resume, if its transcript
-    /// hasn't been brought into its account's config folder for it yet.
+    /// The session a new process would resume, if its provider must make it
+    /// resumable on the thread's account first (`agent.prepare`) and hasn't
+    /// yet. Not while the provider is unavailable (its CLI missing, say): the
+    /// start refuses then, and nothing is copied for it.
     fn resume_to_prepare(&self, cx: &App) -> Option<String> {
-        let session_id =
-            self.session_id.as_ref().filter(|_| self.provider.as_deref() == Some(agent::CLAUDE))?;
-        let current = self.claude_dir(cx);
-        (self.resume_prepared.as_ref() != Some(&current)).then(|| session_id.clone())
+        let provider = self.provider.as_deref()?;
+        if !agent::plugins::prepares_first(provider) || !agent::plugins::available(provider, cx) {
+            return None;
+        }
+        let session_id = self.session_id.as_ref()?;
+        let account = Prepared { account: self.account_id(cx) };
+        (self.resume_prepared.as_ref() != Some(&account)).then(|| session_id.clone())
     }
 
-    /// Bring the session's transcript into the current Claude config folder
-    /// in the background, if it's in another (it lives in the folder the
-    /// session last ran in), then send message `id`, which waits in the
-    /// outbox meanwhile, as do messages sent after it. If it can't be
-    /// brought over, they stay queued (see [`Thread::resume_ready`]).
+    /// Have the provider make session `session_id` resumable on `account`:
+    /// the session's new state, or why it can't be (a phrase for a notice).
+    fn prepare_session(
+        &self,
+        session_id: String,
+        account: Option<String>,
+        cx: &App,
+    ) -> Task<Result<Value, String>> {
+        let provider = self.provider.clone().unwrap_or_default();
+        if agent::plugins::prepares(&provider) {
+            let request = agent::PrepareRequest {
+                resume: session_id,
+                account,
+                session_state: self.session_state.clone(),
+            };
+            return agent::plugins::prepare(&provider, &self.id, &request, cx);
+        }
+        // An older hal.claude doesn't prepare: the host copies for it.
+        // Remove with `claude_settings`.
+        let target = accounts::dir_for(account.as_deref(), cx);
+        let recorded = self.claude_config_dir();
+        let state = self.session_state.clone();
+        let thread = self.id.clone();
+        cx.background_executor().spawn(async move {
+            let found = config_dir::prepare_resume(&session_id, recorded.as_deref(), &target);
+            legacy_prepared(&thread, found, state, &target)
+        })
+    }
+
+    /// Make the session resumable on the thread's account in the background
+    /// (`agent.prepare`: Claude copies it into the account's folder), then
+    /// send message `id`, which waits in the outbox meanwhile, as do
+    /// messages sent after it. If it can't be, they stay queued (see
+    /// [`Thread::resume_ready`]).
     fn prepare_resume(&mut self, session_id: String, id: u64, cx: &mut Context<Self>) {
         self.resume_pending = Some(id);
-        let target = self.claude_dir(cx);
-        let recorded = self.claude_config_dir();
-        let task = cx.background_spawn({
-            let target = target.clone();
-            async move { config_dir::prepare_resume(&session_id, recorded.as_deref(), &target) }
-        });
+        let account = self.account_id(cx);
+        let task = self.prepare_session(session_id, account.clone(), cx);
         cx.spawn(async move |this, cx| {
             let result = task.await;
-            let _ = this.update(cx, |thread, cx| thread.resume_ready(target, result, cx));
+            // The thread may be gone; nothing to send then.
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "fails only once the thread is gone"
+            )]
+            let _ = this.update(cx, |thread, cx| thread.resume_ready(account, result, cx));
         })
         .detach();
     }
 
-    /// [`Thread::prepare_resume`] is done: send the message that waited for
-    /// it. If the session couldn't be brought over (a copy error, or the
-    /// folder it was recorded in doesn't have it), nothing is sent: resuming
-    /// whatever copy the new folder has could continue an older transcript.
-    /// The messages stay queued, and sending one from the queue tries again.
+    /// [`Thread::prepare_resume`] is done: record the session's new state and
+    /// send the message that waited for it. If the session couldn't be made
+    /// resumable (a copy error, or the folder it was recorded in doesn't
+    /// have it), nothing is sent: resuming whatever copy the account's
+    /// folder has could continue an older transcript. The messages stay
+    /// queued, and sending one from the queue tries again.
     fn resume_ready(
         &mut self,
-        target: PathBuf,
-        result: anyhow::Result<config_dir::Resume>,
+        account: Option<String>,
+        result: Result<Value, String>,
         cx: &mut Context<Self>,
     ) {
         let Some(id) = self.resume_pending.take() else { return };
         self.persist_dirty = true;
-        let failed = match result {
-            Ok(config_dir::Resume::CopiedFrom(from)) => {
-                log!(
-                    "[thread {}] copied its session from {} to {}",
-                    self.id,
-                    from.display(),
-                    target.display()
+        match result {
+            Ok(state) => {
+                if !state.is_null() {
+                    self.session_state = Some(state);
+                }
+                self.resume_prepared = Some(Prepared { account });
+                self.send_held(id, cx);
+            }
+            Err(why) => {
+                let notice = format!(
+                    "Couldn't resume this thread's session: {why}. Your message wasn't sent and \
+                     is still queued: send it from the queue to try again, or take it back to \
+                     edit."
                 );
-                None
+                log!("[thread {}] {notice}", self.id);
+                self.notice(notice, true);
+                cx.emit(ThreadEvent::MetadataChanged);
+                cx.notify();
             }
-            // An old thread with no recorded folder that no folder has:
-            // `--resume` reports that itself.
-            Ok(config_dir::Resume::Ready | config_dir::Resume::Missing) => None,
-            // Gone (deleted, or cleaned up by the CLI): trying again won't
-            // bring it back.
-            Ok(config_dir::Resume::SourceMissing(source)) => {
-                let where_ = if source == target {
-                    format!("is no longer in {}", config_dir::tidy(&source))
-                } else {
-                    format!(
-                        "isn't in {}, the Claude config folder it last ran in",
-                        config_dir::tidy(&source)
-                    )
-                };
-                Some(format!(
-                    "This thread's session {where_}, so it can't be resumed. Your message wasn't \
-                     sent: it's still queued, and you can take it back to send it in a new \
-                     thread."
-                ))
-            }
-            Err(err) => Some(format!(
-                "Couldn't copy this thread's session into {}: {err:#}. Your message wasn't \
-                 sent and is still queued: send it from the queue to try again, or take it \
-                 back to edit.",
-                config_dir::tidy(&target)
-            )),
-        };
-        if let Some(notice) = failed {
-            log!("[thread {}] {notice}", self.id);
-            self.notice(notice, true);
-            cx.emit(ThreadEvent::MetadataChanged);
-            cx.notify();
-            return;
         }
-        self.resume_prepared = Some(target);
-        self.send_held(id, cx);
     }
 
     /// What the next process's skills would be looked for for, if it starts
@@ -3844,7 +3812,6 @@ impl Thread {
             self.began_in.get_or_insert_with(|| from.clone());
         }
         self.work_dir = None;
-        self.transcript = None;
         self.checkout = git::checkout(&self.cwd);
         if let Some(name) = self.worktree.take() {
             match self.checkout.as_ref().and_then(|c| c.main.clone()) {
@@ -4581,46 +4548,46 @@ impl Thread {
     }
 
     /// Run on Claude account `account` from now on (`None`: the default).
-    /// A thread with a Claude session moves at once: its process stops (a
-    /// running turn with it), its session is copied into the account's
-    /// folder in the background, and then the account is set. If the copy
-    /// fails, it says so and stays on the account it was on.
+    /// A thread with a session moves at once: its process stops (a running
+    /// turn with it), its provider makes the session resumable on the
+    /// account in the background (`agent.prepare`: Claude copies it into
+    /// the account's folder), and then the account is set. If that fails, it
+    /// says so and stays on the account it was on.
     pub fn set_account(&mut self, account: Option<String>, cx: &mut Context<Self>) {
         if self.account == account || (self.account.is_none() && self.account_id(cx) == account) {
             return;
         }
-        let claude = self.provider.as_deref() == Some(agent::CLAUDE);
-        let Some(session_id) = self.session_id.clone().filter(|_| claude) else {
+        let prepares = self.provider.as_deref().is_some_and(agent::plugins::prepares_first);
+        let Some(session_id) = self.session_id.clone().filter(|_| prepares) else {
             self.account_moved(account, None, cx);
             return;
         };
+        // A message waits for the session to be made resumable on the
+        // current account: moving it meanwhile would race that.
+        if self.resume_pending.is_some() {
+            self.notice(
+                "This thread is getting its session ready to send your message. Move it to \
+                 another account once that's done."
+                    .to_owned(),
+                true,
+            );
+            cx.notify();
+            return;
+        }
         if self.session.is_some() {
             self.retire_unavailable_session(cx);
         }
-        let target = accounts::dir_for(account.as_deref(), cx);
-        let recorded = self.claude_config_dir();
-        let copy = cx.background_spawn({
-            let target = target.clone();
-            async move { config_dir::prepare_resume(&session_id, recorded.as_deref(), &target) }
-        });
+        let task = self.prepare_session(session_id, account.clone(), cx);
         cx.spawn(async move |this, cx| {
-            let failed = match copy.await {
-                // Missing: an old thread whose session no folder has, so
-                // there's nothing to copy.
-                Ok(
-                    config_dir::Resume::Ready
-                    | config_dir::Resume::CopiedFrom(_)
-                    | config_dir::Resume::Missing,
-                ) => None,
-                Ok(config_dir::Resume::SourceMissing(source)) => Some(format!(
-                    "its session isn't in {}, the folder it last ran in",
-                    config_dir::tidy(&source)
-                )),
-                Err(err) => Some(format!("{err:#}")),
-            };
-            let _ = this.update(cx, |thread, cx| match failed {
-                None => thread.account_moved(account, Some(target), cx),
-                Some(why) => {
+            let result = task.await;
+            // The thread may be gone; nothing to move then.
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "fails only once the thread is gone"
+            )]
+            let _ = this.update(cx, |thread, cx| match result {
+                Ok(state) => thread.account_moved(account, Some(state), cx),
+                Err(why) => {
                     thread.notice(format!("Couldn't move this thread: {why}."), true);
                     cx.notify();
                 }
@@ -4629,25 +4596,28 @@ impl Thread {
         .detach();
     }
 
-    /// The account is `account` now, its session in `folder` if it has one.
+    /// The account is `account` now; `state` is its session's new state,
+    /// if it has a session (made resumable there).
     fn account_moved(
         &mut self,
         account: Option<String>,
-        folder: Option<PathBuf>,
+        state: Option<Value>,
         cx: &mut Context<Self>,
     ) {
-        if let Some(folder) = folder {
-            self.session_state = Some(config_dir::into_state(self.session_state.take(), &folder));
-            self.resume_prepared = Some(folder);
+        self.account = account;
+        if let Some(state) = state {
+            if !state.is_null() {
+                self.session_state = Some(state);
+            }
+            self.resume_prepared = Some(Prepared { account: self.account_id(cx) });
             let name = accounts::published(cx)
-                .and_then(|a| a.resolve(account.as_deref()).map(|a| a.name.clone()));
-            let provider = agent::plugins::name(Some(agent::CLAUDE));
+                .and_then(|a| a.resolve(self.account.as_deref()).map(|a| a.name.clone()));
+            let provider = agent::plugins::name(self.provider.as_deref());
             self.divider(match name {
                 Some(name) => format!("Moved to {provider} · {name}"),
                 None => format!("Moved to {provider}"),
             });
         }
-        self.account = account;
         self.persist_dirty = true;
         cx.emit(ThreadEvent::MetadataChanged);
         cx.notify();
@@ -4950,7 +4920,6 @@ impl Thread {
         self.cwd = self.work_dir().to_path_buf();
         self.work_dir = None;
         self.moved_from = None;
-        self.transcript = None;
         self.resume_prepared = None;
         // A worktree an older version asked Claude to make: made already.
         self.worktree = None;
@@ -5402,7 +5371,6 @@ impl Thread {
                     // A fork's first turn: it has a session of its own now.
                     self.fork_pending = false;
                     self.resume_at = None;
-                    self.transcript = None;
                     // Made, and the session comes back to it on its own.
                     self.worktree = None;
                 }
@@ -5516,7 +5484,8 @@ impl Thread {
                         self.mark_dirty(ix);
                     }
                 }
-                self.refresh_location(cx);
+                // The provider says when the folder moved (`work_dir`).
+                self.refresh_checkout(false, cx);
                 // A process that doesn't echo what it reads (started before
                 // `--replay-user-messages`): it folds steered messages in with
                 // the next tool results, so they're read now.
@@ -5698,7 +5667,7 @@ impl Thread {
                 if !self.last_turn_quiet {
                     self.updated_at = store::now_unix();
                 }
-                self.refresh_location(cx);
+                self.refresh_checkout(false, cx);
                 let turn_id = self.ensure_active_turn();
                 let end = self.push(ItemKind::TurnEnd { result, turn_cost });
                 let end_item_id = self.items[end].id;
@@ -6581,6 +6550,44 @@ fn move_note(began_in: &Path, now: &Path) -> String {
         began_in.display(),
         now.display()
     )
+}
+
+/// What [`config_dir::prepare_resume`] found for thread `thread`, as an
+/// `agent.prepare` answer: the session state with `target` as its folder,
+/// or why it can't resume there. For an older hal.claude that doesn't
+/// prepare: remove with `claude_settings`.
+fn legacy_prepared(
+    thread: &str,
+    found: anyhow::Result<config_dir::Resume>,
+    state: Option<Value>,
+    target: &Path,
+) -> Result<Value, String> {
+    match found {
+        Ok(config_dir::Resume::CopiedFrom(from)) => {
+            log!(
+                "[thread {thread}] copied its session from {} to {}",
+                from.display(),
+                target.display()
+            );
+            Ok(config_dir::into_state(state, target))
+        }
+        // Missing: an old thread whose session no folder has, so there's
+        // nothing to copy (`--resume` reports that itself).
+        Ok(config_dir::Resume::Ready | config_dir::Resume::Missing) => {
+            Ok(config_dir::into_state(state, target))
+        }
+        Ok(config_dir::Resume::SourceMissing(source)) if source == target => {
+            Err(format!("its session is no longer in {}", config_dir::tidy(&source)))
+        }
+        Ok(config_dir::Resume::SourceMissing(source)) => Err(format!(
+            "its session isn't in {}, the Claude config folder it last ran in",
+            config_dir::tidy(&source)
+        )),
+        Err(err) => Err(format!(
+            "its session couldn't be copied into {}: {err:#}",
+            config_dir::tidy(target)
+        )),
+    }
 }
 
 /// Where a thread that moved (`moved_from`: see [`Thread::move_to_folder`])
@@ -9821,6 +9828,43 @@ mod tests {
         assert_eq!(crate::handoff::threads_after_native_pass(&text), ["t1"]);
     }
 
+    /// Restarted mid-turn after a message was delivered: the thread adopts
+    /// the running process, so nothing is prepared (copied) or resent.
+    #[gpui::test]
+    fn an_adopted_session_isnt_prepared_again(cx: &mut gpui::TestAppContext) {
+        let (provider, thread) = cx.update(|cx| {
+            let provider = preparing_provider(cx);
+            let thread = cx.new(|_| {
+                Thread::with_provider(
+                    "/repo".into(),
+                    Some(format!("{provider}:m1")),
+                    None,
+                    PermissionMode::Auto,
+                    Some(provider.clone()),
+                )
+            });
+            thread.update(cx, |t, cx| {
+                t.session_id = Some("s1".into());
+                t.session_state = Some(serde_json::json!({"config_dir": "/a"}));
+                let handoff =
+                    plugin_handoff(&t.id, &provider, "sess-adopted", Vec::new(), Some(100));
+                t.adopt(handoff, cx);
+            });
+            (provider, thread)
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            thread.update(cx, |t, cx| {
+                assert!(t.session.is_some() && t.is_running());
+                t.send("More".into(), Vec::new(), cx);
+                assert_eq!(t.resume_pending, None, "nothing to prepare for a running process");
+                assert_eq!(t.session_state, Some(serde_json::json!({"config_dir": "/a"})));
+            });
+            agent::plugins::unload_for_test(&provider);
+            agent::plugins::forget(&provider);
+        });
+    }
+
     #[gpui::test]
     fn adopted_session_reconciles_buffered_exited_before_admitting_send(
         cx: &mut gpui::TestAppContext,
@@ -10527,58 +10571,270 @@ mod tests {
         assert_eq!(back.next_outgoing_id, 4);
     }
 
-    /// The session couldn't be brought into the new config folder: the
-    /// message stays queued, with a notice, and sending it from the queue
+    /// A provider that answers `agent.prepare`, loaded and ready in this
+    /// test thread; `forget` it when done.
+    fn preparing_provider(cx: &mut App) -> String {
+        let provider = format!("test.prepares-{}", uuid::Uuid::new_v4());
+        cx.default_global::<crate::plugins::config::UiConfig>();
+        cx.set_global(crate::plugins::registry::PluginRegistry {
+            ready: true,
+            ..Default::default()
+        });
+        agent::plugins::load_for_test(&provider);
+        agent::plugins::provide(
+            &provider,
+            r#"{"name":"Prep","available":true,"prepares":true,"models":[{"value":"m1"}]}"#,
+        )
+        .unwrap();
+        provider
+    }
+
+    fn carry_on() -> Message {
+        Message {
+            text: "Carry on".into(),
+            attachments: Vec::new(),
+            envelope: Envelope::default(),
+            submitted_at_ms: None,
+            delivery: None,
+            unconfirmed: false,
+        }
+    }
+
+    /// The session couldn't be made resumable on the account: the message
+    /// stays queued, with a notice saying why, and sending it from the queue
     /// tries again.
     #[test]
     fn a_failed_session_copy_keeps_the_message_queued() {
         let app = gpui::TestAppContext::single();
         app.update(|cx| {
+            let provider = preparing_provider(cx);
             let thread = cx.new(|_| {
                 Thread::with_provider(
                     "/repo".into(),
                     None,
                     None,
                     PermissionMode::Auto,
-                    Some(agent::CLAUDE.into()),
+                    Some(provider.clone()),
                 )
             });
             thread.update(cx, |t, cx| {
                 t.session_id = Some("s1".into());
-                let failures = [
-                    Err(anyhow::anyhow!("disk full")),
-                    Ok(config_dir::Resume::SourceMissing("/tmp/hal-a".into())),
-                ];
-                for result in failures {
-                    let id = t.hold(
-                        Message {
-                            text: "Carry on".into(),
-                            attachments: Vec::new(),
-                            envelope: Envelope::default(),
-                            submitted_at_ms: None,
-                            delivery: None,
-                            unconfirmed: false,
-                        },
-                        Foreground::Keep,
-                        cx,
-                    );
+                let state = serde_json::json!({"config_dir": "/tmp/hal-a"});
+                t.session_state = Some(state.clone());
+                for why in ["disk full", "its session isn't in /tmp/hal-a"] {
+                    let id = t.hold(carry_on(), Foreground::Keep, cx);
                     t.resume_pending = Some(id);
-                    t.resume_ready("/tmp/hal-b".into(), result, cx);
+                    t.resume_ready(None, Err(why.into()), cx);
                     assert_eq!(t.resume_pending, None);
                     assert_eq!(t.resume_prepared, None, "the next send tries again");
+                    assert_eq!(t.session_state.as_ref(), Some(&state), "its state stays");
                     assert_eq!(t.outbox.len(), 1);
                     assert!(t.outbox[0].sendable());
                     assert!(users(t).is_empty());
                     assert!(matches!(
                         t.items.last().map(|i| &i.kind),
-                        Some(ItemKind::Notice { error: true, text, .. }) if text.contains("still queued")
+                        Some(ItemKind::Notice { error: true, text, .. })
+                            if text.contains("still queued") && text.contains(why)
                     ));
-                    // It would be brought over again before it's sent.
+                    // It would be prepared again before it's sent.
                     assert_eq!(t.resume_to_prepare(cx).as_deref(), Some("s1"));
                     t.outbox.clear();
                 }
             });
+            agent::plugins::unload_for_test(&provider);
+            agent::plugins::forget(&provider);
         });
+    }
+
+    /// Sending on a thread whose provider prepares asks it first, and the
+    /// message waits; when the provider can't be reached at all (here no
+    /// plugin runs to take the request) the message stays queued with a
+    /// notice, and nothing else changes.
+    #[gpui::test]
+    fn a_send_waits_for_the_provider_to_prepare(cx: &mut gpui::TestAppContext) {
+        let (provider, thread) = cx.update(|cx| {
+            let provider = preparing_provider(cx);
+            let thread = cx.new(|_| {
+                Thread::with_provider(
+                    "/repo".into(),
+                    Some(format!("{provider}:m1")),
+                    None,
+                    PermissionMode::Auto,
+                    Some(provider.clone()),
+                )
+            });
+            thread.update(cx, |t, cx| {
+                t.session_id = Some("s1".into());
+                t.send("Carry on".into(), Vec::new(), cx);
+                assert!(t.resume_pending.is_some(), "held while the provider prepares");
+                assert!(users(t).is_empty());
+            });
+            (provider, thread)
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            thread.read_with(cx, |t, _| {
+                assert_eq!(t.resume_pending, None);
+                assert_eq!((t.outbox.len(), users(t).len()), (1, 0));
+                assert!(matches!(
+                    t.items.last().map(|i| &i.kind),
+                    Some(ItemKind::Notice { error: true, text, .. })
+                        if text.contains("still queued")
+                ));
+            });
+            agent::plugins::unload_for_test(&provider);
+            agent::plugins::forget(&provider);
+        });
+    }
+
+    /// With its CLI missing (the provider unavailable), nothing is prepared:
+    /// the start refuses on its own.
+    #[test]
+    fn nothing_is_prepared_while_the_provider_is_unavailable() {
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            let provider = preparing_provider(cx);
+            agent::plugins::provide(&provider, r#"{"name":"Prep","prepares":true}"#).unwrap();
+            let mut t = Thread::with_provider(
+                "/repo".into(),
+                None,
+                None,
+                PermissionMode::Auto,
+                Some(provider.clone()),
+            );
+            t.session_id = Some("s1".into());
+            assert_eq!(t.resume_to_prepare(cx), None);
+            agent::plugins::unload_for_test(&provider);
+            agent::plugins::forget(&provider);
+        });
+    }
+
+    /// Moving to another account: on success the session's new state is
+    /// recorded, the account set and a divider written; on failure (no
+    /// plugin takes the request here) the account and state stay and there's
+    /// no divider, only a notice.
+    #[gpui::test]
+    fn an_account_move_commits_only_once_the_provider_prepared(cx: &mut gpui::TestAppContext) {
+        let (provider, thread) = cx.update(|cx| {
+            let provider = preparing_provider(cx);
+            let thread = cx.new(|_| {
+                Thread::with_provider(
+                    "/repo".into(),
+                    None,
+                    None,
+                    PermissionMode::Auto,
+                    Some(provider.clone()),
+                )
+            });
+            thread.update(cx, |t, cx| {
+                t.session_id = Some("s1".into());
+                t.account = Some("main".into());
+                t.session_state = Some(serde_json::json!({"config_dir": "/a"}));
+                t.set_account(Some("work".into()), cx);
+                assert_eq!(t.account.as_deref(), Some("main"), "not before it's prepared");
+            });
+            (provider, thread)
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            thread.update(cx, |t, cx| {
+                assert_eq!(t.account.as_deref(), Some("main"));
+                assert_eq!(t.session_state, Some(serde_json::json!({"config_dir": "/a"})));
+                assert!(
+                    !t.items.iter().any(|i| matches!(i.kind, ItemKind::Notice { divider: true, .. }))
+                );
+                assert!(matches!(
+                    t.items.last().map(|i| &i.kind),
+                    Some(ItemKind::Notice { error: true, text, .. })
+                        if text.starts_with("Couldn't move this thread")
+                ));
+
+                // What a successful answer does.
+                let state = serde_json::json!({"config_dir": "/b"});
+                t.account_moved(Some("work".into()), Some(state.clone()), cx);
+                assert_eq!(t.account.as_deref(), Some("work"));
+                assert_eq!(t.session_state, Some(state));
+                assert!(matches!(
+                    t.items.last().map(|i| &i.kind),
+                    Some(ItemKind::Notice { divider: true, text, .. }) if text.starts_with("Moved to Prep")
+                ));
+                assert_eq!(t.resume_to_prepare(cx), None, "prepared for the new account");
+            });
+            agent::plugins::unload_for_test(&provider);
+            agent::plugins::forget(&provider);
+        });
+    }
+
+    /// While a message waits for its session to be prepared, a move to
+    /// another account is refused with a notice, so the two can't
+    /// interleave; once the preparation is done, the move goes ahead.
+    #[gpui::test]
+    fn an_account_move_waits_for_a_resume_preparation(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let provider = preparing_provider(cx);
+            let thread = |_: &mut Context<Thread>| {
+                Thread::with_provider(
+                    "/repo".into(),
+                    None,
+                    None,
+                    PermissionMode::Auto,
+                    Some(provider.clone()),
+                )
+            };
+            cx.new(thread).update(cx, |t, cx| {
+                t.session_id = Some("s1".into());
+                t.account = Some("main".into());
+                let id = t.hold(carry_on(), Foreground::Keep, cx);
+                t.resume_pending = Some(id);
+                t.set_account(Some("work".into()), cx);
+                assert_eq!(t.account.as_deref(), Some("main"));
+                assert_eq!(t.resume_pending, Some(id), "the preparation goes on");
+                let refusal = |t: &Thread| {
+                    t.items
+                        .iter()
+                        .filter(|i| {
+                            matches!(&i.kind, ItemKind::Notice { error: true, text, .. }
+                                if text.starts_with("This thread is getting its session ready"))
+                        })
+                        .count()
+                };
+                assert!(matches!(
+                    t.items.last().map(|i| &i.kind),
+                    Some(ItemKind::Notice { error: true, divider: false, text })
+                        if text.starts_with("This thread is getting its session ready")
+                ));
+
+                // Prepared: the move starts (and commits once the provider answers).
+                t.resume_pending = None;
+                let items = t.items.len();
+                t.set_account(Some("work".into()), cx);
+                assert_eq!(refusal(t), 1, "no new refusal");
+                assert_eq!(t.items.len(), items);
+                assert_eq!(t.account.as_deref(), Some("main"), "not before it's prepared");
+            });
+            agent::plugins::unload_for_test(&provider);
+            agent::plugins::forget(&provider);
+        });
+    }
+
+    /// An older hal.claude doesn't prepare: the host's copy answers instead,
+    /// in the same words (remove with `claude_settings`).
+    #[test]
+    fn the_host_copy_answers_for_an_older_plugin() {
+        let root = std::env::temp_dir().join(format!("hal-legacy-{}", uuid::Uuid::new_v4()));
+        let (a, b) = (root.join("a"), root.join("b"));
+        std::fs::create_dir_all(a.join("projects/-x")).unwrap();
+        std::fs::write(a.join("projects/-x/s1.jsonl"), "turn\n").unwrap();
+        let old = Some(serde_json::json!({"config_dir": a, "other": 1}));
+        let copied =
+            legacy_prepared("t", config_dir::prepare_resume("s1", Some(&a), &b), old.clone(), &b);
+        assert_eq!(copied, Ok(serde_json::json!({"config_dir": b, "other": 1})));
+        assert!(b.join("projects/-x/s1.jsonl").is_file());
+        // The folder it last ran in lost it: an error, nothing copied.
+        std::fs::remove_dir_all(&a).unwrap();
+        let gone = legacy_prepared("t", config_dir::prepare_resume("s1", Some(&a), &b), old, &b);
+        assert!(gone.is_err_and(|why| why.contains("the Claude config folder it last ran in")));
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     fn unconfirmed(id: u64, text: &str) -> Outgoing {
@@ -10604,13 +10860,14 @@ mod tests {
         let app = gpui::TestAppContext::single();
         let scratch = std::env::temp_dir().join(format!("hal-send-again-{}", uuid::Uuid::new_v4()));
         app.update(|cx| {
+            let provider = preparing_provider(cx);
             let thread = cx.new(|_| {
                 Thread::with_provider(
                     "/repo".into(),
-                    None,
+                    Some(format!("{provider}:m1")),
                     None,
                     PermissionMode::Auto,
-                    Some(agent::CLAUDE.into()),
+                    Some(provider.clone()),
                 )
             });
             thread.update(cx, |t, cx| {
@@ -10644,13 +10901,15 @@ mod tests {
                     t.provider_pending = None;
                     t.resume_pending = held;
                 }
-                // Brought into the folder sessions start in now (only its
-                // path is used here).
-                t.resume_ready(config_dir::default_dir(), Ok(config_dir::Resume::Ready), cx);
+                // Prepared on the account it runs on.
+                let account = t.account_id(cx);
+                t.resume_ready(account, Ok(config_dir::into_state(None, &scratch)), cx);
                 assert_eq!(users(t), ["First"]);
                 assert_eq!(t.outbox.len(), 1);
                 assert_eq!((t.outbox[0].id, t.outbox[0].unconfirmed), (1, true));
             });
+            agent::plugins::unload_for_test(&provider);
+            agent::plugins::forget(&provider);
         });
     }
 

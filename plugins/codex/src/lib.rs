@@ -596,6 +596,7 @@ fn provide(
         note: note.into(),
         models,
         echoes: false,
+        prepares: false,
         off,
         installed,
         imports_skills: true,

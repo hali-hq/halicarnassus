@@ -521,6 +521,26 @@ pub struct ProviderInfo {
     /// Why its sessions can't resume in another folder, if they can't: a
     /// started thread on it can't move (see `Thread::can_move_to`).
     pub cant_move: Option<String>,
+    /// It answers `agent.prepare` ([`PrepareRequest`]): the host asks it
+    /// before resuming a session, and before moving one to another account.
+    pub prepares: bool,
+}
+
+/// How a provider plugin is asked to make a session resumable on an account
+/// (`agent.prepare [request, prepare-request]`), before the host resumes it
+/// or moves it to that account. The plugin answers on the request's id with
+/// [`AgentEvent::SessionState`] (the session's new state) or
+/// [`AgentEvent::CommandFailed`] (why it can't, in a sentence).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PrepareRequest {
+    /// The session to resume ([`AgentEvent::SessionInfo`]'s `session_id`).
+    pub resume: String,
+    /// The account it will run on (`None`: the default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    /// The last [`AgentEvent::SessionState`] the provider sent for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_state: Option<Value>,
 }
 
 /// How a provider plugin is asked to start a thread's agent (`agent.start`).
@@ -1080,6 +1100,14 @@ mod tests {
         ]
     }
 
+    fn prepare_request() -> PrepareRequest {
+        PrepareRequest {
+            resume: "s".into(),
+            account: Some("work".into()),
+            session_state: Some(json!({"config_dir": "/c"})),
+        }
+    }
+
     fn start_request() -> StartRequest {
         StartRequest {
             cwd: "/p".into(),
@@ -1146,6 +1174,7 @@ mod tests {
             ("agent-events.json", serde_json::to_value(every_event()).unwrap()),
             ("agent-commands.json", serde_json::to_value(every_command()).unwrap()),
             ("agent-start.json", serde_json::to_value(start_request()).unwrap()),
+            ("agent-prepare.json", serde_json::to_value(prepare_request()).unwrap()),
         ];
         for (name, value) in fixtures {
             let path = dir.join(name);

@@ -296,6 +296,7 @@ impl Claude {
             available,
             installed: self.discovery.installed,
             cant_move: None,
+            prepares: true,
             off: !self.enabled,
             echoes: true,
             fast_model,

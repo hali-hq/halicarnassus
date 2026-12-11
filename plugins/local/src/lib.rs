@@ -1786,6 +1786,7 @@ fn provider_info(
         note,
         models,
         echoes: true,
+        prepares: false,
         off,
         installed,
         imports_skills: false,
