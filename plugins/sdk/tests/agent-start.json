@@ -57,5 +57,8 @@
       ]
     }
   },
-  "account": "work"
+  "account": "work",
+  "session_state": {
+    "config_dir": "/c"
+  }
 }

@@ -288,6 +288,7 @@ impl Replay {
             provider: Some(provider_id.to_owned()),
             session: Some(offer.id.clone()),
             claude_config_dir: None,
+            session_state: None,
             items: self.items,
         })
     }

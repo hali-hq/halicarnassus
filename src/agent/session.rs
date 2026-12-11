@@ -50,6 +50,9 @@ pub struct StartConfig {
     pub worktree: Option<String>,
     /// The thread's Claude account, if it names one (`claude::accounts`).
     pub account: Option<String>,
+    /// With `resume`: the provider's state for that session
+    /// ([`AgentEvent::SessionState`]).
+    pub session_state: Option<serde_json::Value>,
     /// Added to the agent's system prompt.
     pub append_system_prompt: Option<String>,
     /// Extra environment for the agent (and so for its tools).
@@ -112,6 +115,7 @@ impl StartConfig {
             append_system_prompt: self.append_system_prompt.clone(),
             env: self.env.iter().cloned().collect(),
             account: self.account.clone(),
+            session_state: self.session_state.clone(),
             hal: HalTools {
                 thread: self.hal.thread.clone(),
                 mcp: crate::plugins::skill::hal_mcp_server(&self.hal.thread),
@@ -235,6 +239,7 @@ mod tests {
             resume: None,
             fork_session: false,
             resume_at: None,
+            session_state: None,
             worktree: None,
             account: None,
             append_system_prompt: None,
@@ -269,6 +274,7 @@ mod tests {
             resume: None,
             fork_session: false,
             resume_at: None,
+            session_state: None,
             worktree: None,
             account: None,
             append_system_prompt: None,

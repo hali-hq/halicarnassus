@@ -31,6 +31,17 @@ pub struct PastSession {
     pub effort: Option<String>,
     /// The provider's id for it (what it resumes by).
     pub session: String,
+    /// The provider's state for it ([`AgentEvent::SessionState`]), given
+    /// back to a fork from its part of the conversation. `None` for one
+    /// saved before states were kept.
+    ///
+    /// [`AgentEvent::SessionState`]: crate::agent::protocol::AgentEvent::SessionState
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<Value>,
+    /// The thread's account when it was handed over, which a fork from its
+    /// part goes back to. `None`: saved before accounts were kept here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
 }
 
 /// How much of the transcript a recap holds, in bytes of UTF-8 (about four

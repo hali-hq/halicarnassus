@@ -35,6 +35,27 @@ pub fn default_dir() -> PathBuf {
     std::env::var_os(ENV).filter(|v| !v.is_empty()).map(PathBuf::from).unwrap_or_else(cli_default)
 }
 
+/// The key a Claude session's provider state (`Thread::session_state`)
+/// names its config folder by.
+const STATE_KEY: &str = "config_dir";
+
+/// The config folder a Claude session's provider state names: the folder
+/// it last ran in. `None` for a session that didn't record one.
+pub fn from_state(state: Option<&serde_json::Value>) -> Option<PathBuf> {
+    state?.get(STATE_KEY)?.as_str().filter(|s| !s.is_empty()).map(PathBuf::from)
+}
+
+/// `state` (another session state, or none) with its config folder set to
+/// `dir`; whatever else it holds stays.
+pub fn into_state(state: Option<serde_json::Value>, dir: &Path) -> serde_json::Value {
+    let mut map = match state {
+        Some(serde_json::Value::Object(map)) => map,
+        _ => serde_json::Map::new(),
+    };
+    map.insert(STATE_KEY.to_owned(), dir.to_string_lossy().into_owned().into());
+    serde_json::Value::Object(map)
+}
+
 /// `raw` with a leading `~` as the home folder.
 pub fn expand(raw: &str) -> PathBuf {
     let path = match raw.strip_prefix('~') {

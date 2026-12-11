@@ -278,5 +278,15 @@
   {
     "type": "exited",
     "code": 1
+  },
+  {
+    "type": "session_state",
+    "state": {
+      "config_dir": "/c"
+    }
+  },
+  {
+    "type": "work_dir",
+    "path": "/p/sub"
   }
 ]

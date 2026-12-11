@@ -379,7 +379,13 @@ impl Import {
             effort: record.and_then(|r| r.effort.clone()),
             provider: None,
             session: Some(session.id),
-            claude_config_dir: Some(session.config_dir),
+            // Both: a host that hasn't restarted since this importer was
+            // swapped in reads only the first.
+            claude_config_dir: Some(session.config_dir.clone()),
+            session_state: Some(json::Value::Object(std::collections::BTreeMap::from([(
+                "config_dir".to_owned(),
+                json::Value::String(session.config_dir),
+            )]))),
             cwd: session.cwd,
             items: read.items,
         })
@@ -976,3 +982,31 @@ impl Plugin for Import {
 }
 
 export_plugin!(Import, worker: background::Background);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The session's config folder goes to the host as the session's state,
+    /// as it is: a folder outside the home folder too.
+    #[test]
+    fn a_session_hands_over_its_config_folder_as_its_state() {
+        let mut reader = Reader::default();
+        reader.feed(
+            br#"{"parentUuid":null,"type":"user","message":{"role":"user","content":"hi"},"uuid":"u1","cwd":"/p"}"#,
+        );
+        let session = Session {
+            id: "s1".into(),
+            cwd: "/p".into(),
+            config_dir: "/Volumes/Work/claude-config".into(),
+            first_prompt: "hi".into(),
+            ..Session::default()
+        };
+        let conversation = Import::conversation(&Scanner::default(), session, reader).unwrap();
+        let state = conversation.session_state.expect("a state");
+        let dir = state.get("config_dir").and_then(json::Value::as_str);
+        assert_eq!(dir, Some("/Volumes/Work/claude-config"));
+        assert_eq!(conversation.claude_config_dir.as_deref(), Some("/Volumes/Work/claude-config"));
+        assert_eq!(conversation.session.as_deref(), Some("s1"));
+    }
+}

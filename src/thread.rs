@@ -812,9 +812,11 @@ pub struct Thread {
     /// move it back to the foreground.
     background: bool,
     context_poll: ContextPoll,
-    /// The Claude config folder the session last ran in (see
-    /// `claude::config_dir`).
-    claude_config_dir: Option<PathBuf>,
+    /// The provider's own state for the session
+    /// ([`AgentEvent::SessionState`]), given back when it resumes. For
+    /// Claude it names the config folder the session last ran in (see
+    /// [`config_dir::from_state`]).
+    session_state: Option<serde_json::Value>,
     /// The Claude account it runs on (`claude::accounts`). `None` until its
     /// first Claude launch pins it: read it through [`Thread::account_id`].
     /// One that's gone: the default.
@@ -923,6 +925,8 @@ pub struct Thread {
     _ticker: Option<Task<()>>,
     /// The running [`Thread::refresh_location`].
     _location: Option<Task<()>>,
+    /// The running [`Thread::refresh_checkout`].
+    _checkout: Option<Task<()>>,
 }
 
 /// What [`Thread::imported`] makes a thread from.
@@ -936,8 +940,9 @@ pub struct ImportedThread {
     pub provider: Option<String>,
     /// The session to carry on from (forked on the first message).
     pub session: Option<String>,
-    /// Where a Claude Code session's transcript is.
-    pub claude_config_dir: Option<PathBuf>,
+    /// The provider's state for `session` (for Claude: where its transcript
+    /// is, see [`config_dir::from_state`]).
+    pub session_state: Option<serde_json::Value>,
     pub created_at: u64,
     pub updated_at: u64,
     pub origin: ImportOrigin,
@@ -1181,7 +1186,7 @@ impl Thread {
             secret_requests: 0,
             background: false,
             context_poll: ContextPoll::default(),
-            claude_config_dir: None,
+            session_state: None,
             account: None,
             outbox: Vec::new(),
             in_flight: Vec::new(),
@@ -1229,6 +1234,7 @@ impl Thread {
             _events: None,
             _ticker: None,
             _location: None,
+            _checkout: None,
         }
     }
 
@@ -1315,7 +1321,7 @@ impl Thread {
         thread.fork_pending =
             setup.session.is_some() && thread.provider.as_deref() != Some("hal.antigravity");
         thread.session_id = setup.session;
-        thread.claude_config_dir = setup.claude_config_dir;
+        thread.session_state = setup.session_state;
         thread.created_at = setup.created_at;
         thread.updated_at = setup.updated_at;
         thread.imported = Some(setup.origin);
@@ -1640,7 +1646,14 @@ impl Thread {
         thread.background = snapshot.background;
         thread.finished_unseen = snapshot.finished_unseen && !snapshot.background;
         thread.asked = snapshot.asked.filter(|_| !snapshot.background);
-        thread.claude_config_dir = snapshot.claude_config_dir;
+        // Saved before session states: a Claude session's folder becomes
+        // its state.
+        thread.session_state = snapshot.session_state.or_else(|| {
+            let dir = snapshot
+                .claude_config_dir
+                .filter(|_| thread.provider.as_deref() == Some(agent::CLAUDE))?;
+            Some(config_dir::into_state(None, &dir))
+        });
         thread.account = snapshot.account;
         thread.work_dir = snapshot.work_dir;
         thread.moved_from = snapshot.moved_from;
@@ -1790,7 +1803,8 @@ impl Thread {
             rules: &self.rules,
             context: self.context.as_ref(),
             compactions: self.compactions,
-            claude_config_dir: self.claude_config_dir.as_deref(),
+            claude_config_dir: self.claude_config_dir(),
+            session_state: self.session_state.as_ref(),
             account: self.account.as_deref(),
             work_dir: self.work_dir.as_deref(),
             moved_from: self.moved_from.as_deref(),
@@ -1850,12 +1864,12 @@ impl Thread {
     /// newer call replaces one still running.
     pub fn refresh_location(&mut self, cx: &mut Context<Self>) {
         if self.provider.as_deref() != Some(agent::CLAUDE) {
-            self.update_checkout(false, cx);
+            self.refresh_checkout(false, cx);
             return;
         }
         let session = self.session_id.clone();
         let known = self.transcript.clone();
-        let config = self.claude_config_dir.clone().unwrap_or_else(|| self.claude_dir(cx));
+        let config = self.claude_config_dir().unwrap_or_else(|| self.claude_dir(cx));
         self._location = Some(cx.spawn(async move |this, cx| {
             let lookup = session.clone();
             let (transcript, dir) = cx
@@ -1868,6 +1882,10 @@ impl Thread {
                 })
                 .await;
             // The thread may be gone; nothing to bring up to date then.
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "fails only once the thread is gone"
+            )]
             let _ = this.update(cx, |thread, cx| {
                 // A new session started meanwhile: this transcript is stale.
                 if thread.session_id != session {
@@ -1876,7 +1894,7 @@ impl Thread {
                 thread.transcript = transcript;
                 match dir {
                     Some(dir) => thread.set_work_dir(dir, cx),
-                    None => thread.update_checkout(false, cx),
+                    None => thread.refresh_checkout(false, cx),
                 }
             });
         }));
@@ -1894,12 +1912,42 @@ impl Thread {
             self.work_dir = dir;
             self.persist_dirty = true;
         }
-        self.update_checkout(moved, cx);
+        self.refresh_checkout(moved, cx);
+    }
+
+    /// [`Thread::update_checkout`] with git's files read in the background,
+    /// for what agents' events bring (after every batch of tool results): a
+    /// moved folder is told at once, a changed checkout once it's read. A
+    /// newer call replaces one still running.
+    fn refresh_checkout(&mut self, moved: bool, cx: &mut Context<Self>) {
+        if moved {
+            cx.emit(ThreadEvent::MetadataChanged);
+        }
+        let dir = self.work_dir().to_path_buf();
+        self._checkout = Some(cx.spawn(async move |this, cx| {
+            let lookup = dir.clone();
+            let checkout = cx.background_spawn(async move { git::checkout(&lookup) }).await;
+            // The thread may be gone; nothing to bring up to date then.
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "fails only once the thread is gone"
+            )]
+            let _ = this.update(cx, |thread, cx| {
+                // Moved again meanwhile: a newer read follows.
+                if thread.work_dir() != dir || thread.checkout == checkout {
+                    return;
+                }
+                thread.checkout = checkout;
+                cx.emit(ThreadEvent::MetadataChanged);
+            });
+        }));
     }
 
     /// Re-read the checkout `work_dir()` is in; tell observers if it or
     /// (`moved`) the folder changed.
     fn update_checkout(&mut self, moved: bool, cx: &mut Context<Self>) {
+        // Read now: a background read still running is older.
+        self._checkout = None;
         let checkout = git::checkout(self.work_dir());
         if moved || checkout != self.checkout {
             self.checkout = checkout;
@@ -3135,7 +3183,7 @@ impl Thread {
     /// The Claude account it runs on: the one it names, else the one it's
     /// pinned to at its next launch ([`accounts::pinned`]).
     pub fn account_id(&self, cx: &App) -> Option<String> {
-        accounts::pinned(self.account.as_deref(), self.claude_config_dir.as_deref(), cx)
+        accounts::pinned(self.account.as_deref(), self.claude_config_dir().as_deref(), cx)
     }
 
     /// Store [`Thread::account_id`] if it names no account yet, so a new
@@ -3166,7 +3214,21 @@ impl Thread {
     /// The account it runs on, as a remote client sees it
     /// ([`accounts::remote_account`]).
     pub fn remote_account(&self, cx: &App) -> Option<hal_remote_proto::Account> {
-        accounts::remote_account(self.account.as_deref(), self.claude_config_dir.as_deref(), cx)
+        accounts::remote_account(self.account.as_deref(), self.claude_config_dir().as_deref(), cx)
+    }
+
+    /// The session state a start gives the provider: only with the session
+    /// it resumes (or forks), none for a new one.
+    fn resume_state(&self) -> Option<serde_json::Value> {
+        self.session_state.clone().filter(|_| self.session_id.is_some())
+    }
+
+    /// The Claude config folder its session last ran in, from the session
+    /// state (see [`config_dir::from_state`]).
+    fn claude_config_dir(&self) -> Option<PathBuf> {
+        let state =
+            self.session_state.as_ref().filter(|_| self.provider.as_deref() == Some(agent::CLAUDE));
+        config_dir::from_state(state)
     }
 
     /// The Claude config folder its account runs in (`claude::accounts`).
@@ -3191,7 +3253,7 @@ impl Thread {
     fn prepare_resume(&mut self, session_id: String, id: u64, cx: &mut Context<Self>) {
         self.resume_pending = Some(id);
         let target = self.claude_dir(cx);
-        let recorded = self.claude_config_dir.clone();
+        let recorded = self.claude_config_dir();
         let task = cx.background_spawn({
             let target = target.clone();
             async move { config_dir::prepare_resume(&session_id, recorded.as_deref(), &target) }
@@ -4503,7 +4565,7 @@ impl Thread {
             self.retire_unavailable_session(cx);
         }
         let target = accounts::dir_for(account.as_deref(), cx);
-        let recorded = self.claude_config_dir.clone();
+        let recorded = self.claude_config_dir();
         let copy = cx.background_spawn({
             let target = target.clone();
             async move { config_dir::prepare_resume(&session_id, recorded.as_deref(), &target) }
@@ -4542,7 +4604,7 @@ impl Thread {
         cx: &mut Context<Self>,
     ) {
         if let Some(folder) = folder {
-            self.claude_config_dir = Some(folder.clone());
+            self.session_state = Some(config_dir::into_state(self.session_state.take(), &folder));
             self.resume_prepared = Some(folder);
             let name = accounts::published(cx)
                 .and_then(|a| a.resolve(account.as_deref()).map(|a| a.name.clone()));
@@ -4839,12 +4901,15 @@ impl Thread {
         if self.session.is_some() {
             self.end_process();
         }
+        let state = self.session_state.take();
         if let (Some(provider), Some(session)) = (self.provider.clone(), self.session_id.take()) {
             self.past_sessions.push(PastSession {
                 provider,
                 model: self.model.clone(),
                 effort: self.effort.clone(),
                 session,
+                state,
+                account: self.account.clone(),
             });
         }
         // The new session starts where the old one was working (never the
@@ -4964,6 +5029,7 @@ impl Thread {
             resume_at: self.resume_at.clone().filter(|_| self.fork_pending),
             worktree: self.worktree.clone(),
             account: self.account.clone(),
+            session_state: self.resume_state(),
             // Which app this is and what it draws, then (for Customize
             // threads) the plugin brief, then whatever the plugin that
             // started it asked for.
@@ -4992,8 +5058,14 @@ impl Thread {
         self.context_poll = ContextPoll::default();
         self.stderr_tail.clear();
         self.listen(session, events, cx);
-        if self.claude_config_dir != claude_dir {
-            self.claude_config_dir = claude_dir;
+        // A new session has no state yet; Claude's records the config
+        // folder it runs in.
+        let mut state = config.session_state;
+        if let Some(dir) = claude_dir {
+            state = Some(config_dir::into_state(state, &dir));
+        }
+        if self.session_state != state {
+            self.session_state = state;
             self.persist_dirty = true;
         }
         Ok(())
@@ -5678,6 +5750,21 @@ impl Thread {
             // Only the probe asks for these (`project::ensure`).
             // The session keeps it (see `AgentSession::pid`).
             AgentEvent::Skills { names } => self.session_skills = Some(names),
+            AgentEvent::SessionState { state } => {
+                let state = Some(state).filter(|s| !s.is_null());
+                if self.session_state != state {
+                    self.session_state = state;
+                    self.persist_dirty = true;
+                }
+            }
+            AgentEvent::WorkDir { path } => {
+                let dir = PathBuf::from(&path);
+                if dir.is_absolute() {
+                    self.set_work_dir(dir, cx);
+                } else {
+                    log!("[thread {}] ignored a work folder that isn't absolute: {path}", self.id);
+                }
+            }
             AgentEvent::ProcessStarted { .. } => {}
             AgentEvent::Exited { code } => {
                 self.session = None;
@@ -6631,7 +6718,7 @@ mod tests {
             publish("main", cx);
             let ran = cx.new(|_| {
                 let mut t = started_on_claude();
-                t.claude_config_dir = Some("/hal-a".into());
+                t.session_state = Some(config_dir::into_state(None, Path::new("/hal-a")));
                 t
             });
             let fresh = cx.new(|_| started_on_claude());
@@ -6684,7 +6771,7 @@ mod tests {
             );
             cx.new(|_| {
                 let mut t = started_on_claude();
-                t.claude_config_dir = Some(main.clone());
+                t.session_state = Some(config_dir::into_state(None, &main));
                 t
             })
         });
@@ -6696,7 +6783,7 @@ mod tests {
         app.update(|cx| {
             let t = thread.read(cx);
             assert_eq!(t.account.as_deref(), Some("work"));
-            assert_eq!(t.claude_config_dir.as_deref(), Some(work.as_path()));
+            assert_eq!(t.claude_config_dir().as_deref(), Some(work.as_path()));
             assert!(t.resume_to_prepare(cx).is_none(), "the next message resumes there");
             let last = t.history().unwrap().last().map(|i| &i.kind);
             assert!(matches!(last, Some(ItemKind::Notice { text, divider: true, .. })
@@ -6728,7 +6815,11 @@ mod tests {
             let thread = cx.new(|_| started_on_claude());
             thread.update(cx, |t, cx| {
                 t.work_dir = Some("/repo/.hal/worktrees/w".into());
+                t.account = Some("work".into());
+                let claude_state = config_dir::into_state(None, Path::new("/hal-b"));
+                t.session_state = Some(claude_state.clone());
                 t.set_model(Some("hal.codex:gpt-5.5".into()), cx).unwrap();
+                assert_eq!(t.session_state, None, "the new session starts without one");
                 assert_eq!(t.provider.as_deref(), Some("hal.codex"));
                 assert_eq!(t.model.as_deref(), Some("hal.codex:gpt-5.5"));
                 assert_eq!(t.session_id, None);
@@ -6744,6 +6835,8 @@ mod tests {
                         model: Some("hal.claude:opus".into()),
                         effort: None,
                         session: "s1".into(),
+                        state: Some(claude_state),
+                        account: Some("work".into()),
                     }]
                 );
                 // It's saved, and loads still waiting to send the recap.
@@ -6751,6 +6844,20 @@ mod tests {
                 let loaded = Thread::from_snapshot(serde_json::from_slice(&bytes).unwrap());
                 assert!(loaded.handover_pending);
                 assert_eq!(loaded.past_sessions, t.past_sessions);
+                // Codex runs a session with a state of its own, then the
+                // thread goes back to Claude: a new session with a recap,
+                // on the thread's account, with no state yet.
+                t.session_id = Some("c1".into());
+                t.session_state = Some(serde_json::json!({"rollout": "/r"}));
+                t.handover_pending = false;
+                t.set_model(Some("hal.claude:opus".into()), cx).unwrap();
+                assert_eq!(t.provider.as_deref(), Some(agent::CLAUDE));
+                assert!(t.handover_pending && t.session_id.is_none());
+                assert_eq!(t.session_state, None);
+                assert_eq!(t.account.as_deref(), Some("work"));
+                let codex = &t.past_sessions[1];
+                assert_eq!(codex.session, "c1");
+                assert_eq!(codex.state, Some(serde_json::json!({"rollout": "/r"})));
             });
         });
     }
@@ -9158,6 +9265,137 @@ mod tests {
         });
     }
 
+    /// A thread saved before session states: a Claude thread's config
+    /// folder becomes its session's state, and saving writes the folder
+    /// back for older builds. Without one (or on another provider) there's
+    /// no state.
+    #[test]
+    fn an_old_saved_thread_reads_its_config_folder_as_its_state() {
+        let mut saved = reload(&started_on_claude());
+        saved.claude_config_dir = Some("/hal-a".into());
+        let t = Thread::from_snapshot(saved);
+        assert_eq!(t.session_state, Some(serde_json::json!({"config_dir": "/hal-a"})));
+        assert_eq!(t.claude_config_dir(), Some(PathBuf::from("/hal-a")));
+        let again = reload(&t);
+        assert_eq!(again.claude_config_dir, Some(PathBuf::from("/hal-a")));
+        assert_eq!(again.session_state, t.session_state);
+        // None recorded: none, and Claude's own lookup stays the fallback.
+        let t = Thread::from_snapshot(reload(&started_on_claude()));
+        assert_eq!((t.claude_config_dir(), t.session_state), (None, None));
+        // Left over from a Claude session handed to Codex in an older build.
+        let mut codex = reload(&started_on_claude());
+        codex.provider = Some("hal.codex".into());
+        codex.claude_config_dir = Some("/hal-a".into());
+        assert_eq!(Thread::from_snapshot(codex).session_state, None);
+    }
+
+    /// An imported Claude session keeps the folder its importer named, one
+    /// outside the home folder too.
+    #[test]
+    fn an_imported_session_keeps_its_state() {
+        let state = config_dir::into_state(None, Path::new("/Volumes/Work/claude-config"));
+        let thread = Thread::imported(ImportedThread {
+            cwd: "/repo".into(),
+            title: None,
+            model: None,
+            effort: None,
+            mode: PermissionMode::Auto,
+            provider: None,
+            session: Some("s1".into()),
+            session_state: Some(state.clone()),
+            created_at: 1,
+            updated_at: 1,
+            origin: crate::import::ImportOrigin {
+                plugin: "hal.import".into(),
+                id: "x".into(),
+                session: None,
+            },
+            items: Vec::new(),
+        });
+        assert_eq!(thread.claude_config_dir(), Some(PathBuf::from("/Volumes/Work/claude-config")));
+        assert!(thread.fork_pending);
+        assert_eq!(thread.session_state, Some(state));
+    }
+
+    /// The state goes with a start only when it resumes the session it
+    /// belongs to.
+    #[test]
+    fn a_start_gets_the_state_only_with_its_session() {
+        let mut t = started_on_claude();
+        let state = serde_json::json!({"config_dir": "/c"});
+        t.session_state = Some(state.clone());
+        assert_eq!(t.resume_state(), Some(state));
+        t.session_id = None;
+        assert_eq!(t.resume_state(), None);
+    }
+
+    /// A provider's state for its session replaces the last one, and `null`
+    /// clears it.
+    #[test]
+    fn a_session_state_event_replaces_the_state() {
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            let thread = cx.new(|_| started_on_claude());
+            thread.update(cx, |t, cx| {
+                t.persist_dirty = false;
+                let state = serde_json::json!({"config_dir": "/hal-b", "extra": 1});
+                t.handle_event(0, AgentEvent::SessionState { state: state.clone() }, cx);
+                assert_eq!(t.session_state, Some(state));
+                assert!(t.persist_dirty);
+                t.handle_event(0, AgentEvent::SessionState { state: serde_json::Value::Null }, cx);
+                assert_eq!(t.session_state, None);
+            });
+        });
+    }
+
+    /// A work-dir event moves the thread's folder; one naming the folder it
+    /// is in moves nothing but still reads the branch again.
+    #[test]
+    fn a_work_dir_event_moves_the_folder_and_refreshes_the_branch() {
+        let repo = std::env::temp_dir().join(format!("hal-work-dir-{}", uuid::Uuid::new_v4()));
+        let sub = repo.join("sub");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        let app = gpui::TestAppContext::single();
+        let thread = app.update(|cx| {
+            let thread = cx.new(|_| {
+                Thread::with_provider(
+                    repo.clone(),
+                    None,
+                    None,
+                    PermissionMode::Auto,
+                    Some("hal.codex".into()),
+                )
+            });
+            thread.update(cx, |t, cx| {
+                // Stale: the same folder reads it again.
+                t.checkout = None;
+                t.persist_dirty = false;
+                let path = repo.display().to_string();
+                t.handle_event(0, AgentEvent::WorkDir { path }, cx);
+                assert_eq!(t.work_dir, None);
+                assert!(!t.persist_dirty, "nothing moved");
+            });
+            thread
+        });
+        app.run_until_parked();
+        app.update(|cx| {
+            thread.update(cx, |t, cx| {
+                assert!(t.checkout.is_some(), "the branch is read again");
+                // Not a folder it can be in: dropped.
+                t.handle_event(0, AgentEvent::WorkDir { path: "sub".into() }, cx);
+                assert_eq!((t.work_dir.as_ref(), t.persist_dirty), (None, false));
+                let path = sub.display().to_string();
+                t.handle_event(0, AgentEvent::WorkDir { path }, cx);
+                assert_eq!(t.work_dir.as_deref(), Some(sub.as_path()));
+                assert_eq!(t.work_dir(), sub);
+                assert!(t.persist_dirty);
+            });
+        });
+        std::fs::remove_dir_all(&repo).unwrap();
+    }
+
     #[test]
     fn an_imported_thread_starts_with_everything_read() {
         let thread = Thread::imported(ImportedThread {
@@ -9168,7 +9406,7 @@ mod tests {
             mode: PermissionMode::Auto,
             provider: None,
             session: None,
-            claude_config_dir: None,
+            session_state: None,
             created_at: 1,
             updated_at: 1,
             origin: crate::import::ImportOrigin {
@@ -10297,7 +10535,7 @@ mod tests {
             thread.update(cx, |t, cx| {
                 t.session_id = Some("s1".into());
                 // Not the user's real config folder: nothing is read there.
-                t.claude_config_dir = Some(scratch.clone());
+                t.session_state = Some(config_dir::into_state(None, &scratch));
                 t.outbox.push(unconfirmed(0, "First"));
                 t.outbox.push(unconfirmed(1, "Second"));
                 t.next_outgoing_id = 2;

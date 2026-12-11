@@ -110,12 +110,28 @@ pub struct Conversation {
     #[serde(default)]
     pub session: Option<String>,
     /// For a Claude Code session: the config folder its transcript is in.
+    /// Older importers send this; newer ones send `session_state`.
     #[serde(default)]
     pub claude_config_dir: Option<PathBuf>,
+    /// The provider's state for `session` (`Thread::session_state`); for
+    /// Claude Code, `{"config_dir": …}`.
+    #[serde(default)]
+    pub session_state: Option<Value>,
     /// The transcript, as [`ImportItem`]s. Kinds the host doesn't know are
     /// skipped, so a newer SDK can send more.
     #[serde(default)]
     pub items: Vec<Value>,
+}
+
+impl Conversation {
+    /// The provider's state for its session: what the importer sent, else
+    /// (an older importer) the Claude config folder it named.
+    pub fn take_session_state(&mut self) -> Option<Value> {
+        let dir = self.claude_config_dir.take();
+        self.session_state
+            .take()
+            .or_else(|| Some(crate::claude::config_dir::into_state(None, &dir?)))
+    }
 }
 
 /// One transcript entry of a [`Conversation`].
@@ -569,6 +585,25 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    /// A session's state comes as the importer sent it; an older importer's
+    /// Claude config folder (here outside the home folder) stands in for it.
+    #[test]
+    fn a_conversation_brings_its_session_state() {
+        let parse = |value: Value| serde_json::from_value::<Conversation>(value).unwrap();
+        let mut sent = parse(json!({"cwd": "/p", "session": "s1",
+            "session_state": {"config_dir": "/Volumes/Work/claude-config"}}));
+        let state = sent.take_session_state();
+        assert_eq!(
+            crate::claude::config_dir::from_state(state.as_ref()),
+            Some(PathBuf::from("/Volumes/Work/claude-config"))
+        );
+        let mut old = parse(json!({"cwd": "/p", "session": "s1",
+            "claude_config_dir": "/Volumes/Work/claude-config"}));
+        assert_eq!(old.take_session_state(), state);
+        let mut none = parse(json!({"cwd": "/p"}));
+        assert_eq!(none.take_session_state(), None);
+    }
 
     #[test]
     fn transcript_entries_become_items() {

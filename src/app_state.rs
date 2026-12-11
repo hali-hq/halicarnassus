@@ -1887,11 +1887,12 @@ impl AppState {
     pub fn import_thread(
         &mut self,
         origin: ImportOrigin,
-        conversation: import::Conversation,
+        mut conversation: import::Conversation,
         folder: ImportFolder,
         cx: &mut Context<Self>,
     ) -> String {
         let ImportFolder { cwd, project, note } = folder;
+        let session_state = conversation.take_session_state();
         // Never a project in the scratch root: a conversation with no
         // project, in a new folder of its own (none of the app's folders
         // is an imported conversation's to keep).
@@ -1917,7 +1918,7 @@ impl AppState {
                 mode,
                 provider: conversation.provider.filter(|p| !p.is_empty()),
                 session: conversation.session.filter(|s| !s.is_empty()),
-                claude_config_dir: conversation.claude_config_dir,
+                session_state,
                 created_at,
                 updated_at,
                 origin,
@@ -3691,6 +3692,7 @@ fn cut_at(snapshot: &mut store::ThreadSnapshot, item: u64) -> Result<(), String>
     match point {
         ResumePoint::Start => {
             snapshot.session_id = None;
+            snapshot.session_state = None;
             snapshot.fork_pending = false;
             snapshot.resume_at = None;
             snapshot.checkpoint = None;
@@ -3711,6 +3713,10 @@ fn cut_at(snapshot: &mut store::ThreadSnapshot, item: u64) -> Result<(), String>
                     snapshot.provider = Some(past.provider);
                     snapshot.model = past.model;
                     snapshot.effort = past.effort;
+                    snapshot.session_state = past.state;
+                    if past.account.is_some() {
+                        snapshot.account = past.account;
+                    }
                 }
                 snapshot.handover_pending = false;
             }
@@ -3723,6 +3729,9 @@ fn cut_at(snapshot: &mut store::ThreadSnapshot, item: u64) -> Result<(), String>
     snapshot.background = false;
     snapshot.resume_pending = None;
     snapshot.skills_pending = None;
+    // The session state stands for itself now: an older build's folder
+    // (the original's current session's) mustn't seed it on load.
+    snapshot.claude_config_dir = None;
     Ok(())
 }
 
@@ -3905,15 +3914,21 @@ mod tests {
         original.model = Some("hal.codex:gpt-5.5".into());
         original.session_id = Some("c1".into());
         original.effort = Some("ultra".into());
+        original.account = Some("work".into());
+        let claude_state = serde_json::json!({"config_dir": "/hal-a"});
         original.past_sessions = vec![PastSession {
             provider: "hal.claude".into(),
             model: Some("hal.claude:opus".into()),
             effort: Some("high".into()),
             session: "s1".into(),
+            state: Some(claude_state.clone()),
+            account: Some("main".into()),
         }];
         let bytes = store::encode_thread(&original.snapshot().unwrap()).unwrap();
         let mut original: store::ThreadSnapshot = serde_json::from_slice(&bytes).unwrap();
-        for (id, fork_from) in (0..).zip([at("s1", "a1"), at("c1", "b1")]) {
+        original.session_state = Some(serde_json::json!({"rollout": "/r"}));
+        for (id, fork_from) in (0..).zip([at("s1", "a1"), at("c1", "b1"), Some(ResumePoint::Start)])
+        {
             original.items.push(Item {
                 id,
                 kind: end(),
@@ -3937,11 +3952,39 @@ mod tests {
         assert_eq!(before.effort.as_deref(), Some("high"));
         assert_eq!(before.session_id.as_deref(), Some("s1"));
         assert!(before.past_sessions.is_empty());
-        // Codex's stays on Codex.
+        // With that session's state and account.
+        assert_eq!(before.session_state, Some(claude_state));
+        assert_eq!(before.account.as_deref(), Some("main"));
+        // Codex's stays on Codex, with its own state.
         let after = fork(1);
         assert_eq!(after.provider.as_deref(), Some("hal.codex"));
         assert_eq!(after.session_id.as_deref(), Some("c1"));
         assert_eq!(after.past_sessions.len(), 1);
+        assert_eq!(after.session_state, Some(serde_json::json!({"rollout": "/r"})));
+        assert_eq!(after.account.as_deref(), Some("work"));
+        // From the start: a new session, without a state.
+        let fresh = fork(2);
+        assert_eq!((fresh.session_id, fresh.session_state), (None, None));
+        // A fork of the whole thread keeps the session and its state.
+        let mut whole: store::ThreadSnapshot =
+            serde_json::from_slice(&serde_json::to_vec(&original).unwrap()).unwrap();
+        as_fork(&mut whole, "T", 20);
+        assert_eq!(whole.session_state, Some(serde_json::json!({"rollout": "/r"})));
+        // Loaded, the fork into Claude's part reads that session's folder.
+        let folder = Thread::from_snapshot(fork(0)).snapshot().unwrap().claude_config_dir;
+        assert_eq!(folder, Some(PathBuf::from("/hal-a")));
+        // Handed over by an older build: the past session has no state, and
+        // the snapshot names another session's folder, which mustn't stand
+        // in for it.
+        original.past_sessions[0].state = None;
+        original.claude_config_dir = Some("/hal-current".into());
+        let mut old: store::ThreadSnapshot =
+            serde_json::from_slice(&serde_json::to_vec(&original).unwrap()).unwrap();
+        as_fork(&mut old, "T", 20);
+        cut_at(&mut old, 0).unwrap();
+        let bytes = store::encode_thread(&Thread::from_snapshot(old).snapshot().unwrap()).unwrap();
+        let saved: store::ThreadSnapshot = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!((saved.claude_config_dir, saved.session_state), (None, None));
     }
 
     #[test]

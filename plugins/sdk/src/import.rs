@@ -110,8 +110,13 @@ pub struct Conversation {
     /// all there is, and the thread's first message starts a new session.
     pub session: Option<String>,
     /// For a Claude Code session: the config folder its transcript is in
-    /// (`~/.claude`, or whatever `CLAUDE_CONFIG_DIR` was).
+    /// (`~/.claude`, or whatever `CLAUDE_CONFIG_DIR` was). Older apps read
+    /// only this; send `session_state` too.
     pub claude_config_dir: Option<String>,
+    /// The provider's own state for `session`, as its provider plugin
+    /// keeps it (`agent::Event::SessionState`). For Claude Code:
+    /// `{"config_dir": <the config folder>}`.
+    pub session_state: Option<Value>,
     /// The transcript, oldest first.
     pub items: Vec<Item>,
 }
@@ -126,6 +131,7 @@ persist!(Conversation {
     provider,
     session,
     claude_config_dir,
+    session_state,
     items
 });
 

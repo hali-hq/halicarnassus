@@ -190,6 +190,11 @@ pub struct ThreadSnapshot {
     /// is there). `None` for threads saved before this was recorded.
     #[serde(default)]
     pub claude_config_dir: Option<PathBuf>,
+    /// The provider's own state for the session (`Thread::session_state`).
+    /// `None` for threads saved before it was kept: a Claude thread's
+    /// `claude_config_dir` stands in for it then.
+    #[serde(default)]
+    pub session_state: Option<serde_json::Value>,
     /// The Claude account it runs on (`claude::accounts`); `None`: the
     /// default.
     #[serde(default)]
@@ -323,7 +328,11 @@ pub struct ThreadSnapshotRef<'a> {
     pub rules: &'a PermissionRules,
     pub context: Option<&'a ContextUsage>,
     pub compactions: u32,
-    pub claude_config_dir: Option<&'a Path>,
+    /// Still written, from the session state, so an older build that reads
+    /// only this finds the folder.
+    pub claude_config_dir: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_state: Option<&'a serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub account: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]

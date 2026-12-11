@@ -256,6 +256,9 @@ pub struct StartRequest {
     pub hal: HalTools,
     /// The thread's account, if it names one (Claude: see its accounts).
     pub account: Option<String>,
+    /// With `resume`: the last [`Event::SessionState`] you sent for that
+    /// session. `None` from an app that doesn't keep it.
+    pub session_state: Option<Value>,
 }
 
 impl Default for StartRequest {
@@ -273,6 +276,7 @@ impl Default for StartRequest {
             env: BTreeMap::new(),
             hal: HalTools::default(),
             account: None,
+            session_state: None,
         }
     }
 }
@@ -288,7 +292,8 @@ persist!(StartRequest {
     append_system_prompt,
     env,
     hal,
-    account
+    account,
+    session_state
 });
 
 /// The app's own tools: give the agent what it can take.
@@ -734,6 +739,21 @@ pub enum Event {
         /// Its exit code; `None` if a signal ended it or it isn't known.
         code: Option<i32>,
     },
+    /// Your own state for this session (a small JSON value, such as the
+    /// folder its transcript is in), replacing what you sent before;
+    /// `Value::Null` clears it. The app saves it beside the session id and
+    /// gives it back in [`StartRequest::session_state`] when it resumes or
+    /// forks the session.
+    SessionState {
+        /// The state.
+        state: Value,
+    },
+    /// The folder the session works in now, when it moves away from where
+    /// it started (a `cd`, a worktree).
+    WorkDir {
+        /// The folder, absolute.
+        path: String,
+    },
 }
 
 /// Fields first, then `"type"` (or another tag) on top.
@@ -829,6 +849,8 @@ impl Event {
             Event::Stderr { line } => ("stderr", object([("line", line.to_json())])),
             Event::ProcessStarted { pid } => ("process_started", object([("pid", pid.to_json())])),
             Event::Exited { code } => ("exited", object([("code", code.to_json())])),
+            Event::SessionState { state } => ("session_state", object([("state", state.clone())])),
+            Event::WorkDir { path } => ("work_dir", object([("path", path.to_json())])),
         };
         tagged("type", ty, fields)
     }
@@ -1407,6 +1429,8 @@ mod tests {
             Event::Stderr { line: "warn".into() },
             Event::ProcessStarted { pid: 42 },
             Event::Exited { code: Some(1) },
+            Event::SessionState { state: Value::parse(r#"{"config_dir":"/c"}"#).unwrap() },
+            Event::WorkDir { path: "/p/sub".into() },
         ]
     }
 
@@ -1462,6 +1486,8 @@ mod tests {
         let Some(Ok(Request::Start { config, .. })) = Request::parse("agent.start", &args) else {
             panic!("not a start request");
         };
+        let state = config.session_state.as_ref().and_then(|s| s.get("config_dir"));
+        assert_eq!(state.and_then(Value::as_str), Some("/c"));
         let imported = config.hal.imported_skills.expect("sent");
         assert_eq!((imported.version, imported.generation), (IMPORTED_SKILLS_VERSION, 3));
         assert_eq!(imported.skills[0].name, "release-notes");
@@ -1476,6 +1502,7 @@ mod tests {
             panic!("not a start request");
         };
         assert_eq!(config.hal.imported_skills, None);
+        assert_eq!(config.session_state, None);
 
         let probe = vec![
             "/tmp/example-app".to_owned(),

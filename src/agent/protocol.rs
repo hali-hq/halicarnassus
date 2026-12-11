@@ -295,6 +295,20 @@ pub enum AgentEvent {
     Exited {
         code: Option<i32>,
     },
+    /// The provider's own state for this session (a small JSON value, such
+    /// as the folder its transcript is in), replacing what it sent before;
+    /// `null` clears it. The host saves it beside the session id and gives
+    /// it back in [`StartRequest::session_state`] when it resumes or forks
+    /// the session.
+    SessionState {
+        #[serde(default)]
+        state: Value,
+    },
+    /// The folder the session works in now, when it moves away from where
+    /// it started (a `cd`, a worktree).
+    WorkDir {
+        path: String,
+    },
 }
 
 /// A task the agent runs beside the conversation: a background shell command
@@ -543,6 +557,10 @@ pub struct StartRequest {
     /// The thread's account, if it names one (Claude's accounts).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<String>,
+    /// With `resume`: the last [`AgentEvent::SessionState`] the provider
+    /// sent for that session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_state: Option<Value>,
 }
 
 /// The app's own tools, for a provider to hand its agent as it can.
@@ -846,6 +864,7 @@ mod tests {
                 resume_at: None,
                 worktree: None,
                 account: None,
+                session_state: None,
                 append_system_prompt: Some("hi".into()),
                 env: BTreeMap::from([("HAL_THREAD".into(), "t".into())]),
                 hal: HalTools {
@@ -1030,6 +1049,8 @@ mod tests {
             AgentEvent::Stderr { line: "warn".into() },
             AgentEvent::ProcessStarted { pid: 42 },
             AgentEvent::Exited { code: Some(1) },
+            AgentEvent::SessionState { state: json!({"config_dir": "/c"}) },
+            AgentEvent::WorkDir { path: "/p/sub".into() },
         ]
     }
 
@@ -1070,6 +1091,7 @@ mod tests {
             resume_at: Some("u".into()),
             worktree: None,
             account: Some("work".into()),
+            session_state: Some(json!({"config_dir": "/c"})),
             append_system_prompt: Some("hi".into()),
             env: BTreeMap::from([("HAL_THREAD".into(), "t".into())]),
             hal: HalTools {
