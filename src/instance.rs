@@ -124,7 +124,8 @@ fn changed_host_files(repo: &Path) -> Result<Vec<String>, String> {
 }
 
 /// The host files in `repo_path` whose tracked working-tree state differs from
-/// `commit` (equivalent to `git diff --name-only <commit> -- <HOST_PATHS>`).
+/// `commit` (equivalent to `git diff --name-only <commit> -- <HOST_PATHS>`), less
+/// WIT files whose changes are all in comments and blank lines.
 fn changed_host_files_since(repo_path: &Path, commit: &str) -> Result<Vec<String>, String> {
     if commit == "unknown" {
         return Err("this build doesn't know its commit".to_owned());
@@ -188,7 +189,7 @@ fn changed_host_files_since(repo_path: &Path, commit: &str) -> Result<Vec<String
         }
     }
 
-    if !overlap.is_empty() {
+    if !overlap.is_empty() || changed.iter().any(|path| is_wit(path.as_bstr())) {
         let commit_tree = repo
             .find_tree(commit_tree_id)
             .map_err(|err| fmt_err(&format!("couldn't open tree for {commit}"), err.into()))?;
@@ -199,6 +200,11 @@ fn changed_host_files_since(repo_path: &Path, commit: &str) -> Result<Vec<String
                 changed.insert(path);
             }
         }
+        // The host's bindings are generated from the WIT's code, not its
+        // comments: an edit to comments alone needs no rebuild or restart.
+        changed.retain(|path| {
+            !(is_wit(path.as_bstr()) && wit_comments_only(&commit_tree, workdir, path.as_bstr()))
+        });
     }
 
     Ok(changed.into_iter().map(|p| p.to_str_lossy().into_owned()).collect())
@@ -266,6 +272,39 @@ fn worktree_matches_tree(
     } else {
         false
     }
+}
+
+fn is_wit(path: &BStr) -> bool {
+    path.ends_with(b".wit")
+}
+
+/// Whether the WIT file `rel_path` in `workdir` has the same code as in
+/// `commit_tree`, its comments and blank lines aside. False when either side
+/// can't be read, so it counts as changed.
+fn wit_comments_only(commit_tree: &gix::Tree<'_>, workdir: &Path, rel_path: &BStr) -> bool {
+    let Ok(rel) = gix::path::from_bstr(rel_path) else {
+        return false;
+    };
+    let Ok(Some(entry)) = commit_tree.lookup_entry_by_path(rel.as_ref()) else {
+        return false;
+    };
+    let Ok(before) = entry.object() else {
+        return false;
+    };
+    let Ok(now) = std::fs::read(workdir.join(rel.as_ref())) else {
+        return false;
+    };
+    wit_code(&before.data).eq(wit_code(&now))
+}
+
+/// A WIT file's lines without their `//` comments (`///` docs included),
+/// indentation or blank lines. WIT has no string literals for a `//` to hide
+/// in. `/* */` comments are kept as code, so an edit inside one counts as a
+/// change.
+fn wit_code(text: &[u8]) -> impl Iterator<Item = &[u8]> {
+    text.lines()
+        .map(|line| line.find("//").map_or(line, |at| &line[..at]).trim())
+        .filter(|line| !line.is_empty())
 }
 
 /// How many host files changed since this build, as last asked
@@ -563,6 +602,73 @@ mod tests {
         assert!(changed_host_files_since(repo, "unknown").is_err());
         assert!(changed_host_files_since(repo, "deadbeefdeadbeef").is_err());
         assert!(changed_host_files_since(&repo.join("missing"), base_short).is_err());
+    }
+
+    #[test]
+    fn wit_edits_to_comments_alone_are_not_host_changes() {
+        let tmp = crate::git::tests::tmp();
+        let repo = &tmp.0;
+        let wit = repo.join("plugins/sdk/wit/halicarnassus.wit");
+        std::fs::create_dir_all(wit.parent().unwrap()).unwrap();
+        std::fs::write(
+            &wit,
+            "interface host {\n    /// Unix seconds.\n    now: func() -> u64;\n}\n",
+        )
+        .unwrap();
+        git(repo, &["init", "-q", "-b", "main"]);
+        git(repo, &["add", "."]);
+        git(repo, &["commit", "-q", "-m", "base"]);
+        let base = git(repo, &["rev-parse", "HEAD"]).trim().to_owned();
+        let changed = || changed_host_files_since(repo, &base).unwrap();
+
+        // Docs reworded, a comment and a blank line added, a trailing comment
+        // and new indentation: no code changed.
+        std::fs::write(
+            &wit,
+            "// The contract.\n\ninterface host {\n    /// Seconds since 1970 (UTC).\n        now: func() -> u64; // cheap\n}\n",
+        )
+        .unwrap();
+        assert!(changed().is_empty(), "comments only, uncommitted");
+        git(repo, &["commit", "-qam", "docs"]);
+        assert!(changed().is_empty(), "comments only, committed");
+
+        // A new function is a change, with or without its doc comment.
+        std::fs::write(
+            &wit,
+            "interface host {\n    /// Unix seconds.\n    now: func() -> u64;\n    today: func() -> u32;\n}\n",
+        )
+        .unwrap();
+        assert_eq!(changed(), ["plugins/sdk/wit/halicarnassus.wit"]);
+
+        // A code line commented out is a change too.
+        std::fs::write(
+            &wit,
+            "interface host {\n    /// Unix seconds.\n    // now: func() -> u64;\n}\n",
+        )
+        .unwrap();
+        assert_eq!(changed(), ["plugins/sdk/wit/halicarnassus.wit"]);
+
+        // Comment-only WIT edits beside a real host change: only the latter counts.
+        git(repo, &["checkout", "-q", "--", "."]);
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(repo.join("src/x.rs"), "fn x() {}\n").unwrap();
+        git(repo, &["add", "src/x.rs"]);
+        let docs = std::fs::read_to_string(&wit).unwrap().replace("Seconds", "Whole seconds");
+        std::fs::write(&wit, docs).unwrap();
+        assert_eq!(changed(), ["src/x.rs"]);
+        git(repo, &["rm", "-q", "--cached", "src/x.rs"]);
+        std::fs::remove_file(repo.join("src/x.rs")).unwrap();
+
+        // A WIT file the build didn't have, or one that's gone, is a change.
+        std::fs::write(&wit, "interface host {}\n").unwrap();
+        std::fs::write(repo.join("plugins/sdk/wit/extra.wit"), "// only a comment\n").unwrap();
+        git(repo, &["add", "."]);
+        std::fs::remove_file(&wit).unwrap();
+        assert_eq!(
+            changed(),
+            ["plugins/sdk/wit/extra.wit", "plugins/sdk/wit/halicarnassus.wit"],
+            "added and deleted"
+        );
     }
 
     #[test]
