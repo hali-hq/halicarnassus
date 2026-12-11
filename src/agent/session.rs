@@ -1,6 +1,5 @@
-//! A thread's live agent, whichever provider runs it: Claude Code, run
-//! natively (`crate::claude::ClaudeSession`), or a provider plugin
-//! ([`super::plugins`]). A thread only ever sees [`AgentSession`].
+//! A thread's live agent, run by its provider plugin ([`super::plugins`]).
+//! A thread only ever sees [`AgentSession`].
 
 use std::{
     path::PathBuf,
@@ -17,7 +16,6 @@ use super::{
         ImportedSkills, PermissionMode, StartRequest,
     },
 };
-use crate::claude::{ClaudeSession, SessionHandoff};
 
 /// The provider used by legacy snapshots with a Claude session and no provider id.
 pub const CLAUDE: &str = "hal.claude";
@@ -127,142 +125,82 @@ impl StartConfig {
     }
 }
 
-/// A live agent handed to the next build of the app (see `crate::handoff`).
-#[derive(Debug)]
-pub enum Handoff {
-    Claude(SessionHandoff),
-    Plugin(PluginHandoff),
-}
-
 /// A running agent. Dropping it ends the agent.
 pub struct AgentSession {
-    inner: Inner,
-}
-
-enum Inner {
-    Claude(ClaudeSession),
-    Plugin(PluginSession),
+    inner: PluginSession,
 }
 
 impl AgentSession {
     /// Start the provider's agent; its events arrive on the receiver.
     pub fn start(config: &StartConfig) -> Result<(Self, UnboundedReceiver<AgentEvent>)> {
-        let (session, events) =
+        let (inner, events) =
             PluginSession::start(&config.provider, &config.request(&config.provider))?;
-        Ok((Self { inner: Inner::Plugin(session) }, events))
+        Ok((Self { inner }, events))
     }
 
     /// Take over an agent an earlier build of the app was running (after an
     /// `exec`; see `crate::handoff`).
-    pub fn adopt(handoff: Handoff) -> (Self, UnboundedReceiver<AgentEvent>) {
-        let (inner, events) = match handoff {
-            Handoff::Claude(handoff) => {
-                let (session, events) = ClaudeSession::adopt(&handoff);
-                (Inner::Claude(session), events)
-            }
-            Handoff::Plugin(handoff) => {
-                let (session, events) = PluginSession::adopt(handoff);
-                (Inner::Plugin(session), events)
-            }
-        };
+    pub fn adopt(handoff: PluginHandoff) -> (Self, UnboundedReceiver<AgentEvent>) {
+        let (inner, events) = PluginSession::adopt(handoff);
         (Self { inner }, events)
     }
 
     /// Carry out a command. The outcome, if any, comes back as events.
     pub fn send(&self, command: AgentCommand) -> Result<()> {
-        match &self.inner {
-            Inner::Claude(session) => session.send(command),
-            Inner::Plugin(session) => session.send(&command),
-        }
+        self.inner.send(&command)
     }
 
     /// Carry out a `Send` command correlated with its turn start or steer id, so
     /// a host-side plugin transport failure reconciles only that exact intent.
     pub fn send_correlated(&self, command: AgentCommand, origin: DeliveryOrigin) -> Result<()> {
-        match &self.inner {
-            Inner::Claude(session) => session.send(command),
-            Inner::Plugin(session) => session.send_correlated(&command, Some(origin)),
-        }
-    }
-
-    /// Whether this session is backed by a provider plugin (as opposed to the
-    /// legacy native `ClaudeSession`).
-    pub fn is_plugin(&self) -> bool {
-        matches!(self.inner, Inner::Plugin(_))
+        self.inner.send_correlated(&command, Some(origin))
     }
 
     /// The agent's process id, when the app runs it itself.
     pub fn pid(&self) -> Option<i32> {
-        match &self.inner {
-            Inner::Claude(session) => Some(session.pid()),
-            Inner::Plugin(session) => session.pid(),
-        }
+        self.inner.pid()
     }
 
     /// The provider plugin running this session (`hal.claude`, `hal.codex`, …).
     pub fn provider(&self) -> &str {
-        match &self.inner {
-            Inner::Claude(_) => CLAUDE,
-            Inner::Plugin(session) => session.provider(),
-        }
+        self.inner.provider()
     }
 
-    /// Session handle known to the current provider plugin.
-    pub fn plugin_id_for_request(&self) -> Option<&str> {
-        match &self.inner {
-            Inner::Plugin(p) => Some(p.id()),
-            Inner::Claude(_) => None,
-        }
+    /// Session handle known to the provider plugin.
+    pub fn plugin_id(&self) -> &str {
+        self.inner.id()
     }
 
     /// Whether the agent echoes user messages as it reads them
     /// ([`AgentEvent::UserEcho`]).
     pub fn replays_user_messages(&self) -> bool {
-        match &self.inner {
-            Inner::Claude(session) => session.replays_user_messages(),
-            Inner::Plugin(session) => session.echoes(),
-        }
+        self.inner.echoes()
     }
 
     /// Count of events the thread has handled; bump it as events are
     /// processed, so a handoff can tell when the channel is drained.
     pub fn handled_counter(&self) -> Arc<AtomicU64> {
-        match &self.inner {
-            Inner::Claude(session) => session.handled_counter(),
-            Inner::Plugin(session) => session.handled_counter(),
-        }
+        self.inner.handled_counter()
     }
 
     /// Stop taking in the agent's output, at a clean point (for a handoff).
     pub fn pause(&self) {
-        match &self.inner {
-            Inner::Claude(session) => session.pause(),
-            Inner::Plugin(session) => session.pause(),
-        }
+        self.inner.pause();
     }
 
     pub fn resume(&self) {
-        match &self.inner {
-            Inner::Claude(session) => session.resume(),
-            Inner::Plugin(session) => session.resume(),
-        }
+        self.inner.resume();
     }
 
     /// Paused, with every event sent handled.
     pub fn is_quiet(&self) -> bool {
-        match &self.inner {
-            Inner::Claude(session) => session.is_quiet(),
-            Inner::Plugin(session) => session.is_quiet(),
-        }
+        self.inner.is_quiet()
     }
 
     /// Hand the agent to the next build. Call once paused and quiet; the
     /// session must not be dropped afterwards (the app `exec`s instead).
-    pub fn handoff(&self) -> Handoff {
-        match &self.inner {
-            Inner::Claude(session) => Handoff::Claude(session.handoff()),
-            Inner::Plugin(session) => Handoff::Plugin(session.handoff()),
-        }
+    pub fn handoff(&self) -> PluginHandoff {
+        self.inner.handoff()
     }
 }
 

@@ -10,4 +10,4 @@ pub use protocol::{
     AgentCommand, AgentEvent, BlockKind, CommandInfo, ContentBlock, ContextKind, ContextUsage,
     Delta, ModelInfo, PermissionMode, PermissionRequest, TaskEvent, TurnResult,
 };
-pub use session::{AgentSession, CLAUDE, HalIntegration, Handoff, StartConfig};
+pub use session::{AgentSession, CLAUDE, HalIntegration, StartConfig};

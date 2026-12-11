@@ -2,8 +2,7 @@
 //! plugins start, such as a provider plugin's agent CLI), listed on disk so
 //! the next launch can end any that a previous run left behind.
 //!
-//! A session's process is the app's child, killed when its `ClaudeSession`
-//! drops (a plugin's, by `crate::processes`). Quitting drops nothing, and a crash or `kill -9` runs no code at all.
+//! A session's process is the app's child, killed by `crate::processes`. Quitting drops nothing, and a crash or `kill -9` runs no code at all.
 //! Left alone, the process is reparented to launchd and carries on mid-turn
 //! while the next launch `--resume`s the same session in a second process, both
 //! editing the same files. So:
@@ -123,24 +122,15 @@ fn save(mine: &[Entry], on_disk: impl IntoIterator<Item = Entry>) {
     }
 }
 
-/// List a session's process (just spawned, or adopted after a restart).
-pub fn register(pid: i32) {
-    list(pid, false);
-}
-
 /// List a process that leads its own process group (a plugin's process).
 pub fn register_group(pid: i32) {
-    list(pid, true);
-}
-
-fn list(pid: i32, group: bool) {
     let Some(state) = proc_state(pid) else {
         // Already gone: nothing to end later.
         return;
     };
     let mut live = live();
     live.retain(|e| e.pid != pid);
-    live.push(Entry { pid, started_us: state.started_us, app: app_pid(), group });
+    live.push(Entry { pid, started_us: state.started_us, app: app_pid(), group: true });
     save(&live, load());
 }
 

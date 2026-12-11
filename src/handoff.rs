@@ -1,15 +1,15 @@
 //! Restarting in place: replace the app's code (a new build) without stopping
 //! what it's running.
 //!
-//! Conversations are `claude` processes talking to the app over pipes, and
-//! plugin terminals are processes on PTYs. Quitting would close those pipes and
-//! end them. Instead the app `exec`s its new binary in the same process: the
+//! Conversations are agent processes their provider plugins run, and plugin
+//! terminals are processes on PTYs. Quitting would end those processes.
+//! Instead the app `exec`s its new binary in the same process: the
 //! pid stays the same, so the processes remain its children, and their
 //! descriptors stay open across the `exec` (close-on-exec cleared). What only
 //! lived in memory goes through a handoff file:
 //!
-//! - each thread's process (pid, descriptors, output read past the last full
-//!   line) and mid-turn state (streaming items, a running turn's timer);
+//! - each thread's provider session and mid-turn state (streaming items, a
+//!   running turn's timer);
 //! - each plugin process (descriptors, output buffer, title, exit);
 //! - plugins' `save_state` and session store, and the text in their inputs
 //!   (a draft in the composer…);
@@ -324,6 +324,8 @@ pub fn take_from_env() {
             crate::log::import(std::mem::take(&mut handoff.log));
             ARRIVING.store(true, Ordering::Relaxed);
             adopt_legacy_curtain(handoff.curtain.take());
+            let ending = end_native_sessions(&mut handoff);
+            ENDING.lock().unwrap_or_else(std::sync::PoisonError::into_inner).extend(ending);
             log!(
                 "[handoff] restarted in place: {} conversation(s), {} process(es)",
                 handoff.threads.len(),
@@ -342,6 +344,51 @@ pub fn take_from_env() {
             *ENDING.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = ending;
         }
     }
+}
+
+/// A native Claude Code session (`claude -p` on pipes), as older builds
+/// handed it over (`ThreadHandoff`'s `session`). Only read, to end it.
+#[derive(Debug, Deserialize)]
+pub struct LegacySession {
+    pid: i32,
+    fds: LegacyFds,
+}
+
+#[derive(Debug, Deserialize)]
+struct LegacyFds {
+    stdin: RawFd,
+    stdout: RawFd,
+    stderr: RawFd,
+}
+
+/// End the native Claude Code sessions an older build handed over: this build
+/// runs Claude only through its plugin. Their threads leave the handoff, so
+/// they load as after a quit: a running turn shows as interrupted, and the
+/// next message resumes the session through the plugin. Plugin sessions in
+/// the same handoff stay. The processes are reaped in [`discard_unclaimed`].
+fn end_native_sessions(handoff: &mut Handoff) -> Vec<Ending> {
+    let mut ending = Vec::new();
+    handoff.threads.retain_mut(|thread| {
+        let Some(session) = thread.native.take() else { return true };
+        log!("[handoff] thread {} ran Claude Code natively; ending its process", thread.id);
+        // Not closed: should one not have been open at the `exec`, its number
+        // may be something else's now. Kept from processes started later.
+        for fd in [session.fds.stdin, session.fds.stdout, session.fds.stderr] {
+            crate::processes::set_cloexec(fd, true);
+        }
+        ending.extend(terminate(session.pid));
+        false
+    });
+    ending
+}
+
+/// The thread ids a handoff file's text keeps once native sessions are ended.
+#[cfg(test)]
+pub(crate) fn threads_after_native_pass(text: &str) -> Vec<String> {
+    let mut handoff: Handoff = serde_json::from_str(text).unwrap_or_default();
+    let ending = end_native_sessions(&mut handoff);
+    assert!(ending.is_empty(), "no native session to end");
+    handoff.threads.into_iter().map(|t| t.id).collect()
 }
 
 /// Every process a handoff mentions (any `"pid"` field), for one we can't
@@ -528,23 +575,16 @@ pub fn take_thread(id: &str) -> Option<ThreadHandoff> {
     .flatten()
 }
 
-/// End the handed-over processes nothing took over: those of threads whose
-/// transcript didn't load, and everything a handoff we couldn't read listed.
-/// Call once threads have loaded.
+/// End the handed-over processes nothing took over: native Claude Code
+/// sessions, everything a handoff we couldn't read listed, and log the
+/// threads whose transcript didn't load. Call once threads have loaded.
 pub fn discard_unclaimed() {
-    let mut ending =
+    let ending =
         std::mem::take(&mut *ENDING.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
     for thread in take(|h| std::mem::take(&mut h.threads)).unwrap_or_default() {
-        log!("[handoff] no transcript for thread {}; ending its process", thread.id);
         // A plugin's session ends when the plugin is told it's done; nothing
         // here holds it.
-        let Some(session) = &thread.session else { continue };
-        // Not closed: should one not have been open at the `exec`, its number
-        // may be something else's now. Kept from processes started later.
-        for fd in session.fds.all() {
-            crate::processes::set_cloexec(fd, true);
-        }
-        ending.extend(terminate(session.pid));
+        log!("[handoff] no transcript for thread {}; dropping its session", thread.id);
     }
     if !ending.is_empty() {
         reap_in_background(ending);
@@ -1059,11 +1099,8 @@ fn resume_all(cx: &mut App) {
 
 /// Pause what isn't paused yet (a conversation or process started since the
 /// last call) and say whether everything is ready to hand over: every reader
-/// parked, every event read handled, every line for a Claude CLI written out
-/// whole by its stdin thread (`ClaudeSession::is_quiet`), and no command still
-/// on its way to a provider plugin (only this build would deliver it). Lines
-/// are only queued on the main thread, so a check in the same update as the
-/// `exec` leaves none behind.
+/// parked, every event read handled, and no command still on its way to a
+/// provider plugin (only this build would deliver it).
 fn settled(cx: &mut App) -> bool {
     pause_all(cx);
     threads(cx).iter().all(|t| t.read(cx).is_quiet())
@@ -1116,9 +1153,6 @@ fn hand_over_and_exec(
         threads(cx).iter().filter_map(|t| t.read(cx).handoff()).collect();
     // From here on, returning early takes the descriptors back.
     let mut inheritable = Inheritable::default();
-    inheritable
-        .0
-        .extend(threads.iter().filter_map(|t| t.session.as_ref()).flat_map(|s| s.fds.all()));
     let processes = processes::global()
         .handoff(&dir)
         .map_err(|err| format!("Couldn't save process output: {err}"))?;
@@ -1194,6 +1228,107 @@ mod tests {
             "other": {"pid": 99999999999}}"#;
         assert_eq!(listed_pids(text), vec![41, 42]);
         assert!(listed_pids("not json").is_empty());
+    }
+
+    /// A thread entry as a handoff holds it, plus `extra`.
+    fn thread_entry(id: &str, extra: &serde_json::Value) -> serde_json::Value {
+        let mut entry = serde_json::json!({"id": id, "running_for_ms": null,
+            "process_cost": 0.0, "stderr_tail": [], "current_message": "", "block_items": [],
+            "streamed": [], "partial_inputs": [], "resolved_model": null,
+            "mode_before_plan": null});
+        for (key, value) in extra.as_object().into_iter().flatten() {
+            entry[key] = value.clone();
+        }
+        entry
+    }
+
+    fn native(pid: u32, fds: [RawFd; 3]) -> serde_json::Value {
+        serde_json::json!({"session": {"pid": pid, "partial": "", "next_request": 4,
+            "fds": {"stdin": fds[0], "stdout": fds[1], "stderr": fds[2]}}})
+    }
+
+    fn handoff_text(threads: &[serde_json::Value]) -> String {
+        serde_json::json!({"version": VERSION, "threads": threads, "processes": [],
+            "plugin_states": {}, "session_store": {}, "window": null})
+        .to_string()
+    }
+
+    /// Wait for `pid`, a child asked to end, to exit.
+    fn reaped(pid: i32) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if try_reap(pid) == Some(true) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        false
+    }
+
+    #[test]
+    #[expect(clippy::zombie_processes, reason = "`reaped` waits for it")]
+    fn a_native_session_is_ended_and_its_thread_loads_as_after_a_quit() {
+        let child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let (read, write) = std::io::pipe().unwrap();
+        let (err_read, _err_write) = std::io::pipe().unwrap();
+        let fds = [write.as_raw_fd(), read.as_raw_fd(), err_read.as_raw_fd()];
+        for fd in fds {
+            crate::processes::set_cloexec(fd, false);
+        }
+        let text = handoff_text(&[thread_entry("t1", &native(child.id(), fds))]);
+        let mut handoff: Handoff = serde_json::from_str(&text).unwrap();
+        assert_eq!(handoff.threads.len(), 1, "the entry reads as a thread without a session");
+
+        let ending = end_native_sessions(&mut handoff);
+        let pid = i32::try_from(child.id()).unwrap();
+        assert_eq!(ending.iter().map(|e| e.pid).collect::<Vec<_>>(), [pid]);
+        assert!(handoff.threads.is_empty(), "nothing for the thread to adopt");
+        assert!(fds.iter().all(|&fd| cloexec(fd)), "later children don't inherit its pipes");
+        assert!(reaped(pid), "the native process ended");
+    }
+
+    #[test]
+    #[expect(clippy::zombie_processes, reason = "`reaped` waits for it")]
+    fn plugin_sessions_beside_a_native_one_stay_adoptable() {
+        let child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let (read, write) = std::io::pipe().unwrap();
+        let fds = [write.as_raw_fd(), read.as_raw_fd(), read.as_raw_fd()];
+        let plugin = serde_json::json!({"plugin": {"plugin": "hal.codex", "id": "s2",
+            "thread": "t2", "cwd": "/repo", "held": [], "pid": 0, "echoes": false}});
+        let text = handoff_text(&[
+            thread_entry("t1", &native(child.id(), fds)),
+            thread_entry("t2", &plugin),
+            thread_entry("t3", &serde_json::json!({})),
+        ]);
+        let mut handoff: Handoff = serde_json::from_str(&text).unwrap();
+
+        let ending = end_native_sessions(&mut handoff);
+        let pid = i32::try_from(child.id()).unwrap();
+        assert_eq!(ending.len(), 1);
+        let left: Vec<&str> = handoff.threads.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(left, ["t2", "t3"]);
+        assert_eq!(handoff.threads[0].plugin.as_ref().map(|p| p.id.as_str()), Some("s2"));
+        assert!(reaped(pid));
+    }
+
+    #[test]
+    fn a_native_session_mid_turn_leaves_the_handoff_even_if_already_gone() {
+        // Its process already exited (and isn't ours any more): nothing to
+        // signal, but the thread still mustn't wait for it.
+        let mut gone = std::process::Command::new("true").spawn().unwrap();
+        gone.wait().unwrap();
+        let mut turn = native(gone.id(), [-1, -1, -1]);
+        turn["running_for_ms"] = 4000.into();
+        turn["written"] = serde_json::json!([3]);
+        turn["written_text"] = serde_json::json!(["fix the build"]);
+        turn["current_message"] = "msg_1".into();
+        let text = handoff_text(&[thread_entry("t1", &turn)]);
+        let mut handoff: Handoff = serde_json::from_str(&text).unwrap();
+        assert_eq!(handoff.threads[0].running_for_ms, Some(4000));
+
+        let ending = end_native_sessions(&mut handoff);
+        assert!(ending.is_empty(), "a reaped pid isn't signalled");
+        assert!(handoff.threads.is_empty(), "restored as interrupted, not adopted");
     }
 
     #[test]

@@ -1,10 +1,6 @@
-//! Claude Code, run natively: the `claude` CLI over stream-json. A thread
-//! reaches it through `crate::agent::AgentSession`.
+//! What the host still keeps for Claude Code: accounts, the config folder and
+//! the `--settings` integration. Sessions run in the `hal.claude` plugin.
 
 pub mod accounts;
 pub mod config_dir;
 pub mod integration;
-pub mod protocol;
-pub mod session;
-
-pub use session::{ClaudeSession, SessionHandoff};

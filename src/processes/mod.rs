@@ -86,23 +86,6 @@ pub fn set_cloexec(fd: RawFd, on: bool) {
 #[cfg(windows)]
 pub fn set_cloexec(_fd: RawFd, _on: bool) {}
 
-/// Whether `fd` has something to read (or hit EOF/error) within `timeout_ms`.
-#[cfg(unix)]
-pub fn readable(fd: RawFd, timeout_ms: i32) -> std::io::Result<bool> {
-    let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
-    // SAFETY: one valid pollfd.
-    match unsafe { libc::poll(&mut pfd, 1, timeout_ms) } {
-        -1 => Err(std::io::Error::last_os_error()),
-        0 => Ok(false),
-        _ => Ok(true),
-    }
-}
-
-#[cfg(windows)]
-pub fn readable(_fd: RawFd, _timeout_ms: i32) -> std::io::Result<bool> {
-    Err(sys::unsupported())
-}
-
 /// The app's registry. Its notifier forwards to the pump [`init`] starts.
 pub fn global() -> &'static Registry {
     static GLOBAL: OnceLock<Registry> = OnceLock::new();

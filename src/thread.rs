@@ -20,12 +20,12 @@ use crate::{
     agent::plugins::PluginHandoff,
     agent::{
         self, AgentCommand, AgentEvent, AgentSession, BlockKind, ContentBlock, ContextUsage, Delta,
-        HalIntegration, Handoff, PermissionMode, PermissionRequest, StartConfig, TurnResult,
+        HalIntegration, PermissionMode, PermissionRequest, StartConfig, TurnResult,
         protocol::{self, ModelUsage},
     },
     attachments::{self, Attachment},
     background::{Scheduled, Tasks},
-    claude::{SessionHandoff, accounts, config_dir},
+    claude::{accounts, config_dir},
     git,
     import::ImportOrigin,
     project,
@@ -960,12 +960,13 @@ pub struct ThreadHandoff {
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pending_title: Option<PendingTitle>,
-    /// A Claude Code session the app runs itself.
-    #[serde(default)]
-    pub session: Option<SessionHandoff>,
-    /// Or a provider plugin's session.
+    /// The provider plugin's session.
     #[serde(default)]
     pub plugin: Option<PluginHandoff>,
+    /// Or, from an older build, a native Claude Code session:
+    /// `crate::handoff` ends it before threads load.
+    #[serde(rename = "session", default, skip_serializing)]
+    pub native: Option<crate::handoff::LegacySession>,
     /// A turn was running, for this long.
     pub running_for_ms: Option<u64>,
     process_cost: f64,
@@ -3337,12 +3338,12 @@ impl Thread {
             return;
         }
         match &self.session {
-            Some(session) if session.is_plugin() => {
+            Some(session) => {
                 if agent::plugins::loaded(session.provider(), cx) && self.is_quiet() {
                     self.session_reconciling = false;
                 }
             }
-            _ => self.session_reconciling = false,
+            None => self.session_reconciling = false,
         }
     }
 
@@ -3385,27 +3386,23 @@ impl Thread {
     fn provider_admission(&mut self, cx: &App) -> agent::plugins::Readiness {
         self.reconcile_adopted_if_ready(cx);
         let readiness = if let Some(session) = &self.session {
-            if !session.is_plugin() {
+            let provider = session.provider();
+            if self.session_reconciling {
+                if agent::plugins::loaded(provider, cx) {
+                    // Provider loaded, still draining buffered/orphaned/`init()` events.
+                    agent::plugins::Readiness::Pending
+                } else {
+                    match agent::plugins::single_provider_readiness(provider, cx) {
+                        agent::plugins::Readiness::Unavailable(err) => {
+                            agent::plugins::Readiness::Unavailable(err)
+                        }
+                        _ => agent::plugins::Readiness::Pending,
+                    }
+                }
+            } else if agent::plugins::loaded(provider, cx) {
                 agent::plugins::Readiness::Ready
             } else {
-                let provider = session.provider();
-                if self.session_reconciling {
-                    if agent::plugins::loaded(provider, cx) {
-                        // Provider loaded, still draining buffered/orphaned/`init()` events.
-                        agent::plugins::Readiness::Pending
-                    } else {
-                        match agent::plugins::single_provider_readiness(provider, cx) {
-                            agent::plugins::Readiness::Unavailable(err) => {
-                                agent::plugins::Readiness::Unavailable(err)
-                            }
-                            _ => agent::plugins::Readiness::Pending,
-                        }
-                    }
-                } else if agent::plugins::loaded(provider, cx) {
-                    agent::plugins::Readiness::Ready
-                } else {
-                    agent::plugins::single_provider_readiness(provider, cx)
-                }
+                agent::plugins::single_provider_readiness(provider, cx)
             }
         } else {
             let explicit = self
@@ -3435,7 +3432,6 @@ impl Thread {
         let target = self
             .session
             .as_ref()
-            .filter(|s| s.is_plugin())
             .map(|s| s.provider().to_owned())
             .or_else(|| self.provider.clone())
             .or_else(|| self.model.as_deref().and_then(agent::plugins::provider_of));
@@ -3452,9 +3448,6 @@ impl Thread {
         let Some(session) = &self.session else {
             return SessionCommandGate::Ready;
         };
-        if !session.is_plugin() {
-            return SessionCommandGate::Ready;
-        }
         let provider = session.provider();
         if !self.session_reconciling && agent::plugins::loaded(provider, cx) {
             return SessionCommandGate::Ready;
@@ -5068,18 +5061,15 @@ impl Thread {
         }
     }
 
-    /// Describe the live process and mid-turn state for the next build (and
-    /// keep its pipes open across `exec`). Call once paused and quiet.
+    /// Describe the live process and mid-turn state for the next build. Call
+    /// once paused and quiet.
     pub fn handoff(&self) -> Option<ThreadHandoff> {
-        let (session, plugin) = match self.session.as_ref()?.handoff() {
-            Handoff::Claude(session) => (Some(session), None),
-            Handoff::Plugin(plugin) => (None, Some(plugin)),
-        };
+        let plugin = self.session.as_ref()?.handoff();
         let handoff = ThreadHandoff {
             pending_title: self.pending_title.clone(),
             id: self.id.clone(),
-            session,
-            plugin,
+            plugin: Some(plugin),
+            native: None,
             running_for_ms: self
                 .is_running()
                 .then(|| self.turn_started.map_or(0, |t| t.elapsed().as_millis() as u64)),
@@ -5121,21 +5111,13 @@ impl Thread {
     /// Take over the process and mid-turn state an earlier build handed over.
     /// `self` must come from [`Thread::from_snapshot_as_is`].
     pub fn adopt(&mut self, handoff: ThreadHandoff, cx: &mut Context<Self>) {
-        let handed = match (handoff.session, handoff.plugin) {
-            (Some(session), _) => Handoff::Claude(session),
-            (None, Some(plugin)) => Handoff::Plugin(plugin),
-            (None, None) => {
-                log!("[thread {}] the handoff had no session to take over", self.id);
-                return;
-            }
+        let Some(handed) = handoff.plugin else {
+            log!("[thread {}] the handoff had no session to take over", self.id);
+            return;
         };
-        self.provider = Some(match &handed {
-            Handoff::Claude(_) => agent::CLAUDE.to_owned(),
-            Handoff::Plugin(p) => p.plugin.clone(),
-        });
-        let is_plugin_handoff = matches!(handed, Handoff::Plugin(_));
+        self.provider = Some(handed.plugin.clone());
         let (session, events) = AgentSession::adopt(handed);
-        self.session_reconciling = is_plugin_handoff;
+        self.session_reconciling = true;
         self.process_cost = handoff.process_cost;
         self.process_resumed = handoff.process_resumed;
         self.stderr_tail = handoff.stderr_tail.into();
@@ -5594,11 +5576,7 @@ impl Thread {
                     && self.title.as_deref() == placeholder.as_deref()
                     && self.provider.as_ref() == Some(&model.provider)
                     && agent::plugins::available(&model.provider, cx)
-                    && let Some(source) = self
-                        .session
-                        .as_ref()
-                        .and_then(AgentSession::plugin_id_for_request)
-                        .map(str::to_owned)
+                    && let Some(source) = self.session.as_ref().map(|s| s.plugin_id().to_owned())
                 {
                     self.request_title(model, excerpt, Some(source), cx);
                 }
@@ -9480,7 +9458,6 @@ mod tests {
         ThreadHandoff {
             id: thread_id.to_owned(),
             pending_title: None,
-            session: None,
             plugin: Some(agent::plugins::PluginHandoff {
                 plugin: provider.to_owned(),
                 id: session_id.to_owned(),
@@ -9490,6 +9467,7 @@ mod tests {
                 pid: 0,
                 echoes: false,
             }),
+            native: None,
             running_for_ms,
             process_cost: 0.0,
             process_resumed: false,
@@ -9509,6 +9487,19 @@ mod tests {
             active_turn: None,
             recap_in_flight: false,
         }
+    }
+
+    /// A plugin session's entry, as `Thread::handoff` writes it, isn't taken
+    /// for a native one.
+    #[test]
+    fn a_plugin_handoff_survives_the_native_session_pass() {
+        let thread = plugin_handoff("t1", "hal.claude", "s1", Vec::new(), Some(100));
+        let json = serde_json::to_value(&thread).unwrap();
+        assert!(json.get("session").is_none(), "{json}");
+        let text = serde_json::json!({"version": 1, "threads": [json], "processes": [],
+            "plugin_states": {}, "session_store": {}, "window": null})
+        .to_string();
+        assert_eq!(crate::handoff::threads_after_native_pass(&text), ["t1"]);
     }
 
     #[gpui::test]
