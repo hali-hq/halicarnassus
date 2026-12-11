@@ -18,7 +18,10 @@
 //!   first out. One a view shows is never evicted: its size is bounded by
 //!   the client already ([`hal_remote_client::MAX_HELD_ITEMS`]).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet, hash_map::Entry},
+    sync::Arc,
+};
 
 use hal_remote_client::{Changes, Connection, DetailState, DetailUpdate, RawPatch};
 use hal_remote_proto as proto;
@@ -119,7 +122,7 @@ impl Server {
 pub struct Held {
     /// Items before the first one held that its server still has.
     pub earlier: u64,
-    items: Vec<proto::Item>,
+    items: Vec<Arc<proto::Item>>,
     /// Each item's revision for plugins (changes when the item does).
     revs: Vec<u64>,
     /// Where each item is in `items`, by id: rows are read one at a time
@@ -137,7 +140,9 @@ pub struct Held {
     details: HashMap<(u64, proto::DetailPart), Detail>,
     /// Views showing it.
     consumers: u32,
-    /// What it holds, by [`item_bytes`].
+    /// Running sum of [`item_bytes`] across `items`, kept up incrementally.
+    item_bytes_total: usize,
+    /// What it holds, by [`item_bytes`] plus fetched details.
     bytes: usize,
     /// When a view last stopped showing it, for eviction.
     shown_at: u64,
@@ -218,11 +223,11 @@ impl Held {
 
     /// Each item with its revision, oldest first.
     pub fn entries(&self) -> impl Iterator<Item = (&proto::Item, u64)> + '_ {
-        self.items.iter().zip(self.revs.iter().copied())
+        self.items.iter().map(Arc::as_ref).zip(self.revs.iter().copied())
     }
 
     pub fn item(&self, id: u64) -> Option<&proto::Item> {
-        self.items.get(*self.places.get(&id)?)
+        self.items.get(*self.places.get(&id)?).map(Arc::as_ref)
     }
 
     pub fn len(&self) -> usize {
@@ -256,7 +261,7 @@ impl Held {
         if patch.reset {
             // Items that didn't change keep their revisions, so rows drawn
             // already aren't drawn again (scrolling back resets the list).
-            let old: HashMap<u64, (&proto::Item, u64)> = self
+            let old: HashMap<u64, (&Arc<proto::Item>, u64)> = self
                 .items
                 .iter()
                 .zip(&self.revs)
@@ -266,7 +271,7 @@ impl Held {
                 .items
                 .iter()
                 .map(|item| match old.get(&item.id) {
-                    Some((held, rev)) if same(held, item) => *rev,
+                    Some((held, rev)) if Arc::ptr_eq(held, item) || same(held, item) => *rev,
                     _ => bump(),
                 })
                 .collect();
@@ -274,16 +279,40 @@ impl Held {
             self.revs = revs;
             self.earlier = patch.earlier;
             changed = true;
+            self.places = self.items.iter().enumerate().map(|(i, item)| (item.id, i)).collect();
+            self.expanded.retain(|id| self.places.contains_key(id));
+            self.details.retain(|(id, _), _| self.places.contains_key(id));
+            self.item_bytes_total = self.items.iter().map(|item| item_bytes(item)).sum();
+            self.bytes = self.item_bytes_total + self.detail_bytes();
         } else {
+            let mut removed_ids = false;
             for item in patch.items {
                 let Some(place) = item.ix.checked_sub(self.earlier) else { continue };
                 let place = usize::try_from(place).unwrap_or(usize::MAX);
                 if place < self.items.len() {
+                    let old_bytes = item_bytes(&self.items[place]);
+                    let new_bytes = item_bytes(&item);
+                    let old_id = self.items[place].id;
+                    let new_id = item.id;
+                    if old_id != new_id {
+                        if let Entry::Occupied(entry) = self.places.entry(old_id)
+                            && *entry.get() == place
+                        {
+                            entry.remove();
+                        }
+                        self.places.insert(new_id, place);
+                        removed_ids = true;
+                    }
                     self.items[place] = item;
                     self.revs[place] = bump();
+                    self.item_bytes_total =
+                        self.item_bytes_total.saturating_sub(old_bytes) + new_bytes;
                 } else if place == self.items.len() {
+                    let new_bytes = item_bytes(&item);
+                    self.places.insert(item.id, place);
                     self.items.push(item);
                     self.revs.push(bump());
+                    self.item_bytes_total += new_bytes;
                 } else {
                     // A gap: the client resets the list when it has the rest.
                     continue;
@@ -293,15 +322,34 @@ impl Held {
             let keep =
                 usize::try_from(patch.len.saturating_sub(self.earlier)).unwrap_or(usize::MAX);
             if self.items.len() > keep {
-                self.items.truncate(keep);
+                for (offset, removed) in self.items.drain(keep..).enumerate() {
+                    let idx = keep + offset;
+                    self.item_bytes_total =
+                        self.item_bytes_total.saturating_sub(item_bytes(&removed));
+                    if let Entry::Occupied(entry) = self.places.entry(removed.id)
+                        && *entry.get() == idx
+                    {
+                        entry.remove();
+                    }
+                }
                 self.revs.truncate(keep);
+                removed_ids = true;
                 changed = true;
             }
+            if removed_ids {
+                self.expanded.retain(|id| self.places.contains_key(id));
+                self.details.retain(|(id, _), _| self.places.contains_key(id));
+            }
+            self.bytes = self.item_bytes_total + self.detail_bytes();
+            debug_assert_eq!(
+                self.item_bytes_total,
+                self.items.iter().map(|item| item_bytes(item)).sum::<usize>()
+            );
+            debug_assert_eq!(
+                self.places,
+                self.items.iter().enumerate().map(|(i, item)| (item.id, i)).collect()
+            );
         }
-        self.places = self.items.iter().enumerate().map(|(i, item)| (item.id, i)).collect();
-        self.expanded.retain(|id| self.places.contains_key(id));
-        self.details.retain(|(id, _), _| self.places.contains_key(id));
-        self.bytes = self.items.iter().map(item_bytes).sum::<usize>() + self.detail_bytes();
         changed
     }
 }
@@ -592,7 +640,7 @@ impl Mirror {
             detail.state = DetailState::Ready { text: String::new(), truncated: *truncated };
         }
         held.details.insert((update.key.item, update.key.part), detail);
-        held.bytes = held.items.iter().map(item_bytes).sum::<usize>() + held.detail_bytes();
+        held.bytes = held.item_bytes_total + held.detail_bytes();
         self.next_rev += 1;
         held.revs[place] = self.next_rev;
         let len = held.len() as u64;

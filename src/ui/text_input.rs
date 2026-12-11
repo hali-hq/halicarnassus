@@ -627,6 +627,14 @@ impl TextInput {
         &self.content
     }
 
+    pub fn has_marked_text(&self) -> bool {
+        self.marked_range.is_some()
+    }
+
+    pub fn has_history(&self) -> bool {
+        !self.history.is_empty()
+    }
+
     /// Replace the text (a plugin's `set-input-text`). ⌘Z doesn't go back
     /// past it: after a message is sent and the field cleared, ⌘Z reaches the
     /// layout again.

@@ -5089,17 +5089,7 @@ impl Thread {
             current_message: self.current_message.clone(),
             block_items: self.block_items.iter().map(|(k, v)| (*k, *v)).collect(),
             streamed: self.streamed.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
-            partial_inputs: self
-                .items
-                .iter()
-                .enumerate()
-                .filter_map(|(ix, item)| match &item.kind {
-                    ItemKind::Tool(tool) if !tool.partial_input.is_empty() => {
-                        Some((ix, tool.partial_input.clone()))
-                    }
-                    _ => None,
-                })
-                .collect(),
+            partial_inputs: self.partial_inputs(),
             resolved_model: self.resolved_model.clone(),
             mode_before_plan: self.mode_before_plan,
             written: self.written.iter().map(|w| w.id).collect(),
@@ -5112,6 +5102,20 @@ impl Thread {
             recap_in_flight: self.recap_in_flight,
         };
         Some(handoff)
+    }
+
+    /// Streamed tool inputs still in progress, for restart-in-place handoffs.
+    fn partial_inputs(&self) -> Vec<(usize, String)> {
+        self.items
+            .iter()
+            .enumerate()
+            .filter_map(|(ix, item)| match &item.kind {
+                ItemKind::Tool(tool) if !tool.partial_input.is_empty() => {
+                    Some((ix, tool.partial_input.clone()))
+                }
+                _ => None,
+            })
+            .collect()
     }
 
     /// Take over the process and mid-turn state an earlier build handed over.
@@ -5822,6 +5826,9 @@ impl Thread {
                     && let Ok(input) = serde_json::from_str(&tool.partial_input)
                 {
                     tool.input = input;
+                    if !tool.input.is_null() {
+                        tool.partial_input = String::new();
+                    }
                 }
             }
             _ => {}
@@ -5948,6 +5955,9 @@ impl Thread {
                     Some(ix) => {
                         if let ItemKind::Tool(tool) = &mut self.items[ix].kind {
                             tool.input = input;
+                            if !tool.input.is_null() {
+                                tool.partial_input = String::new();
+                            }
                         }
                         self.mark_dirty(ix);
                     }
@@ -10468,5 +10478,74 @@ mod tests {
         assert_eq!(*looked_up.borrow(), [folder, other]);
 
         drop(std::fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn partial_input_is_freed_after_parse_and_preserved_mid_stream() {
+        let mut thread = Thread::new("/repo".into(), None, None, PermissionMode::Auto);
+        let payload = "a".repeat(256 * 1024);
+        let json = format!(r#"{{"file_path":"/tmp/x","content":"{payload}"}}"#);
+
+        // 1. Streamed tool call: partial_input is kept while streaming, then freed at block_stop.
+        thread.block_start(0, BlockKind::ToolUse { id: "t1".into(), name: "Write".into() });
+        thread.block_delta(0, Delta::InputJson(json.clone()));
+        let ix1 = thread.find_tool("t1").unwrap();
+        let ItemKind::Tool(tool) = &thread.items[ix1].kind else { panic!("expected tool") };
+        assert!(tool.input.is_null());
+        assert!(tool.partial_input.capacity() >= 256 * 1024);
+        assert_eq!(tool.partial_input.len(), json.len());
+
+        // Mid-stream handoff helper still sees partial_input before block_stop.
+        let mid_stream_partials = thread.partial_inputs();
+        assert_eq!(mid_stream_partials.len(), 1);
+        assert_eq!(mid_stream_partials[0].0, ix1);
+
+        thread.block_stop(0);
+        let ItemKind::Tool(tool) = &thread.items[ix1].kind else { panic!("expected tool") };
+        assert_eq!(tool.input["content"].as_str(), Some(payload.as_str()));
+        assert!(tool.partial_input.is_empty());
+        assert_eq!(tool.partial_input.capacity(), 0);
+        assert!(thread.partial_inputs().is_empty());
+
+        // 2. assistant_message with Value::Null preserves partial_input; a non-null input frees it.
+        thread.block_start(1, BlockKind::ToolUse { id: "t2".into(), name: "Write".into() });
+        thread.block_delta(1, Delta::InputJson(json));
+        let ix2 = thread.find_tool("t2").unwrap();
+        let ItemKind::Tool(tool) = &thread.items[ix2].kind else { panic!("expected tool") };
+        assert!(tool.partial_input.capacity() >= 256 * 1024);
+
+        thread.assistant_message(
+            "msg-0",
+            vec![ContentBlock::ToolUse {
+                id: "t2".into(),
+                name: "Write".into(),
+                input: serde_json::Value::Null,
+            }],
+        );
+        let ItemKind::Tool(tool) = &thread.items[ix2].kind else { panic!("expected tool") };
+        assert!(tool.input.is_null());
+        assert!(!tool.partial_input.is_empty());
+        assert!(tool.partial_input.capacity() >= 256 * 1024);
+
+        thread.assistant_message(
+            "msg-1",
+            vec![ContentBlock::ToolUse {
+                id: "t2".into(),
+                name: "Write".into(),
+                input: serde_json::json!({"file_path": "/tmp/x", "content": payload}),
+            }],
+        );
+        let (file_path, empty, cap) = match &thread.items[ix2].kind {
+            ItemKind::Tool(tool) => (
+                tool.input["file_path"].as_str().map(str::to_owned),
+                tool.partial_input.is_empty(),
+                tool.partial_input.capacity(),
+            ),
+            _ => panic!("expected tool"),
+        };
+        drop(thread);
+        assert_eq!(file_path.as_deref(), Some("/tmp/x"));
+        assert!(empty);
+        assert_eq!(cap, 0);
     }
 }

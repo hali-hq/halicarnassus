@@ -82,7 +82,7 @@ pub(crate) fn patch(thread: &str, reset: bool, items: Vec<proto::Item>, len: u64
         reset,
         earlier: 0,
         len,
-        items,
+        items: items.into_iter().map(Arc::new).collect(),
         loaded: true,
         loading_earlier: false,
         error: None,
@@ -437,4 +437,58 @@ fn display_names_match_the_sdks_table() {
             .collect();
         assert_eq!(got, names, "{servers:?}");
     }
+}
+
+#[test]
+fn incremental_apply_matches_full_recompute_and_shares_arcs() {
+    let initial: Vec<Arc<proto::Item>> =
+        (0..4u64).map(|i| Arc::new(notice(i + 1, i, &format!("item-{i}")))).collect();
+    let mut held = Held::default();
+    let mut next_rev = 0;
+
+    let reset_patch = RawPatch {
+        thread: "t1".into(),
+        reset: true,
+        earlier: 0,
+        len: 4,
+        items: initial.clone(),
+        loaded: true,
+        loading_earlier: false,
+        error: None,
+        waiting_for_visit: false,
+    };
+    held.apply(reset_patch, &mut next_rev);
+    for (orig, stored) in initial.iter().zip(&held.items) {
+        assert!(Arc::ptr_eq(orig, stored));
+    }
+    held.expanded.insert(1);
+    held.expanded.insert(4);
+
+    let assert_consistent = |held: &Held| {
+        let expected_places: HashMap<u64, usize> =
+            held.items.iter().enumerate().map(|(i, item)| (item.id, i)).collect();
+        let expected_item_bytes: usize = held.items.iter().map(|i| item_bytes(i)).sum();
+        assert_eq!(held.places, expected_places);
+        assert_eq!(held.item_bytes_total, expected_item_bytes);
+        assert_eq!(held.bytes, expected_item_bytes + held.detail_bytes());
+    };
+    assert_consistent(&held);
+
+    // Replace existing item in place + append new item.
+    held.apply(
+        patch("t1", false, vec![notice(2, 1, "item-1-longer-text"), notice(5, 4, "item-4")], 5),
+        &mut next_rev,
+    );
+    assert_consistent(&held);
+    assert!(held.expanded.contains(&1) && held.expanded.contains(&4));
+
+    // Truncate back to 3 items: drops id 4 and 5, clears expanded for id 4.
+    held.apply(patch("t1", false, Vec::new(), 3), &mut next_rev);
+    assert_consistent(&held);
+    assert!(held.expanded.contains(&1) && !held.expanded.contains(&4));
+
+    // Replace slot with a different item id: updates places and clears old id from expanded.
+    held.apply(patch("t1", false, vec![notice(99, 0, "replaced-root")], 3), &mut next_rev);
+    assert_consistent(&held);
+    assert!(!held.expanded.contains(&1));
 }

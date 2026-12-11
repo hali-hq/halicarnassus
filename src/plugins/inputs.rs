@@ -24,6 +24,10 @@ struct InputEntry {
     entity: Entity<TextInput>,
     /// The view that last drew it (events are delivered with its info).
     view: Option<DrawnView>,
+    /// When this input was last created, drawn, or interacted with.
+    last_seen: Instant,
+    /// Whether this input currently has keyboard focus (from focus/blur events).
+    focused: bool,
     _subscription: Subscription,
 }
 
@@ -37,6 +41,8 @@ pub struct Inputs {
     /// view's elements are built, after that), and when: it gets the focus
     /// once it's created, if that's within [`PENDING_FOCUS`].
     pending_focus: Option<PendingFocus>,
+    /// A deferred idle sweep is already queued for after this frame.
+    sweep_scheduled: bool,
 }
 
 /// Whether a focus asked for earlier is still wanted when it can be given
@@ -52,6 +58,12 @@ struct PendingFocus {
 
 /// How long a focus asked for before its input exists is kept.
 const PENDING_FOCUS: Duration = Duration::from_secs(2);
+
+/// How long an empty, unfocused, undrawn input stays before a sweep drops it.
+const IDLE_TTL: Duration = Duration::from_secs(120);
+
+/// Don't bother sweeping until more than this many inputs are held.
+const SWEEP_THRESHOLD: usize = 64;
 
 impl Global for Inputs {}
 
@@ -119,6 +131,7 @@ pub fn get_or_create(
     // Drawn on every frame: finding it takes no allocation.
     if let Some(entry) = cx.default_global::<Inputs>().map.get_mut(plugin_id, &spec.id) {
         entry.view = Some(view);
+        entry.last_seen = Instant::now();
         let entity = entry.entity.clone();
         entity.update(cx, |input, cx| {
             input.configure(&spec.placeholder, &spec.intercept, spec.max_lines, cx)
@@ -147,8 +160,18 @@ pub fn get_or_create(
     inputs.map.insert(
         plugin_id,
         spec.id.clone(),
-        InputEntry { entity: entity.clone(), view: Some(view), _subscription: subscription },
+        InputEntry {
+            entity: entity.clone(),
+            view: Some(view),
+            last_seen: Instant::now(),
+            focused: false,
+            _subscription: subscription,
+        },
     );
+    if !inputs.sweep_scheduled && inputs.map.iter().count() > SWEEP_THRESHOLD {
+        inputs.sweep_scheduled = true;
+        cx.defer(|cx| sweep_idle(Instant::now(), cx));
+    }
     // The window is being drawn: focus it once that's done.
     if let Some(still) = focus_now {
         let (plugin, id) = (plugin_id.to_owned(), spec.id.clone());
@@ -187,10 +210,19 @@ fn on_input_event(
     };
     let event = match event {
         TextInputEvent::Submit => t::UiEvent::InputSubmit(state),
-        TextInputEvent::Changed => t::UiEvent::InputChanged(state),
+        TextInputEvent::Changed => {
+            if let Some(entry) = cx.default_global::<Inputs>().map.get_mut(plugin, input_id) {
+                entry.last_seen = Instant::now();
+            }
+            t::UiEvent::InputChanged(state)
+        }
         TextInputEvent::Focused => {
             let inputs = cx.default_global::<Inputs>();
             inputs.last_focused = Some((plugin.to_owned(), input_id.to_owned()));
+            if let Some(entry) = inputs.map.get_mut(plugin, input_id) {
+                entry.focused = true;
+                entry.last_seen = Instant::now();
+            }
             // Keyboard focus (⌘L, a click) moves view focus to the input's view.
             let drew =
                 inputs.map.get(plugin, input_id).and_then(|e| e.view.as_ref()).map(|v| v.record.id);
@@ -198,8 +230,18 @@ fn on_input_event(
             cx.defer(move |cx| super::screen::focus_widget(&handle, drew, cx));
             t::UiEvent::InputFocus((input_id.to_owned(), true))
         }
-        TextInputEvent::Blurred => t::UiEvent::InputFocus((input_id.to_owned(), false)),
-        TextInputEvent::Key(key) => t::UiEvent::InputKey((state, key.clone())),
+        TextInputEvent::Blurred => {
+            if let Some(entry) = cx.default_global::<Inputs>().map.get_mut(plugin, input_id) {
+                entry.focused = false;
+            }
+            t::UiEvent::InputFocus((input_id.to_owned(), false))
+        }
+        TextInputEvent::Key(key) => {
+            if let Some(entry) = cx.default_global::<Inputs>().map.get_mut(plugin, input_id) {
+                entry.last_seen = Instant::now();
+            }
+            t::UiEvent::InputKey((state, key.clone()))
+        }
         TextInputEvent::SpanClicked(action) => t::UiEvent::Action(action.clone()),
         // Pasted files and pictures don't cross to another computer.
         TextInputEvent::PasteImage(_) | TextInputEvent::PastePaths(_)
@@ -518,8 +560,25 @@ pub fn focus_last(cx: &mut App) -> Option<Entity<TextInput>> {
     Some(input)
 }
 
+fn with_restored<R>(f: impl FnOnce(&mut Restored) -> R) -> R {
+    let mut restored = RESTORED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let out = f(&mut restored);
+    drop(restored);
+    out
+}
+
 pub fn set_text(plugin: &str, id: &str, text: &str, cx: &mut App) {
     let Some(input) = entity(plugin, id, cx) else {
+        let key = (plugin.to_owned(), id.to_owned());
+        let val = (!text.is_empty()).then(|| (text.to_owned(), text.len(), Vec::new()));
+        with_restored(|restored| match val {
+            Some(v) => {
+                restored.insert(key, v);
+            }
+            None => {
+                restored.remove(&key);
+            }
+        });
         return;
     };
     let text = text.to_owned();
@@ -549,6 +608,19 @@ pub fn set_text_unless_focused(plugin: &str, id: &str, text: &str, cx: &mut App)
 
 pub fn replace_range(plugin: &str, id: &str, range: Range<usize>, text: &str, cx: &mut App) {
     let Some(input) = entity(plugin, id, cx) else {
+        let key = (plugin.to_owned(), id.to_owned());
+        with_restored(|restored| {
+            let (buf, cursor, spans) =
+                restored.entry(key.clone()).or_insert_with(|| (String::new(), 0, Vec::new()));
+            let start = buf.floor_char_boundary(range.start.min(buf.len()));
+            let end = buf.floor_char_boundary(range.end.min(buf.len()).max(start));
+            buf.replace_range(start..end, text);
+            *cursor = start + text.len();
+            spans.clear();
+            if buf.is_empty() {
+                restored.remove(&key);
+            }
+        });
         return;
     };
     let text = text.to_owned();
@@ -559,14 +631,77 @@ pub fn replace_range(plugin: &str, id: &str, range: Range<usize>, text: &str, cx
 
 /// Draw ranges of an input's text as chips (`set-input-spans`, `set-input-chips`).
 pub fn set_chips(plugin: &str, id: &str, chips: Vec<t::InputChip>, cx: &mut App) {
-    let Some(input) = entity(plugin, id, cx) else {
-        return;
-    };
-    let spans = chips
+    let spans: Vec<Span> = chips
         .into_iter()
         .map(|c| Span { range: c.start as usize..c.end as usize, action: c.action, label: c.label })
         .collect();
+    let Some(input) = entity(plugin, id, cx) else {
+        let key = (plugin.to_owned(), id.to_owned());
+        with_restored(|restored| match restored.entry(key) {
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                entry.get_mut().2 = spans;
+            }
+            std::collections::hash_map::Entry::Vacant(entry) if !spans.is_empty() => {
+                entry.insert((String::new(), 0, spans));
+            }
+            std::collections::hash_map::Entry::Vacant(_) => {}
+        });
+        return;
+    };
     input.update(cx, |input, cx| input.set_spans(spans, cx));
+}
+
+/// Drop idle inputs that hold nothing the user would lose: empty text, no
+/// IME composition, unfocused, not drawn in the last frame, and untouched for
+/// at least [`IDLE_TTL`].
+fn sweep_idle(now: Instant, cx: &mut App) {
+    if !cx.has_global::<Inputs>() {
+        return;
+    }
+    cx.global_mut::<Inputs>().sweep_scheduled = false;
+    let mut focused_handles = Vec::new();
+    for window in cx.windows() {
+        let Ok(handle) = window.update(cx, |_, window, cx| window.focused(cx)) else {
+            // Inside a window update: skip rather than risk dropping a focused input.
+            return;
+        };
+        if let Some(handle) = handle {
+            focused_handles.push(handle);
+        }
+    }
+    let stale: Vec<(String, String)> = {
+        let Some(inputs) = cx.try_global::<Inputs>() else { return };
+        inputs
+            .map
+            .iter()
+            .filter_map(|(plugin, id, entry)| {
+                if now.saturating_duration_since(entry.last_seen) < IDLE_TTL || entry.focused {
+                    return None;
+                }
+                if inputs
+                    .pending_focus
+                    .as_ref()
+                    .is_some_and(|p| p.key.0 == *plugin && p.key.1 == *id)
+                {
+                    return None;
+                }
+                let handle = entry.entity.focus_handle(cx);
+                if focused_handles.contains(&handle) || super::screen::is_drawn(&handle, cx) {
+                    return None;
+                }
+                let input = entry.entity.read(cx);
+                (input.text().is_empty() && !input.has_marked_text() && !input.has_history())
+                    .then(|| (plugin.clone(), id.clone()))
+            })
+            .collect()
+    };
+    if stale.is_empty() {
+        return;
+    }
+    let inputs = cx.default_global::<Inputs>();
+    for (plugin, id) in stale {
+        inputs.map.take(&plugin, &id);
+    }
 }
 
 #[cfg(test)]
@@ -591,6 +726,8 @@ mod tests {
                 let entry = InputEntry {
                     entity,
                     view: None,
+                    last_seen: Instant::now(),
+                    focused: false,
                     _subscription: gpui::Subscription::new(|| {}),
                 };
                 cx.default_global::<Inputs>().map.insert(plugin, id, entry);
@@ -710,5 +847,216 @@ mod tests {
             "{new:?}"
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[gpui::test]
+    fn sweep_idle_drops_old_empty_unfocused_inputs_and_keeps_active_ones(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            let base = Instant::now();
+            let sweep_at = base + IDLE_TTL;
+
+            // 180 empty, unfocused, old inputs -> should all be swept.
+            for i in 0..180 {
+                let entity = cx.new(|cx| TextInput::new("", cx));
+                let entry = InputEntry {
+                    entity,
+                    view: None,
+                    last_seen: base,
+                    focused: false,
+                    _subscription: gpui::Subscription::new(|| {}),
+                };
+                cx.default_global::<Inputs>().map.insert(
+                    "hal.composer",
+                    format!("empty:{i}"),
+                    entry,
+                );
+            }
+
+            // 10 old inputs with unsent draft text -> must stay.
+            for i in 0..10 {
+                let entity = cx.new(|cx| {
+                    let mut input = TextInput::new("", cx);
+                    input.restore(format!("draft {i}"), 0);
+                    input
+                });
+                let entry = InputEntry {
+                    entity,
+                    view: None,
+                    last_seen: base,
+                    focused: false,
+                    _subscription: gpui::Subscription::new(|| {}),
+                };
+                cx.default_global::<Inputs>().map.insert(
+                    "hal.composer",
+                    format!("draft:{i}"),
+                    entry,
+                );
+            }
+
+            // 10 old empty inputs that are focused -> must stay.
+            for i in 0..10 {
+                let entity = cx.new(|cx| TextInput::new("", cx));
+                let entry = InputEntry {
+                    entity,
+                    view: None,
+                    last_seen: base,
+                    focused: true,
+                    _subscription: gpui::Subscription::new(|| {}),
+                };
+                cx.default_global::<Inputs>().map.insert(
+                    "hal.composer",
+                    format!("focused:{i}"),
+                    entry,
+                );
+            }
+
+            // 1 recent empty unfocused input -> must stay.
+            let recent_entity = cx.new(|cx| TextInput::new("", cx));
+            cx.default_global::<Inputs>().map.insert(
+                "hal.composer",
+                "recent".to_owned(),
+                InputEntry {
+                    entity: recent_entity,
+                    view: None,
+                    last_seen: sweep_at - Duration::from_secs(10),
+                    focused: false,
+                    _subscription: gpui::Subscription::new(|| {}),
+                },
+            );
+
+            assert_eq!(cx.global::<Inputs>().map.iter().count(), 201);
+            sweep_idle(sweep_at, cx);
+            assert_eq!(cx.global::<Inputs>().map.iter().count(), 21);
+
+            let inputs = cx.global::<Inputs>();
+            for i in 0..180 {
+                assert!(inputs.map.get("hal.composer", &format!("empty:{i}")).is_none());
+            }
+            for i in 0..10 {
+                assert!(inputs.map.get("hal.composer", &format!("draft:{i}")).is_some());
+                assert!(inputs.map.get("hal.composer", &format!("focused:{i}")).is_some());
+            }
+            assert!(inputs.map.get("hal.composer", "recent").is_some());
+        });
+    }
+
+    #[gpui::test]
+    fn writing_to_a_swept_input_restores_text_and_chips_on_recreation(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            let base = Instant::now();
+            let plugin = "hal.composer";
+            let id = "composer:swept-draft-test";
+            let entity = cx.new(|cx| TextInput::new("", cx));
+            cx.default_global::<Inputs>().map.insert(
+                plugin,
+                id.to_owned(),
+                InputEntry {
+                    entity,
+                    view: None,
+                    last_seen: base,
+                    focused: false,
+                    _subscription: gpui::Subscription::new(|| {}),
+                },
+            );
+            sweep_idle(base + IDLE_TTL, cx);
+            assert!(super::entity(plugin, id, cx).is_none());
+
+            // Mutations against the swept input are buffered in RESTORED.
+            set_text(plugin, id, "hello", cx);
+            replace_range(plugin, id, 5..5, " world", cx);
+            set_chips(
+                plugin,
+                id,
+                vec![t::InputChip { start: 0, end: 5, action: "open".into(), label: "hi".into() }],
+                cx,
+            );
+
+            // Re-creating the input restores text, cursor, and chips.
+            let spec = t::InputSpec {
+                id: id.to_owned(),
+                placeholder: String::new(),
+                intercept: Vec::new(),
+                max_lines: 0,
+            };
+            let view = DrawnView {
+                record: super::super::screen::ViewRecord {
+                    id: 1,
+                    plugin: plugin.into(),
+                    surface: "composer".into(),
+                    reference: "".into(),
+                    props: "{}".into(),
+                    parent: None,
+                    slot: "".into(),
+                },
+                size: (100., 100.),
+            };
+            let recreated = get_or_create(plugin, &spec, view, cx);
+            let input = recreated.read(cx);
+            assert_eq!(input.text(), "hello world");
+            assert_eq!(input.cursor(), 11);
+            assert_eq!(input.spans().len(), 1);
+            assert_eq!(input.spans()[0].range, 0..5);
+        });
+    }
+
+    #[gpui::test]
+    fn sweep_idle_preserves_hand_cleared_history_but_drops_set_text_cleared(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let win = app.add_empty_window();
+        win.update(|window, cx| {
+            let base = Instant::now();
+            // Hand-cleared draft: has undo history -> must NOT be swept.
+            let hand_cleared = cx.new(|cx| TextInput::new("", cx));
+            hand_cleared.update(cx, |input, cx| {
+                input.insert("draft", window, cx);
+                input.replace_range(0..5, "", window, cx);
+            });
+            assert!(hand_cleared.read(cx).text().is_empty());
+            assert!(hand_cleared.read(cx).has_history());
+
+            // Sent composer cleared via set_text(""): history is empty -> MUST be swept.
+            let sent_cleared = cx.new(|cx| TextInput::new("", cx));
+            sent_cleared.update(cx, |input, cx| {
+                input.insert("sent", window, cx);
+                input.set_text("", window, cx);
+            });
+            assert!(sent_cleared.read(cx).text().is_empty());
+            assert!(!sent_cleared.read(cx).has_history());
+
+            let inputs = cx.default_global::<Inputs>();
+            inputs.map.insert(
+                "hal.composer",
+                "hand-cleared".to_owned(),
+                InputEntry {
+                    entity: hand_cleared,
+                    view: None,
+                    last_seen: base,
+                    focused: false,
+                    _subscription: gpui::Subscription::new(|| {}),
+                },
+            );
+            inputs.map.insert(
+                "hal.composer",
+                "sent-cleared".to_owned(),
+                InputEntry {
+                    entity: sent_cleared,
+                    view: None,
+                    last_seen: base,
+                    focused: false,
+                    _subscription: gpui::Subscription::new(|| {}),
+                },
+            );
+        });
+        app.update(|cx| {
+            sweep_idle(Instant::now() + IDLE_TTL, cx);
+            let inputs = cx.global::<Inputs>();
+            assert!(inputs.map.get("hal.composer", "hand-cleared").is_some());
+            assert!(inputs.map.get("hal.composer", "sent-cleared").is_none());
+        });
     }
 }

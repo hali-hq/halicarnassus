@@ -2,7 +2,7 @@
 //! up with [`Event::Items`](hal_remote_proto::Event::Items) deltas, and what
 //! changed since the caller last looked, as raw [`proto::Item`]s.
 
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, sync::Arc};
 
 use hal_remote_proto as proto;
 
@@ -32,7 +32,7 @@ pub(crate) struct Transcript {
     /// Items before `items[0]` that the Mac still has.
     earlier: u64,
     /// Item `earlier + i` at `i`.
-    items: Vec<proto::Item>,
+    items: Vec<Arc<proto::Item>>,
     /// A transcript reply arrived since it was (re)opened.
     loaded: bool,
     loading_earlier: bool,
@@ -70,7 +70,7 @@ pub struct RawPatch {
     /// The place past the last item held.
     pub len: u64,
     /// The items, changed or (with `reset`) all; each `ix` is its place.
-    pub items: Vec<proto::Item>,
+    pub items: Vec<Arc<proto::Item>>,
     /// A transcript reply has come since it was (re)opened.
     pub loaded: bool,
     pub loading_earlier: bool,
@@ -106,7 +106,7 @@ impl Transcript {
     /// replaces everything held.
     pub(crate) fn replace(&mut self, transcript: proto::Transcript) {
         self.earlier = transcript.earlier;
-        self.items = transcript.items;
+        self.items = transcript.items.into_iter().map(Arc::new).collect();
         self.items.sort_by_key(|item| item.ix);
         self.loaded = true;
         self.loading_earlier = false;
@@ -146,8 +146,12 @@ impl Transcript {
     pub(crate) fn prepend(&mut self, transcript: proto::Transcript) {
         self.loading_earlier = false;
         self.touched = true;
-        let mut items: Vec<_> =
-            transcript.items.into_iter().filter(|item| item.ix < self.earlier).collect();
+        let mut items: Vec<Arc<proto::Item>> = transcript
+            .items
+            .into_iter()
+            .filter(|item| item.ix < self.earlier)
+            .map(Arc::new)
+            .collect();
         if items.is_empty() {
             // Nothing more: the Mac has nothing before what's held.
             self.earlier = transcript.earlier.min(self.earlier);
@@ -203,7 +207,7 @@ impl Transcript {
             let place = usize::try_from(place).unwrap_or(usize::MAX);
             match self.items.get(place) {
                 Some(held) if held.id == item.id => {
-                    self.items[place] = item;
+                    self.items[place] = Arc::new(item);
                     self.changed.insert(place);
                 }
                 Some(_) => {
@@ -212,11 +216,11 @@ impl Transcript {
                         self.items.remove(old);
                     }
                     let place = place.min(self.items.len());
-                    self.items.insert(place, item);
+                    self.items.insert(place, Arc::new(item));
                     self.reset = true;
                 }
                 None if place == self.items.len() => {
-                    self.items.push(item);
+                    self.items.push(Arc::new(item));
                     self.changed.insert(place);
                 }
                 None => return self.go_stale(),
@@ -277,12 +281,18 @@ impl Transcript {
         let earlier = self.earlier;
         let place = |i: usize| earlier + i as u64;
         // Each at its place: what the caller follows, whatever `ix` the host
-        // sent.
-        let at = |(i, item): (usize, &proto::Item)| proto::Item { ix: place(i), ..item.clone() };
+        // sent. Share the `Arc` with zero deep-clones when `ix` already matches.
+        let at = |i: usize, item: &mut Arc<proto::Item>| -> Arc<proto::Item> {
+            let want = place(i);
+            if item.ix != want {
+                Arc::make_mut(item).ix = want;
+            }
+            Arc::clone(item)
+        };
         let items = if self.reset {
-            self.items.iter().enumerate().map(at).collect()
+            self.items.iter_mut().enumerate().map(|(i, item)| at(i, item)).collect()
         } else {
-            self.changed.iter().filter_map(|&i| Some(at((i, self.items.get(i)?)))).collect()
+            self.changed.iter().filter_map(|&i| Some(at(i, self.items.get_mut(i)?))).collect()
         };
         let patch = RawPatch {
             thread: thread.to_owned(),
@@ -332,7 +342,7 @@ pub(crate) mod tests {
     }
 
     /// The caller's list, kept the way [`RawPatch`]'s docs say.
-    pub(crate) fn follow(list: &mut Vec<proto::Item>, patch: RawPatch) {
+    pub(crate) fn follow(list: &mut Vec<Arc<proto::Item>>, patch: RawPatch) {
         if patch.reset {
             *list = patch.items;
             return;
@@ -481,7 +491,7 @@ pub(crate) mod tests {
         assert_eq!(t.first_id(), Some(first - 100));
         // Scrolling back stops at the higher cap.
         let mut far = opened(0, vec![]);
-        far.items = (0..MAX_SCROLLED_BACK as u64).map(|i| notice(i, i, "x")).collect();
+        far.items = (0..MAX_SCROLLED_BACK as u64).map(|i| Arc::new(notice(i, i, "x"))).collect();
         far.earlier = 5;
         assert!(!far.can_load_earlier());
     }
@@ -494,5 +504,31 @@ pub(crate) mod tests {
         assert!(patch.reset && !patch.loaded && patch.items.is_empty());
         let patch = opened(0, vec![notice(1, 0, "x")]).patch().unwrap();
         assert!(matches!(patch.items[0].kind, proto::ItemKind::Notice { .. }));
+    }
+
+    #[test]
+    fn patches_share_items_by_arc_without_deep_cloning() {
+        let mut t = opened(2, vec![notice(3, 2, "c"), notice(4, 3, "d")]);
+        let reset = t.patch().unwrap();
+        assert!(reset.reset);
+        assert!(Arc::ptr_eq(&t.items[0], &reset.items[0]));
+        assert!(Arc::ptr_eq(&t.items[1], &reset.items[1]));
+
+        assert_eq!(t.apply(vec![notice(5, 4, "e")], 5), Applied::Ok);
+        let delta = t.patch().unwrap();
+        assert!(!delta.reset && delta.items.len() == 1);
+        assert!(Arc::ptr_eq(&t.items[2], &delta.items[0]));
+
+        t.set_loading_earlier();
+        t.prepend(proto::Transcript {
+            thread: "t".into(),
+            items: vec![notice(1, 0, "a"), notice(2, 1, "b")],
+            earlier: 0,
+        });
+        let prepended = t.patch().unwrap();
+        assert!(prepended.reset);
+        assert!(Arc::ptr_eq(&reset.items[0], &prepended.items[2]));
+        assert!(Arc::ptr_eq(&reset.items[1], &prepended.items[3]));
+        assert!(Arc::ptr_eq(&delta.items[0], &prepended.items[4]));
     }
 }
