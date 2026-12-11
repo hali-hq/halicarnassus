@@ -578,6 +578,7 @@ internal fun MountedPanelView(
 ) {
     val mountKey = remember(show, scope, threadId) { panelMountKey(show, scope, threadId) }
     var retryToken by remember(mountKey) { mutableIntStateOf(0) }
+    val isPanelVisible = LocalPanelVisible.current
     key(mountKey, retryToken) {
         LaunchedEffect(mountKey, show, scope, threadId, widthDp, heightDp, retryToken, props) {
             if (widthDp > 0f && heightDp > 0f) {
@@ -585,7 +586,13 @@ internal fun MountedPanelView(
             }
         }
         val mountedFlow = host.liveState(mountKey)
-        val viewState = mountedFlow?.collectAsStateWithLifecycle()?.value ?: MountedViewState.Loading
+        // Pause collecting updates while this panel is covered in a background tab so
+        // Mac pushes do not recompose hidden PluginViewTrees or re-scan findPanelBackAction.
+        val viewState = if (isPanelVisible) {
+            mountedFlow?.collectAsStateWithLifecycle()?.value ?: MountedViewState.Loading
+        } else {
+            remember(mountedFlow) { mountedFlow?.value ?: MountedViewState.Loading }
+        }
         val cached = host.cached(mountKey)
         val isOffline = connection !is ConnectionState.Connected
         val readyTree = (viewState as? MountedViewState.Ready)?.tree

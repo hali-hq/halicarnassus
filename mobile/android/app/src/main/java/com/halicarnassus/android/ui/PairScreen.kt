@@ -155,18 +155,19 @@ fun PairScreen(
                     verticalArrangement = Arrangement.spacedBy(14.dp),
                 ) {
                     // Warm lit-stone brand mark over a soft sand aura (matching desktop greeting()).
+                    val auraBrush = remember(colors.accent, colors.isLight) {
+                        Brush.radialGradient(
+                            colors = listOf(
+                                colors.accent.copy(alpha = if (colors.isLight) 0.20f else 0.24f),
+                                Color.Transparent,
+                            ),
+                        )
+                    }
                     Box(contentAlignment = Alignment.Center) {
                         Box(
                             Modifier
                                 .size(180.dp)
-                                .background(
-                                    Brush.radialGradient(
-                                        colors = listOf(
-                                            colors.accent.copy(alpha = if (colors.isLight) 0.20f else 0.24f),
-                                            Color.Transparent,
-                                        ),
-                                    ),
-                                ),
+                                .background(auraBrush),
                         )
                         HalAppIconArtwork(
                             icon = appIcon,

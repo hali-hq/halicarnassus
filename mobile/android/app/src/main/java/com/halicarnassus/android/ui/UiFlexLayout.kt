@@ -2,8 +2,9 @@ package com.halicarnassus.android.ui
 
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -81,7 +82,9 @@ fun UiFlexLayout(
     justify: FlexJustify = FlexJustify.Start,
     content: @Composable () -> Unit,
 ) {
-    val policy = FlexMeasurePolicy(direction, gap, alignItems, justify)
+    val policy = remember(direction, gap, alignItems, justify) {
+        FlexMeasurePolicy(direction, gap, alignItems, justify)
+    }
     Layout(content = content, modifier = modifier, measurePolicy = policy)
 }
 
@@ -397,13 +400,25 @@ private data class FlexMeasurePolicy(
         height: Int,
         min: Boolean,
     ): Int {
-        val flow = measurables.filter { (it.parentData as? FlexChildData)?.absolute == null }
-        if (flow.isEmpty()) return 0
-        val sizes = flow.map { if (min) it.minIntrinsicWidth(height) else it.maxIntrinsicWidth(height) }
+        var flowCount = 0
+        var total = 0
+        var maxVal = 0
+        for (i in measurables.indices) {
+            val m = measurables[i]
+            if ((m.parentData as? FlexChildData)?.absolute != null) continue
+            flowCount++
+            val w = if (min) m.minIntrinsicWidth(height) else m.maxIntrinsicWidth(height)
+            if (isRow) {
+                total += w
+            } else if (w > maxVal) {
+                maxVal = w
+            }
+        }
+        if (flowCount == 0) return 0
         return if (isRow) {
-            sizes.sum() + gap.roundToPx().coerceAtLeast(0) * (flow.size - 1)
+            total + gap.roundToPx().coerceAtLeast(0) * (flowCount - 1)
         } else {
-            sizes.maxOrNull() ?: 0
+            maxVal
         }
     }
 
@@ -412,13 +427,25 @@ private data class FlexMeasurePolicy(
         width: Int,
         min: Boolean,
     ): Int {
-        val flow = measurables.filter { (it.parentData as? FlexChildData)?.absolute == null }
-        if (flow.isEmpty()) return 0
-        val sizes = flow.map { if (min) it.minIntrinsicHeight(width) else it.maxIntrinsicHeight(width) }
+        var flowCount = 0
+        var total = 0
+        var maxVal = 0
+        for (i in measurables.indices) {
+            val m = measurables[i]
+            if ((m.parentData as? FlexChildData)?.absolute != null) continue
+            flowCount++
+            val h = if (min) m.minIntrinsicHeight(width) else m.maxIntrinsicHeight(width)
+            if (isRow) {
+                if (h > maxVal) maxVal = h
+            } else {
+                total += h
+            }
+        }
+        if (flowCount == 0) return 0
         return if (isRow) {
-            sizes.maxOrNull() ?: 0
+            maxVal
         } else {
-            sizes.sum() + gap.roundToPx().coerceAtLeast(0) * (flow.size - 1)
+            total + gap.roundToPx().coerceAtLeast(0) * (flowCount - 1)
         }
     }
 }
@@ -448,16 +475,22 @@ fun Modifier.cssLinearGradientBackground(
     if (!angleDeg.isFinite() || !startAt.isFinite() || !endAt.isFinite()) return this
     val sAt = startAt.coerceIn(0f, 1f)
     val eAt = endAt.coerceIn(0f, 1f)
-    return this.drawBehind {
-        if (size.width <= 0f || size.height <= 0f) return@drawBehind
-        val (start, end) = cssLinearGradientEndpoints(angleDeg, size)
-        drawRect(
-            brush = Brush.linearGradient(
+    return this.drawWithCache {
+        val brush = if (size.width > 0f && size.height > 0f) {
+            val (start, end) = cssLinearGradientEndpoints(angleDeg, size)
+            Brush.linearGradient(
                 colorStops = arrayOf(sAt to startColor, eAt to endColor),
                 start = start,
                 end = end,
-            ),
-        )
+            )
+        } else {
+            null
+        }
+        onDrawBehind {
+            if (brush != null) {
+                drawRect(brush = brush)
+            }
+        }
     }
 }
 

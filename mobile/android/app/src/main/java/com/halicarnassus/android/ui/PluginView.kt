@@ -126,6 +126,9 @@ import com.halicarnassus.core.UiTree
 import com.halicarnassus.core.UiWeight
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
 import kotlin.math.roundToInt
 
 // ---------------------------------------------------------------------------
@@ -334,8 +337,11 @@ fun FenceBlock(
     modifier: Modifier = Modifier,
 ) {
     val density = LocalDensity.current
-    val connection by host.machine.connection.collectAsStateWithLifecycle()
-    val scenes by host.machine.scenes.collectAsStateWithLifecycle()
+    val connected by remember(host.machine) {
+        host.machine.connection.map { it is ConnectionState.Connected }.distinctUntilChanged()
+    }.collectAsStateWithLifecycle(
+        initialValue = remember(host.machine) { host.machine.connection.value is ConnectionState.Connected },
+    )
     val cacheKey = remember(fence.show, block.language, block.code) {
         "${fence.show}:${block.language.orEmpty()}:${block.code.hashCode()}:${block.code.length}"
     }
@@ -382,9 +388,20 @@ fun FenceBlock(
                         },
                     )
                 }
-                val expandableScene = remember(state.tree, scenes) {
-                    if (hasAppExpandVector(state.tree)) null else findFirstInlineVectorScene(state.tree, scenes)
+                val firstInlineSceneKey = remember(state.tree) {
+                    if (hasAppExpandVector(state.tree)) null else findFirstInlineVectorSceneKey(state.tree)
                 }
+                val expandableScene by remember(host.machine, firstInlineSceneKey) {
+                    if (firstInlineSceneKey == null) {
+                        flowOf(null)
+                    } else {
+                        host.machine.scenes.map { it[firstInlineSceneKey] }.distinctUntilChanged()
+                    }
+                }.collectAsStateWithLifecycle(
+                    initialValue = remember(host.machine, firstInlineSceneKey) {
+                        firstInlineSceneKey?.let { host.machine.scenes.value[it] }
+                    },
+                )
                 Column(Modifier.fillMaxWidth()) {
                     PluginViewTree(
                         tree = state.tree,
@@ -392,8 +409,8 @@ fun FenceBlock(
                         modifier = Modifier.fillMaxWidth(),
                         onExpandVector = openExpanded,
                     )
-                    if (expandableScene != null) {
-                        ExpandVectorFooter(onClick = { openExpanded(expandableScene) })
+                    expandableScene?.let { scene ->
+                        ExpandVectorFooter(onClick = { openExpanded(scene) })
                     }
                 }
             }
@@ -414,7 +431,7 @@ fun FenceBlock(
                             },
                         )
                     }
-                    connection !is ConnectionState.Connected -> {
+                    !connected -> {
                         CodeBlock(
                             code = block.code,
                             label = block.language,
@@ -481,11 +498,10 @@ private fun hasAppExpandVector(tree: UiTree): Boolean =
         node.onTap?.let(::parseAppAction) is AppAction.ExpandVector
     }
 
-private fun findFirstInlineVectorScene(tree: UiTree, scenes: Map<String, SceneData>): SceneData? =
+private fun findFirstInlineVectorSceneKey(tree: UiTree): String? =
     tree.nodes.firstNotNullOfOrNull { node ->
         if (node.style.panZoom) return@firstNotNullOfOrNull null
-        val vec = node.kind as? UiKind.Vector ?: return@firstNotNullOfOrNull null
-        scenes[vec.scene]
+        (node.kind as? UiKind.Vector)?.scene
     }
 
 /** Picks the first short text label in [tree] (typically the diagram header title) for [VectorViewer]. */
@@ -600,9 +616,11 @@ fun PluginViewTree(
     /** Room below the outermost vertical scroller's content (to scroll clear of something floating over it). */
     scrollEndPadding: Dp = 0.dp,
 ) {
-    val scenes by machine.scenes.collectAsStateWithLifecycle()
-    val icons by machine.icons.collectAsStateWithLifecycle()
-    val rowsByList by remember(machine, tree.view) { machine.rowsFor(tree.view) }.collectAsStateWithLifecycle()
+    val connected by remember(machine) {
+        machine.connection.map { it is ConnectionState.Connected }.distinctUntilChanged()
+    }.collectAsStateWithLifecycle(
+        initialValue = remember(machine) { machine.connection.value is ConnectionState.Connected },
+    )
     val state = remember(machine, tree.view) { TreeUiState(machine) }
     state.onExpandVector = onExpandVector
     val padsEnd = scrollEndPadding > 0.dp
@@ -657,9 +675,7 @@ fun PluginViewTree(
                 RenderUiNode(
                     tree = tree,
                     index = rootIdx,
-                    scenes = scenes,
-                    icons = icons,
-                    rowsByList = rowsByList,
+                    connected = connected,
                     overlayAnchors = overlayAnchors,
                     anchorBounds = state.anchorBounds,
                     keyScope = "",
@@ -682,9 +698,7 @@ fun PluginViewTree(
                         RenderUiNode(
                             tree = tree,
                             index = childIdx,
-                            scenes = scenes,
-                            icons = icons,
-                            rowsByList = rowsByList,
+                            connected = connected,
                             overlayAnchors = overlayAnchors,
                             anchorBounds = state.anchorBounds,
                             keyScope = "",
@@ -714,14 +728,24 @@ internal fun uiNodeShape(radius: Float): Shape = when {
     else -> RoundedCornerShape(radius.dp)
 }
 
+/** Whether a node needs a [MutableInteractionSource] (interactive or tooltip-bearing). */
+internal fun nodeNeedsInteractionSource(isInteractive: Boolean, hasTooltip: Boolean): Boolean =
+    isInteractive || hasTooltip
+
+/** Whether [node] needs a [MutableInteractionSource] (interactive or tooltip-bearing). */
+internal fun nodeNeedsInteractionSource(node: UiNode): Boolean =
+    nodeNeedsInteractionSource(nodeNeedsPressedState(node), !node.tooltip.isNullOrBlank())
+
+/** Whether [node] needs a pressed-state collector coroutine (`collectIsPressedAsState`). */
+internal fun nodeNeedsPressedState(node: UiNode): Boolean =
+    node.onTap != null || node.onLongPress != null
+
 @OptIn(ExperimentalFoundationApi::class, ExperimentalLayoutApi::class)
 @Composable
 private fun RenderUiNode(
     tree: UiTree,
     index: Int,
-    scenes: Map<String, SceneData>,
-    icons: Map<String, SceneData>,
-    rowsByList: Map<String, Map<String, UiRow>>,
+    connected: Boolean,
     overlayAnchors: Set<Int>,
     anchorBounds: SnapshotStateMap<Int, IntRect>,
     keyScope: String,
@@ -740,9 +764,15 @@ private fun RenderUiNode(
 
     val shape = remember(style.radius) { uiNodeShape(style.radius) }
 
-    val isInteractive = node.onTap != null || node.onLongPress != null
-    val interactionSource = remember(scopedKey) { MutableInteractionSource() }
-    val pressed by interactionSource.collectIsPressedAsState()
+    val isInteractive = nodeNeedsPressedState(node)
+    val hasTooltip = !node.tooltip.isNullOrBlank()
+    val needsInteraction = nodeNeedsInteractionSource(isInteractive, hasTooltip)
+    val interactionSource = if (needsInteraction) {
+        remember(scopedKey) { MutableInteractionSource() }
+    } else {
+        null
+    }
+    val pressed = if (isInteractive) interactionSource!!.collectIsPressedAsState().value else false
     val isPendingDimmed = state.pendingDimmed && state.pendingNodeKey == scopedKey
 
     // Build modifier chain in box-model order (outside -> inside):
@@ -866,8 +896,7 @@ private fun RenderUiNode(
     }
 
     // 9. Touch interaction (tap, long press, tooltip)
-    val hasTooltip = !node.tooltip.isNullOrBlank()
-    if (isInteractive || hasTooltip) {
+    if (needsInteraction) {
         val onClickAction: () -> Unit = {
             val tap = node.onTap
             if (tap != null) {
@@ -881,7 +910,7 @@ private fun RenderUiNode(
                     val appAction = parseAppAction(tap)
                     if (appAction != null) {
                         if (appAction is AppAction.ExpandVector) {
-                            val expandScene = findVectorSceneByName(tree, scenes, appAction.sceneName)
+                            val expandScene = findVectorSceneByName(tree, state.machine.scenes.value, appAction.sceneName)
                             if (expandScene != null) {
                                 state.onExpandVector?.invoke(expandScene)
                             }
@@ -993,9 +1022,7 @@ private fun RenderUiNode(
                                     RenderUiNode(
                                         tree = tree,
                                         index = idx,
-                                        scenes = scenes,
-                                        icons = icons,
-                                        rowsByList = rowsByList,
+                                        connected = connected,
                                         overlayAnchors = overlayAnchors,
                                         anchorBounds = anchorBounds,
                                         keyScope = keyScope,
@@ -1022,9 +1049,7 @@ private fun RenderUiNode(
                                     RenderUiNode(
                                         tree = tree,
                                         index = idx,
-                                        scenes = scenes,
-                                        icons = icons,
-                                        rowsByList = rowsByList,
+                                        connected = connected,
                                         overlayAnchors = overlayAnchors,
                                         anchorBounds = anchorBounds,
                                         keyScope = keyScope,
@@ -1053,9 +1078,7 @@ private fun RenderUiNode(
                                 RenderUiNode(
                                     tree = tree,
                                     index = idx,
-                                    scenes = scenes,
-                                    icons = icons,
-                                    rowsByList = rowsByList,
+                                    connected = connected,
                                     overlayAnchors = overlayAnchors,
                                     anchorBounds = anchorBounds,
                                     keyScope = keyScope,
@@ -1119,17 +1142,21 @@ private fun RenderUiNode(
         }
 
         is UiKind.Icon -> {
-            val connection by state.machine.connection.collectAsStateWithLifecycle()
-            if (connection is ConnectionState.Connected) {
+            if (connected) {
                 LaunchedEffect(state.machine, kind.name) {
                     state.machine.requestIcon(kind.name)
                 }
             }
-            val iconScene = icons[kind.name]
+            val iconScene by remember(state.machine, kind.name) {
+                state.machine.icons.map { it[kind.name] }.distinctUntilChanged()
+            }.collectAsStateWithLifecycle(
+                initialValue = remember(state.machine, kind.name) { state.machine.icons.value[kind.name] },
+            )
             val tint = style.text.color.rgbaToComposeColor()
-            if (iconScene != null) {
+            val resolvedIcon = iconScene
+            if (resolvedIcon != null) {
                 VectorSceneCanvas(
-                    scene = iconScene,
+                    scene = resolvedIcon,
                     currentTint = tint,
                     interactive = false,
                     modifier = mod,
@@ -1149,13 +1176,18 @@ private fun RenderUiNode(
         }
 
         is UiKind.Vector -> {
-            val scene = scenes[kind.scene]
-            if (scene == null) {
+            val scene by remember(state.machine, kind.scene) {
+                state.machine.scenes.map { it[kind.scene] }.distinctUntilChanged()
+            }.collectAsStateWithLifecycle(
+                initialValue = remember(state.machine, kind.scene) { state.machine.scenes.value[kind.scene] },
+            )
+            val currentScene = scene
+            if (currentScene == null) {
                 Box(mod, contentAlignment = Alignment.Center) {
                     PulsingDot(color = colors.accent, size = 6.dp)
                 }
             } else {
-                var inlineView by remember(scene.key) { mutableStateOf(VectorView()) }
+                var inlineView by remember(currentScene.key) { mutableStateOf(VectorView()) }
                 val handleHotspot: (String) -> Unit = { action ->
                     if (action.startsWith("http://", true) || action.startsWith("https://", true)) {
                         val _ = runCatching { uriHandler.openUri(action) }
@@ -1167,13 +1199,13 @@ private fun RenderUiNode(
                 val canExpand = !style.panZoom && expandHandler != null
                 Box(mod) {
                     VectorSceneCanvas(
-                        scene = scene,
+                        scene = currentScene,
                         currentTint = style.text.color.rgbaToComposeColor(),
                         view = if (style.panZoom) inlineView else VectorView(),
                         panZoom = style.panZoom,
                         onViewChange = if (style.panZoom) { { inlineView = it } } else null,
                         onHotspotAction = handleHotspot,
-                        onTapBackground = if (canExpand) { { expandHandler(scene) } } else null,
+                        onTapBackground = if (canExpand) { { expandHandler(currentScene) } } else null,
                         modifier = Modifier.fillMaxSize(),
                     )
                 }
@@ -1207,7 +1239,7 @@ private fun RenderUiNode(
                 node = node,
                 kind = kind,
                 machine = state.machine,
-                rowsByList = rowsByList,
+                connected = connected,
                 scrollEndPadding = myScrollEndPadding,
                 modifier = mod,
             ) { rowKey, rowTree ->
@@ -1224,9 +1256,7 @@ private fun RenderUiNode(
                         RenderUiNode(
                             tree = rowTree,
                             index = rowRoot,
-                            scenes = scenes,
-                            icons = icons,
-                            rowsByList = rowsByList,
+                            connected = connected,
                             overlayAnchors = rowAnchors,
                             anchorBounds = rowAnchorBounds,
                             keyScope = rowScope,
@@ -1247,9 +1277,7 @@ private fun RenderUiNode(
                                     RenderUiNode(
                                         tree = rowTree,
                                         index = childIdx,
-                                        scenes = scenes,
-                                        icons = icons,
-                                        rowsByList = rowsByList,
+                                        connected = connected,
                                         overlayAnchors = rowAnchors,
                                         anchorBounds = rowAnchorBounds,
                                         keyScope = rowScope,
@@ -1275,9 +1303,7 @@ private fun RenderUiNode(
                 RenderUiNode(
                     tree = tree,
                     index = childIdx,
-                    scenes = scenes,
-                    icons = icons,
-                    rowsByList = rowsByList,
+                    connected = connected,
                     overlayAnchors = overlayAnchors,
                     anchorBounds = anchorBounds,
                     keyScope = keyScope,

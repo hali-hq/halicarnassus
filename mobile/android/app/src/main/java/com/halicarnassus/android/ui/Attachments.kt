@@ -27,14 +27,69 @@ import com.halicarnassus.android.R
 import com.halicarnassus.android.data.Machine
 import com.halicarnassus.core.ClientException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 
 /** A picked photo: uploading until it has the Mac's ref. */
 data class Attachment(val uri: Uri, val ref: String? = null)
 
+/**
+ * Tracks in-flight upload [Job]s by key so removing an attachment immediately cancels its
+ * decode/compress/upload, and bounds concurrency via [Semaphore] so batch picks do not spike RAM/CPU.
+ */
+internal class AttachmentUploadCoordinator<K>(
+    private val scope: CoroutineScope,
+    maxConcurrent: Int = MAX_CONCURRENT_UPLOADS,
+) {
+    private val jobs = HashMap<K, Job>()
+    private val semaphore = Semaphore(maxConcurrent)
+
+    fun launch(
+        key: K,
+        block: suspend () -> Unit,
+    ): Job {
+        val job = scope.launch {
+            val self = coroutineContext.job
+            try {
+                semaphore.withPermit {
+                    block()
+                }
+            } finally {
+                synchronized(jobs) { jobs.remove(key, self) }
+            }
+        }
+        synchronized(jobs) {
+            if (job.isActive) {
+                jobs[key] = job
+            }
+        }
+        return job
+    }
+
+    fun cancel(key: K) {
+        val job = synchronized(jobs) { jobs.remove(key) }
+        job?.cancel()
+    }
+
+    fun cancelAll() {
+        val active = synchronized(jobs) {
+            jobs.values.toList().also { jobs.clear() }
+        }
+        active.forEach { it.cancel() }
+    }
+
+    internal companion object {
+        const val MAX_CONCURRENT_UPLOADS = 2
+    }
+}
+
 /** Photos picked for a message, each uploaded to the Mac as soon as it's picked. */
-class Attachments(private val machine: Machine, private val scope: CoroutineScope, private val onError: (String) -> Unit) {
+class Attachments(private val machine: Machine, scope: CoroutineScope, private val onError: (String) -> Unit) {
     val items = mutableStateListOf<Attachment>()
+    private val uploads = AttachmentUploadCoordinator<Uri>(scope)
 
     val uploading: Boolean get() = items.any { it.ref == null }
     val refs: List<String> get() = items.mapNotNull { it.ref }
@@ -43,7 +98,7 @@ class Attachments(private val machine: Machine, private val scope: CoroutineScop
         for (uri in uris) {
             if (items.any { it.uri == uri }) continue
             items += Attachment(uri)
-            scope.launch {
+            uploads.launch(uri) {
                 try {
                     val ref = machine.uploadPhoto(uri)
                     val at = items.indexOfFirst { it.uri == uri }
@@ -60,12 +115,17 @@ class Attachments(private val machine: Machine, private val scope: CoroutineScop
     }
 
     fun remove(attachment: Attachment) {
+        uploads.cancel(attachment.uri)
         items.remove(attachment)
     }
 
-    fun take(): List<Attachment> = items.toList().also { items.clear() }
+    fun take(): List<Attachment> {
+        uploads.cancelAll()
+        return items.toList().also { items.clear() }
+    }
 
     fun restore(saved: List<Attachment>) {
+        uploads.cancelAll()
         items.clear()
         items.addAll(saved)
     }

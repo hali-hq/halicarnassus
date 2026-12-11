@@ -33,6 +33,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -79,11 +80,14 @@ internal data class FloatingTabItem(
 internal fun BottomFade(modifier: Modifier = Modifier) {
     val colors = HalTheme.colors
     val nav = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+    val fadeBrush = remember(colors.appBg) {
+        Brush.verticalGradient(listOf(Color.Transparent, colors.appBg.copy(alpha = 0.78f)))
+    }
     Box(
         modifier
             .fillMaxWidth()
             .height(nav + 40.dp)
-            .background(Brush.verticalGradient(listOf(Color.Transparent, colors.appBg.copy(alpha = 0.78f)))),
+            .background(fadeBrush),
     )
 }
 

@@ -148,6 +148,13 @@ data class HalColors(
 
     /** A thread that asked the user a question: the rose series color, as the Mac's sidebar marks it. */
     val asked: Color get() = series[5]
+
+    /** Cached vertical canvas gradient for Glass themes, avoiding per-recomposition Brush allocations. */
+    val canvasGradientBrush: Brush? = if (canvasGradientTop != null && canvasGradientBottom != null) {
+        Brush.verticalGradient(listOf(canvasGradientTop, canvasGradientBottom))
+    } else {
+        null
+    }
 }
 
 private val DarkSeries = listOf(
@@ -521,10 +528,9 @@ object HalTheme {
 
 /** Root canvas background: solid `app-bg` on standard themes, frosted slate gradient on Glass. */
 fun Modifier.halCanvasBackground(colors: HalColors): Modifier {
-    val top = colors.canvasGradientTop
-    val bottom = colors.canvasGradientBottom
-    return if (top != null && bottom != null) {
-        background(Brush.verticalGradient(listOf(top, bottom)))
+    val brush = colors.canvasGradientBrush
+    return if (brush != null) {
+        background(brush)
     } else {
         background(colors.appBg)
     }

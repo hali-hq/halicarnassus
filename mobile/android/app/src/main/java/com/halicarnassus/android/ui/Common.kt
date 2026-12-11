@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -66,6 +67,7 @@ import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
@@ -531,7 +533,9 @@ fun NestedRingIcon(
 private fun DrawScope.drawDashedRing(color: Color) {
     val stroke = (size.minDimension * 0.14f).coerceAtLeast(1.3.dp.toPx())
     val inset = stroke / 2f
+    val topLeft = Offset(inset, inset)
     val arcSize = Size(size.width - stroke, size.height - stroke)
+    val strokeStyle = Stroke(width = stroke, cap = StrokeCap.Round)
     val segments = 8
     val step = 360f / segments
     val sweep = step * 0.30f
@@ -541,9 +545,9 @@ private fun DrawScope.drawDashedRing(color: Color) {
             startAngle = -90f - sweep / 2f + i * step,
             sweepAngle = sweep,
             useCenter = false,
-            topLeft = Offset(inset, inset),
+            topLeft = topLeft,
             size = arcSize,
-            style = Stroke(width = stroke, cap = StrokeCap.Round),
+            style = strokeStyle,
         )
     }
 }
@@ -801,31 +805,35 @@ fun ProjectAvatar(project: ProjectInfo, size: Dp = 40.dp) {
 fun NoProjectIcon(size: Dp = 40.dp) {
     val colors = HalTheme.colors
     val shape = HalTheme.shapes.iconFor(size)
+    val strokeColor = colors.textMuted
     Box(
-        Modifier.size(size).clip(shape).background(colors.textMuted.copy(alpha = 0.10f)),
+        Modifier.size(size).clip(shape).background(strokeColor.copy(alpha = 0.10f)),
         contentAlignment = Alignment.Center,
     ) {
-        Canvas(Modifier.size(size * 0.6f)) {
-            // The Mac's 16-unit outline, scaled to the box.
-            val u = this.size.width / 16f
-            val outline = Path().apply {
-                moveTo(1.5f * u, 13.5f * u)
-                lineTo(1.5f * u, 2.5f * u)
-                lineTo(6f * u, 2.5f * u)
-                lineTo(7.5f * u, 4f * u)
-                lineTo(14.5f * u, 4f * u)
-                lineTo(14.5f * u, 13.5f * u)
-                close()
-            }
-            drawPath(
-                outline,
-                color = colors.textMuted,
-                style = Stroke(
-                    width = 1.2f * u,
-                    pathEffect = PathEffect.dashPathEffect(floatArrayOf(2f * u, 1.5f * u)),
-                ),
-            )
-        }
+        Spacer(
+            Modifier
+                .size(size * 0.6f)
+                .drawWithCache {
+                    // The Mac's 16-unit outline, scaled to the box.
+                    val u = this.size.width / 16f
+                    val outline = Path().apply {
+                        moveTo(1.5f * u, 13.5f * u)
+                        lineTo(1.5f * u, 2.5f * u)
+                        lineTo(6f * u, 2.5f * u)
+                        lineTo(7.5f * u, 4f * u)
+                        lineTo(14.5f * u, 4f * u)
+                        lineTo(14.5f * u, 13.5f * u)
+                        close()
+                    }
+                    val dashStyle = Stroke(
+                        width = 1.2f * u,
+                        pathEffect = PathEffect.dashPathEffect(floatArrayOf(2f * u, 1.5f * u)),
+                    )
+                    onDrawBehind {
+                        drawPath(outline, color = strokeColor, style = dashStyle)
+                    }
+                },
+        )
     }
 }
 

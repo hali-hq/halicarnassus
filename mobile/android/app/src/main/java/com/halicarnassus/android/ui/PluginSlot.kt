@@ -31,6 +31,36 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlin.math.roundToInt
 
 /**
+ * Tracks the last size sent to the Mac for a mounted [UiKind.Slot] so the
+ * initial `LaunchedEffect` right after `mountSlot` skips a redundant `resizeView`.
+ */
+internal class SlotResizeTracker {
+    private var hasMounted = false
+    private var lastWidthDp = 0f
+    private var lastHeightDp = 0f
+
+    fun onMounted(widthDp: Float, heightDp: Float) {
+        hasMounted = true
+        lastWidthDp = widthDp
+        lastHeightDp = heightDp
+    }
+
+    fun shouldResize(widthDp: Float, heightDp: Float): Boolean {
+        if (hasMounted && lastWidthDp == widthDp && lastHeightDp == heightDp) return false
+        hasMounted = true
+        lastWidthDp = widthDp
+        lastHeightDp = heightDp
+        return true
+    }
+
+    fun onDisposed() {
+        hasMounted = false
+        lastWidthDp = 0f
+        lastHeightDp = 0f
+    }
+}
+
+/**
  * A panel another panel mounts (`UiKind.Slot`): a view of its own on the Mac,
  * mounted for [parentView]'s slot once this box has a width, and drawn inside
  * it. Its size comes from the box's constraints, not from what it draws: the
@@ -64,9 +94,13 @@ internal fun PluginSlotNode(
         val heightDp = if (fit) 0f else maxHeight.value.roundToInt().toFloat()
 
         val ready = widthDp > 0f
+        val resizeTracker = remember(machine, parentView, kind.id, kind.show, kind.props) {
+            SlotResizeTracker()
+        }
         DisposableEffect(machine, parentView, kind.id, kind.show, kind.props, ready) {
             if (ready) {
                 machine.mountSlot(parentView, kind.id, kind.show, kind.props, widthDp, heightDp)?.let {
+                    resizeTracker.onMounted(widthDp, heightDp)
                     handle = it.first
                     flow = it.second
                 }
@@ -75,11 +109,14 @@ internal fun PluginSlotNode(
                 handle?.let(machine::unmountView)
                 handle = null
                 flow = null
+                resizeTracker.onDisposed()
             }
         }
         LaunchedEffect(handle, widthDp, heightDp) {
             val h = handle ?: return@LaunchedEffect
-            machine.resizeView(h, widthDp, heightDp)
+            if (resizeTracker.shouldResize(widthDp, heightDp)) {
+                machine.resizeView(h, widthDp, heightDp)
+            }
         }
 
         val state = flow?.collectAsStateWithLifecycle()?.value ?: MountedViewState.Loading

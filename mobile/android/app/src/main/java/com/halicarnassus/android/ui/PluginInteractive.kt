@@ -134,6 +134,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
 /** Breakpoint separating compact phones / Fold cover from Fold inner / tablets. */
@@ -733,16 +734,20 @@ internal fun PluginLazyListNode(
     node: UiNode,
     kind: UiKind.LazyList,
     machine: Machine,
-    rowsByList: Map<String, Map<String, UiRow>>,
+    connected: Boolean,
     scrollEndPadding: Dp,
     modifier: Modifier,
     renderRowTree: @Composable (String, UiTree) -> Unit,
 ) {
     val colors = HalTheme.colors
-    val connection by machine.connection.collectAsStateWithLifecycle()
-    val connected = connection is ConnectionState.Connected
     val listState = rememberLazyListState()
-    val rows = rowsByList[kind.id].orEmpty()
+    val rows by remember(machine, tree.view, kind.id) {
+        machine.rowsFor(tree.view).map { it[kind.id].orEmpty() }.distinctUntilChanged()
+    }.collectAsStateWithLifecycle(
+        initialValue = remember(machine, tree.view, kind.id) {
+            machine.rowsFor(tree.view).value[kind.id].orEmpty()
+        },
+    )
     val disambiguatedKeys = remember(kind.items) { disambiguateLazyKeys(kind.items) }
 
     // Request visible + overscan row keys from core whenever scroll, item list, revision, or connectivity changes.

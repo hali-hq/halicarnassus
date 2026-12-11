@@ -119,4 +119,27 @@ class VectorGeometryTest {
         assertEquals(100f, e90.y, 1e-3f)
         assertTrue(e90.x > s90.x)
     }
+
+    @Test
+    fun preSplitTextLinesAlignsWithSceneShapesAndSkipsNonTextOrBlank() {
+        val color = SceneColor.Current(1f)
+        val scene = SceneData(
+            key = "test/scene@1",
+            width = 100f,
+            height = 100f,
+            fit = SceneFit.Contain,
+            shapes = listOf(
+                SceneShape.RectShape(0f, 0f, 50f, 50f, 4f, ScenePaint(fill = color)),
+                SceneShape.TextShape(10f, 10f, "single", 12f, color, SceneWeight.Normal, false, SceneAlign.Start),
+                SceneShape.TextShape(10f, 30f, "line1\nline2\nline3", 12f, color, SceneWeight.Bold, true, SceneAlign.Center),
+                SceneShape.TextShape(10f, 50f, "   ", 12f, color, SceneWeight.Normal, false, SceneAlign.End),
+            ),
+        )
+        val split = preSplitTextLines(scene)
+        assertEquals(4, split.size)
+        assertEquals(emptyList<String>(), split[0])
+        assertEquals(listOf("single"), split[1])
+        assertEquals(listOf("line1", "line2", "line3"), split[2])
+        assertEquals(emptyList<String>(), split[3])
+    }
 }

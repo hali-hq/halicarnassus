@@ -26,6 +26,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
@@ -518,6 +519,10 @@ fun VectorSceneCanvas(
     val textPaint = remember {
         Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG)
     }
+    val scratchPath = remember { Path() }
+    val fontMetrics = remember { Paint.FontMetrics() }
+    val typefaceCache = remember { HashMap<Pair<Boolean, Int>, Typeface>(8) }
+    val textLinesByShape = remember(scene) { preSplitTextLines(scene) }
 
     val fitted = remember(scene.width, scene.height, scene.fit, boxSize, density.density) {
         if (boxSize.width > 0 && boxSize.height > 0) {
@@ -535,22 +540,32 @@ fun VectorSceneCanvas(
     }
     val activeFrame = remember(fitted, view) { fitted?.viewed(view) }
 
+    val latestScene by rememberUpdatedState(scene)
+    val latestView by rememberUpdatedState(view)
+    val latestFitted by rememberUpdatedState(fitted)
+    val latestActiveFrame by rememberUpdatedState(activeFrame)
+    val latestBoxSize by rememberUpdatedState(boxSize)
+    val latestOnViewChange by rememberUpdatedState(onViewChange)
+    val latestOnHotspotAction by rememberUpdatedState(onHotspotAction)
+    val latestOnTapBackground by rememberUpdatedState(onTapBackground)
+
     // Keep pinned tooltip bounds in sync while zooming/panning.
     val pinnedSpot = activeTooltipSpot?.let { prev ->
         val shape = scene.shapes.getOrNull(prev.shapeIndex) as? SceneShape.HotspotShape
         if (shape != null && activeFrame != null) placeHotspot(prev.shapeIndex, shape, activeFrame) else null
     }
 
+    val hasOnViewChange = onViewChange != null
     val pointerModifier = if (needsPointer) {
-        val zoomMod = if (panZoom && onViewChange != null) {
-            Modifier.pointerInput(scene.key, fitted, view) {
+        val zoomMod = if (panZoom && hasOnViewChange) {
+            Modifier.pointerInput(scene.key, panZoom) {
                 val slop = viewConfiguration.touchSlop
                 awaitEachGesture {
                     awaitFirstDown(requireUnconsumed = false)
                     var moving = false
                     var zoomAccum = 1f
                     var panAccum = Offset.Zero
-                    var currentView = view
+                    var currentView = latestView
                     do {
                         val event = awaitPointerEvent()
                         val fingers = event.changes.count { it.pressed }
@@ -563,15 +578,18 @@ fun VectorSceneCanvas(
                                 val spread = abs(1f - zoomAccum) * event.calculateCentroidSize(useCurrent = false)
                                 moving = spread > slop || panAccum.getDistance() > slop
                             }
-                            if (moving && fitted != null) {
+                            val f = latestFitted
+                            val sz = latestBoxSize
+                            val sc = latestScene
+                            if (moving && f != null) {
                                 val centroid = event.calculateCentroid(useCurrent = false)
-                                val atX = if (centroid == Offset.Unspecified) boxSize.width / 2f else centroid.x
-                                val atY = if (centroid == Offset.Unspecified) boxSize.height / 2f else centroid.y
+                                val atX = if (centroid == Offset.Unspecified) sz.width / 2f else centroid.x
+                                val atY = if (centroid == Offset.Unspecified) sz.height / 2f else centroid.y
                                 currentView = currentView
-                                    .zoomAt(z, atX, atY, fitted.originX, fitted.originY)
+                                    .zoomAt(z, atX, atY, f.originX, f.originY)
                                     .panBy(p.x, p.y)
-                                    .clampedTo(boxSize.width.toFloat(), boxSize.height.toFloat(), fitted, scene.width, scene.height)
-                                onViewChange(currentView)
+                                    .clampedTo(sz.width.toFloat(), sz.height.toFloat(), f, sc.width, sc.height)
+                                latestOnViewChange?.invoke(currentView)
                                 event.changes.forEach { if (it.positionChanged()) it.consume() }
                             }
                         }
@@ -582,17 +600,18 @@ fun VectorSceneCanvas(
             Modifier
         }
 
-        val tapMod = Modifier.pointerInput(scene.key, activeFrame, fitted, view, panZoom) {
+        val tapMod = Modifier.pointerInput(scene.key, panZoom, hasOnViewChange, hasHotspots) {
             detectTapGestures(
                 onTap = { pos ->
-                    val frame = activeFrame
-                    val spot = frame?.let { hitTestHotspot(scene.shapes, it, pos.x, pos.y, touchPadPx) }
+                    val frame = latestActiveFrame
+                    val sc = latestScene
+                    val spot = frame?.let { hitTestHotspot(sc.shapes, it, pos.x, pos.y, touchPadPx) }
                     when {
                         spot != null && spot.action.isNotEmpty() -> {
                             HalHaptics.click(hostView)
                             activeTooltipSpot = null
                             flashSpotIndex = spot.shapeIndex
-                            onHotspotAction?.invoke(spot.action)
+                            latestOnHotspotAction?.invoke(spot.action)
                         }
                         spot != null && spot.tooltip.isNotEmpty() -> {
                             HalHaptics.click(hostView)
@@ -602,22 +621,24 @@ fun VectorSceneCanvas(
                             activeTooltipSpot = null
                         }
                         else -> {
-                            onTapBackground?.invoke()
+                            latestOnTapBackground?.invoke()
                         }
                     }
                 },
-                onDoubleTap = if (panZoom && onViewChange != null) {
+                onDoubleTap = if (panZoom && hasOnViewChange) {
                     { pos ->
-                        val f = fitted
+                        val f = latestFitted
+                        val sz = latestBoxSize
+                        val sc = latestScene
                         if (f != null) {
-                            val next = if (view.zoom > 1.05f) {
+                            val next = if (latestView.zoom > 1.05f) {
                                 VectorView()
                             } else {
                                 VectorView()
                                     .zoomAt(VECTOR_DOUBLE_TAP_ZOOM, pos.x, pos.y, f.originX, f.originY)
-                                    .clampedTo(boxSize.width.toFloat(), boxSize.height.toFloat(), f, scene.width, scene.height)
+                                    .clampedTo(sz.width.toFloat(), sz.height.toFloat(), f, sc.width, sc.height)
                             }
-                            onViewChange(next)
+                            latestOnViewChange?.invoke(next)
                         }
                     }
                 } else {
@@ -625,8 +646,9 @@ fun VectorSceneCanvas(
                 },
                 onLongPress = if (hasHotspots) {
                     { pos ->
-                        val frame = activeFrame
-                        val spot = frame?.let { hitTestHotspot(scene.shapes, it, pos.x, pos.y, touchPadPx) }
+                        val frame = latestActiveFrame
+                        val sc = latestScene
+                        val spot = frame?.let { hitTestHotspot(sc.shapes, it, pos.x, pos.y, touchPadPx) }
                         if (spot != null && spot.tooltip.isNotEmpty()) {
                             HalHaptics.click(hostView)
                             activeTooltipSpot = spot
@@ -665,7 +687,7 @@ fun VectorSceneCanvas(
             // 1. Geometric shapes in paint order.
             for (shape in scene.shapes) {
                 when (shape) {
-                    is SceneShape.PathShape -> drawScenePath(shape, f, currentTint, density.density)
+                    is SceneShape.PathShape -> drawScenePath(shape, f, currentTint, density.density, scratchPath)
                     is SceneShape.RectShape -> drawSceneRect(shape, f, currentTint)
                     is SceneShape.CircleShape -> drawSceneCircle(shape, f, currentTint)
                     is SceneShape.TextShape, is SceneShape.HotspotShape -> Unit
@@ -673,9 +695,10 @@ fun VectorSceneCanvas(
             }
 
             // 2. Text shapes painted over geometry (in text order).
-            for (shape in scene.shapes) {
+            for (i in scene.shapes.indices) {
+                val shape = scene.shapes[i]
                 if (shape is SceneShape.TextShape) {
-                    drawSceneText(shape, f, currentTint, textPaint)
+                    drawSceneText(shape, textLinesByShape[i], f, currentTint, textPaint, fontMetrics, typefaceCache)
                 }
             }
 
@@ -813,6 +836,7 @@ private fun DrawScope.drawScenePath(
     frame: VectorFrame,
     currentTint: Color,
     density: Float,
+    path: Path,
 ) {
     val sx = frame.mapX(shape.startX)
     val sy = frame.mapY(shape.startY)
@@ -829,7 +853,7 @@ private fun DrawScope.drawScenePath(
         null
     }
 
-    val path = Path()
+    path.rewind()
     path.moveTo(sx, sy)
     val lastIdx = shape.segments.lastIndex
     for (i in shape.segments.indices) {
@@ -868,13 +892,12 @@ private fun DrawScope.drawScenePath(
         val resolved = strokeColor.resolve(currentTint)
         drawPath(path = path, color = resolved, style = stroke)
         if (arrow != null) {
-            val head = Path().apply {
-                moveTo(arrow.tipX, arrow.tipY)
-                lineTo(arrow.leftX, arrow.leftY)
-                lineTo(arrow.rightX, arrow.rightY)
-                close()
-            }
-            drawPath(path = head, color = resolved, style = Fill)
+            path.rewind()
+            path.moveTo(arrow.tipX, arrow.tipY)
+            path.lineTo(arrow.leftX, arrow.leftY)
+            path.lineTo(arrow.rightX, arrow.rightY)
+            path.close()
+            drawPath(path = path, color = resolved, style = Fill)
         }
     }
 }
@@ -899,27 +922,41 @@ private fun ScenePaint.toStrokeStyle(unit: Float, roundOpen: Boolean): Pair<Scen
     return color to Stroke(width = width, cap = cap, join = join, pathEffect = effect)
 }
 
+/** Pre-splits [SceneShape.TextShape.content] lines once per [scene] so drawing does not split every frame. */
+internal fun preSplitTextLines(scene: SceneData): List<List<String>> =
+    scene.shapes.map { shape ->
+        if (shape is SceneShape.TextShape && shape.content.isNotBlank()) {
+            shape.content.split('\n')
+        } else {
+            emptyList()
+        }
+    }
+
 private fun DrawScope.drawSceneText(
     shape: SceneShape.TextShape,
+    lines: List<String>,
     frame: VectorFrame,
     currentTint: Color,
     paint: Paint,
+    fontMetrics: Paint.FontMetrics,
+    typefaceCache: MutableMap<Pair<Boolean, Int>, Typeface>,
 ) {
-    if (shape.content.isBlank()) return
+    if (lines.isEmpty()) return
     val sizePx = shape.size * frame.unit
     if (!sizePx.isFinite() || sizePx < 2f) return
     val ax = frame.mapX(shape.x)
     val ay = frame.mapY(shape.y)
     if (!ax.isFinite() || !ay.isFinite()) return
 
-    val lines = shape.content.split('\n')
     val lineH = sizePx * VECTOR_LINE_HEIGHT
     val blockH = lineH * lines.size
     val top = ay - blockH / 2f
     if (top > size.height || top + blockH < 0f) return
 
-    val baseFamily = if (shape.mono) Typeface.MONOSPACE else Typeface.DEFAULT
-    paint.typeface = Typeface.create(baseFamily, shape.weight.androidWeight, false)
+    paint.typeface = typefaceCache.getOrPut(shape.mono to shape.weight.androidWeight) {
+        val baseFamily = if (shape.mono) Typeface.MONOSPACE else Typeface.DEFAULT
+        Typeface.create(baseFamily, shape.weight.androidWeight, false)
+    }
     paint.textSize = sizePx.coerceAtMost(256f * frame.unit.coerceAtLeast(1f))
     paint.color = shape.color.resolve(currentTint).toArgb()
     paint.textAlign = when (shape.align) {
@@ -928,8 +965,8 @@ private fun DrawScope.drawSceneText(
         SceneAlign.End -> Paint.Align.RIGHT
     }
 
-    val fm = paint.fontMetrics
-    val baselineOffset = -(fm.ascent + fm.descent) / 2f
+    paint.getFontMetrics(fontMetrics)
+    val baselineOffset = -(fontMetrics.ascent + fontMetrics.descent) / 2f
     val native = drawContext.canvas.nativeCanvas
     for (i in lines.indices) {
         val line = lines[i]

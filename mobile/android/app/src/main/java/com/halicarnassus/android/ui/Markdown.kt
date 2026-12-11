@@ -52,7 +52,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
@@ -63,6 +63,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
@@ -92,6 +93,7 @@ import coil3.request.SuccessResult
 import com.halicarnassus.android.R
 import com.halicarnassus.android.data.HalImage
 import com.halicarnassus.android.data.HalImageFetcher
+import com.halicarnassus.android.data.thumbnailPx
 import com.halicarnassus.core.MdAlign
 import com.halicarnassus.core.MdBlock
 import com.halicarnassus.core.MdPicture
@@ -174,7 +176,8 @@ private fun Details(block: MdBlock.Details) {
     val colors = HalTheme.colors
     val type = MaterialTheme.typography
     // Kept across recomposition and scrolling away; a different summary starts afresh.
-    var open by rememberSaveable(block.summary.joinToString("") { it.text }) { mutableStateOf(block.open) }
+    val summaryKey = remember(block.summary) { block.summary.joinToString("") { it.text } }
+    var open by rememberSaveable(summaryKey) { mutableStateOf(block.open) }
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Row(
             Modifier
@@ -229,6 +232,23 @@ private fun RichText(spans: List<MdSpan>, style: TextStyle) {
     Text(text, style = style, color = LocalContentColor.current)
 }
 
+private const val INLINE_PICTURE_MAX_PX = 512
+private const val BLOCK_PICTURE_FALLBACK_MAX_PX = 2048
+private const val MAX_PICTURE_SIZE_CACHE_ENTRIES = 256
+
+/** Bounded LRU cache of measured markdown picture sizes (in dp) keyed by `HalImageFetcher.diskKey`. */
+private val pictureSizeCache = object : LinkedHashMap<String, Pair<Float, Float>>(32, 0.75f, true) {
+    override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Pair<Float, Float>>?): Boolean =
+        size > MAX_PICTURE_SIZE_CACHE_ENTRIES
+}
+
+private fun cachedPictureSize(key: String): Pair<Float, Float>? =
+    synchronized(pictureSizeCache) { pictureSizeCache[key] }
+
+private fun rememberPictureSize(key: String, sizeDp: Pair<Float, Float>) {
+    synchronized(pictureSizeCache) { pictureSizeCache[key] = sizeDp }
+}
+
 /**
  * A run of text with web pictures (see [MdPicture]). On a line of their own they're drawn at their
  * size (or the one the HTML gave), no wider than the line; among text, as tall as the text. Until one
@@ -246,26 +266,24 @@ private fun PictureText(
     val colors = HalTheme.colors
     val hostId = LocalHostId.current
     val context = LocalContext.current
+    val density = LocalDensity.current
+    val windowWidthPx = LocalWindowInfo.current.containerSize.width.toFloat()
     val gallery = LocalGallery.current
     val pluginAction = LocalPluginAction.current
     val uriHandler = LocalUriHandler.current
-    // Each loaded picture's size in dp, by ref.
-    val sizes = remember(hostId) { mutableStateMapOf<String, Pair<Float, Float>>() }
-    val refs = remember(spans) { spans.mapNotNull { it.picture?.image }.distinct() }
-    LaunchedEffect(refs, hostId) {
-        val loader = SingletonImageLoader.get(context)
-        for (ref in refs) {
-            if (ref in sizes) continue
-            launch {
-                val model = HalImage(ref, hostId)
-                val image = (loader.execute(ImageRequest.Builder(context).data(model).build()) as? SuccessResult)?.image
-                if (image != null && image.width > 0 && image.height > 0) {
-                    val scale = HalImageFetcher.scale(model)
-                    sizes[ref] = image.width / scale to image.height / scale
-                }
-            }
+
+    val isBlockPictures = remember(spans) { spans.all { it.picture != null || it.text.isBlank() } }
+    val maxPx = remember(isBlockPictures, windowWidthPx) {
+        if (isBlockPictures) {
+            thumbnailPx(windowWidthPx.coerceAtLeast(1f)) ?: BLOCK_PICTURE_FALLBACK_MAX_PX
+        } else {
+            INLINE_PICTURE_MAX_PX
         }
     }
+
+    // Each loaded picture's size in dp, by ref (looked up alongside the bounded LRU cache).
+    val sizes = remember(hostId, maxPx) { mutableStateMapOf<String, Pair<Float, Float>>() }
+    val failed = remember(hostId, maxPx) { mutableStateMapOf<String, Boolean>() }
     val open: (MdSpan) -> Unit = { span ->
         val action = span.action
         val link = span.link?.takeIf { it.startsWith("https://", true) || it.startsWith("http://", true) }
@@ -276,9 +294,21 @@ private fun PictureText(
             ref != null -> gallery?.open(ref)
         }
     }
-    val loaded = { span: MdSpan -> span.picture?.image?.let { sizes[it] } }
-    if (spans.all { it.picture != null || it.text.isBlank() }) {
+    val loaded: (MdSpan) -> Pair<Float, Float>? = { span ->
+        val pic = span.picture
+        val ref = pic?.image
+        val declaredW = pic?.width
+        val declaredH = pic?.height
+        when {
+            ref == null || failed[ref] == true -> null
+            sizes[ref] != null -> sizes[ref]
+            declaredW != null && declaredH != null -> declaredW to declaredH
+            else -> cachedPictureSize(HalImageFetcher.diskKey(HalImage(ref, hostId, maxPx)))
+        }
+    }
+    if (isBlockPictures) {
         // Pictures on a line of their own: a screenshot, a row of badges.
+        // Capture intrinsic dimensions from AsyncImage's onSuccess callback instead of a separate decode.
         FlowRow(
             modifier,
             horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -286,16 +316,41 @@ private fun PictureText(
         ) {
             for (span in spans) {
                 val picture = span.picture ?: continue
+                val ref = picture.image ?: continue
+                val model = remember(ref, hostId, maxPx) { HalImage(ref, hostId, maxPx) }
+                val request = remember(context, model, maxPx) {
+                    ImageRequest.Builder(context).data(model).size(maxPx).build()
+                }
                 val size = loaded(span)
                 if (size == null) {
-                    if (span.text.isNotEmpty()) {
-                        Text(span.text, style = style, color = colors.textFaint, modifier = Modifier.clickable { open(span) })
+                    Box {
+                        if (span.text.isNotEmpty()) {
+                            Text(span.text, style = style, color = colors.textFaint, modifier = Modifier.clickable { open(span) })
+                        }
+                        if (failed[ref] != true) {
+                            AsyncImage(
+                                model = request,
+                                contentDescription = null,
+                                onSuccess = { success ->
+                                    val img = success.result.image
+                                    if (img.width > 0 && img.height > 0) {
+                                        val scale = HalImageFetcher.scale(model)
+                                        val dims = img.width / scale to img.height / scale
+                                        rememberPictureSize(HalImageFetcher.diskKey(model), dims)
+                                        sizes[ref] = dims
+                                    }
+                                },
+                                onError = { failed[ref] = true },
+                                modifier = Modifier.size(1.dp),
+                            )
+                        }
                     }
                 } else {
                     val (width, ratio) = blockSize(picture, size)
                     AsyncImage(
-                        model = HalImage(picture.image!!, hostId),
+                        model = request,
                         contentDescription = span.text.ifEmpty { null },
+                        onError = { failed[ref] = true },
                         modifier = Modifier.width(width).aspectRatio(ratio).clickable { open(span) },
                     )
                 }
@@ -303,13 +358,48 @@ private fun PictureText(
         }
         return
     }
-    val density = LocalDensity.current
+    // Inline pictures need their aspect ratio for InlineTextContent's Placeholder before Text composes them;
+    // fetch only uncached refs without declared HTML dimensions, bounded to INLINE_PICTURE_MAX_PX.
+    val unmeasuredInlineRefs = remember(spans, hostId, maxPx) {
+        spans.mapNotNull { span ->
+            val pic = span.picture ?: return@mapNotNull null
+            val ref = pic.image ?: return@mapNotNull null
+            if (pic.width != null && pic.height != null) return@mapNotNull null
+            if (cachedPictureSize(HalImageFetcher.diskKey(HalImage(ref, hostId, maxPx))) != null) return@mapNotNull null
+            ref
+        }.distinct()
+    }
+    LaunchedEffect(unmeasuredInlineRefs, hostId, maxPx) {
+        if (unmeasuredInlineRefs.isEmpty()) return@LaunchedEffect
+        val loader = SingletonImageLoader.get(context)
+        for (ref in unmeasuredInlineRefs) {
+            if (ref in sizes) continue
+            launch {
+                val model = HalImage(ref, hostId, maxPx)
+                val cacheKey = HalImageFetcher.diskKey(model)
+                val cached = cachedPictureSize(cacheKey)
+                if (cached != null) {
+                    sizes[ref] = cached
+                    return@launch
+                }
+                val request = ImageRequest.Builder(context).data(model).size(maxPx).build()
+                val image = (loader.execute(request) as? SuccessResult)?.image
+                if (image != null && image.width > 0 && image.height > 0) {
+                    val scale = HalImageFetcher.scale(model)
+                    val dims = image.width / scale to image.height / scale
+                    rememberPictureSize(cacheKey, dims)
+                    sizes[ref] = dims
+                }
+            }
+        }
+    }
     val codeBackground = colors.surfaceRaised.compositeOver(colors.appBg)
     val codeColor = colors.accentHover
     val link = colors.info
     val inline = HashMap<String, InlineTextContent>()
     spans.forEachIndexed { i, span ->
         val picture = span.picture ?: return@forEachIndexed
+        val ref = picture.image ?: return@forEachIndexed
         val size = loaded(span) ?: return@forEachIndexed
         val ratio = size.first / size.second
         // As tall as the text, or as wide as the HTML says (in dp, here as sp).
@@ -318,10 +408,15 @@ private fun PictureText(
             val height = picture.height?.let { with(density) { it.dp.toSp() } } ?: (width.value / ratio).sp
             Placeholder(width, height, PlaceholderVerticalAlign.TextCenter)
         } ?: Placeholder((1.2f * ratio.coerceAtMost(12f)).em, 1.2.em, PlaceholderVerticalAlign.TextCenter)
+        val model = HalImage(ref, hostId, maxPx)
         inline["picture:$i"] = InlineTextContent(placeholder) {
+            val request = remember(context, model, maxPx) {
+                ImageRequest.Builder(context).data(model).size(maxPx).build()
+            }
             AsyncImage(
-                model = HalImage(picture.image!!, hostId),
+                model = request,
                 contentDescription = span.text.ifEmpty { null },
+                onError = { failed[ref] = true },
                 modifier = Modifier.fillMaxSize().clickable { open(span) },
             )
         }
@@ -634,13 +729,18 @@ private fun Table(table: MdBlock.Table) {
             Spacer(
                 Modifier
                     .matchParentSize()
-                    .drawBehind {
+                    .drawWithCache {
                         val w = 28.dp.toPx().coerceAtMost(size.width)
-                        drawRect(
-                            Brush.horizontalGradient(listOf(Color.Transparent, fade), startX = size.width - w, endX = size.width),
-                            topLeft = Offset(size.width - w, 0f),
-                            size = Size(w, size.height),
+                        val brush = Brush.horizontalGradient(
+                            listOf(Color.Transparent, fade),
+                            startX = size.width - w,
+                            endX = size.width,
                         )
+                        val topLeft = Offset(size.width - w, 0f)
+                        val rectSize = Size(w, size.height)
+                        onDrawBehind {
+                            drawRect(brush, topLeft = topLeft, size = rectSize)
+                        }
                     },
             )
         }
