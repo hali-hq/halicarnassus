@@ -2,7 +2,7 @@
 //! terminal plugin is told. The plugin is a fake here that answers in its
 //! words (its rules are tested in `plugins/terminal`).
 
-use std::{cell::RefCell, collections::HashMap};
+use std::cell::RefCell;
 
 use super::*;
 use crate::{
@@ -67,14 +67,13 @@ fn connect(conn: u64, cx: &mut App) -> String {
     let (outbox, _rx, _) = Outbox::detached();
     cx.global_mut::<Remote>().conns.insert(
         conn,
-        Conn {
-            via: Via::Lan,
-            device: device.clone(),
-            mode: proto::Mode::Full,
-            out: outbox,
-            open: HashMap::new(),
-            granted: crate::remote::rich::Granted::of(&features),
-        },
+        Conn::new(
+            Via::Lan,
+            device.clone(),
+            proto::Mode::Full,
+            crate::remote::rich::Granted::of(&features),
+            outbox,
+        ),
     );
     device
 }

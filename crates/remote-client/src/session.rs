@@ -1773,8 +1773,9 @@ impl<E: Extension> Session<E> {
                 };
                 if let Some(request) = next {
                     self.send(Request::ItemDetail(request), Pending::Detail { key, load });
+                } else {
+                    self.wake();
                 }
-                self.wake();
             }
             (Pending::Retry(held), result) => {
                 let result = match result {

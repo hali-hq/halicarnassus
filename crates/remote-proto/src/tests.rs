@@ -2864,3 +2864,81 @@ fn image_sizes_are_optional_both_ways() {
         OlderHost::Image { image: ImageRef("f:1".into()) }
     );
 }
+
+#[test]
+fn read_server_message_single_pass_for_large_non_terminal_and_rejects_oversized_terminal() {
+    // 1. Oversized non-terminal messages (Reply::ItemDetail, Reply::Image, Event::ViewTree)
+    //    hit the single-pass fast path and deserialize cleanly.
+    let detail_msg = ServerMessage::Reply {
+        id: 42,
+        result: ReplyResult::Ok(Response::ItemDetail(DetailChunk {
+            item: 7,
+            rev: 3,
+            part: DetailPart::ToolOutput,
+            offset: 0,
+            total: (256 * 1024) as u64,
+            truncated: false,
+            text: "a".repeat(256 * 1024),
+        })),
+    };
+    let detail_bytes = serde_json::to_vec(&detail_msg).unwrap();
+    assert!(detail_bytes.len() > MAX_FRAME_MESSAGE);
+    assert!(is_definitely_not_terminal_frame(&detail_bytes));
+    assert_eq!(read_server_message(&detail_bytes).unwrap(), detail_msg);
+
+    let image_msg = ServerMessage::Reply {
+        id: 43,
+        result: ReplyResult::Ok(Response::Image {
+            media_type: "image/png".into(),
+            data_base64: "A".repeat(MAX_FRAME_MESSAGE + 4096),
+            scale: None,
+        }),
+    };
+    let image_bytes = serde_json::to_vec(&image_msg).unwrap();
+    assert!(image_bytes.len() > MAX_FRAME_MESSAGE);
+    assert!(is_definitely_not_terminal_frame(&image_bytes));
+    assert_eq!(read_server_message(&image_bytes).unwrap(), image_msg);
+
+    let view_msg = ServerMessage::Event(Event::View {
+        view: 1,
+        rev: 2,
+        plugin: "p".into(),
+        nodes: vec![view::ViewNode::new(view::NodeKind::Text {
+            content: "z".repeat(MAX_FRAME_MESSAGE + 4096),
+            selectable: false,
+        })],
+    });
+    let view_bytes = serde_json::to_vec(&view_msg).unwrap();
+    assert!(view_bytes.len() > MAX_FRAME_MESSAGE);
+    assert!(is_definitely_not_terminal_frame(&view_bytes));
+    assert_eq!(read_server_message(&view_bytes).unwrap(), view_msg);
+
+    // 2. Oversized TerminalFrame is ALWAYS rejected with ReadError::TooBig:
+    //    normal key order, reordered keys, and unicode-escaped tag.
+    let pad = "0".repeat(MAX_FRAME_MESSAGE + 1024);
+    let normal =
+        format!(r#"{{"message":"event","event":"terminal_frame","handle":1,"part":"{pad}"}}"#);
+    assert!(!is_definitely_not_terminal_frame(normal.as_bytes()));
+    assert!(matches!(read_server_message(normal.as_bytes()), Err(ReadError::TooBig)));
+
+    let reordered =
+        format!(r#"{{"handle":1,"part":"{pad}","message":"event","event":"terminal_frame"}}"#);
+    assert!(!is_definitely_not_terminal_frame(reordered.as_bytes()));
+    assert!(matches!(read_server_message(reordered.as_bytes()), Err(ReadError::TooBig)));
+
+    let escaped =
+        format!(r#"{{"message":"event","event":"\u0074erminal_frame","handle":1,"part":"{pad}"}}"#);
+    assert!(!is_definitely_not_terminal_frame(escaped.as_bytes()));
+    assert!(matches!(read_server_message(escaped.as_bytes()), Err(ReadError::TooBig)));
+
+    // 3. Crafted oversized duplicate-tag payloads must always be rejected (never Ok).
+    let dup_event = format!(
+        r#"{{"message":"event","event":"projects","projects":[],"pad":"{pad}","event":"terminal_frame"}}"#
+    );
+    assert!(read_server_message(dup_event.as_bytes()).is_err());
+
+    let dup_message = format!(
+        r#"{{"message":"reply","id":1,"ok":{{"ok":true}},"pad":"{pad}","message":"event","event":"terminal_frame"}}"#
+    );
+    assert!(read_server_message(dup_message.as_bytes()).is_err());
+}

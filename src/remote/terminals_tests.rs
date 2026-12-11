@@ -2,7 +2,7 @@
 //! views over real PTY processes (in the app's process registry, under a
 //! plugin id of each test's own).
 
-use std::{collections::HashMap, sync::mpsc::Receiver, time::Duration};
+use std::{sync::mpsc::Receiver, time::Duration};
 
 use super::*;
 use crate::{
@@ -49,14 +49,13 @@ fn connect(conn: u64, computer: bool, cx: &mut App) -> (Receiver<Out>, String) {
     let (outbox, rx, _) = Outbox::detached();
     cx.global_mut::<Remote>().conns.insert(
         conn,
-        Conn {
-            via: Via::Lan,
-            device: device.clone(),
-            mode: proto::Mode::Full,
-            out: outbox,
-            open: HashMap::new(),
-            granted: crate::remote::rich::Granted::of(&features),
-        },
+        Conn::new(
+            Via::Lan,
+            device.clone(),
+            proto::Mode::Full,
+            crate::remote::rich::Granted::of(&features),
+            outbox,
+        ),
     );
     (rx, device)
 }

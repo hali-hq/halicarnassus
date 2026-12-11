@@ -3,6 +3,10 @@
 One line per closed day, newest first. Open the day file for detail. How these files are
 kept is described in `AGENTS.md`.
 
+- [2026-12-10](2026-12-10.md): Flaky host/iOS test fixes (#415, #619, #625, #629); Sidebar &
+  Android Now views with "Asked you" and nested workers (#636, #645, #651); four-batch desktop
+  performance sweep (#639–#644, #612, #647–#650, #353, #654–#656, #181); Android battery
+  Batches 1–3B (#658, #659, #661–#663).
 - [2026-12-09](2026-12-09.md): Phones show full tool details, diffs and thumbnails (#599, #605,
   #606, #611); long threads draw their last rows first (#616, #617); thread messages steer by
   default (#618); remote Settings as a window (#573a); add-project off the main thread (#586).

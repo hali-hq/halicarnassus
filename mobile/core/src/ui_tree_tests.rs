@@ -482,3 +482,26 @@ fn slots_carry_what_to_mount_and_whether_they_fit_their_content() {
     assert!(matches!(at(&tree, &[1]).kind, UiKind::Slot { fit: false, .. }));
     assert_eq!(at(&tree, &[2]).kind, UiKind::Unsupported { what: "slot".into() });
 }
+
+#[test]
+fn normalize_zero_alloc_fast_path_and_theme_resolve_equivalence() {
+    // Already-normalized tokens borrow without heap allocation (even when trimmed).
+    assert!(matches!(normalize("text"), Cow::Borrowed("text")));
+    assert!(matches!(normalize("text-muted"), Cow::Borrowed("text-muted")));
+    assert!(matches!(normalize(" accent "), Cow::Borrowed("accent")));
+    // Uppercase or underscores normalize identically via owned String.
+    assert_eq!(normalize("TEXT_MUTED"), "text-muted");
+    assert_eq!(normalize(" Text_Muted "), "text-muted");
+    assert_eq!(normalize("ACCENT"), "accent");
+
+    let t = theme();
+    assert_eq!(t.resolve(&Color::Token("text-muted".into()), TEXT), Some(MUTED));
+    assert_eq!(t.resolve(&Color::Token("text_muted".into()), TEXT), Some(MUTED));
+    assert_eq!(t.resolve(&Color::Token(" TEXT_MUTED ".into()), TEXT), Some(MUTED));
+    assert_eq!(t.resolve(&Color::Token("current".into()), ACCENT), Some(ACCENT));
+    assert_eq!(t.resolve(&Color::Token(" CURRENT ".into()), ACCENT), Some(ACCENT));
+    assert_eq!(t.resolve(&Color::Rgba(0x1122_3344), TEXT), Some(0x1122_3344));
+    assert_eq!(t.resolve(&Color::Faded("ACCENT".into(), 0.5), TEXT), Some(fade(ACCENT, 0.5)));
+    assert_eq!(t.resolve(&Color::Token("missing-token".into()), TEXT), None);
+    assert_eq!(t.resolve(&Color::Unknown(Other), TEXT), None);
+}

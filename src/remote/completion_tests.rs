@@ -1,8 +1,6 @@
 //! The composer's lists for a paired computer ([`proto::Feature::Completion`]):
 //! files of a listed folder, commands of a thread, and the refusals.
 
-use std::collections::HashMap;
-
 use futures::channel::mpsc;
 use gpui::{AppContext as _, TestAppContext};
 use hal_remote_proto::{self as proto, Mode, Request, Response};
@@ -45,14 +43,13 @@ impl Setup {
             let mut remote = Remote::new(tx);
             for (conn, features) in [(NEW, vec![proto::Feature::Completion]), (OLD, vec![])] {
                 let (outbox, _rx, _) = server::Outbox::detached();
-                let conn_state = Conn {
-                    via: server::Via::Lan,
-                    device: pairing.0.clone(),
-                    mode: Mode::Full,
-                    granted: rich::Granted::of(&features),
-                    out: outbox,
-                    open: HashMap::new(),
-                };
+                let conn_state = Conn::new(
+                    server::Via::Lan,
+                    pairing.0.clone(),
+                    Mode::Full,
+                    rich::Granted::of(&features),
+                    outbox,
+                );
                 remote.conns.insert(conn, conn_state);
             }
             cx.set_global(remote);

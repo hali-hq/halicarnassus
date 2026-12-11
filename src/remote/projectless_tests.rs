@@ -60,14 +60,9 @@ impl Setup {
                 let granted = rich::Granted::of(&features);
                 let device = pairing.0.clone();
                 let open = HashMap::new();
-                let conn_state = Conn {
-                    via: server::Via::Lan,
-                    device,
-                    mode: Mode::Full,
-                    granted,
-                    out: outbox,
-                    open,
-                };
+                let mut conn_state =
+                    Conn::new(server::Via::Lan, device, Mode::Full, granted, outbox);
+                conn_state.open = open;
                 remote.conns.insert(conn, conn_state);
             }
             cx.set_global(remote);

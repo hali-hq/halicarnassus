@@ -902,6 +902,7 @@ pub(super) fn action(conn: u64, handle: u64, action: String, cx: &mut App) -> Re
     let seen_focus = cx.global::<RemoteViews>().seen_focus.contains(&conn);
     let (plugin, info, origin) =
         (view.plugin.clone(), view.info(), view.origin(conn, handle, seen_focus));
+    super::mark_view_immediate(conn, cx);
     dispatch(origin, &plugin, &info, t::UiEvent::Action(action), cx);
     Ok(())
 }
@@ -945,6 +946,7 @@ pub(super) fn input(conn: u64, handle: u64, input: Input, cx: &mut App) -> Resul
     let changed = view.inputs_changed;
     let (plugin, info, origin) =
         (view.plugin.clone(), view.info(), view.origin(conn, handle, seen_focus));
+    super::mark_view_immediate(conn, cx);
     dispatch(origin, &plugin, &info, event, cx);
     // The edit's acknowledgement (`edit`) goes with the next tree, even if
     // the plugin draws nothing new for it.
@@ -1013,6 +1015,7 @@ pub(super) fn run_command(
     let seen_focus = cx.global::<RemoteViews>().seen_focus.contains(&conn);
     let (plugin, info, origin) =
         (view.plugin.clone(), view.info(), view.origin(conn, handle, seen_focus));
+    super::mark_view_immediate(conn, cx);
     dispatch(origin, &plugin, &info, t::UiEvent::Command(command), cx);
     Ok(())
 }
@@ -1231,13 +1234,52 @@ pub fn scene_changed(plugin: &str, name: &str, cx: &mut App) {
 }
 
 /// Render every view whose interests changed, and send what differs.
-pub(super) fn refresh(cx: &mut App) {
+/// Background refreshes for phone connections are paced to
+/// `PHONE_VIEW_FLUSH_EVERY`; returns the shortest remaining wait if any phone
+/// connection was deferred so the caller can re-arm a flush.
+pub(super) fn refresh(cx: &mut App) -> Option<std::time::Duration> {
     let keys: Vec<(u64, u64)> = cx.global::<RemoteViews>().views.keys().copied().collect();
+    let now = cx.background_executor().now();
+    let mut min_defer: Option<std::time::Duration> = None;
+    // Per connection decision: `true` to refresh now, `false` when deferred.
+    let mut conn_refresh: HashMap<u64, bool> = HashMap::new();
     for key in keys {
-        refresh_view(key, cx);
+        let conn_id = key.0;
+        let should_refresh = *conn_refresh.entry(conn_id).or_insert_with(|| {
+            let wait = cx.global::<Remote>().conns.get(&conn_id).and_then(|conn| {
+                super::phone_view_wait(
+                    conn.granted.computer,
+                    conn.view_immediate,
+                    conn.last_view_flush,
+                    now,
+                )
+            });
+            if let Some(delay) = wait {
+                min_defer = Some(min_defer.map_or(delay, |m| m.min(delay)));
+                false
+            } else {
+                true
+            }
+        });
+        if should_refresh {
+            refresh_view(key, cx);
+        }
+    }
+    if conn_refresh.values().any(|&r| r) {
+        let remote = cx.global_mut::<Remote>();
+        for (conn_id, refreshed) in conn_refresh {
+            if refreshed
+                && let Some(conn) = remote.conns.get_mut(&conn_id)
+                && !conn.granted.computer
+            {
+                conn.last_view_flush = Some(now);
+                conn.view_immediate = false;
+            }
+        }
     }
     // Terminals a tree stopped showing, or whose plugin was swapped.
     super::terminals::sweep(cx);
+    min_defer
 }
 
 /// Render one view if it needs it, and send the phone its new scenes and
@@ -1452,6 +1494,7 @@ pub(super) fn view_key(conn: u64, handle: u64, key: &str, cx: &mut App) -> Resul
         (view.plugin.clone(), view.info(), view.origin(conn, handle, seen_focus));
     let state = t::InputState { id: String::new(), text: key.to_owned(), cursor: 0 };
     let event = t::UiEvent::InputKey((state, stroke));
+    super::mark_view_immediate(conn, cx);
     dispatch(origin, &plugin, &info, event, cx);
     Ok(())
 }
@@ -1617,6 +1660,7 @@ fn deliver_paced(key: (u64, u64), view_id: u64, held: Vec<view_pace::Held>, cx: 
         return;
     }
     let Some((plugin, info, origin)) = target(key, cx) else { return };
+    super::mark_view_immediate(key.0, cx);
     for (kind, name, value) in held {
         let action = match kind {
             view_pace::Paced::Hover => format!("{name}:{}", if value == 1 { "in" } else { "out" }),
@@ -1724,6 +1768,7 @@ pub(super) fn drop(conn: u64, handle: u64, drop: Dropped, cx: &mut App) -> Resul
     let info = t::DropInfo { action, payload: drop.payload, edge };
     let event =
         if drop.reference { t::UiEvent::ReferenceDropped(info) } else { t::UiEvent::Dropped(info) };
+    super::mark_view_immediate(conn, cx);
     dispatch_to(target, event, cx);
     Ok(())
 }
@@ -1768,6 +1813,7 @@ pub(super) fn input_key(
     let changed = view.inputs_changed;
     let (plugin, info, origin) =
         (view.plugin.clone(), view.info(), view.origin(conn, handle, seen_focus));
+    super::mark_view_immediate(conn, cx);
     dispatch(origin, &plugin, &info, event, cx);
     if changed {
         cx.global_mut::<Remote>().dirty.views = true;
@@ -2244,6 +2290,7 @@ fn set_input(origin: PhoneOrigin, id: &str, text: impl FnOnce(&str) -> String, c
     input.text = text(&input.text);
     input.reset += 1;
     view.inputs_changed = true;
+    super::mark_view_immediate(origin.conn, cx);
     cx.global_mut::<Remote>().dirty.views = true;
     arm_flush(cx);
 }
@@ -3055,14 +3102,13 @@ pub fn test_connection(conn: u64, cx: &mut App) -> impl Fn() -> Vec<String> + us
     let mut remote = Remote::new(tx);
     remote.conns.insert(
         conn,
-        super::Conn {
-            via: super::server::Via::Lan,
-            device: "d1".into(),
-            mode: proto::Mode::Full,
-            out: outbox,
-            open: HashMap::new(),
-            granted: Default::default(),
-        },
+        super::Conn::new(
+            super::server::Via::Lan,
+            "d1".into(),
+            proto::Mode::Full,
+            Default::default(),
+            outbox,
+        ),
     );
     cx.set_global(remote);
     init(cx);

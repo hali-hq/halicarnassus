@@ -6,6 +6,7 @@
 //! twice, bounded depth), so the apps never track cascade, tokens or the
 //! protocol.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
@@ -34,27 +35,29 @@ pub(crate) struct Theme {
 
 impl Theme {
     pub(crate) fn new(tokens: HashMap<String, u32>, dark: bool) -> Self {
-        let tokens = tokens.into_iter().map(|(name, rgba)| (normalize(&name), rgba)).collect();
+        let tokens =
+            tokens.into_iter().map(|(name, rgba)| (normalize(&name).into_owned(), rgba)).collect();
         Theme { tokens, dark, warned: Mutex::default() }
-    }
-
-    fn token(&self, name: &str) -> Option<u32> {
-        self.tokens.get(&normalize(name)).copied()
     }
 
     /// The text color: the theme's, else opaque white or black.
     fn text(&self) -> u32 {
-        self.token(TEXT_TOKEN).unwrap_or(if self.dark { 0xffff_ffff } else { 0x0000_00ff })
+        self.tokens.get(TEXT_TOKEN).copied().unwrap_or(if self.dark {
+            0xffff_ffff
+        } else {
+            0x0000_00ff
+        })
     }
 
     /// `color` resolved, `current` being `text`. `None` for an unknown
     /// token (reported once) or color.
     fn resolve(&self, color: &wire::Color, current: u32) -> Option<u32> {
         let lookup = |name: &str| {
-            if normalize(name) == CURRENT_TOKEN {
+            let key = normalize(name);
+            if key.as_ref() == CURRENT_TOKEN {
                 return Some(current);
             }
-            let found = self.token(name);
+            let found = self.tokens.get(key.as_ref()).copied();
             if found.is_none() {
                 self.warn(name);
             }
@@ -77,8 +80,12 @@ impl Theme {
 }
 
 /// Tokens are written with dashes (`text-muted`) or underscores alike.
-fn normalize(name: &str) -> String {
-    name.trim().replace('_', "-").to_ascii_lowercase()
+fn normalize(name: &str) -> Cow<'_, str> {
+    let trimmed = name.trim();
+    if trimmed.bytes().all(|b| !b.is_ascii_uppercase() && b != b'_') {
+        return Cow::Borrowed(trimmed);
+    }
+    Cow::Owned(trimmed.replace('_', "-").to_ascii_lowercase())
 }
 
 /// `rgba` with its alpha multiplied by `alpha` (0 to 1).

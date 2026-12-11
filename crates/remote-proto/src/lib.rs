@@ -361,10 +361,60 @@ pub enum ReadError {
     Json(serde_json::Error),
 }
 
-/// A [`ServerMessage`] from its JSON. Its tags are looked at first, with
-/// nothing else in it built (every other value skipped as it's read): a
-/// terminal frame part's message too big to be one is refused then, before
-/// decoding it would buffer its contents (a tagged enum's are, whole).
+/// Fast prefix check (linear in the first key/value tokens): returns `true`
+/// only when `bytes` begins with a literal JSON object whose leading
+/// `"message"` tag is `"reply"`, or `"event"` immediately followed by a
+/// literal (unescaped) `"event"` tag other than `"terminal_frame"`. Any other
+/// shape (reordered keys, unicode escapes, or `"terminal_frame"`) returns
+/// `false` so [`read_server_message`] falls back to the zero-buffer tag
+/// pre-scan.
+fn is_definitely_not_terminal_frame(bytes: &[u8]) -> bool {
+    fn skip_ws(b: &[u8]) -> &[u8] {
+        let i =
+            b.iter().position(|c| !matches!(c, b' ' | b'\t' | b'\r' | b'\n')).unwrap_or(b.len());
+        &b[i..]
+    }
+    fn take_simple_str(b: &[u8]) -> Option<(&[u8], &[u8])> {
+        let b = skip_ws(b).strip_prefix(b"\"")?;
+        let end = b.iter().position(|&c| c == b'"' || c == b'\\' || c < 0x20)?;
+        if b[end] != b'"' {
+            return None;
+        }
+        Some((&b[..end], &b[end + 1..]))
+    }
+    fn take_colon(b: &[u8]) -> Option<&[u8]> {
+        skip_ws(b).strip_prefix(b":")
+    }
+    let Some(rest) = skip_ws(bytes).strip_prefix(b"{") else { return false };
+    let Some((k1, rest)) = take_simple_str(rest) else { return false };
+    if k1 != b"message" {
+        return false;
+    }
+    let Some(rest) = take_colon(rest) else { return false };
+    let Some((v1, rest)) = take_simple_str(rest) else { return false };
+    let rest = skip_ws(rest);
+    if v1 == b"reply" {
+        return matches!(rest.first(), Some(b',' | b'}'));
+    }
+    if v1 != b"event" {
+        return false;
+    }
+    let Some(rest) = rest.strip_prefix(b",") else { return false };
+    let Some((k2, rest)) = take_simple_str(rest) else { return false };
+    if k2 != b"event" {
+        return false;
+    }
+    let Some(rest) = take_colon(rest) else { return false };
+    let Some((v2, rest)) = take_simple_str(rest) else { return false };
+    v2 != b"terminal_frame" && matches!(skip_ws(rest).first(), Some(b',' | b'}'))
+}
+
+/// A [`ServerMessage`] from its JSON. Messages past [`MAX_FRAME_MESSAGE`]
+/// first run [`is_definitely_not_terminal_frame`]; when the prefix cannot rule
+/// out a terminal frame, its tags are looked at first with nothing else built
+/// (every other value skipped as it's read), so a terminal frame part's
+/// message too big to be one is refused before decoding would buffer its
+/// contents (a tagged enum's are, whole).
 pub fn read_server_message(bytes: &[u8]) -> Result<ServerMessage, ReadError> {
     /// Just the tags; any other field is skipped, allocating nothing.
     #[derive(Deserialize)]
@@ -378,14 +428,19 @@ pub fn read_server_message(bytes: &[u8]) -> Result<ServerMessage, ReadError> {
     if bytes.len() <= MAX_FRAME_MESSAGE {
         return serde_json::from_slice(bytes).map_err(ReadError::Json);
     }
-    let tags: Tags<'_> = serde_json::from_slice(bytes).map_err(ReadError::Json)?;
-    if tags.message.as_deref() == Some("event")
-        && tags.event.as_deref() == Some("terminal_frame")
-        && bytes.len() > MAX_FRAME_MESSAGE
-    {
+    if !is_definitely_not_terminal_frame(bytes) {
+        let tags: Tags<'_> = serde_json::from_slice(bytes).map_err(ReadError::Json)?;
+        if tags.message.as_deref() == Some("event")
+            && tags.event.as_deref() == Some("terminal_frame")
+        {
+            return Err(ReadError::TooBig);
+        }
+    }
+    let msg: ServerMessage = serde_json::from_slice(bytes).map_err(ReadError::Json)?;
+    if matches!(msg, ServerMessage::Event(Event::TerminalFrame(_))) {
         return Err(ReadError::TooBig);
     }
-    serde_json::from_slice(bytes).map_err(ReadError::Json)
+    Ok(msg)
 }
 
 /// Host → app.

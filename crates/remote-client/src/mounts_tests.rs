@@ -398,3 +398,99 @@ fn a_catalog_change_retries_only_slots_their_parent_shows() {
     let again: Vec<u64> = m.remount_offered().into_iter().map(|(v, _)| v).collect();
     assert_eq!(again, [shown]);
 }
+
+#[test]
+fn clean_take_short_circuits_and_all_mutations_still_emit() {
+    let mut m = Mounts::new(Policy::PHONE);
+    let keys: Vec<String> = (0..200).map(|i| format!("r{i}")).collect();
+    let key_refs: Vec<&str> = keys.iter().map(String::as_str).collect();
+    let mut views = Vec::new();
+    for i in 0..5 {
+        let (v, _) = m.mount(panel(&format!("panel:p/v{i}")));
+        m.tree(v, 1, "p".into(), tree(&key_refs, "hello"));
+        let list_rows: Vec<proto::ListRow> = keys.iter().map(|k| row(k)).collect();
+        m.rows(v, "l".into(), list_rows);
+        views.push(v);
+    }
+    assert!(m.is_dirty());
+    let first = m.take();
+    assert_eq!(first.trees.len(), 5);
+    assert_eq!(first.rows.len(), 5);
+    assert!(!m.is_dirty());
+
+    // Clean take() returns empty Taken without touching views or cached rows.
+    let clean = m.take();
+    assert!(clean.trees.is_empty());
+    assert!(clean.rows.is_empty());
+    assert!(clean.commands.is_empty());
+    assert!(clean.gone.is_empty());
+    assert!(clean.scenes.is_empty());
+    assert!(clean.catalog.is_none());
+    assert!(clean.released.is_empty());
+
+    // set_commands marks dirty and emits.
+    assert!(m.set_commands(
+        views[0],
+        vec![proto::ViewCommand {
+            name: "refresh".into(),
+            title: "Refresh".into(),
+            keys: vec![],
+            on: None,
+        }],
+    ));
+    assert!(m.is_dirty());
+    assert_eq!(m.take().commands.len(), 1);
+    assert!(!m.is_dirty());
+
+    // scene marks dirty and emits when named by a tree.
+    let mut scene_tree = tree(&key_refs, "hello");
+    scene_tree.push(proto::ViewNode::new(NodeKind::Vector("chart".into())));
+    m.tree(views[0], 2, "p".into(), scene_tree);
+    let _ = m.take();
+    assert!(m.scene(
+        "p".into(),
+        "chart".into(),
+        1,
+        proto::VectorScene {
+            width: 10.0,
+            height: 10.0,
+            fit: proto::view::VectorFit::Contain,
+            shapes: vec![],
+        },
+    ));
+    assert!(m.is_dirty());
+    let taken_scene = m.take();
+    assert_eq!(taken_scene.scenes.len(), 1);
+    assert_eq!(taken_scene.trees.len(), 1);
+    assert!(!m.is_dirty());
+
+    // set_catalog and report_catalog mark dirty and emit.
+    assert!(m.set_catalog(offering(&[("p", "v0")])));
+    assert!(m.is_dirty());
+    assert!(m.take().catalog.is_some());
+    m.report_catalog();
+    assert!(m.is_dirty());
+    assert!(m.take().catalog.is_some());
+
+    // release_rows marks dirty and emits released keys.
+    let keep: HashSet<&str> = ["r0", "r1"].into_iter().collect();
+    m.release_rows(views[1], "l", &keep, 0);
+    assert!(m.is_dirty());
+    assert_eq!(m.take().released.len(), 1);
+
+    // redraw_all marks dirty and re-emits trees, rows, and scenes.
+    m.redraw_all();
+    assert!(m.is_dirty());
+    let redrawn = m.take();
+    assert_eq!(redrawn.trees.len(), 5);
+    assert_eq!(redrawn.scenes.len(), 1);
+
+    // view_gone marks dirty and emits gone.
+    assert!(m.view_gone(views[2], "closed".into(), false));
+    assert!(m.is_dirty());
+    assert_eq!(m.take().gone.len(), 1);
+
+    // unmount cleans up without leaving stale dirty state.
+    assert!(m.unmount(views[3]).is_some());
+    assert!(!m.is_dirty());
+}

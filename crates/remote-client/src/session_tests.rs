@@ -2283,3 +2283,106 @@ fn a_list_cut_off_by_a_dropped_connection_removes_nothing() {
     removed.sort();
     assert_eq!(removed, ["a", "c"]);
 }
+
+#[test]
+fn multi_chunk_item_detail_wakes_only_on_completion() {
+    let mut s = Session::new(
+        Options { features: vec![Feature::RichItems, Feature::ItemDetail], ..options() },
+        (),
+    );
+    let mut mac = connected_with(&mut s, &[Feature::RichItems, Feature::ItemDetail]);
+    s.open_thread("t1".into());
+    let reqs = mac.read(&s.take_effects());
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0].1["request"], "open_thread");
+    let open_id = reqs[0].0;
+
+    let item = Item {
+        ix: 0,
+        id: 0,
+        at: None,
+        kind: ItemKind::Tool(proto::Tool {
+            name: "bash".into(),
+            summary: "run".into(),
+            input: String::new(),
+            output: None,
+            permission: None,
+            questions: vec![],
+            answers: vec![],
+            images: vec![],
+            image_captions: vec![],
+            documents: vec![],
+        }),
+        meta: Some(Box::new(proto::ItemMeta { rev: 1, ..proto::ItemMeta::default() })),
+    };
+    mac.reply(
+        &mut s,
+        open_id,
+        Response::Transcript(proto::Transcript {
+            thread: "t1".into(),
+            items: vec![item],
+            earlier: 0,
+        }),
+    );
+    let _ = s.take_changes();
+    let _ = s.take_effects();
+
+    // Start a 32-chunk (8 MiB) detail fetch.
+    s.request_detail("t1", 0, proto::DetailPart::ToolOutput);
+    let _ = s.take_changes();
+    let reqs = mac.read(&s.take_effects());
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0].1["request"], "item_detail");
+    assert_eq!(reqs[0].1["offset"], 0);
+    let mut req_id = reqs[0].0;
+
+    let chunks = 32usize;
+    let chunk_size = proto::DETAIL_CHUNK;
+    let total = (chunks * chunk_size) as u64;
+    let chunk_text = "x".repeat(chunk_size);
+    let mut intermediate_wakes = 0usize;
+
+    for i in 0..chunks {
+        let offset = (i * chunk_size) as u64;
+        mac.reply(
+            &mut s,
+            req_id,
+            Response::ItemDetail(proto::DetailChunk {
+                item: 0,
+                rev: 1,
+                part: proto::DetailPart::ToolOutput,
+                offset,
+                total,
+                truncated: false,
+                text: chunk_text.clone(),
+            }),
+        );
+        let effects = s.take_effects();
+        if i + 1 < chunks {
+            if effects.contains(&Effect::Wake) {
+                intermediate_wakes += 1;
+            }
+            let next_reqs = mac.read(&effects);
+            assert_eq!(next_reqs.len(), 1);
+            assert_eq!(next_reqs[0].1["request"], "item_detail");
+            assert_eq!(next_reqs[0].1["offset"], (i + 1) * chunk_size);
+            req_id = next_reqs[0].0;
+        } else {
+            assert!(
+                effects.contains(&Effect::Wake),
+                "final chunk must wake the app once detail is ready"
+            );
+        }
+    }
+
+    assert_eq!(intermediate_wakes, 0, "intermediate detail chunks must not wake the app");
+    let changes = s.take_changes();
+    assert_eq!(changes.details.len(), 1);
+    match &changes.details[0].state {
+        crate::DetailState::Ready { text, truncated } => {
+            assert_eq!(text.len(), chunks * chunk_size);
+            assert!(!truncated);
+        }
+        other => panic!("expected Ready detail, got {other:?}"),
+    }
+}

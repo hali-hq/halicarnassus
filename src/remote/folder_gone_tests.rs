@@ -74,14 +74,13 @@ impl Setup {
             });
             let (tx, _rx) = mpsc::unbounded();
             let mut remote = Remote::new(tx);
-            let conn = Conn {
-                via: server::Via::Lan,
-                device: pairing.0.clone(),
-                mode: Mode::Full,
-                granted: rich::Granted::default(),
-                out: outbox,
-                open: std::collections::HashMap::new(),
-            };
+            let conn = Conn::new(
+                server::Via::Lan,
+                pairing.0.clone(),
+                Mode::Full,
+                rich::Granted::default(),
+                outbox,
+            );
             remote.conns.insert(1, conn);
             cx.set_global(remote);
             thread

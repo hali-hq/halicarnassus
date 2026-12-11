@@ -23,14 +23,13 @@ fn app() -> (gpui::TestAppContext, std::sync::mpsc::Receiver<Out>) {
         let mut remote = Remote::new(tx);
         remote.conns.insert(
             1,
-            Conn {
-                via: super::super::server::Via::Lan,
-                device: "d1".into(),
-                mode: proto::Mode::Full,
-                out: outbox,
-                open: HashMap::new(),
-                granted: Default::default(),
-            },
+            Conn::new(
+                super::super::server::Via::Lan,
+                "d1".into(),
+                proto::Mode::Full,
+                Default::default(),
+                outbox,
+            ),
         );
         cx.set_global(remote);
         init(cx);
@@ -230,8 +229,43 @@ fn the_epoch_moving_renders_the_phones_views_at_the_next_flush() {
     });
     app.update(|cx| {
         let dirty = &cx.global::<Remote>().dirty;
-        assert!(dirty.views && dirty.armed);
+        assert!(dirty.views && dirty.armed_at.is_some());
     });
+}
+
+#[test]
+fn phone_background_view_refresh_defers_and_delivers_after_clock_advances() {
+    use gpui::AppContext as _;
+    let (app, rx) = app();
+    app.update(|cx| {
+        let state =
+            cx.new(|cx| crate::app_state::AppState::new(None, crate::store::Index::default(), cx));
+        cx.set_global(crate::app_state::AppStateHandle(state));
+        cx.global_mut::<RemoteViews>().views.insert((1, 5), view("hal.gone"));
+        cx.global_mut::<Remote>().dirty.views = true;
+        crate::remote::flush(cx);
+    });
+    let first = sent(&rx);
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0]["event"], "view_gone");
+    assert_eq!(first[0]["view"], 5);
+
+    // 50 ms later (< 250 ms PHONE_VIEW_FLUSH_EVERY): a second background view refresh defers.
+    app.executor().advance_clock(std::time::Duration::from_millis(50));
+    app.update(|cx| {
+        cx.global_mut::<RemoteViews>().views.insert((1, 6), view("hal.gone"));
+        cx.global_mut::<Remote>().dirty.views = true;
+        crate::remote::flush(cx);
+    });
+    assert!(sent(&rx).is_empty(), "background phone view refresh should defer within 250 ms");
+
+    // Advance clock by 250 ms with no further event: the re-armed flush delivers it.
+    app.executor().advance_clock(std::time::Duration::from_millis(250));
+    app.run_until_parked();
+    let deferred = sent(&rx);
+    assert_eq!(deferred.len(), 1, "re-armed flush must deliver deferred phone view refresh");
+    assert_eq!(deferred[0]["event"], "view_gone");
+    assert_eq!(deferred[0]["view"], 6);
 }
 
 #[test]
@@ -1227,14 +1261,13 @@ fn computer(conn: u64, desktop: bool, cx: &mut App) -> (std::sync::mpsc::Receive
     granted.desktop = desktop;
     cx.global_mut::<Remote>().conns.insert(
         conn,
-        Conn {
-            via: super::super::server::Via::Lan,
-            device: device.clone(),
-            mode: proto::Mode::Full,
-            out: outbox,
-            open: HashMap::new(),
+        Conn::new(
+            super::super::server::Via::Lan,
+            device.clone(),
+            proto::Mode::Full,
             granted,
-        },
+            outbox,
+        ),
     );
     (rx, device)
 }

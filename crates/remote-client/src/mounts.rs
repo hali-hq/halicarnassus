@@ -313,9 +313,9 @@ impl Mounts {
         let v = self.views.get(&view).filter(|v| !v.waiting)?;
         let tree = v.tree.as_ref().filter(|_| !v.remounted);
         Some(tree.is_some_and(|t| {
-            t.nodes.iter().any(|n| {
-                matches!(n.kind, proto::view::NodeKind::FileText { file: f, .. } if f == file)
-            })
+            t.nodes.iter().any(
+                |n| matches!(n.kind, proto::view::NodeKind::FileText { file: f, .. } if f == file),
+            )
         }))
     }
 
@@ -800,6 +800,9 @@ impl Mounts {
     // What the caller sees
 
     pub fn take(&mut self) -> Taken {
+        if !self.is_dirty() {
+            return Taken::default();
+        }
         self.scenes_dirty = false;
         let versions_of = |scenes: &HashMap<(String, String), HeldScene>,
                            plugin: &str,

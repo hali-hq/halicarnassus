@@ -107,6 +107,12 @@ const DEFAULT_TCP_PORT: u16 = 47444;
 /// Changes to threads go out at most this often: a streaming reply is one
 /// message per this, not one per token.
 const FLUSH_EVERY: Duration = Duration::from_millis(50);
+/// Streaming item updates to phones go out at most this often; non-streaming
+/// updates (including completion) and paired computers stay at [`FLUSH_EVERY`].
+const PHONE_FLUSH_EVERY: Duration = Duration::from_millis(150);
+/// Unsolicited plugin view refreshes to phones go out at most this often;
+/// direct user view interactions and paired computers stay at [`FLUSH_EVERY`].
+const PHONE_VIEW_FLUSH_EVERY: Duration = Duration::from_millis(250);
 /// How long what Tailscale said (and the Mac's local address) stays fresh
 /// for Settings. Letting phones in has its own ([`server::LOGIN_FRESH`]).
 const TAILSCALE_FRESH: Duration = Duration::from_secs(30);
@@ -721,6 +727,34 @@ struct Conn {
     out: Outbox,
     /// Threads it has open: the item revisions it was last sent.
     open: HashMap<String, Vec<u64>>,
+    /// When this phone last received a streaming item delta.
+    last_item_flush: Option<Instant>,
+    /// When this phone last received a background view refresh.
+    last_view_flush: Option<Instant>,
+    /// A direct user view interaction happened since the last refresh.
+    view_immediate: bool,
+}
+
+impl Conn {
+    fn new(
+        via: server::Via,
+        device: String,
+        mode: Mode,
+        granted: rich::Granted,
+        out: Outbox,
+    ) -> Self {
+        Self {
+            via,
+            device,
+            mode,
+            granted,
+            out,
+            open: HashMap::new(),
+            last_item_flush: None,
+            last_view_flush: None,
+            view_immediate: false,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -731,7 +765,8 @@ struct Dirty {
     views: bool,
     threads: BTreeSet<String>,
     items: BTreeSet<String>,
-    armed: bool,
+    armed_at: Option<Instant>,
+    generation: u64,
 }
 
 /// Start it if it's on. Once, at launch (and after a restart in place).
@@ -2353,7 +2388,7 @@ fn inbound(inbound: Inbound, cx: &mut App) {
                 out.send(&ServerMessage::Event(proto::Event::TerminalBoot { boot }));
             }
             let via = route.via;
-            let entry = Conn { via, device, mode, granted, out, open: HashMap::new() };
+            let entry = Conn::new(via, device, mode, granted, out);
             cx.global_mut::<Remote>().conns.insert(conn, entry);
             if via == server::Via::Tailnet {
                 watch_tailnet(cx);
@@ -2565,24 +2600,113 @@ pub fn providers_changed(cx: &mut App) {
 
 /// Flush a moment from now, once for whatever changes before then.
 fn arm_flush(cx: &mut App) {
-    if std::mem::replace(&mut cx.global_mut::<Remote>().dirty.armed, true) {
+    arm_flush_after(FLUSH_EVERY, cx);
+}
+
+fn arm_flush_after(delay: Duration, cx: &mut App) {
+    let due = cx.background_executor().now() + delay;
+    let dirty = &mut cx.global_mut::<Remote>().dirty;
+    if dirty.armed_at.is_some_and(|at| at <= due) {
         return;
     }
+    dirty.armed_at = Some(due);
+    dirty.generation = dirty.generation.wrapping_add(1);
+    let generation = dirty.generation;
     cx.spawn(async move |cx| {
-        cx.background_executor().timer(FLUSH_EVERY).await;
-        cx.update(flush);
+        cx.background_executor().timer(delay).await;
+        cx.update(|cx| {
+            if cx.global::<Remote>().dirty.generation == generation {
+                flush(cx);
+            }
+        });
     })
     .detach();
 }
 
+/// Mark a connection as having a direct user view interaction so its next
+/// view refresh bypasses [`PHONE_VIEW_FLUSH_EVERY`].
+pub(super) fn mark_view_immediate(conn: u64, cx: &mut App) {
+    if let Some(conn) = cx.global_mut::<Remote>().conns.get_mut(&conn)
+        && !conn.granted.computer
+    {
+        conn.view_immediate = true;
+    }
+}
+
+/// Remaining wait before sending `changed` items to a connection at `now`.
+/// Returns `None` when the delta should go out immediately: paired computers,
+/// no pending diff for this connection, any non-streaming item (including
+/// completion) or length change, or once [`PHONE_FLUSH_EVERY`] has elapsed
+/// since `last_flush`.
+fn phone_item_wait(
+    computer: bool,
+    last_flush: Option<Instant>,
+    now: Instant,
+    sent: &[u64],
+    revs: &[u64],
+    changed: &[rich::Changed],
+) -> Option<Duration> {
+    if computer {
+        return None;
+    }
+    if sent.len() != revs.len() {
+        return None;
+    }
+    let mut diff = changed
+        .iter()
+        .filter(|c| {
+            let ix = usize::try_from(c.item.ix).unwrap_or(usize::MAX);
+            sent.get(ix) != revs.get(ix)
+        })
+        .peekable();
+    diff.peek()?;
+    let only_streaming = diff.all(|c| {
+        matches!(
+            c.item.kind,
+            proto::ItemKind::Assistant { streaming: true, .. }
+                | proto::ItemKind::Thinking { streaming: true, .. }
+        )
+    });
+    if !only_streaming {
+        return None;
+    }
+    let last = last_flush?;
+    PHONE_FLUSH_EVERY.checked_sub(now.saturating_duration_since(last)).filter(|d| !d.is_zero())
+}
+
+/// Remaining wait before refreshing a connection's views at `now`.
+/// Returns `None` for paired computers, direct user view interactions, or
+/// once [`PHONE_VIEW_FLUSH_EVERY`] has elapsed since `last_flush`.
+pub(super) fn phone_view_wait(
+    computer: bool,
+    immediate: bool,
+    last_flush: Option<Instant>,
+    now: Instant,
+) -> Option<Duration> {
+    if computer || immediate {
+        return None;
+    }
+    let last = last_flush?;
+    PHONE_VIEW_FLUSH_EVERY.checked_sub(now.saturating_duration_since(last)).filter(|d| !d.is_zero())
+}
+
 fn flush(cx: &mut App) {
     let remote = cx.global_mut::<Remote>();
+    let generation = remote.dirty.generation;
     let dirty = std::mem::take(&mut remote.dirty);
-    if dirty.views {
-        views::refresh(cx);
+    remote.dirty.generation = generation;
+    let mut min_defer: Option<Duration> = None;
+    if dirty.views
+        && let Some(delay) = views::refresh(cx)
+    {
+        cx.global_mut::<Remote>().dirty.views = true;
+        min_defer = Some(delay);
     }
     let remote = cx.global_mut::<Remote>();
     if !has_full(remote) {
+        if let Some(delay) = min_defer {
+            arm_flush_after(delay, cx);
+        }
         return;
     }
     archive::tell_changed(cx);
@@ -2649,23 +2773,48 @@ fn flush(cx: &mut App) {
     });
     let hidden = Hidden { removed, ..Hidden::parents_of(threads, cx) };
     let messages: Vec<ServerMessage> = events.into_iter().map(ServerMessage::Event).collect();
+    let now = cx.background_executor().now();
+    let mut deferred_items = BTreeSet::new();
     let remote = cx.global_mut::<Remote>();
     for conn in remote.conns.values_mut().filter(|c| c.mode == Mode::Full) {
         for message in &messages {
             send_for(&conn.out, message, conn.granted, &hidden);
         }
+        let mut sent_item = false;
         for (thread, revs, changed) in &items {
             let Some(sent) = conn.open.get_mut(thread) else { continue };
+            if let Some(delay) = phone_item_wait(
+                conn.granted.computer,
+                conn.last_item_flush,
+                now,
+                sent,
+                revs,
+                changed,
+            ) {
+                deferred_items.insert(thread.clone());
+                min_defer = Some(min_defer.map_or(delay, |m| m.min(delay)));
+                continue;
+            }
             // Each as this connection gets it: meta only if it asked.
             if let Some(event) = rich::delta(thread, sent, revs, changed, conn.granted.rich) {
                 conn.out.send(&ServerMessage::Event(event));
+                sent_item = true;
             }
+        }
+        if sent_item && !conn.granted.computer {
+            conn.last_item_flush = Some(now);
         }
         for message in &messages {
             if let ServerMessage::Event(proto::Event::ThreadRemoved { thread }) = message {
                 conn.open.remove(thread);
             }
         }
+    }
+    if !deferred_items.is_empty() {
+        remote.dirty.items.extend(deferred_items);
+    }
+    if let Some(delay) = min_defer {
+        arm_flush_after(delay, cx);
     }
 }
 
@@ -4794,14 +4943,7 @@ mod tests {
         app.update(|cx| {
             let (tx, _rx) = mpsc::unbounded();
             let mut remote = Remote::new(tx);
-            let conn = Conn {
-                via,
-                device: "d1".into(),
-                mode: Mode::Full,
-                out: outbox,
-                open: HashMap::new(),
-                granted: rich::Granted::default(),
-            };
+            let conn = Conn::new(via, "d1".into(), Mode::Full, rich::Granted::default(), outbox);
             remote.conns.insert(1, conn);
             cx.set_global(remote);
         });
@@ -4832,13 +4974,8 @@ mod tests {
         let (phone_out, phone_rx, _) = Outbox::detached();
         let (desk_out, desk_rx, _) = Outbox::detached();
         let all = rich::Granted::of(&proto::Feature::ALL);
-        let conn = |device: &str, granted, out| Conn {
-            via: server::Via::Lan,
-            device: device.into(),
-            mode: Mode::Full,
-            granted,
-            out,
-            open: HashMap::new(),
+        let conn = |device: &str, granted, out| {
+            Conn::new(server::Via::Lan, device.into(), Mode::Full, granted, out)
         };
         let output = "line\n".repeat(4000);
         let (state, thread) = app.update(|cx| {
@@ -5152,22 +5289,20 @@ mod tests {
         let (notif_out, notif_rx, _) = Outbox::detached();
         let (other_out, other_rx, _) = Outbox::detached();
         app.update(|cx| {
-            let notif = Conn {
-                via: server::Via::Lan,
-                device: "d2".into(),
-                mode: Mode::Notifications,
-                out: notif_out,
-                open: HashMap::new(),
-                granted: rich::Granted::default(),
-            };
-            let other = Conn {
-                via: server::Via::Lan,
-                device: "d3".into(),
-                mode: Mode::Notifications,
-                out: other_out,
-                open: HashMap::new(),
-                granted: rich::Granted::default(),
-            };
+            let notif = Conn::new(
+                server::Via::Lan,
+                "d2".into(),
+                Mode::Notifications,
+                rich::Granted::default(),
+                notif_out,
+            );
+            let other = Conn::new(
+                server::Via::Lan,
+                "d3".into(),
+                Mode::Notifications,
+                rich::Granted::default(),
+                other_out,
+            );
             let remote = cx.global_mut::<Remote>();
             remote.conns.insert(2, notif);
             remote.conns.insert(3, other);
@@ -5205,13 +5340,8 @@ mod tests {
                 })
                 .collect()
         };
-        let make_conn = |device: &str, mode, granted, out| Conn {
-            via: server::Via::Tailnet,
-            device: device.into(),
-            mode,
-            out,
-            open: HashMap::new(),
-            granted,
+        let make_conn = |device: &str, mode, granted, out| {
+            Conn::new(server::Via::Tailnet, device.into(), mode, granted, out)
         };
         let thread_id = app.update(|cx| {
             let state = cx.new(|cx| {
@@ -5310,14 +5440,13 @@ mod tests {
             // and the empty map entry is removed.
             cx.global_mut::<Remote>().conns.insert(
                 2,
-                Conn {
-                    via: server::Via::Tailnet,
-                    device: "d-offline".into(),
-                    mode: Mode::Notifications,
-                    out: reconn_out,
-                    open: HashMap::new(),
-                    granted: rich::Granted::default(),
-                },
+                Conn::new(
+                    server::Via::Tailnet,
+                    "d-offline".into(),
+                    Mode::Notifications,
+                    rich::Granted::default(),
+                    reconn_out,
+                ),
             );
             broadcast_withdraw("t-1", cx);
             assert!(!cx.global::<Remote>().notified.contains_key("t-1"));
@@ -5346,14 +5475,13 @@ mod tests {
         app.update(|cx| {
             let state = cx.new(|cx| crate::app_state::AppState::new(None, Default::default(), cx));
             cx.set_global(crate::app_state::AppStateHandle(state));
-            let notif = Conn {
-                via: server::Via::Lan,
-                device: "d2".into(),
-                mode: Mode::Notifications,
-                out: notif_out,
-                open: HashMap::new(),
-                granted: rich::Granted::default(),
-            };
+            let notif = Conn::new(
+                server::Via::Lan,
+                "d2".into(),
+                Mode::Notifications,
+                rich::Granted::default(),
+                notif_out,
+            );
             let remote = cx.global_mut::<Remote>();
             remote.conns.insert(2, notif);
             remote.notified.insert("t-bg".into(), HashSet::from(["d1".into(), "d2".into()]));
@@ -5415,14 +5543,13 @@ mod tests {
         let (app, rx) = app_with(server::Via::Tailnet);
         let (lan_out, lan_rx, _) = Outbox::detached();
         app.update(|cx| {
-            let lan = Conn {
-                via: server::Via::Lan,
-                device: "d2".into(),
-                mode: Mode::Full,
-                out: lan_out,
-                open: HashMap::new(),
-                granted: rich::Granted::default(),
-            };
+            let lan = Conn::new(
+                server::Via::Lan,
+                "d2".into(),
+                Mode::Full,
+                rich::Granted::default(),
+                lan_out,
+            );
             cx.global_mut::<Remote>().conns.insert(2, lan);
             tailnet_unsafe("Funnel makes it public", cx);
             let remote = cx.global::<Remote>();
@@ -5675,5 +5802,169 @@ mod tests {
                 "hal.antigravity:gemini-4-neon".to_owned(),
             ]
         );
+    }
+
+    #[test]
+    fn phone_flush_pacing_paces_streaming_but_flushes_completion_and_computers_immediately() {
+        let t0 = Instant::now();
+        let streaming = vec![rich::Changed {
+            item: proto::Item {
+                ix: 0,
+                id: 0,
+                at: None,
+                kind: proto::ItemKind::Assistant {
+                    text: "hello".into(),
+                    streaming: true,
+                    images: vec![],
+                },
+                meta: None,
+            },
+            meta: None,
+        }];
+        let finished = vec![rich::Changed {
+            item: proto::Item {
+                ix: 0,
+                id: 0,
+                at: None,
+                kind: proto::ItemKind::Assistant {
+                    text: "hello world".into(),
+                    streaming: false,
+                    images: vec![],
+                },
+                meta: None,
+            },
+            meta: None,
+        }];
+
+        // Paired computers always flush immediately regardless of last_flush.
+        assert_eq!(
+            phone_item_wait(true, Some(t0), t0 + Duration::from_millis(10), &[1], &[2], &streaming),
+            None
+        );
+
+        // Phone first token (length change: new item) flushes immediately.
+        assert_eq!(
+            phone_item_wait(false, Some(t0), t0 + Duration::from_millis(10), &[], &[1], &streaming),
+            None
+        );
+
+        // Phone with no pending diff (already has latest rev) never spuriously defers.
+        assert_eq!(
+            phone_item_wait(
+                false,
+                Some(t0),
+                t0 + Duration::from_millis(10),
+                &[2],
+                &[2],
+                &streaming
+            ),
+            None
+        );
+
+        // Phone streaming updates at 20 Hz over 1 s flush at most every 150 ms (~7 flushes vs 20).
+        let mut last = None;
+        let mut flushes = 0usize;
+        for step in 0..20u64 {
+            let now = t0 + Duration::from_millis(step * 50);
+            if phone_item_wait(false, last, now, &[step], &[step + 1], &streaming).is_none() {
+                last = Some(now);
+                flushes += 1;
+            }
+        }
+        assert_eq!(flushes, 7, "1 s of 20 Hz streaming updates should pace to 7 phone flushes");
+
+        // Completion (streaming: false) flushes immediately even 10 ms after the last streaming flush.
+        assert_eq!(
+            phone_item_wait(false, Some(t0), t0 + Duration::from_millis(10), &[1], &[2], &finished),
+            None
+        );
+
+        // View refresh pacing: computers and direct user interactions bypass 250 ms pacing.
+        assert_eq!(phone_view_wait(true, false, Some(t0), t0 + Duration::from_millis(10)), None);
+        assert_eq!(phone_view_wait(false, true, Some(t0), t0 + Duration::from_millis(10)), None);
+        assert_eq!(
+            phone_view_wait(false, false, Some(t0), t0 + Duration::from_millis(50)),
+            Some(Duration::from_millis(200))
+        );
+        assert_eq!(phone_view_wait(false, false, Some(t0), t0 + Duration::from_millis(250)), None);
+    }
+
+    #[test]
+    fn phone_streaming_item_defers_while_computer_flushes_then_delivers_after_clock_advances() {
+        use gpui::AppContext as _;
+        let app = gpui::TestAppContext::single();
+        let dir = std::env::temp_dir().join(format!("hal-remote-pace-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (phone_out, phone_rx, _) = Outbox::detached();
+        let (desk_out, desk_rx, _) = Outbox::detached();
+        let computer = rich::Granted { computer: true, ..rich::Granted::default() };
+        let thread = app.update(|cx| {
+            let state =
+                cx.new(|cx| app_state::AppState::new(None, crate::store::Index::default(), cx));
+            cx.set_global(app_state::AppStateHandle(state.clone()));
+            let thread = state.update(cx, |s, cx| {
+                s.start_thread_with(dir.clone(), None, app_state::NewThread::default(), cx)
+            });
+            thread.update(cx, |t, cx| {
+                t.push_for_test(ItemKind::Assistant {
+                    text: "streaming…".into(), streaming: true
+                });
+                cx.notify();
+            });
+            let (tx, _rx) = mpsc::unbounded();
+            let mut remote = Remote::new(tx);
+            let now = cx.background_executor().now();
+            let mut phone = Conn::new(
+                server::Via::Lan,
+                "phone".into(),
+                Mode::Full,
+                rich::Granted::default(),
+                phone_out,
+            );
+            phone.last_item_flush = Some(now);
+            let desk = Conn::new(server::Via::Lan, "desk".into(), Mode::Full, computer, desk_out);
+            remote.conns.insert(1, phone);
+            remote.conns.insert(2, desk);
+            cx.set_global(remote);
+            thread
+        });
+        let id = app.update(|cx| thread.read(cx).id.clone());
+        let drain = |rx: &std::sync::mpsc::Receiver<server::Out>| -> Vec<serde_json::Value> {
+            rx.try_iter()
+                .filter_map(|out| match out {
+                    server::Out::Message(json, _) => serde_json::from_str(&json).ok(),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        // Both connections have the thread open at an older rev of item 0.
+        app.update(|cx| {
+            let remote = cx.global_mut::<Remote>();
+            remote.conns.get_mut(&1).unwrap().open.insert(id.clone(), vec![0]);
+            remote.conns.get_mut(&2).unwrap().open.insert(id.clone(), vec![0]);
+        });
+
+        // 50 ms later (< PHONE_FLUSH_EVERY): flush runs.
+        app.executor().advance_clock(FLUSH_EVERY);
+        app.update(|cx| {
+            cx.global_mut::<Remote>().dirty.items.insert(id.clone());
+            flush(cx);
+        });
+
+        // Paired computer receives the streaming delta immediately; phone stays deferred.
+        let desk_msgs = drain(&desk_rx);
+        assert_eq!(desk_msgs.len(), 1);
+        assert_eq!(desk_msgs[0]["event"], "items");
+        assert!(drain(&phone_rx).is_empty(), "phone streaming delta should defer within 150 ms");
+
+        // Advance the executor clock past PHONE_FLUSH_EVERY with no further event:
+        // the re-armed flush timer delivers the deferred delta to the phone.
+        app.executor().advance_clock(PHONE_FLUSH_EVERY);
+        app.run_until_parked();
+        let phone_msgs = drain(&phone_rx);
+        assert_eq!(phone_msgs.len(), 1, "re-armed flush must deliver deferred streaming delta");
+        assert_eq!(phone_msgs[0]["event"], "items");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

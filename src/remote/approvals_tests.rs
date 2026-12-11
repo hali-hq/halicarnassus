@@ -53,14 +53,13 @@ impl Setup {
                 out.insert(conn, rx);
                 remote.conns.insert(
                     conn,
-                    Conn {
-                        via: server::Via::Lan,
-                        device: device.0.clone(),
-                        mode: Mode::Full,
-                        granted: rich::Granted::of(&features),
-                        out: outbox,
-                        open: HashMap::new(),
-                    },
+                    Conn::new(
+                        server::Via::Lan,
+                        device.0.clone(),
+                        Mode::Full,
+                        rich::Granted::of(&features),
+                        outbox,
+                    ),
                 );
             }
             cx.set_global(remote);
