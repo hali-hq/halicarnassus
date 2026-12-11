@@ -134,18 +134,11 @@ impl Plugin for Schedules {
     fn init(&mut self, previous: Option<String>) {
         // A hot reload mid-start: carry on with it.
         self.pending = util::restore(previous).unwrap_or_default();
-        interests::subscribe(&[
-            // Run threads finishing, asking, going away. Not what's said in
-            // them: that's read once, when a run ends.
-            Interest::all(Topic::Threads),
-            Interest::all(Topic::Keybindings),
-            Interest::all(Topic::Models),
-            Interest::channels([ui::ACCOUNTS]),
-        ]);
         self.list = store::load_schedules();
         self.runs = store::load_runs();
         self.paused = store::load_paused();
         self.loaded_at = host::now();
+        self.sync_interests();
         self.sync_command_state();
         // Runs that ended while the plugin wasn't looking (a reload, a
         // restart) are settled now.
@@ -160,7 +153,18 @@ impl Plugin for Schedules {
 
     fn render(&mut self, view: &ViewInfo) -> El {
         match view.surface.as_str() {
-            PANE => ui::render(self, view),
+            PANE => {
+                interests::subscribe_view(
+                    view.id,
+                    &[
+                        Interest::all(Topic::Keybindings),
+                        Interest::all(Topic::Models),
+                        Interest::all(Topic::Views),
+                        Interest::channels([ui::ACCOUNTS]),
+                    ],
+                );
+                ui::render(self, view)
+            }
             _ => div(),
         }
     }
@@ -209,6 +213,17 @@ fn open_pane() {
 }
 
 impl Schedules {
+    fn needs_thread_events(&self) -> bool {
+        !self.list.is_empty()
+            || !self.runs.is_empty()
+            || !self.pending.waiting.is_empty()
+            || !self.pending.to_move.is_empty()
+    }
+
+    fn sync_interests(&self) {
+        interests::subscribe(&plugin_interests(self.needs_thread_events()));
+    }
+
     fn save(&self) {
         store::save_schedules(&self.list);
     }
@@ -626,36 +641,49 @@ impl Schedules {
     }
 
     /// Bring an active run up to date with its thread: ended, gone, waiting,
-    /// or never started.
-    fn settle(&mut self, ix: usize) {
-        let Some(thread) = self.runs[ix].thread.clone() else { return };
+    /// or never started. Returns whether `self.runs[ix]` changed.
+    fn settle(&mut self, ix: usize) -> bool {
+        let Some(thread) = self.runs[ix].thread.clone() else { return false };
         let Some(info) = host::thread(&thread) else {
             self.run_failed(&thread, "Its thread went away while it ran", false);
-            return;
+            return true;
         };
         if info.needs_input {
-            self.runs[ix].status = Status::NeedsInput;
-            return;
+            if self.runs[ix].status != Status::NeedsInput {
+                self.runs[ix].status = Status::NeedsInput;
+                return true;
+            }
+            return false;
         }
         if info.status != ThreadStatus::Idle {
-            return;
+            return false;
         }
         let moving = self.pending.to_move.iter().any(|m| m.thread == thread);
-        if !moving && info.outbox.is_empty() && has_turn_end(&thread) {
-            self.finish(ix);
-        } else if host::now().saturating_sub(self.runs[ix].at) > START_SECS {
+        if !moving && info.outbox.is_empty() {
+            let last = last_turn(&thread);
+            if last.end.is_some() {
+                self.finish_with(ix, last);
+                return true;
+            }
+        }
+        if host::now().saturating_sub(self.runs[ix].at) > START_SECS {
             // Idle with nothing to show for it: it never got going.
             self.run_failed(&thread, "Its turn never started", true);
+            return true;
         }
+        false
     }
 
     fn settle_all(&mut self) {
         let active: Vec<usize> =
             (0..self.runs.len()).filter(|ix| self.runs[*ix].status.active()).collect();
+        let mut changed = false;
         for ix in active {
-            self.settle(ix);
+            changed |= self.settle(ix);
         }
-        self.save_runs();
+        if changed {
+            self.save_runs();
+        }
     }
 
     fn turn_finished(&mut self, thread: &str) {
@@ -734,7 +762,13 @@ impl Schedules {
     /// look, and archive old runs.
     fn finish(&mut self, ix: usize) {
         let Some(thread) = self.runs[ix].thread.clone() else { return };
-        let (status, note) = outcome(&thread);
+        let last = last_turn(&thread);
+        self.finish_with(ix, last);
+    }
+
+    fn finish_with(&mut self, ix: usize, last: LastTurn) {
+        let Some(thread) = self.runs[ix].thread.clone() else { return };
+        let (status, note) = outcome_of(last);
         let run = &mut self.runs[ix];
         run.status = status;
         run.note.clone_from(&note);
@@ -821,6 +855,7 @@ impl Schedules {
             }
             None => self.list.push(s),
         }
+        self.sync_interests();
         self.save();
         self.tick();
         Ok(id)
@@ -866,6 +901,7 @@ impl Schedules {
             host::archive_thread(header);
         }
         self.runs.retain(|r| r.schedule != s.id);
+        self.sync_interests();
         self.save();
         self.save_runs();
         self.tick();
@@ -982,10 +1018,27 @@ struct LastTurn {
     error: Option<String>,
 }
 
-fn last_turn(thread: &str) -> LastTurn {
+fn plugin_interests(watch_threads: bool) -> Vec<Interest> {
+    let mut interests = vec![
+        Interest::all(Topic::Keybindings),
+        Interest::all(Topic::Models),
+        Interest::channels([ui::ACCOUNTS]),
+    ];
+    if watch_threads {
+        // Run threads finishing, asking, going away. Not what's said in
+        // them: that's read once, when a run ends.
+        interests.push(Interest::all(Topic::Threads));
+    }
+    interests
+}
+
+const LAST_TURN_KINDS: [ItemKind; 4] =
+    [ItemKind::TurnEnd, ItemKind::Assistant, ItemKind::Notice, ItemKind::User];
+
+fn last_turn_from(keys: &[ItemKey], mut read_item: impl FnMut(u64) -> Option<Item>) -> LastTurn {
     let mut last = LastTurn::default();
-    for key in host::thread_items(thread).iter().rev() {
-        match host::thread_item(thread, key.id) {
+    for key in keys.iter().rev() {
+        match read_item(key.id) {
             Some(Item::TurnEnd(end)) if last.end.is_none() => last.end = Some(end),
             Some(Item::Assistant((text, _))) if last.reply.is_none() && !text.trim().is_empty() => {
                 last.reply = Some(text);
@@ -999,13 +1052,14 @@ fn last_turn(thread: &str) -> LastTurn {
     last
 }
 
-fn has_turn_end(thread: &str) -> bool {
-    last_turn(thread).end.is_some()
+fn last_turn(thread: &str) -> LastTurn {
+    let keys = host::thread_items_of(thread, &LAST_TURN_KINDS, &[])
+        .unwrap_or_else(|| host::thread_items(thread));
+    last_turn_from(&keys, |id| host::thread_item(thread, id))
 }
 
 /// How a run's finished turn went.
-fn outcome(thread: &str) -> (Status, String) {
-    let last = last_turn(thread);
+fn outcome_of(last: LastTurn) -> (Status, String) {
     let Some(end) = last.end else {
         // The agent stopped without a result (it crashed, or was stopped).
         let why = last.error.unwrap_or_else(|| "It ended without a result".into());
@@ -1176,5 +1230,51 @@ mod tests {
             check(Schedule { when: "in 2h".into(), enabled: true, until, ..ok.clone() }).is_err()
         );
         assert!(check(Schedule { when: "in 30m".into(), enabled: true, until, ..ok }).is_ok());
+    }
+
+    #[test]
+    fn empty_schedules_omit_thread_interest() {
+        let without = plugin_interests(false);
+        assert!(!without.iter().any(|i| i.topic == Topic::Threads));
+        let with = plugin_interests(true);
+        assert!(with.iter().any(|i| i.topic == Topic::Threads));
+    }
+
+    #[test]
+    fn last_turn_from_stops_at_user_and_reads_only_filtered_keys() {
+        let keys = vec![
+            ItemKey { id: 1, rev: 1 },
+            ItemKey { id: 2, rev: 1 },
+            ItemKey { id: 800, rev: 1 },
+            ItemKey { id: 999, rev: 1 },
+            ItemKey { id: 1000, rev: 1 },
+        ];
+        let mut calls = 0usize;
+        let last = last_turn_from(&keys, |id| {
+            calls += 1;
+            match id {
+                1000 => Some(Item::TurnEnd(TurnEnd {
+                    subtype: "success".into(),
+                    cost: Some(0.02),
+                    duration_ms: Some(100),
+                    output_tokens: Some(40),
+                    is_error: false,
+                    message: None,
+                })),
+                999 => Some(Item::Assistant(("ALERT: build failed".into(), false))),
+                800 => Some(Item::User(("run checks".into(), Vec::new()))),
+                _ => unreachable!("must stop at User(800)"),
+            }
+        });
+        assert_eq!(calls, 3);
+        assert_eq!(outcome_of(last), (Status::Flagged, "build failed".into()));
+    }
+
+    #[test]
+    fn settle_all_does_not_save_when_no_active_runs() {
+        let mut plugin = Schedules::default();
+        plugin.runs.push(Run { status: Status::Ok, ..Default::default() });
+        // No active runs: settle_all must not call host::kv_set (which would panic in unit tests).
+        plugin.settle_all();
     }
 }

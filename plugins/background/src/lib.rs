@@ -79,7 +79,7 @@ impl Plugin for Background {
 
     fn init(&mut self, _previous: Option<String>) {
         phone::OutputStore::close_stale_handles();
-        self.declare(None);
+        Self::declare();
         host::extend(&[Extension {
             point: DRAWER.into(),
             panel: SECTION.into(),
@@ -93,7 +93,6 @@ impl Plugin for Background {
     fn render(&mut self, view: &ViewInfo) -> El {
         let thread = thread_of(view);
         if phone::is_touch_form_factor(view.form_factor) {
-            self.declare(thread.as_deref());
             declare_remote_view(view.id, thread.as_deref());
             let Some(thread) = thread else {
                 return div();
@@ -125,7 +124,7 @@ impl Plugin for Background {
                 |task| phone::task_fallback_output(&thread, task),
             );
         }
-        declare_desktop_view(view.id);
+        declare_desktop_view(view.id, thread.as_deref());
         let Some(thread) = thread else {
             return div();
         };
@@ -221,7 +220,6 @@ impl Plugin for Background {
                 self.selected.remove(&thread);
                 self.remote.retain(|_, p| p.thread != thread);
                 self.outputs.prune_unreferenced(&self.remote);
-                self.declare(None);
             }
             _ => {}
         }
@@ -229,11 +227,12 @@ impl Plugin for Background {
 }
 
 impl Background {
-    fn declare(&self, rendering: Option<&str>) {
-        let threads = rendering.into_iter().chain(self.remote.values().map(|p| p.thread.as_str()));
+    /// Plugin-wide interests for `on_host_event`: deleted threads, keybindings
+    /// and plugin reloads. Per-view `subscribe_view` handles `Topic::ThreadItems`
+    /// and thread-scoped `Topic::Threads`.
+    fn declare() {
         interests::subscribe(&[
             Interest::all(Topic::Threads),
-            Interest::threads(Topic::ThreadItems, threads),
             Interest::all(Topic::Keybindings),
             Interest::all(Topic::Plugins),
         ]);
@@ -557,11 +556,11 @@ fn thread_of(view: &ViewInfo) -> Option<String> {
         .or_else(|| prop(view, "thread").filter(|t| !t.is_empty()))
 }
 
-fn declare_desktop_view(view: u64) {
+fn declare_desktop_view(view: u64, thread: Option<&str>) {
     interests::subscribe_view(
         view,
         &[
-            Interest::all(Topic::Threads),
+            Interest::threads(Topic::Threads, thread),
             Interest::all(Topic::Views),
             Interest::all(Topic::Keybindings),
         ],

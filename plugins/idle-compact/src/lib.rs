@@ -139,21 +139,48 @@ fn is_compact(text: &str) -> bool {
 /// The thread's last message was a compact, so there's nothing new to fold
 /// in (its cache time doesn't move: the compact's request isn't reported).
 fn just_compacted(thread: &str) -> bool {
-    host::thread_items(thread)
-        .iter()
-        .rev()
-        .take(LOOKBACK_ITEMS)
-        .find_map(|key| match host::thread_item(thread, key.id)? {
-            Item::User((text, _)) => Some(is_compact(&text)),
-            _ => None,
-        })
-        .unwrap_or(false)
+    just_compacted_with(
+        || host::thread_items_of(thread, &[ItemKind::User], &[]),
+        || host::thread_items(thread),
+        |id| host::thread_item(thread, id),
+    )
+}
+
+fn just_compacted_with(
+    user_keys: impl FnOnce() -> Option<Vec<ItemKey>>,
+    all_keys: impl FnOnce() -> Vec<ItemKey>,
+    mut read_item: impl FnMut(u64) -> Option<Item>,
+) -> bool {
+    match user_keys() {
+        Some(keys) => keys
+            .last()
+            .and_then(|key| read_item(key.id))
+            .is_some_and(|item| matches!(item, Item::User((text, _)) if is_compact(&text))),
+        None => all_keys()
+            .iter()
+            .rev()
+            .take(LOOKBACK_ITEMS)
+            .find_map(|key| match read_item(key.id)? {
+                Item::User((text, _)) => Some(is_compact(&text)),
+                _ => None,
+            })
+            .unwrap_or(false),
+    }
+}
+
+fn desired_interests(enabled: bool) -> Vec<interests::Interest> {
+    if enabled { vec![interests::Interest::all(interests::Topic::Threads)] } else { Vec::new() }
 }
 
 impl IdleCompact {
+    fn sync_interests(&self) {
+        interests::subscribe(&desired_interests(self.min_tokens.value().is_some()));
+    }
+
     /// Drop any pending timer and look now (if on).
     fn restart(&mut self) {
         self.generation += 1;
+        self.sync_interests();
         if self.min_tokens.value().is_some() {
             self.check();
         }
@@ -258,9 +285,6 @@ impl Plugin for IdleCompact {
     }
 
     fn init(&mut self, _previous: Option<String>) {
-        // Threads: when one finishes a turn or its status moves, when it's
-        // due may have too. Its panel draws only its own setting.
-        interests::subscribe(&[interests::Interest::all(interests::Topic::Threads)]);
         // The presets, and the custom stop after them.
         host::sliders(&[self.min_tokens.slider()]);
         self.min_tokens.load();
@@ -271,6 +295,7 @@ impl Plugin for IdleCompact {
             use std::hash::BuildHasher;
             std::collections::hash_map::RandomState::new().hash_one(host::now())
         };
+        // Subscribes to `Topic::Threads` only when enabled (`&[]` when off).
         self.restart();
     }
 
@@ -363,5 +388,42 @@ mod tests {
         assert!(is_compact(" /compact keep the plan "));
         assert!(!is_compact("/compactify"));
         assert!(!is_compact("please /compact"));
+    }
+
+    #[test]
+    fn disabled_default_subscribes_to_nothing_and_enabling_watches_threads() {
+        let plugin = IdleCompact::default();
+        assert!(plugin.min_tokens.value().is_none());
+        assert!(desired_interests(false).is_empty());
+        assert_eq!(desired_interests(true).len(), 1);
+    }
+
+    #[test]
+    fn just_compacted_reads_only_last_user_item_when_filtered() {
+        let user_keys: Vec<ItemKey> = (0..50).map(|i| ItemKey { id: i * 20 + 1, rev: 1 }).collect();
+        let mut calls = 0usize;
+        let compacted = just_compacted_with(
+            || Some(user_keys.clone()),
+            || unreachable!("should not scan all items when thread_items_of succeeds"),
+            |id| {
+                calls += 1;
+                assert_eq!(id, 981);
+                Some(Item::User(("/compact".into(), Vec::new())))
+            },
+        );
+        assert!(compacted);
+        assert_eq!(calls, 1);
+
+        calls = 0;
+        let not_compacted = just_compacted_with(
+            || Some(user_keys),
+            || unreachable!(),
+            |_| {
+                calls += 1;
+                Some(Item::User(("regular prompt".into(), Vec::new())))
+            },
+        );
+        assert!(!not_compacted);
+        assert_eq!(calls, 1);
     }
 }

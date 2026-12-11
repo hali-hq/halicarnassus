@@ -503,7 +503,10 @@ impl Diagrams {
     /// changed since the last opening are read again). The user's own
     /// messages show as text, so a block pasted there isn't one.
     fn thread_blocks(&mut self, thread: &str) -> Vec<gallery::Block> {
-        let items = host::thread_items(thread).into_iter().map(|k| (k.id, k.rev));
+        let items = host::thread_items_of(thread, &[ItemKind::Assistant], &[])
+            .unwrap_or_else(|| host::thread_items(thread))
+            .into_iter()
+            .map(|k| (k.id, k.rev));
         self.scan.blocks(thread, items, |id| match host::thread_item(thread, id)? {
             Item::Assistant((text, _)) => Some(text),
             _ => None,
@@ -1386,5 +1389,25 @@ mod tests {
         let all_text = texts(phone_card);
         assert!(all_text.iter().any(|t| t.starts_with("Not drawn:")));
         assert!(all_text.iter().any(|t| t.contains("gantt")));
+    }
+
+    #[test]
+    fn thread_scan_with_assistant_keys_skips_non_assistant_items() {
+        let mut scan = gallery::ThreadScan::default();
+        // Simulated 1,000-item thread: 150 Assistant items (every ~7th), 850 others.
+        let assistant_keys: Vec<(u64, u64)> =
+            (1..=1000u64).filter(|id| id % 7 == 0).map(|id| (id, 1)).collect();
+        let expected_calls = assistant_keys.len();
+        let mut calls = 0usize;
+        let blocks = scan.blocks("t1", assistant_keys, |id| {
+            calls += 1;
+            if id == 70 {
+                Some("```mermaid\nflowchart LR\n  A --> B\n```".into())
+            } else {
+                Some("plain reply".into())
+            }
+        });
+        assert_eq!(calls, expected_calls);
+        assert_eq!(blocks.len(), 1);
     }
 }

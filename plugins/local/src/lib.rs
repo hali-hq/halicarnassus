@@ -310,16 +310,20 @@ impl Local {
         self.keep_running();
     }
 
-    /// Look again, and for an installed Ollama too (it may have been
-    /// installed since).
-    fn look_again(&mut self) {
-        // Managed and given up on: try again.
-        self.failures = 0;
+    fn find_ollama(&mut self) {
         if let Err(err) = server::find() {
             host::log(&format!("[local] looking for ollama: {err}"));
             // Not found, as far as anyone will know.
             self.ollama_known = true;
         }
+    }
+
+    /// Look again, and for an installed Ollama too (it may have been
+    /// installed since).
+    fn look_again(&mut self) {
+        // Managed and given up on: try again.
+        self.failures = 0;
+        self.find_ollama();
         self.look();
     }
 
@@ -553,29 +557,47 @@ impl Local {
             .into_iter()
             .map(|id| model(id, default.as_deref() == Some(id)))
             .collect();
-        // Echoes: the loop says when it reads each message, so one sent mid-turn
-        // joins the transcript where the model took it in.
-        let info = ProviderInfo {
-            model_prefixes: Vec::new(),
-            loading: !off && status == Status::Looking,
-            utility: Some(agent::Utility::Standalone),
-            fast_model: default,
-            name: NAME.into(),
+        let info = provider_info(
+            off,
+            !off && status == Status::Looking,
+            installed,
             available,
+            default,
             note,
             models,
-            echoes: true,
-            off,
-            installed,
-            imports_skills: false,
-            cant_move: None,
-        };
+        );
         if let Err(err) = agent::provide(&info) {
             host::log(&format!("[local] {err}"));
         }
         // Looking keeps the last list for the next report, until it's in.
         if !(status == Status::Looking && available) {
             self.status = Some(status);
+        }
+    }
+
+    /// Tell the host this provider is off without probing the server.
+    fn report_off(&mut self) {
+        if let Some((handle, _)) = self.probe.take() {
+            self.http.forget(handle);
+        }
+        if matches!(self.status, Some(Status::Looking)) {
+            self.status = None;
+        }
+        let installed = match &self.status {
+            Some(Status::Ready(ids)) if !ids.is_empty() => Some(true),
+            _ => self.ollama_known.then_some(self.ollama.is_some()),
+        };
+        let info = provider_info(
+            true,
+            false,
+            installed,
+            false,
+            None,
+            format!("Off: {}.", agent::turn_on_hint(NAME, ID)),
+            Vec::new(),
+        );
+        if let Err(err) = agent::provide(&info) {
+            host::log(&format!("[local] {err}"));
         }
     }
 
@@ -597,10 +619,14 @@ impl Local {
         }
         if on {
             self.enable_after_check = true;
+            if !self.ollama_known {
+                self.find_ollama();
+            }
+            self.look();
         } else {
             host::kv_set(OFF_KEY, Some("on"));
+            self.report_off();
         }
-        self.look();
         Ok(())
     }
 
@@ -1195,11 +1221,11 @@ impl Plugin for Local {
             models::provider_icon(ID),
             2,
         )]);
-        self.look();
-        if let Err(err) = server::find() {
-            host::log(&format!("[local] looking for ollama: {err}"));
-            // Not found, as far as anyone will know.
-            self.ollama_known = true;
+        if Self::off() {
+            self.report_off();
+        } else {
+            self.look();
+            self.find_ollama();
         }
         // What happened while no instance was running: jobs that ended, and
         // model calls whose streaming state went with the last instance.
@@ -1635,6 +1661,7 @@ impl Local {
 
     fn status_row(&self, url: &str) -> El {
         let (glyph, color, said) = match &self.status {
+            None if Self::off() => ("info", "text-muted", "Local models are off.".to_owned()),
             Some(Status::Looking) | None => ("refresh", "text-muted", format!("Looking at {url}…")),
             Some(Status::Ready(models)) => {
                 let n = models.len();
@@ -1737,6 +1764,35 @@ fn field(input: El) -> El {
         .child(input)
 }
 
+/// Build the [`ProviderInfo`] reported to the host.
+/// Echoes: the loop says when it reads each message, so one sent mid-turn
+/// joins the transcript where the model took it in.
+fn provider_info(
+    off: bool,
+    loading: bool,
+    installed: Option<bool>,
+    available: bool,
+    fast_model: Option<String>,
+    note: String,
+    models: Vec<agent::Model>,
+) -> ProviderInfo {
+    ProviderInfo {
+        model_prefixes: Vec::new(),
+        loading,
+        utility: Some(agent::Utility::Standalone),
+        fast_model,
+        name: NAME.into(),
+        available,
+        note,
+        models,
+        echoes: true,
+        off,
+        installed,
+        imports_skills: false,
+        cant_move: None,
+    }
+}
+
 fn note(body: &str) -> El {
     text(body).text_xs().text_color("text-muted")
 }
@@ -1806,6 +1862,30 @@ mod tests {
     fn the_clock_reads_local_time() {
         // 2026-11-24 16:31 UTC, six hours behind.
         assert_eq!(clock(1_795_537_860, -6 * 3600), "Tue 24 Nov 2026, 10:31");
+    }
+
+    #[test]
+    fn provider_info_off_reports_unavailable_and_not_loading() {
+        let off = provider_info(true, false, None, false, None, "Off.".into(), Vec::new());
+        assert!(off.off);
+        assert!(!off.loading);
+        assert!(!off.available);
+        assert!(off.models.is_empty());
+        assert_eq!(off.installed, None);
+
+        let ready = provider_info(
+            false,
+            false,
+            Some(true),
+            true,
+            Some("gemma4:e4b".into()),
+            String::new(),
+            vec![model("gemma4:e4b", true)],
+        );
+        assert!(!ready.off);
+        assert!(ready.available);
+        assert_eq!(ready.installed, Some(true));
+        assert_eq!(ready.models.len(), 1);
     }
 
     #[test]

@@ -194,14 +194,11 @@ impl Plugin for TaskManager {
     fn init(&mut self, _previous: Option<String>) {
         // Remote views going (`PhoneViewsChanged`) prune their state.
         hal_sdk::panes::hear_remote_views();
-        // The figures refresh on the panel's own timer. Rows are named
-        // after their threads (`threads`), panes are keyed by slot (`views`),
-        // and the footer shows the keys (`keybindings`).
-        interests::subscribe(&[
-            Interest::all(Topic::Threads),
-            Interest::all(Topic::Views),
-            Interest::all(Topic::Keybindings),
-        ]);
+        // The figures refresh on the panel's own timer. Panes are keyed by
+        // slot (`views`) and keybindings invalidate the footer (`keybindings`).
+        // `Topic::Threads` is subscribed per view in `render()` so idle plugins
+        // with no open Task Manager pane don't wake on thread events.
+        interests::subscribe(&[Interest::all(Topic::Views), Interest::all(Topic::Keybindings)]);
         if let Some(saved) = session::load::<BTreeMap<String, Saved>>("panes") {
             for (slot, saved) in saved {
                 self.panes.insert_slot(slot, PaneUi { saved, ..PaneUi::default() });
@@ -212,6 +209,14 @@ impl Plugin for TaskManager {
     }
 
     fn render(&mut self, view: &ViewInfo) -> El {
+        interests::subscribe_view(
+            view.id,
+            &[
+                Interest::all(Topic::Threads),
+                Interest::all(Topic::Views),
+                Interest::all(Topic::Keybindings),
+            ],
+        );
         self.sync_keys();
         self.panes.learn(view.id);
         if self.now.is_none() {

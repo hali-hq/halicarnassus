@@ -270,7 +270,7 @@ impl Plugin for UsagePlugin {
             order: 0,
         }]);
         self.publish();
-        self.declare(None);
+        Self::declare_plugin();
     }
 
     fn call(
@@ -311,7 +311,7 @@ impl Plugin for UsagePlugin {
 
     fn render(&mut self, view: &ViewInfo) -> El {
         STATS.renders.fetch_add(1, Relaxed);
-        self.declare(Some(view));
+        self.declare_view(view);
         match view.surface.as_str() {
             PANE if phone::is_touch_form_factor(view.form_factor) => self.phone_pane(view),
             PANE => self.pane(view),
@@ -400,7 +400,6 @@ impl Plugin for UsagePlugin {
                 self.sync_allowance_views(&views);
                 self.forget_threads();
                 self.publish();
-                self.declare(None);
             }
             HostEvent::ChannelChanged(ch) if ch == hal_sdk::allowance::CHANNEL => {
                 self.on_allowance_channel_changed();
@@ -423,125 +422,112 @@ impl Plugin for UsagePlugin {
 }
 
 impl UsagePlugin {
-    /// Say what we care about: the views, keys, the thread list (the
-    /// menu, following), and what's said in the threads shown. For individual
-    /// views, narrow per-view subscriptions keep the cross-thread overview
-    /// from re-rendering while unrelated threads stream.
-    fn declare(&self, view: Option<&ViewInfo>) {
-        let mut shown: Vec<String> = self.threads.keys().cloned().collect();
-        for remote in self.remote_panes.values() {
-            shown.extend(remote.source.thread());
-        }
-        if let Some(view) = view
-            && !(matches!(view.surface.as_str(), PANE | ALLOWANCE_PANEL)
-                && phone::is_touch_form_factor(view.form_factor))
-        {
-            shown.extend(thread_of(view));
-        }
-        let allowance_ch = Interest::channels([hal_sdk::allowance::CHANNEL]);
+    /// Plugin-wide interests for `on_host_event` (views, keys, plugins,
+    /// deleted threads and allowance channel). Per-view `subscribe_view`
+    /// handles `Topic::Models` and `Topic::ThreadItems`.
+    fn declare_plugin() {
         interests::subscribe(&[
             Interest::all(Topic::Views),
             Interest::all(Topic::Keybindings),
             Interest::all(Topic::Plugins),
             Interest::all(Topic::Threads),
-            Interest::all(Topic::Models),
-            Interest::threads(Topic::ThreadItems, shown.clone()),
-            allowance_ch.clone(),
+            Interest::channels([hal_sdk::allowance::CHANNEL]),
         ]);
-        if let Some(view) = view {
-            match view.surface.as_str() {
-                PANE if phone::is_touch_form_factor(view.form_factor) => {
-                    let source =
-                        self.remote_panes.get(&view.id).map_or(&Source::Overview, |r| &r.source);
-                    match source {
-                        Source::Thread(thread) => {
-                            let own = vec![thread.clone()];
-                            interests::subscribe_view(
-                                view.id,
-                                &[
-                                    Interest::all(Topic::Models),
-                                    Interest::threads(Topic::Threads, own.clone()),
-                                    Interest::threads(Topic::ThreadItems, own),
-                                ],
-                            );
-                        }
-                        Source::Allowance => {
-                            interests::subscribe_view(
-                                view.id,
-                                &[Interest::all(Topic::Models), allowance_ch],
-                            );
-                        }
-                        Source::Overview | Source::Launcher | Source::Follow => {
-                            interests::subscribe_view(view.id, &[Interest::all(Topic::Models)]);
-                        }
-                    }
-                }
-                PANE => match Source::of(view) {
-                    Source::Overview | Source::Launcher => {
-                        let menu_open = self.panes.get(view.id).is_some_and(|p| p.menu);
-                        let mut view_interests = vec![
-                            Interest::all(Topic::Views),
-                            Interest::all(Topic::Keybindings),
-                            Interest::all(Topic::Models),
-                        ];
-                        if menu_open {
-                            view_interests.push(Interest::all(Topic::Threads));
-                        }
-                        interests::subscribe_view(view.id, &view_interests);
-                    }
-                    Source::Allowance => {
+    }
+
+    /// Narrow per-view subscriptions keep the cross-thread overview from
+    /// re-rendering while unrelated threads stream.
+    fn declare_view(&self, view: &ViewInfo) {
+        let allowance_ch = Interest::channels([hal_sdk::allowance::CHANNEL]);
+        match view.surface.as_str() {
+            PANE if phone::is_touch_form_factor(view.form_factor) => {
+                let source =
+                    self.remote_panes.get(&view.id).map_or(&Source::Overview, |r| &r.source);
+                match source {
+                    Source::Thread(thread) => {
+                        let own = vec![thread.clone()];
                         interests::subscribe_view(
                             view.id,
                             &[
-                                Interest::all(Topic::Views),
-                                Interest::all(Topic::Keybindings),
                                 Interest::all(Topic::Models),
-                                allowance_ch,
-                            ],
-                        );
-                    }
-                    source => {
-                        let own: Vec<String> = source.thread().into_iter().collect();
-                        interests::subscribe_view(
-                            view.id,
-                            &[
-                                Interest::all(Topic::Views),
-                                Interest::all(Topic::Keybindings),
-                                Interest::all(Topic::Threads),
-                                Interest::all(Topic::Models),
+                                Interest::threads(Topic::Threads, own.clone()),
                                 Interest::threads(Topic::ThreadItems, own),
                             ],
                         );
                     }
-                },
-                SUMMARY => {
-                    let own: Vec<String> =
-                        prop(view, "thread").filter(|t| !t.is_empty()).into_iter().collect();
+                    Source::Allowance => {
+                        interests::subscribe_view(
+                            view.id,
+                            &[Interest::all(Topic::Models), allowance_ch],
+                        );
+                    }
+                    Source::Overview | Source::Launcher | Source::Follow => {
+                        interests::subscribe_view(view.id, &[Interest::all(Topic::Models)]);
+                    }
+                }
+            }
+            PANE => match Source::of(view) {
+                Source::Overview | Source::Launcher => {
+                    let menu_open = self.panes.get(view.id).is_some_and(|p| p.menu);
+                    let mut view_interests = vec![
+                        Interest::all(Topic::Views),
+                        Interest::all(Topic::Keybindings),
+                        Interest::all(Topic::Models),
+                    ];
+                    if menu_open {
+                        view_interests.push(Interest::all(Topic::Threads));
+                    }
+                    interests::subscribe_view(view.id, &view_interests);
+                }
+                Source::Allowance => {
                     interests::subscribe_view(
                         view.id,
                         &[
+                            Interest::all(Topic::Views),
                             Interest::all(Topic::Keybindings),
                             Interest::all(Topic::Models),
-                            Interest::threads(Topic::Threads, own.clone()),
-                            Interest::threads(Topic::ThreadItems, own),
                             allowance_ch,
                         ],
                     );
                 }
-                ALLOWANCE_PANEL => {
+                source => {
+                    let own: Vec<String> = source.thread().into_iter().collect();
                     interests::subscribe_view(
                         view.id,
-                        &[Interest::all(Topic::Models), allowance_ch],
+                        &[
+                            Interest::all(Topic::Views),
+                            Interest::all(Topic::Keybindings),
+                            Interest::all(Topic::Threads),
+                            Interest::all(Topic::Models),
+                            Interest::threads(Topic::ThreadItems, own),
+                        ],
                     );
                 }
-                CARD => {
-                    interests::subscribe_view(
-                        view.id,
-                        &[Interest::all(Topic::Views), Interest::all(Topic::Models), allowance_ch],
-                    );
-                }
-                _ => {}
+            },
+            SUMMARY => {
+                let own: Vec<String> =
+                    prop(view, "thread").filter(|t| !t.is_empty()).into_iter().collect();
+                interests::subscribe_view(
+                    view.id,
+                    &[
+                        Interest::all(Topic::Keybindings),
+                        Interest::all(Topic::Models),
+                        Interest::threads(Topic::Threads, own.clone()),
+                        Interest::threads(Topic::ThreadItems, own),
+                        allowance_ch,
+                    ],
+                );
             }
+            ALLOWANCE_PANEL => {
+                interests::subscribe_view(view.id, &[Interest::all(Topic::Models), allowance_ch]);
+            }
+            CARD => {
+                interests::subscribe_view(
+                    view.id,
+                    &[Interest::all(Topic::Views), Interest::all(Topic::Models), allowance_ch],
+                );
+            }
+            _ => {}
         }
     }
 
@@ -576,7 +562,21 @@ impl UsagePlugin {
 
     /// The thread's usage, worked out again if its transcript changed.
     fn data(&mut self, thread: &str) -> &ThreadData {
-        let keys = host::thread_items(thread);
+        self.data_with(thread, false)
+    }
+
+    fn data_with(&mut self, thread: &str, load_if_unloaded: bool) -> &ThreadData {
+        // Only `User` and `TurnEnd` items affect usage reconciliation: skipping
+        // `Assistant`/`Tool`/`Thinking` avoids fetching 85–95% of items and keeps
+        // streaming deltas from busting `stamp`. In render paths (`!load_if_unloaded`),
+        // `None` means history is loading and `Topic::ThreadItems` will re-render;
+        // CLI calls (`turns_report`) fall back to `thread_items` so the first call
+        // doesn't return an empty report for an unloaded thread.
+        let keys = match host::thread_items_of(thread, &[ItemKind::User, ItemKind::TurnEnd], &[]) {
+            Some(keys) => keys,
+            None if load_if_unloaded => host::thread_items(thread),
+            None => return self.threads.entry(thread.to_owned()).or_default(),
+        };
         let running = host::thread(thread).is_some_and(|t| t.status == ThreadStatus::Running);
         // `token-usage` copies the whole log: read it only when its
         // revision moved (or the transcript did).
@@ -594,28 +594,12 @@ impl UsagePlugin {
             return data;
         }
         data.stamp = Some(stamp);
-        for key in &keys {
-            let Entry::Vacant(slot) = data.seen.entry(key.id) else { continue };
-            let seen = match host::thread_item(thread, key.id) {
-                // A subagent's report handed back to Claude isn't the user's.
-                Some(Item::User((text, _))) if text.starts_with(HANDBACK) => Seen::Other,
-                Some(Item::User((text, _))) => match host::item_time(thread, key.id) {
-                    Some(at) => {
-                        Seen::User(UserIn { item: key.id, at_ms: at * 1000, text, compact: None })
-                    }
-                    None => Seen::Other,
-                },
-                Some(Item::TurnEnd(end)) => Seen::End(SeenEnd {
-                    at_ms: host::item_time(thread, key.id).map(|s| s * 1000),
-                    cost: end.cost,
-                    output_tokens: end.output_tokens,
-                    is_error: end.is_error,
-                    subtype: end.subtype,
-                }),
-                _ => Seen::Other,
-            };
-            slot.insert(seen);
-        }
+        populate_seen(
+            &keys,
+            &mut data.seen,
+            |id| host::thread_item(thread, id),
+            |id| host::item_time(thread, id),
+        );
         let mut users: Vec<UserIn> = Vec::new();
         let mut ends: Vec<(u64, SeenEnd)> = Vec::new();
         for key in &keys {
@@ -675,7 +659,7 @@ impl UsagePlugin {
     /// `turns <thread>`: each turn's figures, against what its `turn-end`
     /// says it cost.
     fn turns_report(&mut self, thread: &str) -> String {
-        let usage = &self.data(thread).usage;
+        let usage = &self.data_with(thread, true).usage;
         let cost = |c: Option<f64>| c.map_or_else(|| "—".to_owned(), format_cost);
         let mut out = vec![format!(
             "{} turns · cost {} (main {}, subagents {}) · saved {}",
@@ -994,11 +978,34 @@ fn next_version() -> u64 {
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
-/// The thread a view shows.
-fn thread_of(view: &ViewInfo) -> Option<String> {
-    match view.surface.as_str() {
-        SUMMARY => prop(view, "thread").filter(|t| !t.is_empty()),
-        _ => Source::of(view).thread(),
+/// Fetch any uncached `User`/`TurnEnd` items in `keys` into `seen`.
+fn populate_seen(
+    keys: &[ItemKey],
+    seen: &mut HashMap<u64, Seen>,
+    mut read_item: impl FnMut(u64) -> Option<Item>,
+    mut read_time: impl FnMut(u64) -> Option<u64>,
+) {
+    for key in keys {
+        let Entry::Vacant(slot) = seen.entry(key.id) else { continue };
+        let entry = match read_item(key.id) {
+            // A subagent's report handed back to Claude isn't the user's.
+            Some(Item::User((text, _))) if text.starts_with(HANDBACK) => Seen::Other,
+            Some(Item::User((text, _))) => match read_time(key.id) {
+                Some(at) => {
+                    Seen::User(UserIn { item: key.id, at_ms: at * 1000, text, compact: None })
+                }
+                None => Seen::Other,
+            },
+            Some(Item::TurnEnd(end)) => Seen::End(SeenEnd {
+                at_ms: read_time(key.id).map(|s| s * 1000),
+                cost: end.cost,
+                output_tokens: end.output_tokens,
+                is_error: end.is_error,
+                subtype: end.subtype,
+            }),
+            _ => Seen::Other,
+        };
+        slot.insert(entry);
     }
 }
 
@@ -1199,6 +1206,58 @@ fn command_key(name: &str) -> String {
         .and_then(|k| k.keys.into_iter().next())
         .map(|k| util::pretty_keys(&k))
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn populate_seen_with_filtered_keys_skips_non_usage_items() {
+        // Simulated 1,000-item thread: 50 User, 50 TurnEnd, 900 Tool/Thinking/Assistant.
+        let filtered_keys: Vec<ItemKey> = (1..=1000u64)
+            .filter(|id| id % 20 == 1 || id % 20 == 0)
+            .map(|id| ItemKey { id, rev: 1 })
+            .collect();
+        assert_eq!(filtered_keys.len(), 100);
+
+        let mut seen = HashMap::new();
+        let mut calls = 0usize;
+        populate_seen(
+            &filtered_keys,
+            &mut seen,
+            |id| {
+                calls += 1;
+                if id % 20 == 1 {
+                    Some(Item::User((format!("msg {id}"), Vec::new())))
+                } else {
+                    Some(Item::TurnEnd(TurnEnd {
+                        subtype: "success".into(),
+                        cost: Some(0.01),
+                        duration_ms: Some(100),
+                        output_tokens: Some(50),
+                        is_error: false,
+                        message: None,
+                    }))
+                }
+            },
+            |id| Some(1_700_000_000 + id),
+        );
+
+        assert_eq!(calls, 100);
+        assert_eq!(seen.len(), 100);
+        // Re-running with the same filtered keys makes 0 additional WIT calls.
+        populate_seen(
+            &filtered_keys,
+            &mut seen,
+            |_| {
+                calls += 1;
+                None
+            },
+            |_| None,
+        );
+        assert_eq!(calls, 100);
+    }
 }
 
 export_plugin!(UsagePlugin);

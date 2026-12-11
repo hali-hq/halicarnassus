@@ -116,26 +116,41 @@ impl History {
     }
 
     /// Bring the list up to date with the host's: add new notifications,
-    /// close the ones that are gone.
-    pub fn record(&mut self, live: &[Notification]) {
-        let mut changed = false;
+    /// close the ones that are gone. Returns whether any local (persisted)
+    /// entry changed.
+    fn record_entries(&mut self, live: &[Notification]) -> bool {
+        let mut local_changed = false;
         for n in live {
             if !self.entries.iter().any(|e| e.id == n.id) {
-                self.entries.push(entry(n));
-                changed = true;
+                let item = entry(n);
+                if !item.is_remote() {
+                    local_changed = true;
+                }
+                self.entries.push(item);
             }
         }
         for e in self.entries.iter_mut().filter(|e| !e.closed) {
             if !live.iter().any(|n| n.id == e.id) {
                 e.closed = true;
-                changed = true;
+                if !e.is_remote() {
+                    local_changed = true;
+                }
             }
         }
         if self.entries.len() > MAX_KEPT {
             let excess = self.entries.len() - MAX_KEPT;
+            if self.entries[..excess].iter().any(|e| !e.is_remote()) {
+                local_changed = true;
+            }
             self.entries.drain(..excess);
         }
-        if changed {
+        local_changed
+    }
+
+    /// Bring the list up to date with the host's: add new notifications,
+    /// close the ones that are gone.
+    pub fn record(&mut self, live: &[Notification]) {
+        if self.record_entries(live) {
             self.save();
         }
     }
@@ -144,7 +159,9 @@ impl History {
     pub fn mark_read(&mut self, id: u64) {
         if let Some(e) = self.entries.iter_mut().find(|e| e.id == id && !e.read) {
             e.read = true;
-            self.save();
+            if !e.is_remote() {
+                self.save();
+            }
         }
     }
 
@@ -496,5 +513,38 @@ mod tests {
         assert!(entry("user.other", "thread:remote:s1:t1").is_remote());
         assert!(!entry("hal.notifications", "thread:5d2c").is_remote());
         assert!(!entry("hal.changes", "").is_remote());
+    }
+
+    #[test]
+    fn remote_only_updates_skip_persisted_save() {
+        let notif = |id: u64, source: &str, open: Option<&str>| Notification {
+            id,
+            source: source.into(),
+            source_name: String::new(),
+            key: format!("k:{id}"),
+            kind: "thread.finished".into(),
+            level: NotificationLevel::Success,
+            title: "Done".into(),
+            body: None,
+            open: open.map(str::to_owned),
+            sticky: false,
+            quiet: false,
+            at: 1000,
+            actions: Vec::new(),
+        };
+
+        let mut history = History::default();
+        let remote = notif(1, REMOTE_SOURCE, Some("thread:remote:s1:t1"));
+        // Adding and closing a remote notification triggers 0 persisted saves.
+        assert!(!history.record_entries(std::slice::from_ref(&remote)));
+        assert_eq!(history.entries.len(), 1);
+        assert!(!history.record_entries(&[]));
+        assert!(history.entries[0].closed);
+
+        // Adding and closing a local notification DOES trigger a save.
+        let local = notif(2, "hal.notifications", Some("thread:t1"));
+        assert!(history.record_entries(std::slice::from_ref(&local)));
+        assert!(!history.record_entries(std::slice::from_ref(&local)));
+        assert!(history.record_entries(&[]));
     }
 }

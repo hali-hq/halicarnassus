@@ -87,10 +87,6 @@ struct Agents {
     /// instance armed has another token and is dropped, so the chains
     /// don't double up.
     ticking: Option<String>,
-    /// The threads our views on screen show (their `thread` props). Read
-    /// again only when views come and go (`note_views`), not on every
-    /// render: a streaming thread renders each view every frame.
-    on_screen: Vec<String>,
 }
 
 /// A call with what the host knows of its task.
@@ -145,13 +141,12 @@ impl Plugin for Agents {
             order: 5,
         }]);
         self.note_views();
-        self.declare(None);
+        Self::declare();
     }
 
     fn render(&mut self, view: &ViewInfo) -> El {
         let thread = thread_of(view);
         if phone::is_touch_form_factor(view.form_factor) {
-            self.declare(thread.as_deref());
             declare_remote_view(view.id, thread.as_deref());
             let Some(thread) = thread else {
                 return div();
@@ -170,7 +165,6 @@ impl Plugin for Agents {
                 phone::full_result_text(&thread, agent)
             });
         }
-        self.declare(thread.as_deref());
         declare_view(view.id, thread.as_deref());
         let Some(thread) = thread else {
             return div();
@@ -528,16 +522,15 @@ fn thread_of(view: &ViewInfo) -> Option<String> {
         .or_else(|| prop(view, "thread").filter(|t| !t.is_empty()))
 }
 
-/// What one section draws from: what's said in its own thread only, so it
-/// doesn't render again while another thread streams. The rest as in
-/// [`Agents::declare`].
+/// What one section draws from: its own thread's items and tasks only, so it
+/// doesn't render again while another thread streams or changes status.
 fn declare_view(view: u64, thread: Option<&str>) {
     interests::subscribe_view(
         view,
         &[
             Interest::all(Topic::Views),
             Interest::threads(Topic::ThreadItems, thread),
-            Interest::all(Topic::Threads),
+            Interest::threads(Topic::Threads, thread),
             Interest::all(Topic::Keybindings),
         ],
     );
@@ -552,38 +545,19 @@ fn declare_remote_view(view: u64, thread: Option<&str>) {
 }
 
 impl Agents {
-    /// Note the threads our views on screen show (`on_screen`).
+    /// Drop saved child-details requests whose view is no longer on screen.
     fn note_views(&mut self) {
         let views = host::views();
         self.saved.retain(|_, (r, _)| views.iter().any(|v| v.id == r.view));
-        self.on_screen = views
-            .into_iter()
-            .filter(|v| v.plugin == ID)
-            .filter_map(|v| {
-                let thread = json::Value::parse(&v.props)?.get("thread")?.as_str()?.to_owned();
-                (!thread.is_empty()).then_some(thread)
-            })
-            .collect();
     }
 
-    /// Say what the sections care about: what's said in the threads they
-    /// show (`rendering`, the one being drawn, which may have just mounted,
-    /// those of desktop views on screen, and those of remote phone/tablet views).
-    fn declare(&self, rendering: Option<&str>) {
-        let threads = rendering
-            .into_iter()
-            .chain(self.on_screen.iter().map(String::as_str))
-            .chain(self.remote.values().map(|p| p.thread.as_str()));
+    /// Plugin-wide interests for `on_host_event`: closed views (`Views`),
+    /// deleted threads (`Threads`), and keybinding changes (`Keybindings`).
+    /// Per-view `subscribe_view` handles `Topic::ThreadItems` and scoped `Threads`.
+    fn declare() {
         interests::subscribe(&[
-            // Which threads the sections show (`views`).
             Interest::all(Topic::Views),
-            // Their agent calls (`thread_items`, `thread_item`): only those
-            // threads', as what's said streams.
-            Interest::threads(Topic::ThreadItems, threads),
-            // Their tasks, status and reports (`thread_tasks`, `thread`,
-            // `task_report`), and any thread deleted, to forget it.
             Interest::all(Topic::Threads),
-            // The section's keys (`keys_for`, read again when they change).
             Interest::all(Topic::Keybindings),
         ]);
     }

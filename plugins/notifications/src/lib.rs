@@ -407,10 +407,14 @@ struct FinishedSummary {
 
 /// Inspect the completed turn (newest-first `recent`, bounded by `MAX_ITEMS_BACK`)
 /// together with its recorded `turn_user_item` (and whether that initiator was
-/// human). Returns `None` when the user isn't waiting on this turn.
+/// human). `last_body_id` is the highest `Tool`/`Thinking` item id (when those
+/// kinds were skipped via `thread_items_of`) so a tool-only turn still prevents
+/// matching an earlier turn's `TurnEnd`. Returns `None` when the user isn't
+/// waiting on this turn.
 fn summarize_finished_turn(
     turn_user_item: Option<(u64, bool)>,
     has_parent: bool,
+    last_body_id: Option<u64>,
     recent: impl IntoIterator<Item = (u64, Item, bool)>,
 ) -> Option<FinishedSummary> {
     let mut saw_user = turn_user_item.is_some();
@@ -423,7 +427,8 @@ fn summarize_finished_turn(
     for (id, item, is_human_sender) in recent {
         match item {
             Item::TurnEnd(turn) => {
-                if end.is_none() && !saw_body {
+                let body_after = saw_body || last_body_id.is_some_and(|b| b > id);
+                if end.is_none() && !body_after {
                     end = Some(turn);
                 } else {
                     // Reached the previous turn's boundary.
@@ -472,14 +477,29 @@ fn finished(thread: &str) {
         .last()
         .and_then(|t| t.user_item)
         .map(|id| (id, is_human(id)));
-    let recent =
-        host::thread_items(thread).into_iter().rev().take(MAX_ITEMS_BACK).filter_map(|key| {
-            let item = host::thread_item(thread, key.id)?;
-            let human = matches!(item, Item::User(_)) && is_human(key.id);
-            Some((key.id, item, human))
-        });
+    // Fetch only `TurnEnd`, `Assistant` and `User` items; check `Tool`/`Thinking`
+    // keys (never their bodies!) so `saw_body` stays exact without copying giant
+    // tool outputs across WIT.
+    let (keys, last_body_id) = match host::thread_items_of(
+        thread,
+        &[ItemKind::TurnEnd, ItemKind::Assistant, ItemKind::User],
+        &[],
+    ) {
+        Some(keys) => {
+            let last_body =
+                host::thread_items_of(thread, &[ItemKind::Tool, ItemKind::Thinking], &[])
+                    .and_then(|body| body.last().map(|k| k.id));
+            (keys, last_body)
+        }
+        None => (host::thread_items(thread), None),
+    };
+    let recent = keys.into_iter().rev().take(MAX_ITEMS_BACK).filter_map(|key| {
+        let item = host::thread_item(thread, key.id)?;
+        let human = matches!(item, Item::User(_)) && is_human(key.id);
+        Some((key.id, item, human))
+    });
     let Some(FinishedSummary { end, reply }) =
-        summarize_finished_turn(turn_user_item, info.parent.is_some(), recent)
+        summarize_finished_turn(turn_user_item, info.parent.is_some(), last_body_id, recent)
     else {
         return;
     };
@@ -556,18 +576,18 @@ impl Plugin for Notifications {
         }
         // Prompts already waiting (the app restarted, or this loaded late).
         for thread in host::threads().iter().filter(|t| t.needs_input) {
+            let keys = host::thread_items_of(&thread.id, &[ItemKind::Tool], &[])
+                .unwrap_or_else(|| host::thread_items(&thread.id));
             let pending =
-                host::thread_items(&thread.id).iter().rev().find_map(
-                    |key| match host::thread_item(&thread.id, key.id) {
-                        Some(Item::Tool(tool))
-                            if tool.permission == PermissionState::Pending
-                                || is_open_question(&tool) =>
-                        {
-                            Some((key.id, tool.name == "AskUserQuestion"))
-                        }
-                        _ => None,
-                    },
-                );
+                keys.iter().rev().find_map(|key| match host::thread_item(&thread.id, key.id) {
+                    Some(Item::Tool(tool))
+                        if tool.permission == PermissionState::Pending
+                            || is_open_question(&tool) =>
+                    {
+                        Some((key.id, tool.name == "AskUserQuestion"))
+                    }
+                    _ => None,
+                });
             if let Some((item, question)) = pending {
                 needs_input(&thread.id, item, question);
             } else {
@@ -763,6 +783,7 @@ mod tests {
         let summary = summarize_finished_turn(
             Some((1, true)),
             false,
+            None,
             [end(4), reply(3, "Done"), user(2, false), user(1, true)],
         )
         .unwrap();
@@ -772,6 +793,7 @@ mod tests {
         let summary = summarize_finished_turn(
             Some((1, false)),
             true,
+            None,
             [end(4), reply(3, "Updated"), user(2, true), user(1, false)],
         )
         .unwrap();
@@ -779,7 +801,7 @@ mod tests {
 
         // Long turn (> MAX_ITEMS_BACK): initiator isn't in `recent`, still notifies via `turn_user_item`.
         let summary =
-            summarize_finished_turn(Some((1, true)), true, [end(500), reply(499, "All set")])
+            summarize_finished_turn(Some((1, true)), true, None, [end(500), reply(499, "All set")])
                 .unwrap();
         assert_eq!(summary.reply.as_deref(), Some("All set"));
 
@@ -788,8 +810,33 @@ mod tests {
         let leaked = summarize_finished_turn(
             None,
             false,
+            None,
             [user(4, false), end(3), reply(2, "Old reply"), user(1, true)],
         );
         assert!(leaked.is_none());
+
+        // Tool-only turn without TurnEnd: `last_body_id` (> previous TurnEnd)
+        // prevents matching Turn 1's TurnEnd without fetching any Tool item.
+        let tool_only_aborted = summarize_finished_turn(
+            None,
+            false,
+            Some(5),
+            [end(3), reply(2, "Old reply"), user(1, true)],
+        )
+        .unwrap();
+        assert!(tool_only_aborted.end.is_none());
+        assert!(tool_only_aborted.reply.is_none());
+
+        // Tool-only turn WITH TurnEnd: `last_body_id` (< TurnEnd) still captures
+        // this turn's TurnEnd without fetching any Tool item.
+        let tool_only_done = summarize_finished_turn(
+            Some((4, true)),
+            false,
+            Some(5),
+            [end(6), user(4, true), end(3), reply(2, "Old reply"), user(1, true)],
+        )
+        .unwrap();
+        assert!(tool_only_done.end.is_some());
+        assert!(tool_only_done.reply.is_none());
     }
 }
