@@ -181,6 +181,18 @@ drive: input, or the frames `HAL_PUMP_FRAMES=1` plays before a screenshot. A cov
 would measure as perfect, and bringing a window to the front steals the user's keystrokes.
 For a "before" on the same build, add `HAL_NO_VIEW_CACHE=1`.
 
+- **Build the "before" first.** Editing while it builds leaks your changes into it. Once
+  you've started, build the base from a clean copy (`git archive <base> | tar -x -C
+  /tmp/<name>`, with its own `CARGO_TARGET_DIR`), and give it its own data dir: plugins
+  rebuilt against a changed WIT won't load in the old host.
+- **Measure with the panel you changed on screen,** and the ones it affects: a loop shows
+  only while its view draws. The viewer once rendered itself 30 times a second for as long as
+  a file was open, unnoticed until someone measured with one open.
+- **Slow host calls:** `HAL_SLOW_CALLS=<ms>` on a release build logs every call into a plugin
+  that takes longer than that. Look for `canonicalize`, `metadata`, git lookups, `fsync`,
+  `remove_file` and thread joins inside `render`, `cx.update` or a host call: after the Mac
+  wakes, its security checks can make each one slow.
+
 - **Screenshots show what the window shows.** `hal screenshot` draws a normal frame, with
   unchanged views reused, so a view drawn stale shows up stale in it too.
 

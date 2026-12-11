@@ -11,7 +11,7 @@
 # It installs main from the main checkout only: the installed app is the
 # everyday one, and it keeps building its plugins from the source tree it was
 # installed from, so a worktree's copy would follow that branch (and break
-# when the worktree goes). Test branches on a separate instance (AGENTS.md).
+# when the worktree goes). Test branches on a separate instance (docs/agents/testing.md).
 # `--force` installs from anywhere.
 #
 # A plugin-only change needs no install: publishing a built-in (`hal build`)

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Release notes for the "Next release" draft on GitHub: a summary written by
-# hand (or by Claude after pushing main, see AGENTS.md), then every commit
+# hand (or by an agent after pushing main, see docs/agents/merging.md), then every commit
 # since the last v* tag, each linked, and a link to the full comparison.
 #
 #   release-notes.sh body <ref> [summary-file]   print the notes for commits up to <ref>

@@ -305,6 +305,23 @@ def report(title, found, errors, scope, per_lint):
     return len(inside), len(errors)
 
 
+AGENTS_MD_LIMIT = 16 * 1024
+
+
+def check_agents_md(root: Path):
+    """Warn when AGENTS.md outgrows what every provider reads in full.
+
+    Codex reads only the first 32 KiB of it and Antigravity about 24 KB; the rest is dropped
+    without a word. Procedures belong in docs/agents/ instead.
+    """
+    path = root / "AGENTS.md"
+    if path.is_file() and (size := path.stat().st_size) > AGENTS_MD_LIMIT:
+        print(
+            f"warning: AGENTS.md is {size} bytes, over the {AGENTS_MD_LIMIT}-byte limit: "
+            "move procedures to docs/agents/ (see the top of AGENTS.md)"
+        )
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     where = ap.add_mutually_exclusive_group()
@@ -319,6 +336,7 @@ def main():
     args = ap.parse_args()
 
     root = repo_root()
+    check_agents_md(root)
     if args.all:
         scope = Scope("whole repo")
     elif args.paths:
