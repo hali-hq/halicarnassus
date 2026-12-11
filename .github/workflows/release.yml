@@ -81,7 +81,7 @@ jobs:
         with:
           workspaces: |
             . -> target
-            plugins -> plugins/target
+            plugins -> target
 
       # Compiles everything: dependencies' build scripts and proc macros run
       # here, in a job with no secrets and a read-only token. The signing key
@@ -286,7 +286,7 @@ jobs:
           key: ${{ matrix.arch }}
           workspaces: |
             . -> target
-            plugins -> plugins/target
+            plugins -> target
 
       - name: Build the tarball
         run: scripts/package-linux.sh
@@ -320,7 +320,7 @@ jobs:
         with:
           workspaces: |
             . -> target
-            plugins -> plugins/target
+            plugins -> target
 
       # Velopack's packer for the installer, the same version as the velopack
       # crate (Cargo.toml).
