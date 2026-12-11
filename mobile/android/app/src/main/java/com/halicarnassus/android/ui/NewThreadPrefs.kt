@@ -15,25 +15,57 @@ import com.halicarnassus.core.PermissionMode
 class NewThreadPrefs(
     private val read: (String) -> String?,
     private val write: (String, String?) -> Unit,
+    private val writeBatch: (Map<String, String?>) -> Unit = { batch ->
+        batch.forEach { (k, v) -> write(k, v) }
+    },
 ) {
     /** The model's value as the Mac lists it (opaque; it may stop being offered). */
     var model: String?
         get() = read(KEY_MODEL)
-        set(value) = write(KEY_MODEL, value)
+        set(value) {
+            if (read(KEY_MODEL) == value) return
+            write(KEY_MODEL, value)
+        }
 
     var effort: String?
         get() = read(KEY_EFFORT)
-        set(value) = write(KEY_EFFORT, value)
+        set(value) {
+            if (read(KEY_EFFORT) == value) return
+            write(KEY_EFFORT, value)
+        }
 
     /** Auto until one is chosen, as on the desktop. */
     var mode: PermissionMode
         get() = permissionModeOf(read(KEY_MODE))
-        set(value) = write(KEY_MODE, value.name)
+        set(value) {
+            if (mode == value) return
+            write(KEY_MODE, value.name)
+        }
 
     /** New worktree until Main checkout is chosen, as on the desktop. */
     var newWorktree: Boolean
         get() = read(KEY_WORKTREE) != WORKTREE_MAIN
-        set(value) = write(KEY_WORKTREE, if (value) WORKTREE_NEW else WORKTREE_MAIN)
+        set(value) {
+            if (newWorktree == value) return
+            write(KEY_WORKTREE, if (value) WORKTREE_NEW else WORKTREE_MAIN)
+        }
+
+    /** Persist only the choices that changed, in a single storage transaction. */
+    fun saveDefaults(
+        model: String? = null,
+        effort: String? = null,
+        mode: PermissionMode,
+        newWorktree: Boolean? = null,
+    ) {
+        val changes = LinkedHashMap<String, String?>(4)
+        if (model != null && this.model != model) changes[KEY_MODEL] = model
+        if (effort != null && this.effort != effort) changes[KEY_EFFORT] = effort
+        if (this.mode != mode) changes[KEY_MODE] = mode.name
+        if (newWorktree != null && this.newWorktree != newWorktree) {
+            changes[KEY_WORKTREE] = if (newWorktree) WORKTREE_NEW else WORKTREE_MAIN
+        }
+        if (changes.isNotEmpty()) writeBatch(changes)
+    }
 
     companion object {
         private const val PREFS = "hal_new_thread"
@@ -49,6 +81,13 @@ class NewThreadPrefs(
             return NewThreadPrefs(
                 read = { prefs.getString(it, null) },
                 write = { key, value -> prefs.edit { if (value == null) remove(key) else putString(key, value) } },
+                writeBatch = { batch ->
+                    prefs.edit {
+                        for ((key, value) in batch) {
+                            if (value == null) remove(key) else putString(key, value)
+                        }
+                    }
+                },
             )
         }
     }

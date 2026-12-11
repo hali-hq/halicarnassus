@@ -3,9 +3,12 @@ package com.halicarnassus.android.ui
 import android.content.Context
 import androidx.core.content.edit
 import com.halicarnassus.core.ThreadInfo
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 
 /** The Project Hub's Threads tab's key; a project panel's is its `show` (`panel:<plugin>/<panel>`). */
 const val THREADS_TAB = "threads"
@@ -76,11 +79,38 @@ internal fun moveTab(order: List<String>, index: Int, by: Int): List<String> {
 class ProjectTabPrefs(
     load: () -> Map<String, String>,
     private val save: (key: String, value: String?) -> Unit,
+    private val saveBatch: (Map<String, String?>) -> Unit = { batch ->
+        batch.forEach { (k, v) -> save(k, v) }
+    },
 ) {
     private val _values = MutableStateFlow(load())
 
     /** Every saved value, to collect in Compose; read it with the functions below. */
     val values: StateFlow<Map<String, String>> = _values.asStateFlow()
+
+    /** Narrow slice flow for [order] on [hostId] / [project]. */
+    fun orderFlow(hostId: String, project: String): Flow<List<String>> =
+        values.map { order(it, hostId, project) }.distinctUntilChanged()
+
+    /** Narrow slice flow for [appOrder] on [hostId]. */
+    fun appOrderFlow(hostId: String): Flow<List<String>> =
+        values.map { appOrder(it, hostId) }.distinctUntilChanged()
+
+    /** Narrow slice flow for [threadOrder] on [hostId] / [project]. */
+    fun threadOrderFlow(hostId: String, project: String): Flow<List<String>> =
+        values.map { threadOrder(it, hostId, project) }.distinctUntilChanged()
+
+    /** Narrow slice flow for [view] on [hostId] / [project]. */
+    fun viewFlow(hostId: String, project: String): Flow<ThreadsView> =
+        values.map { view(it, hostId, project) }.distinctUntilChanged()
+
+    /** Narrow slice flow for [sort]. */
+    fun sortFlow(): Flow<ThreadSort> =
+        values.map { sort(it) }.distinctUntilChanged()
+
+    /** Narrow slice flow for [expandedThreads] on [hostId]. */
+    fun expandedThreadsFlow(hostId: String): Flow<Set<String>> =
+        values.map { expandedThreads(it, hostId) }.distinctUntilChanged()
 
     /** The saved tab order for [project] on [hostId] (empty: the default). */
     fun order(values: Map<String, String>, hostId: String, project: String): List<String> =
@@ -142,9 +172,11 @@ class ProjectTabPrefs(
 
     /** Forget what's saved for Macs that are no longer paired. */
     fun retainHosts(hostIds: Set<String>) {
-        _values.value.keys
-            .filter { key -> hostOf(key)?.let { it !in hostIds } == true }
-            .forEach { put(it, null) }
+        val cur = _values.value
+        val removed = cur.keys.filter { key -> hostOf(key)?.let { it !in hostIds } == true }
+        if (removed.isEmpty()) return
+        _values.value = cur - removed.toSet()
+        saveBatch(removed.associateWith { null })
     }
 
     private fun put(key: String, value: String?) {
@@ -185,19 +217,30 @@ class ProjectTabPrefs(
 
         /** Where the drawer kept folded projects before the Project Hub (no longer read). */
         private const val OLD_DRAWER_PREFS = "hal_drawer"
+        private const val KEY_MIGRATED_DRAWER = "migrated_old_drawer"
 
         fun from(context: Context): ProjectTabPrefs {
-            context.deleteSharedPreferences(OLD_DRAWER_PREFS)
             val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            if (!prefs.getBoolean(KEY_MIGRATED_DRAWER, false)) {
+                context.deleteSharedPreferences(OLD_DRAWER_PREFS)
+                prefs.edit { putBoolean(KEY_MIGRATED_DRAWER, true) }
+            }
             val staleFolded = prefs.all.keys.filter { it.startsWith(OLD_FOLDED) }
             if (staleFolded.isNotEmpty()) {
-                prefs.edit(commit = true) { staleFolded.forEach(::remove) }
+                prefs.edit { staleFolded.forEach(::remove) }
             }
             return ProjectTabPrefs(
                 load = { prefs.all.mapNotNull { (k, v) -> (v as? String)?.let { k to it } }.toMap() },
                 save = { key, value ->
-                    // Commit synchronously so choices survive an immediate swipe-away from Recents.
+                    // Commit synchronously so tap choices survive an immediate swipe-away from Recents.
                     prefs.edit(commit = true) { if (value == null) remove(key) else putString(key, value) }
+                },
+                saveBatch = { batch ->
+                    prefs.edit {
+                        for ((key, value) in batch) {
+                            if (value == null) remove(key) else putString(key, value)
+                        }
+                    }
                 },
             )
         }

@@ -23,19 +23,23 @@ data class ThreadRow(
     val isFolded: Boolean get() = hidden > 0
 }
 
-fun threadRows(project: ProjectInfo, all: Map<String, ThreadInfo>): List<ThreadRow> {
+fun threadRows(
+    project: ProjectInfo,
+    all: Map<String, ThreadInfo>,
+    descendants: Map<String, List<ThreadInfo>> = childrenByParent(all.values),
+): List<ThreadRow> {
     // Only what the Mac lists now (and their children): a summary left over
     // from before a reconnect, for a thread that's gone, doesn't show.
     val listed = project.threads.mapNotNull { all[it] }
-    val children = all.values.filter { it.parent != null && it.project == project.path }
-        .groupBy { it.parent }
+    fun projectChildren(parentId: String): List<ThreadInfo>? =
+        descendants[parentId]?.filter { it.project == project.path }?.takeIf { it.isNotEmpty() }
     val activityCache = HashMap<String, Long>(listed.size)
     val visiting = HashSet<String>()
     fun subtreeActivity(thread: ThreadInfo): Long {
         activityCache[thread.id]?.let { return it }
         if (!visiting.add(thread.id)) return thread.updatedAt
         var latest = thread.updatedAt
-        children[thread.id]?.forEach { child ->
+        projectChildren(thread.id)?.forEach { child ->
             val childLatest = subtreeActivity(child)
             if (childLatest > latest) latest = childLatest
         }
@@ -44,14 +48,13 @@ fun threadRows(project: ProjectInfo, all: Map<String, ThreadInfo>): List<ThreadR
         return latest
     }
     val byActivity = compareByDescending<ThreadInfo> { subtreeActivity(it) }
-    val descendants = childrenByParent(all.values)
     val rows = ArrayList<ThreadRow>(listed.size)
     val seen = HashSet<String>()
     fun add(thread: ThreadInfo, depth: Int) {
         if (!seen.add(thread.id)) return
         val rollup = if (thread.id in descendants) descendantCounts(descendants, thread.id) else SubthreadCounts()
         rows += ThreadRow(thread, depth, subthreadsRollup = rollup)
-        children[thread.id]?.sortedWith(byActivity)?.forEach { add(it, depth + 1) }
+        projectChildren(thread.id)?.sortedWith(byActivity)?.forEach { add(it, depth + 1) }
     }
     val ids = listed.map { it.id }.toSet()
     listed.filter { it.parent == null || it.parent !in ids }
@@ -60,6 +63,15 @@ fun threadRows(project: ProjectInfo, all: Map<String, ThreadInfo>): List<ThreadR
     // A listed child whose parent isn't listed, or a parent loop, still shows.
     listed.sortedWith(byActivity).forEach { add(it, 0) }
     return rows
+}
+
+/** Compute [threadRows] for every project in [projects] with a single [childrenByParent] pass. */
+fun threadRowsByProject(
+    projects: List<ProjectInfo>,
+    all: Map<String, ThreadInfo>,
+): Map<String, List<ThreadRow>> {
+    val descendants = childrenByParent(all.values)
+    return projects.associate { it.path to threadRows(it, all, descendants) }
 }
 
 /** Whether an idle thread still has running background subagents or shell commands. */
@@ -171,8 +183,15 @@ fun hubThreadRows(
     query: String,
     sort: ThreadSort,
     expanded: Set<String> = emptySet(),
+): List<ThreadRow> = hubThreadRows(threadRows(project, all), query, sort, expanded)
+
+/** [hubThreadRows] over an already-computed [tree] (from [threadRows]). */
+fun hubThreadRows(
+    tree: List<ThreadRow>,
+    query: String,
+    sort: ThreadSort,
+    expanded: Set<String> = emptySet(),
 ): List<ThreadRow> {
-    val tree = threadRows(project, all)
     if (query.isBlank() && sort == ThreadSort.RECENT) {
         return foldThreadRows(tree, expanded) { t ->
             t.needsInput || t.running
@@ -202,12 +221,23 @@ fun hubThreadRows(
     return sorted.map { it.copy(depth = 0) }
 }
 
-/** The threads waiting on the user across [projects], newest first, with each one's project. */
-fun needsInputThreads(projects: List<ProjectInfo>, all: Map<String, ThreadInfo>): List<Pair<ThreadInfo, ProjectInfo>> =
-    projects.flatMap { project -> threadRows(project, all).map { it.thread to project } }
-        .filter { it.first.needsInput }
+/** Derive the threads waiting on the user across [projects] from already-computed [rows], newest first. */
+fun needsInputFromRows(
+    projects: List<ProjectInfo>,
+    rows: Map<String, List<ThreadRow>>,
+): List<Pair<ThreadInfo, ProjectInfo>> =
+    projects.flatMap { project ->
+        rows[project.path].orEmpty()
+            .asSequence()
+            .filter { it.thread.needsInput }
+            .map { it.thread to project }
+    }
         .distinctBy { it.first.id }
         .sortedByDescending { it.first.updatedAt }
+
+/** The threads waiting on the user across [projects], newest first, with each one's project. */
+fun needsInputThreads(projects: List<ProjectInfo>, all: Map<String, ThreadInfo>): List<Pair<ThreadInfo, ProjectInfo>> =
+    needsInputFromRows(projects, threadRowsByProject(projects, all))
 
 /**
  * The listed project [thread] belongs to: its `project` when that's one of
@@ -217,11 +247,18 @@ fun needsInputThreads(projects: List<ProjectInfo>, all: Map<String, ThreadInfo>)
  */
 fun resolveProjectForThread(thread: ThreadInfo?, projects: List<ProjectInfo>): String? {
     if (thread == null) return null
-    projects.firstOrNull { it.path == thread.project }?.let { return it.path }
-    val cwd = thread.cwd.trimEnd('/')
-    if (cwd.isEmpty()) return null
+    return resolveProjectPath(thread.project, thread.cwd, projects)
+}
+
+/** Resolve the listed project path from a thread's `project` and `cwd` fields. */
+fun resolveProjectPath(project: String?, cwd: String?, projects: List<ProjectInfo>): String? {
+    if (project != null) {
+        projects.firstOrNull { it.path == project }?.let { return it.path }
+    }
+    val trimmed = cwd?.trimEnd('/').orEmpty()
+    if (trimmed.isEmpty()) return null
     return projects
-        .filter { p -> val path = p.path.trimEnd('/'); path.isNotEmpty() && (cwd == path || cwd.startsWith("$path/")) }
+        .filter { p -> val path = p.path.trimEnd('/'); path.isNotEmpty() && (trimmed == path || trimmed.startsWith("$path/")) }
         .maxByOrNull { it.path.length }
         ?.path
 }

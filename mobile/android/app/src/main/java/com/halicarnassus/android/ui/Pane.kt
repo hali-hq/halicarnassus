@@ -23,6 +23,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.Stable
+import androidx.compose.runtime.State
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.movableContentOf
@@ -37,6 +38,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
@@ -60,10 +62,15 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.min
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import com.halicarnassus.android.R
 import kotlin.math.roundToInt
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 
 /**
@@ -855,6 +862,7 @@ fun SlidingPane(
                     .width(drawerWidth)
                     .fillMaxHeight()
                     .nestedScroll(drawerNested)
+                    .drawWithContent { if (!drawerClosed) drawContent() }
                     .then(if (drawerClosed) Hidden else Modifier),
             ) {
                 CompositionLocalProvider(LocalSurfaceVisible provides (LocalSurfaceVisible.current && !drawerClosed)) {
@@ -1059,6 +1067,46 @@ internal val Hidden = Modifier
     .focusProperties { onEnter = { cancelFocusChange() } }
     .focusGroup()
     .clearAndSetSemantics {}
+
+/**
+ * Collect [this] only while [visible] is true and the lifecycle is at least STARTED.
+ * While [visible] is false, the last collected snapshot is held without collecting
+ * upstream emissions so occluded surfaces do not recompose; the moment [visible]
+ * becomes true again, collection resumes and catches up immediately.
+ */
+@Composable
+internal fun <T> Flow<T>.collectAsStateWhileVisible(
+    initialValue: T,
+    visible: Boolean = LocalSurfaceVisible.current,
+): State<T> {
+    val state = remember(this) { mutableStateOf(initialValue) }
+    val lifecycleOwner = LocalLifecycleOwner.current
+    LaunchedEffect(this, visible, lifecycleOwner) {
+        if (!visible) return@LaunchedEffect
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            collect { state.value = it }
+        }
+    }
+    return state
+}
+
+/** [StateFlow] overload of [collectAsStateWhileVisible] seeded with [StateFlow.value]. */
+@Composable
+internal fun <T> StateFlow<T>.collectAsStateWhileVisible(
+    visible: Boolean = LocalSurfaceVisible.current,
+): State<T> {
+    val initial = remember(this) { value }
+    val held = (this as Flow<T>).collectAsStateWhileVisible(initial, visible)
+    return remember(this, visible, held) {
+        object : State<T> {
+            override val value: T
+                get() {
+                    val snap = held.value
+                    return if (visible) this@collectAsStateWhileVisible.value else snap
+                }
+        }
+    }
+}
 
 /** How much of the conversation shows beside an open overlay drawer. */
 private val PEEK = 52.dp

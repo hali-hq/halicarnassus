@@ -132,6 +132,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
 /** Room under the thread list for the New thread button (and the bar, when it shows). */
@@ -171,10 +173,8 @@ fun ProjectHubScreen(
     onNewThread: () -> Unit,
     /** Currently open conversation on this Mac, lightly highlighted in Threads. */
     activeThreadId: String? = null,
-    /** Unsent composer text by thread id, for the threads that have some. */
-    threadDrafts: Map<String, String> = emptyMap(),
-    /** New threads typed but not started in this project, newest first. */
-    newThreadDrafts: List<NewThreadDraft> = emptyList(),
+    /** Draft store collected while visible so hidden hubs never recompose on typing. */
+    draftStore: DraftStore,
     onOpenDraft: (String) -> Unit = {},
     onDiscardDraft: (String) -> Unit = {},
     /** Put a discarded draft back (the snackbar's Undo). */
@@ -203,11 +203,44 @@ fun ProjectHubScreen(
     val density = LocalDensity.current
     val view = LocalView.current
     val projects by machine.projects.collectAsStateWithLifecycle()
-    val threads by machine.threads.collectAsStateWithLifecycle()
+    val threads by machine.threads.collectAsStateWhileVisible()
     val connection by machine.connection.collectAsStateWithLifecycle()
     val pairing by machine.pairing.collectAsStateWithLifecycle()
     val allPanels by remember(machine, project) { machine.panelsFor(project) }.collectAsStateWithLifecycle()
-    val prefValues by tabPrefs.values.collectAsStateWithLifecycle()
+    val initialOrder = remember(tabPrefs, machine.hostId, project) {
+        tabPrefs.order(tabPrefs.values.value, machine.hostId, project)
+    }
+    val savedOrder by remember(tabPrefs, machine.hostId, project) {
+        tabPrefs.orderFlow(machine.hostId, project)
+    }.collectAsStateWhileVisible(initialValue = initialOrder)
+    val initialSort = remember(tabPrefs) { tabPrefs.sort(tabPrefs.values.value) }
+    val sort by remember(tabPrefs) { tabPrefs.sortFlow() }.collectAsStateWhileVisible(
+        initialValue = initialSort,
+    )
+    val initialExpanded = remember(tabPrefs, machine.hostId) {
+        tabPrefs.expandedThreads(tabPrefs.values.value, machine.hostId)
+    }
+    val expandedThreads by remember(tabPrefs, machine.hostId) {
+        tabPrefs.expandedThreadsFlow(machine.hostId)
+    }.collectAsStateWhileVisible(initialValue = initialExpanded)
+    val initialView = remember(tabPrefs, machine.hostId, project) {
+        tabPrefs.view(tabPrefs.values.value, machine.hostId, project)
+    }
+    val threadsView by remember(tabPrefs, machine.hostId, project) {
+        tabPrefs.viewFlow(machine.hostId, project)
+    }.collectAsStateWhileVisible(initialValue = initialView)
+    val initialDrafts = remember(draftStore, machine.hostId, project) {
+        draftStore.drafts.value.let {
+            it.threadDrafts(machine.hostId) to it.newThreadDrafts(machine.hostId, project)
+        }
+    }
+    val liveDrafts by remember(draftStore, machine.hostId, project) {
+        draftStore.drafts
+            .map { it.threadDrafts(machine.hostId) to it.newThreadDrafts(machine.hostId, project) }
+            .distinctUntilChanged()
+    }.collectAsStateWhileVisible(initialValue = initialDrafts)
+    val activeThreadDrafts = liveDrafts.first
+    val activeNewThreadDrafts = liveDrafts.second
     val projectInfo = remember(projects, project) { projects.firstOrNull { it.path == project } }
     val projectName = projectInfo?.name
         ?: if (isProjectlessKey(project)) stringResource(R.string.no_project) else project.trimEnd('/').substringAfterLast('/').ifBlank { project }
@@ -216,8 +249,8 @@ fun ProjectHubScreen(
     val panels = remember(allPanels) { allPanels.filter { it.scope == PanelScope.PROJECT } }
     val panelsByKey = remember(panels) { panels.associateBy { it.show } }
     val defaultOrder = remember(panels) { listOf(THREADS_TAB) + panels.map { it.show } }
-    val order = remember(prefValues, defaultOrder, machine.hostId, project) {
-        resolveTabOrder(tabPrefs.order(prefValues, machine.hostId, project), defaultOrder)
+    val order = remember(savedOrder, defaultOrder) {
+        resolveTabOrder(savedOrder, defaultOrder)
     }
     val split = remember(order) { splitTabs(order) }
     val barVisible = panels.isNotEmpty()
@@ -238,8 +271,6 @@ fun ProjectHubScreen(
         host.selectedShow = tab
         onTabPicked(tab)
     }
-    val sort = tabPrefs.sort(prefValues)
-    val expandedThreads = remember(prefValues, machine.hostId) { tabPrefs.expandedThreads(prefValues, machine.hostId) }
 
     var showMore by rememberSaveable { mutableStateOf(false) }
     var showCustomize by rememberSaveable { mutableStateOf(false) }
@@ -272,7 +303,7 @@ fun ProjectHubScreen(
     val undoLabel = stringResource(R.string.action_undo)
     // Discarding from the list is one tap: the snackbar offers it back.
     val discardDraft: (String) -> Unit = { id ->
-        val draft = newThreadDrafts.firstOrNull { it.id == id }
+        val draft = activeNewThreadDrafts.firstOrNull { it.id == id }
         onDiscardDraft(id)
         if (draft != null) {
             scope.launch {
@@ -284,7 +315,6 @@ fun ProjectHubScreen(
     }
     // The archive: the Threads tab's Archived view, and archiving from a row.
     val supportsArchive by machine.supportsArchive.collectAsStateWithLifecycle()
-    val threadsView = remember(prefValues, machine.hostId, project) { tabPrefs.view(prefValues, machine.hostId, project) }
     val selectView: (ThreadsView) -> Unit = { tabPrefs.setView(machine.hostId, project, it) }
     val showArchived = threadsView == ThreadsView.ARCHIVED && supportsArchive
     val isDismissed = rememberIsDismissed(machine.hostId)
@@ -377,13 +407,20 @@ fun ProjectHubScreen(
             )
         }
     }
-    val threadsAttention = remember(projectInfo, threads, isDismissed) {
-        val mine = projectInfo?.let { threadRows(it, threads) }.orEmpty()
+    val tree = remember(projectInfo, threads) {
+        projectInfo?.let { threadRows(it, threads) }.orEmpty()
+    }
+    val threadsAttention = remember(tree, isDismissed) {
         when {
-            mine.any { it.thread.needsInput } -> TabAttention.NEEDS_INPUT
-            mine.any { isAsked(it.thread, isDismissed) } -> TabAttention.ASKED
-            mine.any { it.thread.unseen } -> TabAttention.UNSEEN
+            tree.any { it.thread.needsInput } -> TabAttention.NEEDS_INPUT
+            tree.any { isAsked(it.thread, isDismissed) } -> TabAttention.ASKED
+            tree.any { it.thread.unseen } -> TabAttention.UNSEEN
             else -> TabAttention.NONE
+        }
+    }
+    val onToggleExpand = remember(tabPrefs, machine) {
+        { id: String, expand: Boolean ->
+            tabPrefs.setThreadExpanded(machine.hostId, id, expand, machine.threads.value)
         }
     }
     val threadsTabLabel = stringResource(R.string.hub_tab_threads)
@@ -465,13 +502,10 @@ fun ProjectHubScreen(
                                 }
                             } else {
                                 ThreadsTab(
-                                    project = projectInfo,
-                                    threads = threads,
+                                    allRows = tree,
                                     sort = sort,
                                     expandedThreads = expandedThreads,
-                                    onToggleExpand = { id, expand ->
-                                        tabPrefs.setThreadExpanded(machine.hostId, id, expand, threads)
-                                    },
+                                    onToggleExpand = onToggleExpand,
                                     listState = listState,
                                     bottomRoom = if (barVisible) ThreadsBottomRoomWithBar else ThreadsBottomRoom,
                                     onOpenSort = {
@@ -480,8 +514,8 @@ fun ProjectHubScreen(
                                     },
                                     onOpenThread = onOpenThread,
                                     activeThreadId = activeThreadId,
-                                    threadDrafts = threadDrafts,
-                                    newThreadDrafts = newThreadDrafts,
+                                    threadDrafts = activeThreadDrafts,
+                                    newThreadDrafts = activeNewThreadDrafts,
                                     onOpenDraft = onOpenDraft,
                                     onDiscardDraft = discardDraft,
                                     archive = archiveView,
@@ -748,8 +782,7 @@ private fun HubTopBar(
 
 @Composable
 private fun ThreadsTab(
-    project: ProjectInfo,
-    threads: Map<String, ThreadInfo>,
+    allRows: List<ThreadRow>,
     sort: ThreadSort,
     expandedThreads: Set<String>,
     onToggleExpand: (String, Boolean) -> Unit,
@@ -787,12 +820,11 @@ private fun ThreadsTab(
         }
     }
     val now = view == ThreadsView.NOW
-    val all = remember(project, threads) { threadRows(project, threads) }
-    val rows = remember(project, threads, query, sort, now, expandedThreads) {
-        if (now) emptyList() else hubThreadRows(project, threads, query, sort, expandedThreads)
+    val rows = remember(allRows, query, sort, now, expandedThreads) {
+        if (now) emptyList() else hubThreadRows(allRows, query, sort, expandedThreads)
     }
-    val nowList = remember(project, threads, query, now, isDismissed) {
-        if (now) nowRows(project, threads, query, startOfToday(), isDismissed) else null
+    val nowList = remember(allRows, query, now, isDismissed) {
+        if (now) nowRows(allRows, query, startOfToday(), isDismissed) else null
     }
     val drafts = remember(newThreadDrafts, query) { hubDraftRows(newThreadDrafts, query) }
     // Under the navigation bar, or the keyboard while searching, whichever is taller.
@@ -838,7 +870,7 @@ private fun ThreadsTab(
                     Text(
                         stringResource(
                             when {
-                                all.isEmpty() -> R.string.threads_empty
+                                allRows.isEmpty() -> R.string.threads_empty
                                 query.isNotBlank() -> R.string.hub_no_matches
                                 else -> R.string.hub_now_empty
                             },
@@ -895,7 +927,7 @@ private fun ThreadsTab(
         if (rows.isEmpty() && drafts.isEmpty()) {
             item(key = "empty", contentType = "empty") {
                 Text(
-                    stringResource(if (all.isEmpty()) R.string.threads_empty else R.string.hub_no_matches),
+                    stringResource(if (allRows.isEmpty()) R.string.threads_empty else R.string.hub_no_matches),
                     style = MaterialTheme.typography.bodyMedium,
                     color = colors.textFaint,
                     modifier = Modifier.padding(horizontal = 20.dp, vertical = 24.dp),

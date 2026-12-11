@@ -54,6 +54,9 @@ data class ThreadDraftKey(val hostId: String, val threadId: String)
 class DraftStore(
     load: () -> Map<String, String>,
     private val save: (key: String, value: String?) -> Unit,
+    private val saveBatch: (Map<String, String?>) -> Unit = { batch ->
+        batch.forEach { (k, v) -> save(k, v) }
+    },
 ) {
     private val _drafts = MutableStateFlow(parse(load()))
     val drafts: StateFlow<DraftsSnapshot> = _drafts.asStateFlow()
@@ -130,9 +133,18 @@ class DraftStore(
 
     private fun removeHosts(gone: (String) -> Boolean) {
         val cur = _drafts.value
-        cur.threads.keys.filter { gone(it.hostId) }.forEach { setThreadDraft(it.hostId, it.threadId, "") }
-        cur.newThreads.values.filter { gone(it.hostId) }.forEach { removeNewThread(it.id) }
+        val removedThreads = cur.threads.keys.filter { gone(it.hostId) }
+        val removedNew = cur.newThreads.values.filter { gone(it.hostId) }
         taken.values.removeAll { gone(it.hostId) }
+        if (removedThreads.isEmpty() && removedNew.isEmpty()) return
+        _drafts.value = cur.copy(
+            threads = if (removedThreads.isEmpty()) cur.threads else cur.threads - removedThreads.toSet(),
+            newThreads = if (removedNew.isEmpty()) cur.newThreads else cur.newThreads - removedNew.mapTo(HashSet()) { it.id },
+        )
+        val batch = HashMap<String, String?>(removedThreads.size + removedNew.size)
+        for (key in removedThreads) batch[threadKey(key)] = null
+        for (draft in removedNew) batch[newKey(draft.id)] = null
+        saveBatch(batch)
     }
 
     private fun removeNewThread(id: String) {
@@ -175,6 +187,13 @@ class DraftStore(
                 load = { prefs.all.mapNotNull { (k, v) -> (v as? String)?.let { k to it } }.toMap() },
                 save = { key, value ->
                     prefs.edit { if (value == null) remove(key) else putString(key, value) }
+                },
+                saveBatch = { batch ->
+                    prefs.edit {
+                        for ((key, value) in batch) {
+                            if (value == null) remove(key) else putString(key, value)
+                        }
+                    }
                 },
             )
         }

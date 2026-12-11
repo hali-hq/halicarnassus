@@ -104,7 +104,9 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ViewModel
+import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -189,7 +191,7 @@ class ThreadViewModel(
         saveDraft()
     }
 
-    private fun saveDraft() = drafts.setThreadDraft(machine.hostId, thread, draft.text.toString())
+    internal fun saveDraft() = drafts.setThreadDraft(machine.hostId, thread, draft.text.toString())
 
     init {
         drafts.threadDraft(machine.hostId, thread)?.let { draft.setTextAndPlaceCursorAtEnd(it) }
@@ -422,7 +424,7 @@ class ThreadViewModel(
 }
 
 /** How long after the last keystroke a draft is saved. */
-internal const val DRAFT_SAVE_MS = 250L
+internal const val DRAFT_SAVE_MS = 1500L
 
 enum class ComposerSheet { Model, Context }
 
@@ -484,6 +486,7 @@ fun ThreadScreen(
     // again is a new Machine.
     val drafts = (LocalContext.current.applicationContext as HalApp).drafts
     val vm = viewModel(key = "${machine.hostId}:${machine.instanceId}:$threadId") { ThreadViewModel(machine, threadId, drafts) }
+    LifecycleEventEffect(Lifecycle.Event.ON_STOP) { vm.saveDraft() }
     val initialSlice = remember(machine, threadId) { threadSliceFor(machine.threads.value, threadId) }
     val threadSlice by remember(machine, threadId) {
         machine.threads.map { threadSliceFor(it, threadId) }.distinctUntilChanged()

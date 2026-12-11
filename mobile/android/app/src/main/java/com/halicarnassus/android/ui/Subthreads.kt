@@ -78,25 +78,34 @@ internal fun subthreadCounts(threads: Map<String, ThreadInfo>, threadId: String)
  * each descendant counts once, and a parent loop stops the walk.
  */
 internal fun descendantCounts(children: Map<String, List<ThreadInfo>>, threadId: String): SubthreadCounts {
-    var counts = SubthreadCounts()
+    var live = 0
+    var needsInput = 0
+    var hasQuestion = false
+    var working = 0
+    var unseen = 0
     val seen = hashSetOf(threadId)
     val stack = ArrayDeque(children[threadId].orEmpty())
     while (stack.isNotEmpty()) {
         val t = stack.removeLast()
         if (!seen.add(t.id)) continue
-        counts = counts.copy(live = counts.live + 1)
-        counts = when {
-            t.needsInput -> counts.copy(
-                needsInput = counts.needsInput + 1,
-                hasQuestion = counts.hasQuestion || t.pendingQuestion,
-            )
-            t.running -> counts.copy(working = counts.working + 1)
-            t.unseen && !t.background -> counts.copy(unseen = counts.unseen + 1)
-            else -> counts
+        live++
+        when {
+            t.needsInput -> {
+                needsInput++
+                if (t.pendingQuestion) hasQuestion = true
+            }
+            t.running -> working++
+            t.unseen && !t.background -> unseen++
         }
         children[t.id]?.let(stack::addAll)
     }
-    return counts
+    return SubthreadCounts(
+        live = live,
+        needsInput = needsInput,
+        hasQuestion = hasQuestion,
+        working = working,
+        unseen = unseen,
+    )
 }
 
 /**

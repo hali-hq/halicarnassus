@@ -80,7 +80,9 @@ import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ViewModel
+import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -203,7 +205,7 @@ class NewThreadViewModel(
     val mustStayOpen: Boolean
         get() = attachments.items.isNotEmpty() || starting
 
-    private fun saveDraft(revive: Boolean = false) {
+    internal fun saveDraft(revive: Boolean = false) {
         if (startedOk || starting) return
         drafts.setNewThreadDraft(
             NewThreadDraft(
@@ -262,11 +264,13 @@ class NewThreadViewModel(
                     withTimeoutOrNull(MODELS_WAIT_MS) { loading?.join() }
                 }
                 // What this thread starts with is what the next one will.
-                model?.let { prefs.model = it.value }
-                effort?.let { prefs.effort = it }
-                prefs.mode = mode
                 val git = isGit && !projectless
-                if (git) prefs.newWorktree = useWorktree
+                prefs.saveDefaults(
+                    model = model?.value,
+                    effort = effort,
+                    mode = mode,
+                    newWorktree = if (git) useWorktree else null,
+                )
                 val options = NewThreadOptions(
                     cwd = project,
                     prompt = prompt.text.toString().trim(),
@@ -344,6 +348,7 @@ fun NewThreadScreen(
     val vm = viewModel(key = "new:${machine.hostId}:${machine.instanceId}:$draftId") {
         NewThreadViewModel(machine, projectPath, app.newThreadPrefs, app.drafts, draftId)
     }
+    LifecycleEventEffect(Lifecycle.Event.ON_STOP) { vm.saveDraft() }
     val onStayOpenNow by rememberUpdatedState(onMustStayOpenChange)
     LaunchedEffect(vm) { snapshotFlow { vm.mustStayOpen }.collect { onStayOpenNow(it) } }
     val projects by machine.projects.collectAsStateWithLifecycle()

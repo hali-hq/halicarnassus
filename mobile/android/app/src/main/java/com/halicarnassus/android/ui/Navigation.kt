@@ -35,8 +35,11 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.Velocity
 import com.halicarnassus.core.PanelInfo
 import com.halicarnassus.core.ProjectInfo
+import com.halicarnassus.core.ThreadInfo
 import java.util.UUID
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.LinearEasing
@@ -782,7 +785,6 @@ private fun HomePane(
     onNewThreadStaysOpen: (Boolean) -> Unit,
     onProject: (OpenProject) -> Unit,
 ) {
-    val drafts by draftStore.drafts.collectAsStateWithLifecycle()
     // Tasks, Files and the hub's other tabs take the whole width: the open
     // conversation peeks beside the Threads tab only.
     var hubOnThreads by remember { mutableStateOf(true) }
@@ -832,8 +834,6 @@ private fun HomePane(
                         LocalHostId provides machine.hostId,
                     ) {
                         val hubVm = viewModel(key = hubKey) { PanelsViewModel(machine, path) }
-                        val threadDrafts = remember(drafts, machine.hostId) { drafts.threadDrafts(machine.hostId) }
-                        val newDrafts = remember(drafts, machine.hostId, path) { drafts.newThreadDrafts(machine.hostId, path) }
                         val activeThreadId = (foreground as? OpenForeground.Thread)
                             ?.takeIf { it.hostId == machine.hostId }
                             ?.threadId
@@ -849,8 +849,7 @@ private fun HomePane(
                                 onOpenForeground(OpenForeground.NewThread(machine.hostId, path, UUID.randomUUID().toString()))
                             },
                             activeThreadId = activeThreadId,
-                            threadDrafts = threadDrafts,
-                            newThreadDrafts = newDrafts,
+                            draftStore = draftStore,
                             onOpenDraft = { id -> onOpenForeground(OpenForeground.NewThread(machine.hostId, path, id)) },
                             onDiscardDraft = onDiscardDraft,
                             onRestoreDraft = { draftStore.setNewThreadDraft(it, revive = true) },
@@ -994,7 +993,7 @@ private fun threadPanelsViewModel(machine: Machine, projectPath: String): Panels
     viewModel(key = "panels:${machine.hostId}:${machine.instanceId}:$projectPath") { PanelsViewModel(machine, projectPath) }
 
 /** A conversation's project and the thread panels (Agents, Background…) shown beside it. */
-private class ThreadPanels(
+private data class ThreadPanels(
     val projectPath: String,
     val projectName: String,
     val projectInfo: ProjectInfo?,
@@ -1002,16 +1001,37 @@ private class ThreadPanels(
     val catalogLoaded: Boolean,
 )
 
+/** Narrow slice of `machine.threads` that [rememberThreadPanels] actually depends on. */
+internal data class ThreadPanelsSlice(
+    val project: String?,
+    val cwd: String?,
+    val hasFamily: Boolean,
+)
+
+internal fun threadPanelsSliceFor(threads: Map<String, ThreadInfo>, threadId: String): ThreadPanelsSlice {
+    val info = threads[threadId]
+    return ThreadPanelsSlice(
+        project = info?.project,
+        cwd = info?.cwd,
+        hasFamily = hasSubthreadFamily(threads, threadId),
+    )
+}
+
 @Composable
 private fun rememberThreadPanels(machine: Machine, threadId: String, onProject: (OpenProject) -> Unit): ThreadPanels {
-    val threads by machine.threads.collectAsStateWithLifecycle()
+    val initialSlice = remember(machine, threadId) { threadPanelsSliceFor(machine.threads.value, threadId) }
+    val slice by remember(machine, threadId) {
+        machine.threads
+            .map { threadPanelsSliceFor(it, threadId) }
+            .distinctUntilChanged()
+    }.collectAsStateWithLifecycle(initialValue = initialSlice)
     val projects by machine.projects.collectAsStateWithLifecycle()
     val catalogLoaded by machine.catalogLoaded.collectAsStateWithLifecycle()
-    val info = threads[threadId]
-    val resolved = remember(info, projects) { resolveProjectForThread(info, projects) }
+    val family = slice.hasFamily
+    val resolved = remember(slice.project, slice.cwd, projects) { resolveProjectPath(slice.project, slice.cwd, projects) }
     val onProjectNow by rememberUpdatedState(onProject)
     LaunchedEffect(resolved) { resolved?.let { onProjectNow(OpenProject(machine.hostId, it)) } }
-    val projectPath = resolved ?: info?.project?.takeIf { it.isNotBlank() } ?: info?.cwd.orEmpty()
+    val projectPath = resolved ?: slice.project?.takeIf { it.isNotBlank() } ?: slice.cwd.orEmpty()
     val projectInfo = remember(projects, projectPath) { projects.firstOrNull { it.path == projectPath } }
     val projectName = projectInfo?.name
         ?: if (isProjectlessKey(projectPath)) {
@@ -1021,7 +1041,6 @@ private fun rememberThreadPanels(machine: Machine, threadId: String, onProject: 
         }
     val allPanels by remember(machine, projectPath) { machine.panelsFor(projectPath) }.collectAsStateWithLifecycle()
     // Subthreads only for a thread with a parent or subthreads: anything else has nothing to show there.
-    val family = remember(threads, threadId) { hasSubthreadFamily(threads, threadId) }
     val threadPanels = remember(allPanels, family) {
         allPanels.filter { it.scope == PanelScope.THREAD && (family || it.show != SUBTHREADS_PANEL) }
     }

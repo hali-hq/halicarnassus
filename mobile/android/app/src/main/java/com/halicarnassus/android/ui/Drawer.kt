@@ -146,16 +146,17 @@ fun MachinesDrawer(
     val appPanels = machine?.appPanels?.collectAsStateWithLifecycle()?.value.orEmpty()
     val connection = machine?.connection?.collectAsStateWithLifecycle()?.value ?: ConnectionState.NotPaired
     val pairing = machine?.pairing?.collectAsStateWithLifecycle()?.value
-    val prefValues by tabPrefs.values.collectAsStateWithLifecycle()
+    val initialAppOrder = remember(tabPrefs, machine?.hostId) {
+        machine?.let { tabPrefs.appOrder(tabPrefs.values.value, it.hostId) }.orEmpty()
+    }
+    val savedAppOrder by remember(tabPrefs, machine?.hostId) {
+        machine?.let { tabPrefs.appOrderFlow(it.hostId) } ?: flowOf(emptyList())
+    }.collectAsStateWhileVisible(initialValue = initialAppOrder)
 
     val panelsByKey = remember(appPanels) { appPanels.associateBy { it.show } }
     val defaultOrder = remember(appPanels) { listOf(PROJECTS_TAB) + appPanels.map { it.show } }
-    val order = remember(prefValues, defaultOrder, machine?.hostId) {
-        if (machine == null) {
-            defaultOrder
-        } else {
-            resolveTabOrder(tabPrefs.appOrder(prefValues, machine.hostId), defaultOrder)
-        }
+    val order = remember(savedAppOrder, defaultOrder) {
+        resolveTabOrder(savedAppOrder, defaultOrder)
     }
     val split = remember(order) { splitTabs(order) }
     val barVisible = appPanels.isNotEmpty()
@@ -194,21 +195,23 @@ fun MachinesDrawer(
     // Only emit when the coarse attention bucket changes so transcript/status ticks
     // on the active Mac don't recompose this screen while it sits hidden under the hub.
     val dismissedQuestions = (LocalContext.current.applicationContext as HalApp).dismissedQuestions
-    val attentionFlow = remember(machine) {
+    val initialAttention = remember(machine, dismissedQuestions) {
+        if (machine == null) {
+            TabAttention.NONE
+        } else {
+            val keys = dismissedQuestions.keys.value
+            macAttention(machine.threads.value.values) { DismissedQuestions.isDismissed(keys, machine.hostId, it) }
+        }
+    }
+    val attentionFlow = remember(machine, dismissedQuestions) {
         machine?.threads
             ?.combine(dismissedQuestions.keys) { map, keys ->
-                val threads = map.values
-                when {
-                    threads.any { it.needsInput } -> TabAttention.NEEDS_INPUT
-                    threads.any { t -> isAsked(t) { DismissedQuestions.isDismissed(keys, machine.hostId, it) } } -> TabAttention.ASKED
-                    threads.any { it.unseen } -> TabAttention.UNSEEN
-                    else -> TabAttention.NONE
-                }
+                macAttention(map.values) { DismissedQuestions.isDismissed(keys, machine.hostId, it) }
             }
             ?.distinctUntilChanged()
             ?: flowOf(TabAttention.NONE)
     }
-    val projectsAttention by attentionFlow.collectAsStateWithLifecycle(TabAttention.NONE)
+    val projectsAttention by attentionFlow.collectAsStateWhileVisible(initialAttention)
     val projectsTabLabel = stringResource(R.string.drawer_projects)
     val projectsAttentionCd = when (projectsAttention) {
         TabAttention.NEEDS_INPUT -> stringResource(R.string.projects_needs_input)
@@ -447,17 +450,24 @@ private fun MacSwitcherHeader(
     BackHandler(enabled = drawerOpen && expanded) { expanded = false }
 
     // Aggregate attention badge across non-active Macs so nothing is missed while collapsed.
-    var otherNeedsInput = false
-    var otherAsked = false
-    var otherUnseen = false
+    val dismissedQuestions = (LocalContext.current.applicationContext as HalApp).dismissedQuestions
+    var otherAttention = TabAttention.NONE
     machines.forEach { m ->
         key(m.hostId) {
             if (m.hostId != active?.hostId) {
-                val threads by m.threads.collectAsStateWithLifecycle()
-                val isDismissed = rememberIsDismissed(m.hostId)
-                if (threads.values.any { it.needsInput }) otherNeedsInput = true
-                if (threads.values.any { isAsked(it, isDismissed) }) otherAsked = true
-                if (threads.values.any { it.unseen }) otherUnseen = true
+                val initialAttn = remember(m, dismissedQuestions) {
+                    val keys = dismissedQuestions.keys.value
+                    macAttention(m.threads.value.values) { DismissedQuestions.isDismissed(keys, m.hostId, it) }
+                }
+                val attentionFlow = remember(m, dismissedQuestions) {
+                    m.threads
+                        .combine(dismissedQuestions.keys) { map, keys ->
+                            macAttention(map.values) { DismissedQuestions.isDismissed(keys, m.hostId, it) }
+                        }
+                        .distinctUntilChanged()
+                }
+                val attn by attentionFlow.collectAsStateWhileVisible(initialAttn)
+                otherAttention = maxAttention(otherAttention, attn)
             }
         }
     }
@@ -512,15 +522,15 @@ private fun MacSwitcherHeader(
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f, fill = false),
                         )
-                        if (!expanded && (otherNeedsInput || otherAsked || otherUnseen)) {
+                        if (!expanded && otherAttention != TabAttention.NONE) {
                             Box(
                                 Modifier
                                     .size(7.dp)
                                     .clip(HalTheme.shapes.pill)
                                     .background(
-                                        when {
-                                            otherNeedsInput -> colors.warning
-                                            otherAsked -> colors.asked
+                                        when (otherAttention) {
+                                            TabAttention.NEEDS_INPUT -> colors.warning
+                                            TabAttention.ASKED -> colors.asked
                                             else -> colors.success
                                         },
                                     ),
@@ -805,11 +815,11 @@ private fun MachineProjectsBody(
     val colors = HalTheme.colors
     val connection by machine.connection.collectAsStateWithLifecycle()
     val projects by machine.projects.collectAsStateWithLifecycle()
-    val threads by machine.threads.collectAsStateWithLifecycle()
+    val threads by machine.threads.collectAsStateWhileVisible()
     val pending by machine.pending.collectAsStateWithLifecycle()
     val heldOps by machine.heldOps.collectAsStateWithLifecycle()
-    val rows = remember(projects, threads) { projects.associate { it.path to threadRows(it, threads) } }
-    val waiting = remember(projects, threads) { needsInputThreads(projects, threads) }
+    val rows = remember(projects, threads) { threadRowsByProject(projects, threads) }
+    val waiting = remember(projects, rows) { needsInputFromRows(projects, rows) }
     val isDismissed = rememberIsDismissed(machine.hostId)
     val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
     // While the banner shows, it lists what waits to send under its own
@@ -1100,4 +1110,25 @@ private fun DrawerProjectRow(
             }
         }
     }
+}
+
+/** Coarse attention bucket for a Mac's threads: needs input > asked > unseen > none. */
+internal fun macAttention(
+    threads: Collection<ThreadInfo>,
+    isDismissed: (ThreadInfo) -> Boolean,
+): TabAttention = when {
+    threads.any { it.needsInput } -> TabAttention.NEEDS_INPUT
+    threads.any { isAsked(it, isDismissed) } -> TabAttention.ASKED
+    threads.any { it.unseen } -> TabAttention.UNSEEN
+    else -> TabAttention.NONE
+}
+
+internal fun maxAttention(a: TabAttention, b: TabAttention): TabAttention =
+    if (attentionRank(b) > attentionRank(a)) b else a
+
+private fun attentionRank(a: TabAttention): Int = when (a) {
+    TabAttention.NONE -> 0
+    TabAttention.UNSEEN -> 1
+    TabAttention.ASKED -> 2
+    TabAttention.NEEDS_INPUT -> 3
 }

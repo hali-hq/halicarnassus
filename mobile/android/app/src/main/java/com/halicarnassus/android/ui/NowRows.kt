@@ -67,8 +67,15 @@ fun nowRows(
     query: String,
     today: Long,
     dismissed: (ThreadInfo) -> Boolean = { false },
+): NowList = nowRows(threadRows(project, all), query, today, dismissed)
+
+/** [nowRows] over an already-computed [tree] (from [threadRows]). */
+fun nowRows(
+    tree: List<ThreadRow>,
+    query: String,
+    today: Long,
+    dismissed: (ThreadInfo) -> Boolean = { false },
 ): NowList {
-    val tree = threadRows(project, all)
     val byId = tree.associateBy { it.thread.id }
     fun rollsUpTo(thread: ThreadInfo): String? {
         if (!thread.background) return null
@@ -208,7 +215,7 @@ class DismissedQuestions(load: () -> Set<String>, private val save: (Set<String>
             val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             return DismissedQuestions(
                 load = { prefs.getStringSet(KEY, null)?.toSet().orEmpty() },
-                save = { next -> prefs.edit(commit = true) { putStringSet(KEY, next) } },
+                save = { next -> prefs.edit { putStringSet(KEY, next) } },
             )
         }
     }
