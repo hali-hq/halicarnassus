@@ -110,6 +110,12 @@ pub struct ThreadInfo {
     pub bg_agents: i32,
     pub bg_commands: i32,
     pub unseen: bool,
+    /// Its last turn ended on a question to the user: the item id of that
+    /// message, so a dismissal of it can tell a new question. `None` while a
+    /// turn runs and from an older Mac. Defaults to `None` in Kotlin and
+    /// Swift.
+    #[uniffi(default = None)]
+    pub asked: Option<u64>,
     pub background: bool,
     /// Unix seconds.
     pub updated_at: i64,
@@ -270,6 +276,7 @@ impl From<proto::ThreadSummary> for ThreadInfo {
             bg_agents: i32::try_from(t.bg_agents).unwrap_or(i32::MAX),
             bg_commands: i32::try_from(t.bg_commands).unwrap_or(i32::MAX),
             unseen: t.unseen,
+            asked: t.asked,
             background: t.background,
             updated_at: to_i64(t.updated_at),
             parent: t.parent,
@@ -416,20 +423,30 @@ pub enum NotificationKind {
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]
 pub struct NotificationInfo {
     pub thread: String,
+    /// A turn that ended on a question comes as `Finished` with [`Self::asked`]
+    /// set, so an app that doesn't know questions yet shows it as finished.
     pub kind: NotificationKind,
     pub title: String,
+    /// For a question, the question.
     pub body: String,
+    /// The turn ended on a question to the user. Defaults to false in Kotlin
+    /// and Swift.
+    #[uniffi(default = false)]
+    pub asked: bool,
 }
 
 impl From<proto::Notification> for NotificationInfo {
     fn from(n: proto::Notification) -> Self {
+        let asked = n.kind == proto::NotificationKind::Asked;
         let kind = match n.kind {
-            proto::NotificationKind::Finished => NotificationKind::Finished,
+            proto::NotificationKind::Finished | proto::NotificationKind::Asked => {
+                NotificationKind::Finished
+            }
             proto::NotificationKind::NeedsInput => NotificationKind::NeedsInput,
             proto::NotificationKind::Failed => NotificationKind::Failed,
             proto::NotificationKind::Unknown => NotificationKind::Other,
         };
-        NotificationInfo { thread: n.thread, kind, title: n.title, body: n.body }
+        NotificationInfo { thread: n.thread, kind, title: n.title, body: n.body, asked }
     }
 }
 

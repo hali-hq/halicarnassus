@@ -169,9 +169,8 @@ class HubDraftRowsTest {
     @Test
     fun newestFirstAndFilteredByQuery() {
         val drafts = listOf(d("a", "Fix the login bug", 1), d("b", "Add dark mode", 3), d("c", "fix tests", 2))
-        assertEquals(listOf("b", "c", "a"), hubDraftRows(drafts, "", false).map { it.id })
-        assertEquals(listOf("c", "a"), hubDraftRows(drafts, " FIX ", false).map { it.id })
-        assertTrue(hubDraftRows(drafts, "", activeOnly = true).isEmpty())
+        assertEquals(listOf("b", "c", "a"), hubDraftRows(drafts, "").map { it.id })
+        assertEquals(listOf("c", "a"), hubDraftRows(drafts, " FIX ").map { it.id })
     }
 
     @Test

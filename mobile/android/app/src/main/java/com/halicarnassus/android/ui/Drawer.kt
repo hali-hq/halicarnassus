@@ -69,11 +69,13 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.selected
@@ -83,6 +85,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.halicarnassus.android.HalApp
 import com.halicarnassus.android.R
 import com.halicarnassus.android.data.Machine
 import com.halicarnassus.core.ConnectionState
@@ -90,9 +93,9 @@ import com.halicarnassus.core.PanelScope
 import com.halicarnassus.core.ProjectInfo
 import com.halicarnassus.core.ThreadInfo
 import kotlin.math.roundToInt
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flowOf
-import kotlinx.coroutines.flow.map
 
 /** The conversation on screen: a thread on one Mac. */
 data class OpenThread(val hostId: String, val thread: String)
@@ -190,12 +193,15 @@ fun MachinesDrawer(
 
     // Only emit when the coarse attention bucket changes so transcript/status ticks
     // on the active Mac don't recompose this screen while it sits hidden under the hub.
+    val dismissedQuestions = (LocalContext.current.applicationContext as HalApp).dismissedQuestions
     val attentionFlow = remember(machine) {
         machine?.threads
-            ?.map { map ->
+            ?.combine(dismissedQuestions.keys) { map, keys ->
+                val threads = map.values
                 when {
-                    map.values.any { it.needsInput } -> TabAttention.NEEDS_INPUT
-                    map.values.any { it.unseen } -> TabAttention.UNSEEN
+                    threads.any { it.needsInput } -> TabAttention.NEEDS_INPUT
+                    threads.any { t -> isAsked(t) { DismissedQuestions.isDismissed(keys, machine.hostId, it) } } -> TabAttention.ASKED
+                    threads.any { it.unseen } -> TabAttention.UNSEEN
                     else -> TabAttention.NONE
                 }
             }
@@ -206,6 +212,7 @@ fun MachinesDrawer(
     val projectsTabLabel = stringResource(R.string.drawer_projects)
     val projectsAttentionCd = when (projectsAttention) {
         TabAttention.NEEDS_INPUT -> stringResource(R.string.projects_needs_input)
+        TabAttention.ASKED -> stringResource(R.string.projects_asked)
         TabAttention.UNSEEN -> stringResource(R.string.projects_unseen)
         TabAttention.NONE -> null
     }
@@ -441,12 +448,15 @@ private fun MacSwitcherHeader(
 
     // Aggregate attention badge across non-active Macs so nothing is missed while collapsed.
     var otherNeedsInput = false
+    var otherAsked = false
     var otherUnseen = false
     machines.forEach { m ->
         key(m.hostId) {
             if (m.hostId != active?.hostId) {
                 val threads by m.threads.collectAsStateWithLifecycle()
+                val isDismissed = rememberIsDismissed(m.hostId)
                 if (threads.values.any { it.needsInput }) otherNeedsInput = true
+                if (threads.values.any { isAsked(it, isDismissed) }) otherAsked = true
                 if (threads.values.any { it.unseen }) otherUnseen = true
             }
         }
@@ -502,12 +512,18 @@ private fun MacSwitcherHeader(
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f, fill = false),
                         )
-                        if (!expanded && (otherNeedsInput || otherUnseen)) {
+                        if (!expanded && (otherNeedsInput || otherAsked || otherUnseen)) {
                             Box(
                                 Modifier
                                     .size(7.dp)
                                     .clip(HalTheme.shapes.pill)
-                                    .background(if (otherNeedsInput) colors.warning else colors.success),
+                                    .background(
+                                        when {
+                                            otherNeedsInput -> colors.warning
+                                            otherAsked -> colors.asked
+                                            else -> colors.success
+                                        },
+                                    ),
                             )
                         }
                         Icon(
@@ -652,9 +668,12 @@ private fun DropdownMacRow(
     val threads by machine.threads.collectAsStateWithLifecycle()
     val name = pairing?.hostName ?: machine.hostId
     val needsInput = remember(threads) { threads.values.count { it.needsInput } }
+    val isDismissed = rememberIsDismissed(machine.hostId)
+    val asked = remember(threads, isDismissed) { threads.values.count { isAsked(it, isDismissed) } }
     val unseen = remember(threads) { threads.values.count { it.unseen } }
     val news = when {
         needsInput > 0 -> stringResource(R.string.cd_mac_needs_input, name)
+        asked > 0 -> stringResource(R.string.cd_mac_asked, name)
         unseen > 0 -> stringResource(R.string.cd_mac_unseen, name)
         else -> null
     }
@@ -692,11 +711,10 @@ private fun DropdownMacRow(
                 overflow = TextOverflow.Ellipsis,
             )
         }
-        if (needsInput > 0 || unseen > 0) {
-            AttentionCountPill(
-                count = if (needsInput > 0) needsInput else unseen,
-                color = if (needsInput > 0) colors.warning else colors.success,
-            )
+        when {
+            needsInput > 0 -> AttentionCountPill(count = needsInput, color = colors.warning)
+            asked > 0 -> AttentionCountPill(count = asked, color = colors.asked)
+            unseen > 0 -> AttentionCountPill(count = unseen, color = colors.success)
         }
         if (selected) {
             Icon(
@@ -753,11 +771,12 @@ private fun MacBadge(
 }
 
 @Composable
-internal fun AttentionCountPill(count: Int, color: Color) {
+internal fun AttentionCountPill(count: Int, color: Color, contentDescription: String? = null) {
     val colors = HalTheme.colors
     val density = LocalDensity.current
     Box(
         Modifier
+            .then(if (contentDescription != null) Modifier.clearAndSetSemantics { this.contentDescription = contentDescription } else Modifier)
             .heightIn(min = 16.dp)
             .clip(HalTheme.shapes.pill)
             .background(color)
@@ -791,6 +810,7 @@ private fun MachineProjectsBody(
     val heldOps by machine.heldOps.collectAsStateWithLifecycle()
     val rows = remember(projects, threads) { projects.associate { it.path to threadRows(it, threads) } }
     val waiting = remember(projects, threads) { needsInputThreads(projects, threads) }
+    val isDismissed = rememberIsDismissed(machine.hostId)
     val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
     // While the banner shows, it lists what waits to send under its own
     // words: drawn over the top of the list, it would cover a section there.
@@ -867,6 +887,7 @@ private fun MachineProjectsBody(
                             project = project,
                             rows = rows[project.path].orEmpty(),
                             selected = project.path == currentProject,
+                            isDismissed = isDismissed,
                             onClick = { onOpenProject(project.path) },
                         )
                     }
@@ -1005,11 +1026,13 @@ private fun DrawerProjectRow(
     project: ProjectInfo,
     rows: List<ThreadRow>,
     selected: Boolean,
+    isDismissed: (ThreadInfo) -> Boolean,
     onClick: () -> Unit,
 ) {
     val colors = HalTheme.colors
     val view = LocalView.current
     val needsInput = remember(rows) { rows.count { it.thread.needsInput } }
+    val asked = remember(rows, isDismissed) { rows.count { isAsked(it.thread, isDismissed) } }
     val unseen = remember(rows) { rows.count { it.thread.unseen } }
     val running = remember(rows) { rows.count { it.thread.running } }
     val count = pluralStringResource(R.plurals.project_thread_count, rows.size, rows.size)
@@ -1058,7 +1081,16 @@ private fun DrawerProjectRow(
         ) {
             if (running > 0) DottedCircleIcon(color = colors.info, size = 13.dp)
             when {
-                needsInput > 0 -> AttentionCountPill(count = needsInput, color = colors.warning)
+                needsInput > 0 -> AttentionCountPill(
+                    count = needsInput,
+                    color = colors.warning,
+                    contentDescription = pluralStringResource(R.plurals.cd_count_needs_input, needsInput, needsInput),
+                )
+                asked > 0 -> AttentionCountPill(
+                    count = asked,
+                    color = colors.asked,
+                    contentDescription = pluralStringResource(R.plurals.cd_count_asked, asked, asked),
+                )
                 unseen > 0 -> Icon(
                     Icons.Outlined.CheckCircle,
                     contentDescription = null,

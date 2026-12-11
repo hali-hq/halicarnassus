@@ -36,6 +36,8 @@
     <string name="settings_notifications_failed_desc">When a turn stops with an error</string>
     <string name="settings_notifications_finished">Finished</string>
     <string name="settings_notifications_finished_desc">When a turn completes</string>
+    <string name="settings_notifications_asked">Questions</string>
+    <string name="settings_notifications_asked_desc">When a turn ends on a question for you</string>
     <string name="settings_notifications_system">System notification settings</string>
     <string name="settings_notifications_permission_needed">Notifications are blocked in Android settings.</string>
     <string name="settings_notifications_open_settings">Open settings</string>
@@ -49,9 +51,12 @@
     <string name="notif_channel_failed_desc">A thread stopped with an error</string>
     <string name="notif_channel_finished">Finished</string>
     <string name="notif_channel_finished_desc">A thread finished its turn</string>
+    <string name="notif_channel_asked">Questions</string>
+    <string name="notif_channel_asked_desc">A thread\'s turn ended on a question for you</string>
     <string name="notif_kind_needs_input">Needs your input</string>
     <string name="notif_kind_failed">Stopped with an error</string>
     <string name="notif_kind_finished">Finished</string>
+    <string name="notif_kind_asked">Asked you</string>
     <string name="notif_action_pause">Pause</string>
     <string name="notif_service_listening">Listening for thread updates</string>
     <string name="notif_service_connected_one">Connected to %1$s</string>
@@ -413,9 +418,34 @@
     <string name="hub_sort_running">Running first</string>
     <string name="hub_sort_name">Name</string>
     <string name="hub_sort_cd">Sort: %1$s</string>
-    <string name="hub_active_filter">Active (%1$d)</string>
     <string name="hub_waiting">Waiting for you</string>
     <string name="hub_running">Running</string>
+    <string name="hub_asked">Asked a question</string>
+    <string name="hub_now_needs_you">Needs you</string>
+    <string name="hub_now_asked">Asked you</string>
+    <string name="hub_now_working">Working</string>
+    <string name="hub_now_finished">Finished, not seen</string>
+    <string name="hub_now_today">Earlier today</string>
+    <string name="hub_now_show_all">Show in All</string>
+    <string name="hub_now_empty">Nothing needs you right now</string>
+    <plurals name="hub_now_older">
+        <item quantity="one">%d older thread</item>
+        <item quantity="other">%d older threads</item>
+    </plurals>
+    <string name="hub_threads_asked">Threads, a thread asked you a question</string>
+    <string name="projects_asked">Projects, a thread asked you a question</string>
+    <plurals name="cd_count_needs_input">
+        <item quantity="one">%d needs your input</item>
+        <item quantity="other">%d need your input</item>
+    </plurals>
+    <plurals name="cd_count_asked">
+        <item quantity="one">%d asked you a question</item>
+        <item quantity="other">%d asked you a question</item>
+    </plurals>
+    <string name="cd_mac_asked">%1$s has a question for you</string>
+    <string name="cd_asked">Asked you a question</string>
+    <string name="action_dismiss_question">Dismiss question</string>
+    <string name="action_mark_asked">Mark as asked</string>
     <string name="hub_subthread_waiting">Subthread waiting</string>
     <plurals name="hub_subthreads_working">
         <item quantity="one">%1$d subthread working</item>
@@ -461,7 +491,8 @@
     </plurals>
 
     <!-- Archived threads -->
-    <string name="hub_threads_active">Active</string>
+    <string name="hub_threads_now">Now</string>
+    <string name="hub_threads_all">All</string>
     <string name="hub_threads_archived">Archived</string>
     <string name="hub_search_archived">Search archived threads…</string>
     <string name="archived_empty">No archived threads</string>

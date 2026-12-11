@@ -279,6 +279,28 @@ fn levels(l: &[&str]) -> Vec<String> {
 }
 
 #[test]
+fn a_question_comes_through_as_a_finished_alert_marked_asked() {
+    let note = |kind| proto::Notification {
+        thread: "t".into(),
+        kind,
+        title: "Fix".into(),
+        body: "Merge it?".into(),
+    };
+    let asked = NotificationInfo::from(note(proto::NotificationKind::Asked));
+    assert_eq!(
+        (asked.kind, asked.asked, asked.body.as_str()),
+        (NotificationKind::Finished, true, "Merge it?")
+    );
+    assert!(!NotificationInfo::from(note(proto::NotificationKind::Finished)).asked);
+    // The question's item id comes through; an older Mac sends none.
+    assert_eq!(
+        ThreadInfo::from(proto::ThreadSummary { asked: Some(7), ..wire_summary() }).asked,
+        Some(7)
+    );
+    assert_eq!(ThreadInfo::from(wire_summary()).asked, None);
+}
+
+#[test]
 fn threads_show_their_model_and_the_effort_the_desktop_shows() {
     let info = ThreadInfo::from(proto::ThreadSummary {
         model: Some("hal.claude:opus".into()),

@@ -458,6 +458,10 @@ private fun NotificationsSection(
                             HalHaptics.click(view)
                             prefs.setFinished(it)
                         },
+                        onAsked = {
+                            HalHaptics.click(view)
+                            prefs.setAsked(it)
+                        },
                         onOpenSystemSettings = {
                             HalHaptics.click(view)
                             openSystemSettings()
@@ -475,6 +479,7 @@ private fun NotificationKindToggles(
     onNeedsInput: (Boolean) -> Unit,
     onFailed: (Boolean) -> Unit,
     onFinished: (Boolean) -> Unit,
+    onAsked: (Boolean) -> Unit,
     onOpenSystemSettings: () -> Unit,
 ) {
     val colors = HalTheme.colors
@@ -485,6 +490,13 @@ private fun NotificationKindToggles(
         subtitle = stringResource(R.string.settings_notifications_needs_input_desc),
         checked = settings.needsInput,
         onCheckedChange = onNeedsInput,
+    )
+    HorizontalDivider(color = dividerColor)
+    NotificationToggleRow(
+        title = stringResource(R.string.settings_notifications_asked),
+        subtitle = stringResource(R.string.settings_notifications_asked_desc),
+        checked = settings.asked,
+        onCheckedChange = onAsked,
     )
     HorizontalDivider(color = dividerColor)
     NotificationToggleRow(

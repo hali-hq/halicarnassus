@@ -146,6 +146,7 @@ internal fun pickRemainingChannel(channels: Collection<String>): String? {
     val priority = listOf(
         HalNotifications.CHANNEL_NEEDS_INPUT,
         HalNotifications.CHANNEL_FAILED,
+        HalNotifications.CHANNEL_ASKED,
         HalNotifications.CHANNEL_FINISHED,
     )
     return priority.firstOrNull { it in channels } ?: channels.firstOrNull { it.isNotBlank() }
@@ -206,6 +207,13 @@ class HalNotifications(
                 description = context.getString(R.string.notif_channel_failed_desc)
             },
             NotificationChannel(
+                CHANNEL_ASKED,
+                context.getString(R.string.notif_channel_asked),
+                NotificationManager.IMPORTANCE_DEFAULT,
+            ).apply {
+                description = context.getString(R.string.notif_channel_asked_desc)
+            },
+            NotificationChannel(
                 CHANNEL_FINISHED,
                 context.getString(R.string.notif_channel_finished),
                 NotificationManager.IMPORTANCE_DEFAULT,
@@ -218,14 +226,14 @@ class HalNotifications(
 
     /** Post or replace the notification for `info.thread` on `hostId`. */
     fun post(hostId: String, hostName: String, multiMac: Boolean, info: NotificationInfo) {
-        if (!prefs.settings.value.allows(info.kind)) return
+        if (!prefs.settings.value.allows(info)) return
         if (!hasPermission(context)) return
         if (isThreadOnScreen(hostId, info.thread)) return
         if (!deduper.shouldPost(hostId, info)) return
         ensureChannels()
 
-        val channel = channelFor(info.kind)
-        val kindLabel = kindLabel(info.kind)
+        val channel = if (info.asked) CHANNEL_ASKED else channelFor(info.kind)
+        val kindLabel = if (info.asked) context.getString(R.string.notif_kind_asked) else kindLabel(info.kind)
         val subText = if (multiMac && hostName.isNotBlank()) "$kindLabel · $hostName" else kindLabel
         val title = info.title.ifBlank { hostName.ifBlank { context.getString(R.string.app_name) } }
         val body = info.body.ifBlank { kindLabel }
@@ -256,7 +264,7 @@ class HalNotifications(
             .setOnlyAlertOnce(false)
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .setCategory(
-                if (info.kind == NotificationKind.NEEDS_INPUT) {
+                if (info.kind == NotificationKind.NEEDS_INPUT || info.asked) {
                     NotificationCompat.CATEGORY_MESSAGE
                 } else {
                     NotificationCompat.CATEGORY_STATUS
@@ -414,6 +422,7 @@ class HalNotifications(
             if (preferred != null) add(preferred)
             add(CHANNEL_NEEDS_INPUT)
             add(CHANNEL_FAILED)
+            add(CHANNEL_ASKED)
             add(CHANNEL_FINISHED)
         }
         return candidates.firstOrNull { id ->
@@ -473,6 +482,7 @@ class HalNotifications(
         const val CHANNEL_NEEDS_INPUT = "hal_needs_input"
         const val CHANNEL_FAILED = "hal_failed"
         const val CHANNEL_FINISHED = "hal_finished"
+        const val CHANNEL_ASKED = "hal_asked"
 
         const val GROUP_THREADS = "com.halicarnassus.android.THREADS"
 

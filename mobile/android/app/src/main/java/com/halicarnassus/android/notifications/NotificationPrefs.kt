@@ -2,6 +2,7 @@ package com.halicarnassus.android.notifications
 
 import android.content.Context
 import androidx.core.content.edit
+import com.halicarnassus.core.NotificationInfo
 import com.halicarnassus.core.NotificationKind
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -17,7 +18,13 @@ data class NotificationSettings(
     val needsInput: Boolean = true,
     val failed: Boolean = true,
     val finished: Boolean = true,
+    /** A turn that ended on a question ([NotificationInfo.asked]). */
+    val asked: Boolean = true,
 ) {
+    /** Whether [info] alerts: a question by [asked], the rest by their kind. */
+    fun allows(info: NotificationInfo): Boolean =
+        if (info.asked) enabled && asked else allows(info.kind)
+
     fun allows(kind: NotificationKind): Boolean =
         enabled && when (kind) {
             NotificationKind.NEEDS_INPUT -> needsInput
@@ -46,6 +53,8 @@ class NotificationPrefs(
 
     fun setFinished(enabled: Boolean) = update { it.copy(finished = enabled) }
 
+    fun setAsked(enabled: Boolean) = update { it.copy(asked = enabled) }
+
     private fun update(transform: (NotificationSettings) -> NotificationSettings) {
         val next = transform(_settings.value)
         if (next != _settings.value) {
@@ -60,6 +69,7 @@ class NotificationPrefs(
         private const val KEY_NEEDS_INPUT = "needs_input"
         private const val KEY_FAILED = "failed"
         private const val KEY_FINISHED = "finished"
+        private const val KEY_ASKED = "asked"
 
         fun from(context: Context): NotificationPrefs {
             val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -70,6 +80,7 @@ class NotificationPrefs(
                         needsInput = prefs.getBoolean(KEY_NEEDS_INPUT, true),
                         failed = prefs.getBoolean(KEY_FAILED, true),
                         finished = prefs.getBoolean(KEY_FINISHED, true),
+                        asked = prefs.getBoolean(KEY_ASKED, true),
                     )
                 },
                 write = { next ->
@@ -78,6 +89,7 @@ class NotificationPrefs(
                         putBoolean(KEY_NEEDS_INPUT, next.needsInput)
                         putBoolean(KEY_FAILED, next.failed)
                         putBoolean(KEY_FINISHED, next.finished)
+                        putBoolean(KEY_ASKED, next.asked)
                     }
                 },
             )

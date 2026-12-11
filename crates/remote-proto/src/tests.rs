@@ -425,6 +425,19 @@ fn unknown_responses_and_states_are_read_not_refused() {
     assert_eq!(status, ThreadStatus::Unknown);
     let kind: NotificationKind = serde_json::from_value(json!("other")).unwrap();
     assert_eq!(kind, NotificationKind::Unknown);
+    // A phone older than `Asked` reads it as a plain notification.
+    #[derive(serde::Deserialize, Debug, PartialEq)]
+    #[serde(rename_all = "snake_case")]
+    enum OldKind {
+        Finished,
+        NeedsInput,
+        Failed,
+        #[serde(other)]
+        Unknown,
+    }
+    let asked = serde_json::to_value(NotificationKind::Asked).unwrap();
+    assert_eq!(asked, json!("asked"));
+    assert_eq!(serde_json::from_value::<OldKind>(asked).unwrap(), OldKind::Unknown);
     let permission: Permission = serde_json::from_value(json!({"state": "later"})).unwrap();
     assert_eq!(permission, Permission::Unknown);
 }

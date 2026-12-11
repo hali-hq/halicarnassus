@@ -12,6 +12,7 @@ import com.halicarnassus.android.data.newThreadDraftKey
 import com.halicarnassus.android.notifications.HalNotifications
 import com.halicarnassus.android.notifications.NotificationPrefs
 import com.halicarnassus.android.ui.AppIconStore
+import com.halicarnassus.android.ui.DismissedQuestions
 import com.halicarnassus.android.ui.DraftStore
 import com.halicarnassus.android.ui.NewThreadPrefs
 import com.halicarnassus.android.ui.ProjectTabPrefs
@@ -35,6 +36,9 @@ class HalApp : Application(), SingletonImageLoader.Factory {
     /** Unsent composer text and new threads, kept across restarts. */
     lateinit var drafts: DraftStore
         private set
+    /** Questions dismissed on this phone (the Threads tab's "Asked you"). */
+    lateinit var dismissedQuestions: DismissedQuestions
+        private set
 
     override fun onCreate() {
         super.onCreate()
@@ -46,6 +50,9 @@ class HalApp : Application(), SingletonImageLoader.Factory {
         newThreadPrefs = NewThreadPrefs.from(this)
         projectTabPrefs = ProjectTabPrefs.from(this)
         drafts = DraftStore.from(this)
+        dismissedQuestions = DismissedQuestions.from(this)
+        // A thread the Mac no longer lists takes its dismissal with it.
+        hub.onThreadsGone = { hostId, ids -> dismissedQuestions.forgetThreads(hostId, ids) }
         // A new thread that didn't start is its draft again, with its choices.
         hub.onNewThreadDraftReturned = { machine, draftId ->
             machine.takeDraft(newThreadDraftKey(draftId))?.let { drafts.reviveNewThreadDraft(draftId, it.text) }
@@ -53,7 +60,9 @@ class HalApp : Application(), SingletonImageLoader.Factory {
         // An unpaired Mac's drafts and hub choices go with it (the last one's too).
         hub.onUnpaired = { hostId ->
             drafts.forgetHost(hostId)
-            projectTabPrefs.retainHosts(hub.machines.value.map { it.hostId }.toSet())
+            val hosts = hub.machines.value.map { it.hostId }.toSet()
+            projectTabPrefs.retainHosts(hosts)
+            dismissedQuestions.retainHosts(hosts)
         }
     }
 

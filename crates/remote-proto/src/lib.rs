@@ -1936,6 +1936,9 @@ pub enum NotificationKind {
     NeedsInput,
     /// A turn ended in an error.
     Failed,
+    /// A turn ended on a question to the user (`ThreadSummary::asked`); the
+    /// body is the question. An older app reads it as `Unknown`.
+    Asked,
     /// One this app doesn't know yet: a plain notification.
     #[serde(other)]
     Unknown,

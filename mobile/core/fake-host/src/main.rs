@@ -646,6 +646,24 @@ impl World {
             t.context = Some(context(total));
             t.started = true;
         }
+        // Turns that ended on a question: the phone's "Asked you" group. One
+        // still has background work running.
+        self.add_thread("t-headline", site, "Choose a pricing headline", None, None);
+        self.seed_asked(
+            "t-headline",
+            "Draft three pricing headlines",
+            "Here are three:\n\n1. Pay for what you ship\n2. One plan, no surprises\n3. \
+             Free until it works\n\nWhich one should go on the page?",
+        );
+        self.add_thread("t-flaky", hal, "Find the flaky sync test", None, None);
+        self.seed_asked(
+            "t-flaky",
+            "Why does the sync test fail on CI?",
+            "It races the watcher: the test writes before the watch is armed. I'm \
+             running it 200 times in the background to confirm.\n\nShould I fix \
+             the test or the watcher?",
+        );
+        self.thread_mut("t-flaky").bg_commands = 1;
         let site = self.thread_mut("t-site");
         set_model(site, &models()[1], None);
         self.thread_mut("t-dark").mode = Some(PermissionMode::AcceptEdits);
@@ -706,6 +724,20 @@ impl World {
         if let Some(p) = self.projects.iter_mut().find(|p| p.path == project) {
             p.threads.insert(0, id.into());
         }
+    }
+
+    /// A turn on `thread` that ended on the question `reply`, unseen.
+    fn seed_asked(&mut self, thread: &str, prompt: &str, reply: &str) {
+        let user =
+            ItemKind::User { text: prompt.into(), images: vec![], sender: None, from_other: None };
+        self.push(thread, user);
+        let id = self.push(
+            thread,
+            ItemKind::Assistant { text: reply.into(), streaming: false, images: vec![] },
+        );
+        let t = self.thread_mut(thread);
+        t.asked = Some(id);
+        t.unseen = true;
     }
 
     fn thread_mut(&mut self, id: &str) -> &mut ThreadSummary {
@@ -2428,6 +2460,9 @@ static TERMINALS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 /// The run `--terminals` says it's in.
 const FAKE_BOOT: &str = "fake-boot-1";
 
+/// How a reply to a prompt with "ask me" in it ends.
+const QUESTION: &str = "Should I merge it?";
+
 fn stream_reply(world: Shared, thread: String, prompt: String) {
     let control = {
         let mut w = lock(&world);
@@ -2437,13 +2472,18 @@ fn stream_reply(world: Shared, thread: String, prompt: String) {
         w.streams.insert(thread.clone(), control.clone());
         let t = w.thread_mut(&thread);
         t.status = ThreadStatus::Running;
+        // A new turn answers the question the last one asked.
+        t.asked = None;
         t.started = true;
         w.tell_thread(&thread);
         control
     };
     std::thread::spawn(move || {
+        // "ask me" in the prompt: the turn ends on a question.
+        let asks = prompt.to_lowercase().contains("ask me");
+        let ending = if asks { QUESTION } else { "Done, and **all tests pass**." };
         let reply = format!(
-            "You said: *{prompt}*\n\nHere's what I'd do:\n\n1. Read the code\n2. Make the change\n3. Run `cargo test`\n\n```kotlin\nfun main() = println(\"streamed\")\n```\n\nDone, and **all tests pass**."
+            "You said: *{prompt}*\n\nHere's what I'd do:\n\n1. Read the code\n2. Make the change\n3. Run `cargo test`\n\n```kotlin\nfun main() = println(\"streamed\")\n```\n\n{ending}"
         );
         let id = lock(&world).push_and_tell(
             &thread,
@@ -2505,12 +2545,18 @@ fn stream_reply(world: Shared, thread: String, prompt: String) {
         let t = w.thread_mut(&thread);
         t.status = ThreadStatus::Idle;
         t.unseen = true;
+        let asked = asks && !stopped;
+        t.asked = asked.then_some(id);
         // Each turn fills the window a little more.
         let before = t.context.as_ref().map_or(14_500, |c| c.total_tokens);
         t.context = Some(context(before + 2_400));
         w.tell_thread(&thread);
-        let kind = if stopped { NotificationKind::Failed } else { NotificationKind::Finished };
-        w.notify(&thread, kind, "Done, and all tests pass.");
+        if asked {
+            w.notify(&thread, NotificationKind::Asked, QUESTION);
+        } else {
+            let kind = if stopped { NotificationKind::Failed } else { NotificationKind::Finished };
+            w.notify(&thread, kind, "Done, and all tests pass.");
+        }
     });
 }
 

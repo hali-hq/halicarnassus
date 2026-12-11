@@ -96,6 +96,7 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
@@ -104,6 +105,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -112,6 +114,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.halicarnassus.android.HalApp
 import com.halicarnassus.android.R
 import com.halicarnassus.android.data.ARCHIVED_SEARCH_DEBOUNCE_MS
 import com.halicarnassus.android.data.ArchiveAttempt
@@ -279,8 +282,10 @@ fun ProjectHubScreen(
     }
     // The archive: the Threads tab's Archived view, and archiving from a row.
     val supportsArchive by machine.supportsArchive.collectAsStateWithLifecycle()
-    var archivedView by rememberSaveable { mutableStateOf(false) }
-    val showArchived = archivedView && supportsArchive
+    val threadsView = remember(prefValues, machine.hostId, project) { tabPrefs.view(prefValues, machine.hostId, project) }
+    val selectView: (ThreadsView) -> Unit = { tabPrefs.setView(machine.hostId, project, it) }
+    val showArchived = threadsView == ThreadsView.ARCHIVED && supportsArchive
+    val isDismissed = rememberIsDismissed(machine.hostId)
     val archivedList = remember(machine, project, scope) { ArchivedList(machine, project, scope) }
     var liveActionsFor by rememberSaveable { mutableStateOf<String?>(null) }
     var archivedActionsFor by remember { mutableStateOf<ThreadInfo?>(null) }
@@ -349,7 +354,6 @@ fun ProjectHubScreen(
         if (supportsArchive) {
             ArchiveView(
                 showArchived = showArchived,
-                onShowArchived = { archivedView = it },
                 list = archivedList,
                 revision = machine.archiveRevision,
                 onOpen = { openArchived(it) },
@@ -371,10 +375,11 @@ fun ProjectHubScreen(
             )
         }
     }
-    val threadsAttention = remember(projectInfo, threads) {
+    val threadsAttention = remember(projectInfo, threads, isDismissed) {
         val mine = projectInfo?.let { threadRows(it, threads) }.orEmpty()
         when {
             mine.any { it.thread.needsInput } -> TabAttention.NEEDS_INPUT
+            mine.any { isAsked(it.thread, isDismissed) } -> TabAttention.ASKED
             mine.any { it.thread.unseen } -> TabAttention.UNSEEN
             else -> TabAttention.NONE
         }
@@ -382,6 +387,7 @@ fun ProjectHubScreen(
     val threadsTabLabel = stringResource(R.string.hub_tab_threads)
     val threadsAttentionCd = when (threadsAttention) {
         TabAttention.NEEDS_INPUT -> stringResource(R.string.hub_threads_needs_input)
+        TabAttention.ASKED -> stringResource(R.string.hub_threads_asked)
         TabAttention.UNSEEN -> stringResource(R.string.hub_threads_unseen)
         TabAttention.NONE -> null
     }
@@ -477,6 +483,9 @@ fun ProjectHubScreen(
                                     onOpenDraft = onOpenDraft,
                                     onDiscardDraft = discardDraft,
                                     archive = archiveView,
+                                    view = threadsView,
+                                    onSelectView = selectView,
+                                    isDismissed = isDismissed,
                                 )
                             }
                         } else {
@@ -607,13 +616,16 @@ fun ProjectHubScreen(
         )
     }
     liveActionsFor?.takeIf { supportsArchive }?.let { id ->
+        val thread = threads[id]
         LiveThreadActionsSheet(
-            title = threads[id]?.title ?: stringResource(R.string.untitled_thread),
+            title = thread?.title ?: stringResource(R.string.untitled_thread),
             onArchive = {
                 liveActionsFor = null
                 archiver.archive(id)
             },
             onDismiss = { liveActionsFor = null },
+            // A question it asked: dismiss it here, or bring a dismissed one back.
+            question = rememberQuestionAction(machine.hostId, thread) { liveActionsFor = null },
         )
     }
     archivedActionsFor?.let { thread ->
@@ -750,6 +762,10 @@ private fun ThreadsTab(
     onDiscardDraft: (String) -> Unit,
     /** The Mac's archive, when it offers one. */
     archive: ArchiveView?,
+    view: ThreadsView,
+    onSelectView: (ThreadsView) -> Unit,
+    /** Whether a thread's question was dismissed on this phone. */
+    isDismissed: (ThreadInfo) -> Boolean,
 ) {
     val colors = HalTheme.colors
     val search = rememberTextFieldState()
@@ -768,15 +784,15 @@ private fun ThreadsTab(
                 }
         }
     }
-    var activeOnly by rememberSaveable { mutableStateOf(false) }
+    val now = view == ThreadsView.NOW
     val all = remember(project, threads) { threadRows(project, threads) }
-    val activeCount = remember(all) { all.count(::isActiveRow) }
-    // Nothing left to filter to: show everything again.
-    LaunchedEffect(all, activeCount) { if (all.isNotEmpty() && activeCount == 0) activeOnly = false }
-    val rows = remember(project, threads, query, sort, activeOnly, expandedThreads) {
-        hubThreadRows(project, threads, query, sort, activeOnly, expandedThreads)
+    val rows = remember(project, threads, query, sort, now, expandedThreads) {
+        if (now) emptyList() else hubThreadRows(project, threads, query, sort, expandedThreads)
     }
-    val drafts = remember(newThreadDrafts, query, activeOnly) { hubDraftRows(newThreadDrafts, query, activeOnly) }
+    val nowList = remember(project, threads, query, now, isDismissed) {
+        if (now) nowRows(project, threads, query, startOfToday(), isDismissed) else null
+    }
+    val drafts = remember(newThreadDrafts, query) { hubDraftRows(newThreadDrafts, query) }
     // Under the navigation bar, or the keyboard while searching, whichever is taller.
     val navBottom = WindowInsets.navigationBars.union(WindowInsets.ime).asPaddingValues().calculateBottomPadding()
     LazyColumn(
@@ -784,24 +800,54 @@ private fun ThreadsTab(
         state = listState,
         contentPadding = PaddingValues(bottom = navBottom + bottomRoom),
     ) {
-        if (archive != null) {
-            item(key = "view", contentType = "view") {
-                ThreadsViewSwitch(
-                    archived = showArchived,
-                    onSelect = archive.onShowArchived,
-                    modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 12.dp),
-                )
-            }
+        item(key = "view", contentType = "view") {
+            ThreadsViewSwitch(
+                view = if (showArchived) ThreadsView.ARCHIVED else if (now) ThreadsView.NOW else ThreadsView.ALL,
+                archive = archive != null,
+                onSelect = onSelectView,
+                modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 12.dp),
+            )
         }
         item(key = "search", contentType = "search") {
             SearchField(
                 state = search,
                 placeholder = stringResource(if (showArchived) R.string.hub_search_archived else R.string.hub_search_threads),
-                modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = if (archive != null) 10.dp else 12.dp),
+                modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 10.dp, bottom = if (now) 4.dp else 0.dp),
             )
         }
         if (archive != null && showArchived) {
             archivedItems(archive, query)
+            return@LazyColumn
+        }
+        if (nowList != null) {
+            // Unsent new threads first, as in All.
+            if (drafts.isNotEmpty()) {
+                item(key = "drafts-top", contentType = "divider") {
+                    HorizontalDivider(color = colors.border, modifier = Modifier.padding(top = 10.dp))
+                }
+            }
+            items(drafts, key = { "draft:${it.id}" }, contentType = { "draft" }) { draft ->
+                HubDraftRow(draft, onOpen = { onOpenDraft(draft.id) }, onDiscard = { onDiscardDraft(draft.id) })
+                HorizontalDivider(color = colors.border)
+            }
+            // Nothing needs a look, but there are threads: say so above the older row.
+            if (nowList.groups.isEmpty() && drafts.isEmpty()) {
+                item(key = "empty", contentType = "empty") {
+                    Text(
+                        stringResource(
+                            when {
+                                all.isEmpty() -> R.string.threads_empty
+                                query.isNotBlank() -> R.string.hub_no_matches
+                                else -> R.string.hub_now_empty
+                            },
+                        ),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = colors.textFaint,
+                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 24.dp),
+                    )
+                }
+            }
+            nowItems(nowList, isDismissed, threadDrafts, activeThreadId, archive, onOpenThread, onShowAll = { onSelectView(ThreadsView.ALL) })
             return@LazyColumn
         }
         item(key = "chips", contentType = "chips") {
@@ -826,13 +872,6 @@ private fun ThreadsTab(
                     modifier = Modifier.semantics { contentDescription = sortCd },
                     onClick = onOpenSort,
                 )
-                if (activeCount > 0) {
-                    HubChip(
-                        label = stringResource(R.string.hub_active_filter, activeCount),
-                        selected = activeOnly,
-                        onClick = { activeOnly = !activeOnly },
-                    )
-                }
             }
             HorizontalDivider(color = colors.border)
         }
@@ -845,6 +884,7 @@ private fun ThreadsTab(
                 row = row,
                 draft = threadDrafts[row.thread.id],
                 selected = row.thread.id == activeThreadId,
+                asked = isAsked(row.thread, isDismissed),
                 onToggleFold = { onToggleExpand(row.thread.id, row.isFolded) },
                 onLongPress = archive?.let { a -> { a.onLiveActions(row.thread.id) } },
             ) { onOpenThread(row.thread.id) }
@@ -974,6 +1014,8 @@ private fun HubThreadRow(
     row: ThreadRow,
     draft: String?,
     selected: Boolean = false,
+    /** It asked the user a question they haven't dismissed: the rose mark. */
+    asked: Boolean = false,
     onToggleFold: () -> Unit = {},
     /** Its actions (Archive), on a long press. */
     onLongPress: (() -> Unit)? = null,
@@ -989,9 +1031,10 @@ private fun HubThreadRow(
         selected -> colors.selection
         else -> Color.Transparent
     }
-    val hasStatus = isActiveRow(row)
+    // Background work alone shows as its chips, with no mark.
+    val hasStatus = asked || thread.needsInput || thread.running || thread.unseen || row.subthreadsRollup.hasActivity
     val hasBg = hasBackgroundWork(thread)
-    val hasMeta = thread.needsInput || thread.running || row.subthreadsRollup.hasActivity ||
+    val hasMeta = asked || thread.needsInput || thread.running || row.subthreadsRollup.hasActivity ||
         !thread.branch.isNullOrBlank() || !thread.modelName.isNullOrBlank()
     Column(
         Modifier
@@ -1019,7 +1062,7 @@ private fun HubThreadRow(
             Text(
                 thread.title ?: stringResource(R.string.untitled_thread),
                 style = MaterialTheme.typography.bodyLarge,
-                fontWeight = if (thread.unseen || thread.needsInput) FontWeight.SemiBold else FontWeight.Medium,
+                fontWeight = if (thread.unseen || thread.needsInput || asked) FontWeight.SemiBold else FontWeight.Medium,
                 color = colors.text,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
@@ -1037,7 +1080,7 @@ private fun HubThreadRow(
             )
         }
         if (draft != null) {
-            if (hasMeta) HubThreadMeta(thread, row.subthreadsRollup)
+            if (hasMeta) HubThreadMeta(thread, row.subthreadsRollup, asked)
             Row(
                 Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -1046,7 +1089,7 @@ private fun HubThreadRow(
                 DraftLine(draft, Modifier.weight(1f))
                 if (row.subthreads > 0) SubthreadFoldButton(row, onToggleFold)
                 if (hasBg) BackgroundStatusChips(thread)
-                if (hasStatus) ThreadStatusIcon(thread, size = 16.dp, subthreads = row.subthreadsRollup)
+                if (asked) AskedMark(size = 16.dp) else if (hasStatus) ThreadStatusIcon(thread, size = 16.dp, subthreads = row.subthreadsRollup)
             }
         } else if (hasMeta || hasStatus || hasBg || row.subthreads > 0) {
             Row(
@@ -1055,11 +1098,11 @@ private fun HubThreadRow(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Box(Modifier.weight(1f)) {
-                    if (hasMeta) HubThreadMeta(thread, row.subthreadsRollup)
+                    if (hasMeta) HubThreadMeta(thread, row.subthreadsRollup, asked)
                 }
                 if (row.subthreads > 0) SubthreadFoldButton(row, onToggleFold)
                 if (hasBg) BackgroundStatusChips(thread)
-                if (hasStatus) ThreadStatusIcon(thread, size = 16.dp, subthreads = row.subthreadsRollup)
+                if (asked) AskedMark(size = 16.dp) else if (hasStatus) ThreadStatusIcon(thread, size = 16.dp, subthreads = row.subthreadsRollup)
             }
         }
     }
@@ -1225,11 +1268,12 @@ private fun HubDraftRow(draft: NewThreadDraft, onOpen: () -> Unit, onDiscard: ()
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun HubThreadMeta(thread: ThreadInfo, subthreads: SubthreadCounts = SubthreadCounts()) {
+private fun HubThreadMeta(thread: ThreadInfo, subthreads: SubthreadCounts = SubthreadCounts(), asked: Boolean = false) {
     val colors = HalTheme.colors
     val status = when {
         thread.needsInput -> stringResource(R.string.hub_waiting) to colors.warning
         thread.running -> stringResource(R.string.hub_running) to colors.info
+        asked -> stringResource(R.string.hub_asked) to colors.asked
         subthreads.needsInput > 0 -> stringResource(R.string.hub_subthread_waiting) to colors.warning
         subthreads.working > 0 ->
             pluralStringResource(R.plurals.hub_subthreads_working, subthreads.working, subthreads.working) to colors.info
@@ -1439,10 +1483,9 @@ private fun SortSheet(sort: ThreadSort, onSelect: (ThreadSort) -> Unit, onDismis
 // ---------------------------------------------------------------------------
 // Archived threads
 
-/** The Threads tab's archive: the Active / Archived switch and what the Archived view needs. */
+/** The Threads tab's archive: what the Archived view needs. */
 private class ArchiveView(
     val showArchived: Boolean,
-    val onShowArchived: (Boolean) -> Unit,
     val list: ArchivedList,
     /** Moves when the Mac's archive changed (or the phone reconnected). */
     val revision: StateFlow<Long>,
@@ -1508,12 +1551,22 @@ private fun ArchivedRetry(why: String, onRetry: () -> Unit, modifier: Modifier =
     }
 }
 
-/** Active / Archived: which of the project's threads the tab lists. */
+/** Now / All / Archived (when the Mac keeps an archive): which of the project's threads the tab lists. */
 @Composable
-private fun ThreadsViewSwitch(archived: Boolean, onSelect: (Boolean) -> Unit, modifier: Modifier = Modifier) {
+private fun ThreadsViewSwitch(
+    view: ThreadsView,
+    archive: Boolean,
+    onSelect: (ThreadsView) -> Unit,
+    modifier: Modifier = Modifier,
+) {
     val colors = HalTheme.colors
-    val view = LocalView.current
+    val haptics = LocalView.current
     val shape = HalTheme.shapes.control
+    val options = buildList {
+        add(ThreadsView.NOW to R.string.hub_threads_now)
+        add(ThreadsView.ALL to R.string.hub_threads_all)
+        if (archive) add(ThreadsView.ARCHIVED to R.string.hub_threads_archived)
+    }
     Row(
         modifier
             .fillMaxWidth()
@@ -1525,8 +1578,8 @@ private fun ThreadsViewSwitch(archived: Boolean, onSelect: (Boolean) -> Unit, mo
             .selectableGroup(),
         horizontalArrangement = Arrangement.spacedBy(3.dp),
     ) {
-        for ((value, label) in listOf(false to R.string.hub_threads_active, true to R.string.hub_threads_archived)) {
-            val on = value == archived
+        for ((value, label) in options) {
+            val on = value == view
             Box(
                 Modifier
                     .weight(1f)
@@ -1535,7 +1588,7 @@ private fun ThreadsViewSwitch(archived: Boolean, onSelect: (Boolean) -> Unit, mo
                     .background(if (on) colors.accentSoft else Color.Transparent)
                     .selectable(selected = on, role = Role.Tab) {
                         if (!on) {
-                            HalHaptics.click(view)
+                            HalHaptics.click(haptics)
                             onSelect(value)
                         }
                     },
@@ -1552,6 +1605,100 @@ private fun ThreadsViewSwitch(archived: Boolean, onSelect: (Boolean) -> Unit, mo
                 )
             }
         }
+    }
+}
+
+/**
+ * The Now view's rows: each group under a heading with its count, then one row
+ * saying how many threads are older, which switches to All.
+ */
+private fun LazyListScope.nowItems(
+    list: NowList,
+    isDismissed: (ThreadInfo) -> Boolean,
+    threadDrafts: Map<String, String>,
+    activeThreadId: String?,
+    archive: ArchiveView?,
+    onOpenThread: (String) -> Unit,
+    onShowAll: () -> Unit,
+) {
+    for ((group, rows) in list.groups) {
+        item(key = "now:${group.name}", contentType = "now-heading") {
+            NowHeading(group, rows.size)
+        }
+        items(rows, key = { it.thread.id }, contentType = { "thread" }) { row ->
+            HubThreadRow(
+                row = row,
+                draft = threadDrafts[row.thread.id],
+                selected = row.thread.id == activeThreadId,
+                asked = isAsked(row.thread, isDismissed),
+                onLongPress = archive?.let { a -> { a.onLiveActions(row.thread.id) } },
+            ) { onOpenThread(row.thread.id) }
+            HorizontalDivider(color = HalTheme.colors.border)
+        }
+    }
+    if (list.older > 0) {
+        item(key = "now:older", contentType = "now-older") {
+            NowOlderRow(list.older, onShowAll)
+        }
+    }
+}
+
+@Composable
+private fun NowHeading(group: NowGroup, count: Int) {
+    val colors = HalTheme.colors
+    val (label, color) = when (group) {
+        NowGroup.NEEDS_YOU -> R.string.hub_now_needs_you to colors.warning
+        NowGroup.ASKED -> R.string.hub_now_asked to colors.asked
+        NowGroup.WORKING -> R.string.hub_now_working to colors.info
+        NowGroup.FINISHED -> R.string.hub_now_finished to colors.success
+        NowGroup.TODAY -> R.string.hub_now_today to colors.textFaint
+    }
+    val title = stringResource(label)
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .padding(start = 16.dp, end = 16.dp, top = 18.dp, bottom = 6.dp)
+            .semantics(mergeDescendants = true) { heading() },
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Text(
+            title.uppercase(),
+            style = MaterialTheme.typography.labelMedium,
+            fontWeight = FontWeight.SemiBold,
+            letterSpacing = 0.6.sp,
+            color = color,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f, fill = false).clearAndSetSemantics { contentDescription = title },
+        )
+        Text(count.toString(), style = MaterialTheme.typography.labelMedium, color = colors.textFaint, maxLines = 1)
+    }
+    HorizontalDivider(color = colors.border)
+}
+
+/** "N older threads · Show in All": the Now view's last row. */
+@Composable
+private fun NowOlderRow(count: Int, onShowAll: () -> Unit) {
+    val colors = HalTheme.colors
+    val haptics = LocalView.current
+    val older = pluralStringResource(R.plurals.hub_now_older, count, count)
+    val showAll = stringResource(R.string.hub_now_show_all)
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clickable(role = Role.Button, onClickLabel = showAll) {
+                HalHaptics.click(haptics)
+                onShowAll()
+            }
+            .heightIn(min = 56.dp)
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Text(older, style = MaterialTheme.typography.bodyMedium, color = colors.textMuted, maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+        Text("·", style = MaterialTheme.typography.bodyMedium, color = colors.textFaint, modifier = Modifier.clearAndSetSemantics {})
+        Text(showAll, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold, color = colors.accent, maxLines = 1)
     }
 }
 

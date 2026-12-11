@@ -109,6 +109,13 @@ class ProjectTabPrefs(
         put(threadOrderKey(hostId, project), order?.takeIf { it != default }?.joinToString("\n"))
     }
 
+    /** The Threads tab's view for [project] on [hostId] (Now unless picked). */
+    fun view(values: Map<String, String>, hostId: String, project: String): ThreadsView =
+        ThreadsView.of(values[viewKey(hostId, project)])
+
+    fun setView(hostId: String, project: String, view: ThreadsView) =
+        put(viewKey(hostId, project), view.key.takeIf { view != ThreadsView.NOW })
+
     fun sort(values: Map<String, String>): ThreadSort = ThreadSort.of(values[KEY_SORT])
 
     fun setSort(sort: ThreadSort) = put(KEY_SORT, sort.key.takeIf { sort != ThreadSort.RECENT })
@@ -155,6 +162,7 @@ class ProjectTabPrefs(
         private const val THREAD_ORDER = "thread_order:"
         private const val LAST = "last:"
         private const val EXPANDED = "expanded:"
+        private const val VIEW = "view:"
         private const val OLD_FOLDED = "folded:"
 
         private fun orderKey(hostId: String, project: String) = "$ORDER$hostId:$project"
@@ -162,6 +170,7 @@ class ProjectTabPrefs(
         private fun threadOrderKey(hostId: String, project: String) = "$THREAD_ORDER$hostId:$project"
         private fun lastKey(hostId: String) = "$LAST$hostId"
         private fun expandedKey(hostId: String) = "$EXPANDED$hostId"
+        private fun viewKey(hostId: String, project: String) = "$VIEW$hostId:$project"
 
         /** The Mac a per-Mac key belongs to; `null` for an app-wide one. */
         private fun hostOf(key: String): String? = when {
@@ -170,6 +179,7 @@ class ProjectTabPrefs(
             key.startsWith(THREAD_ORDER) -> key.removePrefix(THREAD_ORDER).substringBefore(':')
             key.startsWith(LAST) -> key.removePrefix(LAST)
             key.startsWith(EXPANDED) -> key.removePrefix(EXPANDED)
+            key.startsWith(VIEW) -> key.removePrefix(VIEW).substringBefore(':')
             else -> null
         }
 

@@ -101,6 +101,9 @@ interface MachineOwner {
     /** A plugin panel action asked to open this conversation on the phone. */
     fun openThread(machine: Machine, threadId: String) {}
 
+    /** The Mac, connected, no longer lists these threads (archived, deleted, or gone while away). */
+    fun threadsGone(machine: Machine, threadIds: List<String>) {}
+
     /**
      * A plugin panel action opened this web page on the phone: in [OpenUrl.panel]
      * (a plugin's phone panel claims the link) or else the browser.
@@ -331,6 +334,9 @@ class Machine internal constructor(
             changes.removedThreads.forEach { next.remove(it) }
             changes.threads.forEach { next[it.id] = it }
             _threads.value = next
+            if (changes.removedThreads.isNotEmpty() && _connection.value is ConnectionState.Connected) {
+                owner.threadsGone(this, changes.removedThreads)
+            }
         }
         if (changes.scenes.isNotEmpty()) {
             val next = LinkedHashMap(_scenes.value)

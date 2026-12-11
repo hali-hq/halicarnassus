@@ -62,12 +62,6 @@ fun threadRows(project: ProjectInfo, all: Map<String, ThreadInfo>): List<ThreadR
     return rows
 }
 
-/** A thread worth a look: waiting on the user, running, or with news they haven't seen. */
-fun isActiveThread(thread: ThreadInfo): Boolean = thread.needsInput || thread.running || thread.unseen
-
-/** A row worth a look: its thread is active ([isActiveThread]), or a subthread waits or works. */
-fun isActiveRow(row: ThreadRow): Boolean = isActiveThread(row.thread) || row.subthreadsRollup.hasActivity
-
 /** Whether an idle thread still has running background subagents or shell commands. */
 fun hasBackgroundWork(thread: ThreadInfo): Boolean =
     !thread.running && (thread.bgAgents > 0 || thread.bgCommands > 0)
@@ -169,25 +163,22 @@ fun updateExpandedThreads(
  * The Project Hub's thread list: the Mac's order with children indented
  * under parents (collapsed by default unless in [expanded], keeping busy
  * threads visible) when nothing narrows or reorders it, else a flat list of
- * the threads matching [query] (and only active ones with [activeOnly],
- * counting a waiting or working subthread as activity) in
- * [sort]'s order.
+ * the threads matching [query] in [sort]'s order.
  */
 fun hubThreadRows(
     project: ProjectInfo,
     all: Map<String, ThreadInfo>,
     query: String,
     sort: ThreadSort,
-    activeOnly: Boolean,
     expanded: Set<String> = emptySet(),
 ): List<ThreadRow> {
     val tree = threadRows(project, all)
-    if (query.isBlank() && !activeOnly && sort == ThreadSort.RECENT) {
+    if (query.isBlank() && sort == ThreadSort.RECENT) {
         return foldThreadRows(tree, expanded) { t ->
             t.needsInput || t.running
         }
     }
-    val flat = tree.filter { threadMatches(it.thread, query) && (!activeOnly || isActiveRow(it)) }
+    val flat = tree.filter { threadMatches(it.thread, query) }
     val recent = compareByDescending<ThreadRow> { it.thread.updatedAt }
     // A thread's own wait or turn first, then one of its subthreads'.
     val sorted = when (sort) {
@@ -236,12 +227,10 @@ fun resolveProjectForThread(thread: ThreadInfo?, projects: List<ProjectInfo>): S
 }
 
 /**
- * The new-thread drafts the Threads tab lists above the threads: none while
- * filtering to active threads (a draft isn't running), else those whose text
- * matches [query], newest first.
+ * The new-thread drafts the Threads tab lists above the threads (in Now and
+ * All alike): those whose text matches [query], newest first.
  */
-fun hubDraftRows(drafts: List<NewThreadDraft>, query: String, activeOnly: Boolean): List<NewThreadDraft> {
-    if (activeOnly) return emptyList()
+fun hubDraftRows(drafts: List<NewThreadDraft>, query: String): List<NewThreadDraft> {
     val q = query.trim()
     return drafts
         .filter { q.isEmpty() || it.text.contains(q, ignoreCase = true) }

@@ -492,6 +492,7 @@ fun ThreadScreen(
                 archiver.archive(threadId)
             },
             onDismiss = { showActions = false },
+            question = rememberQuestionAction(machine.hostId, thread) { showActions = false },
         )
     }
     LaunchedEffect(machine, showNotices) {

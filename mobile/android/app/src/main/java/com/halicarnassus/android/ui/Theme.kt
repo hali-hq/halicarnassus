@@ -136,6 +136,9 @@ data class HalColors(
     val warningCardBg: Color get() = warningSoft.compositeOver(appBg)
     val dangerCardBg: Color get() = dangerSoft.compositeOver(appBg)
     val surfaceOpaque: Color get() = surface.compositeOver(appBg)
+
+    /** A thread that asked the user a question: the rose series color, as the Mac's sidebar marks it. */
+    val asked: Color get() = series[5]
 }
 
 private val DarkSeries = listOf(

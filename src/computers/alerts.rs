@@ -89,6 +89,13 @@ impl Alerts {
                 Posted::Finished,
                 false,
             ),
+            proto::NotificationKind::Asked => (
+                "thread.finished",
+                Level::Info,
+                format!("{title} asked you something on {name}"),
+                Posted::Finished,
+                false,
+            ),
             proto::NotificationKind::Failed => (
                 "thread.finished",
                 Level::Error,
@@ -230,6 +237,21 @@ mod tests {
         alerts.notified(S, "box", &note(proto::NotificationKind::Finished));
         assert_eq!(alerts.withdrawn(S, "t1"), None);
         assert!(matches!(alerts.summary(S, &summary(false, false)), Some(Alert::Withdraw { .. })));
+    }
+
+    #[test]
+    fn a_question_posts_a_finished_alert_with_the_question() {
+        let mut alerts = Alerts::default();
+        let mut n = note(proto::NotificationKind::Asked);
+        n.body = "Should I merge it?".into();
+        let Alert::Post { kind, title, body, sticky, .. } = alerts.notified(S, "box", &n) else {
+            panic!()
+        };
+        assert_eq!(kind, "thread.finished");
+        assert!(title.contains("asked") && !sticky);
+        assert_eq!(body.as_deref(), Some("Should I merge it?"));
+        // Settled like a finished turn: seeing the thread takes it back.
+        assert!(alerts.seen(&qualify(S, "t1")).is_some());
     }
 
     #[test]

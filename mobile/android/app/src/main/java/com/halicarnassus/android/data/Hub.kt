@@ -565,6 +565,12 @@ class Hub(
     /** Told of each Mac unpaired, after it's gone from [machines]: what the app keeps for it goes too. */
     var onUnpaired: ((hostId: String) -> Unit)? = null
 
+    var onThreadsGone: ((hostId: String, threadIds: List<String>) -> Unit)? = null
+
+    override fun threadsGone(machine: Machine, threadIds: List<String>) {
+        onThreadsGone?.invoke(machine.hostId, threadIds)
+    }
+
     /** Forget a Mac: this device must pair with it again. Nothing it sent stays. */
     fun unpair(hostId: String) {
         registry[hostId]?.let(::unpair)

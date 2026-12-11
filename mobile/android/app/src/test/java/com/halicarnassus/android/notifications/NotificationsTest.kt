@@ -25,6 +25,18 @@ class NotificationsTest {
     }
 
     @Test
+    fun questionsHaveTheirOwnSwitch() {
+        val question = NotificationInfo("t1", NotificationKind.FINISHED, "Build", "Merge it?", asked = true)
+        val done = NotificationInfo("t1", NotificationKind.FINISHED, "Build", "Done.")
+        val noFinished = NotificationSettings(enabled = true, finished = false)
+        assertTrue(noFinished.allows(question))
+        assertFalse(noFinished.allows(done))
+        assertFalse(NotificationSettings(enabled = true, asked = false).allows(question))
+        assertFalse(NotificationSettings(enabled = false).allows(question))
+        assertEquals(HalNotifications.CHANNEL_ASKED, pickRemainingChannel(listOf(HalNotifications.CHANNEL_FINISHED, HalNotifications.CHANNEL_ASKED)))
+    }
+
+    @Test
     fun prefsPersistEveryChange() {
         var stored = NotificationSettings()
         val prefs = NotificationPrefs(read = { stored }, write = { stored = it })

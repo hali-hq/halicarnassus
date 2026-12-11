@@ -2,6 +2,8 @@ package com.halicarnassus.android.ui
 
 import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.LiveHelp
+import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Archive
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Unarchive
@@ -143,10 +145,31 @@ fun DeleteArchivedDialog(onConfirm: () -> Unit, onDismiss: () -> Unit) {
     )
 }
 
-/** A live thread's actions (long-press on its row, or its header's menu): Archive. */
+/** The question row of [LiveThreadActionsSheet]: dismiss the question, or show a [dismissed] one again. */
+class QuestionAction(val dismissed: Boolean, val onClick: () -> Unit)
+
+/**
+ * A live thread's actions (long-press on its row, or its header's menu): its
+ * [question]'s, when it asked one, then Archive.
+ */
 @Composable
-fun LiveThreadActionsSheet(title: String, onArchive: () -> Unit, onDismiss: () -> Unit) {
+fun LiveThreadActionsSheet(title: String, onArchive: () -> Unit, onDismiss: () -> Unit, question: QuestionAction? = null) {
     HalSheet(onDismiss, pinned = { SheetHeading(title) }) {
+        question?.let { q ->
+            SheetRow(
+                title = stringResource(if (q.dismissed) R.string.action_mark_asked else R.string.action_dismiss_question),
+                selected = false,
+                icon = { tint ->
+                    Icon(
+                        if (q.dismissed) Icons.AutoMirrored.Outlined.LiveHelp else Icons.Outlined.Close,
+                        null,
+                        tint = tint,
+                        modifier = Modifier.size(18.dp),
+                    )
+                },
+                onClick = q.onClick,
+            )
+        }
         SheetRow(
             title = stringResource(R.string.action_archive_thread),
             selected = false,

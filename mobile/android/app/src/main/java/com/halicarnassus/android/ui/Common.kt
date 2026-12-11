@@ -36,6 +36,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.outlined.HelpOutline
+import androidx.compose.material.icons.automirrored.outlined.LiveHelp
 import androidx.compose.material.icons.automirrored.outlined.ViewSidebar
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.CloudOff
@@ -598,6 +599,19 @@ fun ThreadStatusIcon(
                 modifier = Modifier.size(iconSize),
             )
         }
+    }
+}
+
+/** Rose speech bubble with a question mark: the thread's last turn asked the user something. */
+@Composable
+fun AskedMark(modifier: Modifier = Modifier, size: Dp = 22.dp) {
+    Box(modifier.size(size), contentAlignment = Alignment.Center) {
+        Icon(
+            Icons.AutoMirrored.Outlined.LiveHelp,
+            contentDescription = stringResource(R.string.cd_asked),
+            tint = HalTheme.colors.asked,
+            modifier = Modifier.size(if (size <= 16.dp) 14.dp else 16.dp),
+        )
     }
 }
 

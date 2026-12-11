@@ -58,7 +58,7 @@ internal val FloatingBarGap = 12.dp
 internal val FloatingBarPanelRoom = 92.dp
 
 /** Attention dot shown on a bottom tab's icon (e.g. Threads or Projects). */
-internal enum class TabAttention { NONE, NEEDS_INPUT, UNSEEN }
+internal enum class TabAttention { NONE, NEEDS_INPUT, ASKED, UNSEEN }
 
 /** One tab in [FloatingTabBar], [MoreTabsSheet], or [CustomizeTabsSheet]. */
 @Immutable
@@ -198,7 +198,13 @@ private fun RowScope.TabSlot(
                         .background(behind)
                         .padding(1.5.dp)
                         .clip(HalTheme.shapes.pill)
-                        .background(if (attention == TabAttention.NEEDS_INPUT) colors.warning else colors.success),
+                        .background(
+                            when (attention) {
+                                TabAttention.NEEDS_INPUT -> colors.warning
+                                TabAttention.ASKED -> colors.asked
+                                else -> colors.success
+                            },
+                        ),
                 )
             }
         }

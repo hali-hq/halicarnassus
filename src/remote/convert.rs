@@ -1288,9 +1288,16 @@ pub fn turn_finished(thread: &Thread, project: &str) -> Option<proto::Notificati
         ItemKind::Assistant { text, .. } if !text.trim().is_empty() => Some(text.as_str()),
         _ => None,
     });
-    let (kind, body) = match failed {
-        Some(err) => (proto::NotificationKind::Failed, err),
-        None => (proto::NotificationKind::Finished, reply.unwrap_or("Done.").to_owned()),
+    // The turn ended on a question (`Thread::asked` is set by the result
+    // that ends the turn, before this runs): tell it as one, in its words.
+    let question = thread.asked().and_then(|id| match &thread.item(id)?.kind {
+        ItemKind::Assistant { text, .. } => crate::asks::question(text).map(str::to_owned),
+        _ => None,
+    });
+    let (kind, body) = match (failed, question) {
+        (Some(err), _) => (proto::NotificationKind::Failed, err),
+        (None, Some(question)) => (proto::NotificationKind::Asked, question),
+        (None, None) => (proto::NotificationKind::Finished, reply.unwrap_or("Done.").to_owned()),
     };
     Some(proto::Notification {
         thread: thread.id.clone(),
@@ -2098,6 +2105,32 @@ mod tests {
         thread = Thread::from_snapshot(snap);
         assert!(turn_finished(&thread, "repo").is_some());
         assert!(needs_input(&thread, 3, "repo").is_some());
+
+        // A turn that ended on a question is told as one, in its words; a
+        // flag left on a message that doesn't ask falls back to finished.
+        let encoded = crate::store::encode_thread(&thread.snapshot().unwrap()).unwrap();
+        // What a thread whose turn ended on a question tells the phone.
+        let told = |asked: Option<u64>| {
+            let mut snap =
+                serde_json::from_slice::<crate::store::ThreadSnapshot>(&encoded).unwrap();
+            let question = "Tests pass.\n\nShould I merge it?";
+            snap.items = vec![
+                user_item(1, None),
+                mk_item(2, ItemKind::Assistant { text: question.into(), streaming: false }),
+            ];
+            let mut t = Thread::from_snapshot(snap);
+            t.set_asked_for_test(asked);
+            let told = turn_finished(&t, "repo").unwrap();
+            drop(t);
+            told
+        };
+        assert_eq!(told(None).kind, proto::NotificationKind::Finished);
+        let n = told(Some(2));
+        assert_eq!(
+            (n.kind, n.body.as_str()),
+            (proto::NotificationKind::Asked, "Should I merge it?")
+        );
+        assert_eq!(told(Some(1)).kind, proto::NotificationKind::Finished);
 
         // Background thread suppresses `turn_finished`, but still alerts on `needs_input`.
         thread.init_background(true);
