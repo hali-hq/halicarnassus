@@ -87,7 +87,9 @@ pub struct KvDirty {
 
 impl KvDirty {
     pub const NONE: Self = Self { main: false, cache: false };
+    #[cfg(test)]
     pub const MAIN: Self = Self { main: true, cache: false };
+    #[cfg(test)]
     pub const CACHE: Self = Self { main: false, cache: true };
     pub const ALL: Self = Self { main: true, cache: true };
 

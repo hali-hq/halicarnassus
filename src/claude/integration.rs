@@ -1,4 +1,6 @@
-//! Claude Code's package manifest, CLI hooks and MCP configuration for Hal.
+//! Claude Code's skills manifest, CLI hooks and permission rules for Hal, as the deprecated
+//! `HalTools::claude_settings` (an older `hal.claude` reads it; the current
+//! one builds the same settings itself, `plugins/claude/src/hal_settings.rs`).
 use crate::{
     plugins::{
         hal_rules,
@@ -7,6 +9,9 @@ use crate::{
     thread::PermissionRules,
 };
 
+/// The skills folder's `.claude-plugin/plugin.json`. `hal.claude` writes the
+/// same bytes as it launches (`hal_settings::MANIFEST`); the host writes it
+/// too, for an older `hal.claude`. Remove with `claude_settings`.
 pub(crate) fn manifest() -> String {
     format!(
         "{{\n  \"name\": \"halicarnassus\",\n  \"version\": {:?},\n  \"description\": \"Change the \
@@ -15,11 +20,9 @@ pub(crate) fn manifest() -> String {
     )
 }
 
-/// Permission rules for this install's `hal`, written exactly as the skill
-/// tells Claude to run it (same path, same quoting), so they match wherever
-/// the app was launched from.
-fn hal_permission_rules() -> Vec<String> {
-    let hal = quote(&cli_path());
+/// Permission rules for `hal` (the CLI's path, quoted as the skill tells
+/// Claude to run it), so they match wherever the app was launched from.
+fn hal_permission_rules(hal: &str) -> Vec<String> {
     hal_rules::PREAPPROVED.iter().map(|command| format!("Bash({hal} {command}:*)")).collect()
 }
 
@@ -35,16 +38,20 @@ fn hal_permission_rules() -> Vec<String> {
 /// ([`hal_rules::for_claude`]): Claude Code merges them with the user's
 /// settings, and a deny wins over any allow.
 pub fn session_settings(rules: &PermissionRules) -> String {
-    let hal = quote(&cli_path());
+    settings_for(rules, &quote(&cli_path()))
+}
+
+/// [`session_settings`] for the CLI at `hal` (quoted for the shell).
+fn settings_for(rules: &PermissionRules, hal: &str) -> String {
     let hook = |name: &str| serde_json::json!([{ "type": "command", "command": format!("{hal} hook {name}"), "timeout": 10 }]);
-    let mut allow = hal_permission_rules();
-    allow.extend(hal_rules::for_claude(&rules.allow, &hal));
+    let mut allow = hal_permission_rules(hal);
+    allow.extend(hal_rules::for_claude(&rules.allow, hal));
     let mut permissions = serde_json::json!({ "allow": allow });
     if !rules.deny.is_empty() {
-        permissions["deny"] = serde_json::json!(hal_rules::for_claude(&rules.deny, &hal));
+        permissions["deny"] = serde_json::json!(hal_rules::for_claude(&rules.deny, hal));
     }
     if !rules.ask.is_empty() {
-        permissions["ask"] = serde_json::json!(hal_rules::for_claude(&rules.ask, &hal));
+        permissions["ask"] = serde_json::json!(hal_rules::for_claude(&rules.ask, hal));
     }
     serde_json::json!({
         "permissions": permissions,
@@ -65,7 +72,8 @@ mod tests {
 
     #[test]
     fn permission_rules_cover_routine_commands_only() {
-        let rules = hal_permission_rules();
+        let hal = quote(&cli_path());
+        let rules = hal_permission_rules(&hal);
         let has = |command: &str| rules.iter().any(|r| r.ends_with(&format!(" {command}:*)")));
         for command in ["restart", "build", "ui", "click", "keys", "status", "views"] {
             assert!(has(command), "{command} should be pre-approved");
@@ -75,7 +83,57 @@ mod tests {
         {
             assert!(!has(command), "{command} must still ask");
         }
-        assert!(rules.iter().all(|r| r.starts_with("Bash(") && r.contains(&quote(&cli_path()))));
+        assert!(rules.iter().all(|r| r.starts_with("Bash(") && r.contains(&hal)));
+    }
+
+    /// `hal.claude` builds these settings itself now; its test reads the
+    /// same file and must come to the same JSON. A thread with no rules of
+    /// its own, and one with allow, deny and ask rules (`hal(…)` ones
+    /// among them), for a CLI path that needs quoting.
+    #[test]
+    fn the_claude_plugin_fixture_matches() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("plugins/claude/tests/hal-settings.json");
+        let hal = "/Applications/Hal App.app/Contents/MacOS/hal";
+        let own = |list: &[&str]| list.iter().map(|r| (*r).to_owned()).collect();
+        let cases = [
+            PermissionRules::default(),
+            PermissionRules {
+                allow: own(&[
+                    "hal(thread send)",
+                    "Bash(hal merge:*)",
+                    "Read",
+                    "Read",
+                    "mcp__hal__hal",
+                    "hal(x:*)",
+                    "hal()",
+                    "hal(*)",
+                    "Bash(hal whoami)",
+                    "  hal( thread   show )  ",
+                    "hal(thread send)",
+                ]),
+                deny: own(&["hal", "Bash(git push:*)"]),
+                ask: own(&["mcp__hal__hal(grant)", "hal(thread se*)"]),
+            },
+        ];
+        let fixture = serde_json::json!({
+            "hal": hal,
+            "preapproved": hal_rules::PREAPPROVED,
+            "cases": cases.iter().map(|rules| serde_json::json!({
+                "rules": rules,
+                "settings": serde_json::from_str::<serde_json::Value>(
+                    &settings_for(rules, &quote(std::path::Path::new(hal))),
+                ).unwrap(),
+            })).collect::<Vec<_>>(),
+        });
+        if std::env::var_os("HAL_WRITE_FIXTURES").is_some() {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, serde_json::to_string_pretty(&fixture).unwrap() + "\n").unwrap();
+            return;
+        }
+        let on_disk: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(fixture, on_disk, "run with HAL_WRITE_FIXTURES=1 if that's on purpose");
     }
 
     #[test]

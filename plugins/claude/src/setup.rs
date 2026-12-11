@@ -78,7 +78,7 @@ persist!(Relaunch { live, prefs, rest, cwd, env });
 impl Relaunch {
     /// The command that starts it.
     pub(super) fn command(&self) -> Vec<String> {
-        provider::claude_command_with(&self.prefs, self.live.args(self.rest.clone()), None)
+        provider::claude_command_with(&self.prefs, self.live.args(self.rest.clone()), None, None)
     }
 }
 

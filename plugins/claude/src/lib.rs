@@ -10,6 +10,7 @@
 //! control request's number. A fresh instance carries on from there.
 
 mod accounts;
+mod hal_settings;
 mod imports;
 mod protocol;
 mod provider;
@@ -264,7 +265,8 @@ fn rest(config: &StartRequest) -> Vec<String> {
     flag("--plugin-dir", &config.hal.skills_dir);
     // The app's own `hal` commands that are safe to run unasked, hooks, and the
     // thread's `CLAUDE_CODE_*` variables (see `settings_with_env`).
-    flag("--settings", &settings_with_env(config.hal.claude_settings.as_deref(), &config.env));
+    let settings = hal_settings::session_settings(&config.hal);
+    flag("--settings", &settings_with_env(settings.as_deref(), &config.env));
     if config.resume.is_some() && config.fork_session {
         cmd.push("--fork-session".into());
     }
@@ -451,6 +453,7 @@ impl Claude {
             &prefs,
             args,
             prep.as_ref().map(|(prep, _)| prep),
+            config.hal.skills_dir.as_deref(),
         ))
         .cwd(&config.cwd);
         for (k, v) in &env {
@@ -754,6 +757,7 @@ impl Claude {
             .map(str::to_owned)
             .into(),
             None,
+            None,
         );
         let usage = self.usage.entry(account.to_owned()).or_default();
         if let Err(err) = Spawn::new(cmd).cwd(&hal_sdk::process::temp_dir()).start(&id) {
@@ -788,6 +792,7 @@ impl Claude {
             ["-p", "/usage", "--output-format", "json", "--no-session-persistence"]
                 .map(str::to_owned)
                 .into(),
+            None,
             None,
         );
         let usage = self.usage.entry(account.to_owned()).or_default();

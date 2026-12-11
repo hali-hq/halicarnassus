@@ -45,20 +45,45 @@ impl Prefs {
 /// With a prep, the launch script first makes its generated plugin folder
 /// ([`MAKE_DIR`]) and passes it as `--plugin-dir` only if it did.
 pub(super) fn claude_command(args: Vec<String>, prep: Option<&imports::Prep>) -> Vec<String> {
-    claude_command_with(&Prefs::current(), args, prep)
+    claude_command_with(&Prefs::current(), args, prep, None)
 }
 
-/// [`claude_command`] with these preferences.
+/// [`claude_command`] with these preferences. With `skills` (the app's
+/// skills folder, which `args` pass as `--plugin-dir`), the launch script
+/// first writes its manifest ([`skills_manifest`]).
 pub(super) fn claude_command_with(
     prefs: &Prefs,
     args: Vec<String>,
     prep: Option<&imports::Prep>,
+    skills: Option<&str>,
 ) -> Vec<String> {
     command_with_prefs(
         args,
         prefs.config_dir.clone(),
         prefs.cache_1h,
         prep.map_or(("", "", ""), |p| (p.dir.as_str(), p.bind_cwd(), p.token.as_str())),
+        skills.unwrap_or_default(),
+    )
+}
+
+/// Part of the launch script: with the app's skills folder in `$6`, writes
+/// its `.claude-plugin/plugin.json` ([`hal_settings::MANIFEST`]) unless it
+/// holds that already. Written aside and moved into place, so a session
+/// starting at the same time reads the old file or the new one. If it can't
+/// be written, `claude` starts all the same.
+fn skills_manifest() -> String {
+    let manifest = hal_settings::MANIFEST;
+    format!(
+        r#"skills=$6
+if [ -n "$skills" ]; then
+  manifest='{manifest}'
+  file=$skills/.claude-plugin/plugin.json
+  if [ "$(/bin/cat -- "$file" 2>/dev/null)" != "$manifest" ]; then
+    {{ /bin/mkdir -p -- "$skills/.claude-plugin" && printf '%s\n' "$manifest" > "$file.$$" && /bin/mv -f -- "$file.$$" "$file"; }} 2>/dev/null \
+      || {{ /bin/rm -f -- "$file.$$"; echo 'hal: the app skills package manifest could not be written' >&2; }}
+  fi
+fi
+"#
     )
 }
 
@@ -75,21 +100,30 @@ shift 2
 
 /// `imports`: the generated folder, the folder the process must run in for
 /// it, and its token ([`MAKE_DIR`]'s `$3`, `$4` and `$5`; empty for none).
+/// `skills`: the app's skills folder ([`skills_manifest`]'s `$6`; empty for
+/// none).
 fn command_with_prefs(
     args: Vec<String>,
     chosen: String,
     cache_1h: bool,
     imports: (&str, &str, &str),
+    skills: &str,
 ) -> Vec<String> {
+    let skills_manifest = skills_manifest();
     let script = format!(
-        r#"{MAKE_DIR}unset CLAUDECODE CLAUDE_CODE_ENTRYPOINT
+        r#"{MAKE_DIR}{skills_manifest}unset CLAUDECODE CLAUDE_CODE_ENTRYPOINT
 bin=$({LOCATE}) || {{ echo 'Claude Code CLI not found.' >&2; exit 127; }}
-{PROFILE}shift 3
+{PROFILE}shift 4
 if [ -n "$made" ]; then set -- "$@" --plugin-dir "$imports"; fi
 exec "$bin" "$@""#
     );
     let mut cmd = with_prefs(script, Vec::new(), chosen, cache_1h);
-    cmd.extend([imports.0.to_owned(), imports.1.to_owned(), imports.2.to_owned()]);
+    cmd.extend([
+        imports.0.to_owned(),
+        imports.1.to_owned(),
+        imports.2.to_owned(),
+        skills.to_owned(),
+    ]);
     cmd.extend(args);
     cmd
 }
@@ -362,21 +396,23 @@ impl Claude {
                 .map(str::to_owned)
                 .into();
         let given = imports.filter(|i| cwd.is_some() && !i.skills.is_empty());
+        let mut skills = None;
         let prep = given.and_then(|imports| {
             let (dir, token) = self.imports_dir('p')?;
             // The app's skills too, so their names are reserved as in a
             // session.
             if let Some(builtin) = host::kv_get(SKILLS_DIR) {
-                args.extend(["--plugin-dir".to_owned(), builtin]);
+                args.extend(["--plugin-dir".to_owned(), builtin.clone()]);
+                skills = Some(builtin);
             }
             let (mut prep, ask) = imports::Prep::new(dir, imports);
             prep.token = token;
             Some((prep, ask))
         });
         let prefs = Prefs::for_account(Some(&account));
-        let spawn =
-            Spawn::new(claude_command_with(&prefs, args, prep.as_ref().map(|(prep, _)| prep)))
-                .cwd(&cwd.clone().unwrap_or_else(hal_sdk::process::temp_dir));
+        let prep_ref = prep.as_ref().map(|(prep, _)| prep);
+        let spawn = Spawn::new(claude_command_with(&prefs, args, prep_ref, skills.as_deref()))
+            .cwd(&cwd.clone().unwrap_or_else(hal_sdk::process::temp_dir));
         if let Err(err) = spawn.start(&id) {
             if cwd.is_none() {
                 self.probe_ended();
@@ -610,6 +646,7 @@ mod tests {
                 chosen.into(),
                 cache,
                 ("", "", ""),
+                "",
             );
             let result = std::process::Command::new(&cmd[0])
                 .args(&cmd[1..])
@@ -645,6 +682,58 @@ mod tests {
         dir
     }
 
+    /// The app's skills folder gets its `plugin.json` before `claude`
+    /// starts: written when missing or different, left alone when it's the
+    /// same, and `claude` starts all the same when it can't be written.
+    #[test]
+    #[cfg(unix)]
+    fn the_launch_writes_the_skills_manifest() {
+        let base = scratch("manifest");
+        let run = |skills: &str| {
+            let args = ["-c", r#"printf '%s|' "$@""#, "probe", "x"];
+            let cmd = command_with_prefs(
+                args.map(str::to_owned).into(),
+                String::new(),
+                false,
+                ("", "", ""),
+                skills,
+            );
+            let out = std::process::Command::new(&cmd[0])
+                .args(&cmd[1..])
+                .current_dir(&base)
+                .env("CLAUDE_BIN", "/bin/sh")
+                .output()
+                .unwrap();
+            (out.status.success(), String::from_utf8(out.stdout).unwrap())
+        };
+        let skills = base.join("agent-skills");
+        let path = skills.join(".claude-plugin/plugin.json");
+        let expected = format!("{}\n", super::hal_settings::MANIFEST);
+        // As the app wrote it before: the same file for the CLI.
+        assert!(expected.starts_with("{\n  \"name\": \"halicarnassus\",\n  \"version\": "));
+        assert!(expected.ends_with(
+            "\"description\": \"Change the Halicarnassus app from inside it: create and customize \
+             its plugins.\"\n}\n"
+        ));
+        assert_eq!(run(skills.to_str().unwrap()), (true, "x|".to_owned()));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+        // An older one is replaced; nothing else is left in the folder.
+        std::fs::write(&path, "{}").unwrap();
+        run(skills.to_str().unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+        let names: Vec<_> = std::fs::read_dir(path.parent().unwrap()).unwrap().collect();
+        assert_eq!(names.len(), 1);
+        // None given: nothing written (not in the folder it runs in either).
+        assert_eq!(run(""), (true, "x|".to_owned()));
+        assert!(!base.join(".claude-plugin").exists());
+        // Can't be written (a file where the folder goes): it still starts.
+        let blocked = base.join("blocked");
+        std::fs::create_dir_all(&blocked).unwrap();
+        std::fs::write(blocked.join(".claude-plugin"), "").unwrap();
+        assert_eq!(run(blocked.to_str().unwrap()), (true, "x|".to_owned()));
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
     #[test]
     #[cfg(unix)]
     fn the_launch_passes_the_generated_plugin_only_when_it_made_it() {
@@ -656,6 +745,7 @@ mod tests {
                 String::new(),
                 false,
                 (imports, bind, "0123456789abcdef"),
+                "",
             );
             let out = std::process::Command::new(&cmd[0])
                 .args(&cmd[1..])

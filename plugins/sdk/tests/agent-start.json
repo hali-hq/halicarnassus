@@ -29,6 +29,9 @@
     },
     "skills_dir": "/skills",
     "claude_settings": "{}",
+    "preapproved": [
+      "thread list"
+    ],
     "imported_skills": {
       "version": 1,
       "generation": 3,

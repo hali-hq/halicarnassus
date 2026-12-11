@@ -119,6 +119,10 @@ impl StartConfig {
                 skills_dir: builtin.map(|dir| dir.display().to_string()),
                 claude_settings: (provider == CLAUDE)
                     .then(|| crate::claude::integration::session_settings(&self.hal.rules)),
+                preapproved: crate::plugins::hal_rules::PREAPPROVED
+                    .iter()
+                    .map(|command| (*command).to_owned())
+                    .collect(),
                 imported_skills,
             },
         }
@@ -245,5 +249,40 @@ mod tests {
         assert_eq!(sent.version, IMPORTED_SKILLS_VERSION);
         // Others get none.
         assert!(config.request(CLAUDE).hal.imported_skills.is_none());
+    }
+
+    /// `hal.claude` builds its settings from the rules and the pre-approved
+    /// commands; an older one still reads `claude_settings`, so it launches
+    /// with its hooks.
+    #[test]
+    fn claude_gets_its_settings_both_ways() {
+        let rules = crate::thread::PermissionRules {
+            deny: vec!["hal(thread send)".into()],
+            ..Default::default()
+        };
+        let config = StartConfig {
+            provider: CLAUDE.into(),
+            cwd: "/tmp/example-app".into(),
+            model: None,
+            effort: None,
+            permission_mode: PermissionMode::Auto,
+            resume: None,
+            fork_session: false,
+            resume_at: None,
+            worktree: None,
+            account: None,
+            append_system_prompt: None,
+            env: Vec::new(),
+            hal: HalIntegration { thread: "t".into(), rules: rules.clone() },
+            skills: None,
+        };
+        let hal = config.request(CLAUDE).hal;
+        assert_eq!(hal.rules, rules);
+        assert_eq!(hal.preapproved, crate::plugins::hal_rules::PREAPPROVED);
+        let settings = hal.claude_settings.expect("sent for older plugins");
+        assert_eq!(settings, crate::claude::integration::session_settings(&rules));
+        assert!(settings.contains(" hook hal-tool"));
+        // Another provider gets no Claude settings.
+        assert_eq!(config.request("hal.codex").hal.claude_settings, None);
     }
 }

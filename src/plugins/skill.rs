@@ -80,6 +80,8 @@ impl Plan {
     fn apply(self) {
         let dir = self.dir;
         let files = [
+            // Remove with `claude_settings`: `hal.claude` writes the same bytes
+            // as it launches; this is for an older one.
             (dir.join(".claude-plugin/plugin.json"), self.manifest),
             (dir.join("skills/ui-plugins/SKILL.md"), self.skill),
         ];

@@ -1,0 +1,214 @@
+{
+  "hal": "/Applications/Hal App.app/Contents/MacOS/hal",
+  "preapproved": [
+    "whoami",
+    "query",
+    "models",
+    "quota",
+    "status",
+    "panels",
+    "commands",
+    "processes",
+    "log",
+    "notify",
+    "notifications",
+    "ui",
+    "build",
+    "restart",
+    "update",
+    "click",
+    "keys",
+    "input",
+    "focus",
+    "run",
+    "screenshot",
+    "thread list",
+    "thread show",
+    "thread wait",
+    "views",
+    "browser list",
+    "browser read",
+    "browser screenshot",
+    "mouse",
+    "modifiers",
+    "call"
+  ],
+  "cases": [
+    {
+      "rules": {},
+      "settings": {
+        "permissions": {
+          "allow": [
+            "Bash('/Applications/Hal App.app/Contents/MacOS/hal' whoami:*)",
+            "Bash('/Applications/Hal App.app/Contents/MacOS/hal' query:*)",
+            "Bash('/Applications/Hal App.app/Contents/MacOS/hal' models:*)",
+            "Bash('/Applications/Hal App.app/Contents/MacOS/hal' quota:*)",
+            "Bash('/Applications/Hal App.app/Contents/MacOS/hal' status:*)",
+            "Bash('/Applications/Hal App.app/Contents/MacOS/hal' panels:*)",
+            "Bash('/Applications/Hal App.app/Contents/MacOS/hal' commands:*)",
+            "Bash('/Applications/Hal App.app/Contents/MacOS/hal' processes:*)",
+            "Bash('/Applications/Hal App.app/Contents/MacOS/hal' log:*)",
+            "Bash('/Applications/Hal App.app/Contents/MacOS/hal' notify:*)",
+            "Bash('/Applications/Hal App.app/Contents/MacOS/hal' notifications:*)",
+            "Bash('/Applications/Hal App.app/Contents/MacOS/hal' ui:*)",
+            "Bash('/Applications/Hal App.app/Contents/MacOS/hal' build:*)",
+            "Bash('/Applications/Hal App.app/Contents/MacOS/hal' restart:*)",
+            "Bash('/Applications/Hal App.app/Contents/MacOS/hal' update:*)",
+            "Bash('/Applications/Hal App.app/Contents/MacOS/hal' click:*)",
+            "Bash('/Applications/Hal App.app/Contents/MacOS/hal' keys:*)",
+            "Bash('/Applications/Hal App.app/Contents/MacOS/hal' input:*)",
+            "Bash('/Applications/Hal App.app/Contents/MacOS/hal' focus:*)",
+            "Bash('/Applications/Hal App.app/Contents/MacOS/hal' run:*)",
+            "Bash('/Applications/Hal App.app/Contents/MacOS/hal' screenshot:*)",
+            "Bash('/Applications/Hal App.app/Contents/MacOS/hal' thread list:*)",
+            "Bash('/Applications/Hal App.app/Contents/MacOS/hal' thread show:*)",
+            "Bash('/Applications/Hal App.app/Contents/MacOS/hal' thread wait:*)",
+            "Bash('/Applications/Hal App.app/Contents/MacOS/hal' views:*)",
+            "Bash('/Applications/Hal App.app/Contents/MacOS/hal' browser list:*)",
+            "Bash('/Applications/Hal App.app/Contents/MacOS/hal' browser read:*)",
+            "Bash('/Applications/Hal App.app/Contents/MacOS/hal' browser screenshot:*)",
+            "Bash('/Applications/Hal App.app/Contents/MacOS/hal' mouse:*)",
+            "Bash('/Applications/Hal App.app/Contents/MacOS/hal' modifiers:*)",
+            "Bash('/Applications/Hal App.app/Contents/MacOS/hal' call:*)"
+          ]
+        },
+        "showThinkingSummaries": true,
+        "hooks": {
+          "PreToolUse": [
+            {
+              "matcher": "SendMessage",
+              "hooks": [
+                {
+                  "type": "command",
+                  "command": "'/Applications/Hal App.app/Contents/MacOS/hal' hook send-message",
+                  "timeout": 10
+                }
+              ]
+            },
+            {
+              "matcher": "mcp__hal__hal",
+              "hooks": [
+                {
+                  "type": "command",
+                  "command": "'/Applications/Hal App.app/Contents/MacOS/hal' hook hal-tool",
+                  "timeout": 10
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "rules": {
+        "allow": [
+          "hal(thread send)",
+          "Bash(hal merge:*)",
+          "Read",
+          "Read",
+          "mcp__hal__hal",
+          "hal(x:*)",
+          "hal()",
+          "hal(*)",
+          "Bash(hal whoami)",
+          "  hal( thread   show )  ",
+          "hal(thread send)"
+        ],
+        "deny": [
+          "hal",
+          "Bash(git push:*)"
+        ],
+        "ask": [
+          "mcp__hal__hal(grant)",
+          "hal(thread se*)"
+        ]
+      },
+      "settings": {
+        "permissions": {
+          "allow": [
+            "Bash('/Applications/Hal App.app/Contents/MacOS/hal' whoami:*)",
+            "Bash('/Applications/Hal App.app/Contents/MacOS/hal' query:*)",
+            "Bash('/Applications/Hal App.app/Contents/MacOS/hal' models:*)",
+            "Bash('/Applications/Hal App.app/Contents/MacOS/hal' quota:*)",
+            "Bash('/Applications/Hal App.app/Contents/MacOS/hal' status:*)",
+            "Bash('/Applications/Hal App.app/Contents/MacOS/hal' panels:*)",
+            "Bash('/Applications/Hal App.app/Contents/MacOS/hal' commands:*)",
+            "Bash('/Applications/Hal App.app/Contents/MacOS/hal' processes:*)",
+            "Bash('/Applications/Hal App.app/Contents/MacOS/hal' log:*)",
+            "Bash('/Applications/Hal App.app/Contents/MacOS/hal' notify:*)",
+            "Bash('/Applications/Hal App.app/Contents/MacOS/hal' notifications:*)",
+            "Bash('/Applications/Hal App.app/Contents/MacOS/hal' ui:*)",
+            "Bash('/Applications/Hal App.app/Contents/MacOS/hal' build:*)",
+            "Bash('/Applications/Hal App.app/Contents/MacOS/hal' restart:*)",
+            "Bash('/Applications/Hal App.app/Contents/MacOS/hal' update:*)",
+            "Bash('/Applications/Hal App.app/Contents/MacOS/hal' click:*)",
+            "Bash('/Applications/Hal App.app/Contents/MacOS/hal' keys:*)",
+            "Bash('/Applications/Hal App.app/Contents/MacOS/hal' input:*)",
+            "Bash('/Applications/Hal App.app/Contents/MacOS/hal' focus:*)",
+            "Bash('/Applications/Hal App.app/Contents/MacOS/hal' run:*)",
+            "Bash('/Applications/Hal App.app/Contents/MacOS/hal' screenshot:*)",
+            "Bash('/Applications/Hal App.app/Contents/MacOS/hal' thread list:*)",
+            "Bash('/Applications/Hal App.app/Contents/MacOS/hal' thread show:*)",
+            "Bash('/Applications/Hal App.app/Contents/MacOS/hal' thread wait:*)",
+            "Bash('/Applications/Hal App.app/Contents/MacOS/hal' views:*)",
+            "Bash('/Applications/Hal App.app/Contents/MacOS/hal' browser list:*)",
+            "Bash('/Applications/Hal App.app/Contents/MacOS/hal' browser read:*)",
+            "Bash('/Applications/Hal App.app/Contents/MacOS/hal' browser screenshot:*)",
+            "Bash('/Applications/Hal App.app/Contents/MacOS/hal' mouse:*)",
+            "Bash('/Applications/Hal App.app/Contents/MacOS/hal' modifiers:*)",
+            "Bash('/Applications/Hal App.app/Contents/MacOS/hal' call:*)",
+            "Bash('/Applications/Hal App.app/Contents/MacOS/hal' thread send:*)",
+            "Bash(hal merge:*)",
+            "Bash('/Applications/Hal App.app/Contents/MacOS/hal' merge:*)",
+            "Read",
+            "mcp__hal__hal",
+            "Bash('/Applications/Hal App.app/Contents/MacOS/hal':*)",
+            "Bash('/Applications/Hal App.app/Contents/MacOS/hal' x:*)",
+            "mcp__hal__hal",
+            "Bash('/Applications/Hal App.app/Contents/MacOS/hal':*)",
+            "mcp__hal__hal",
+            "Bash('/Applications/Hal App.app/Contents/MacOS/hal':*)",
+            "Bash(hal whoami)",
+            "Bash('/Applications/Hal App.app/Contents/MacOS/hal' whoami)",
+            "Bash('/Applications/Hal App.app/Contents/MacOS/hal' thread show:*)",
+            "Bash('/Applications/Hal App.app/Contents/MacOS/hal' thread send:*)"
+          ],
+          "deny": [
+            "mcp__hal__hal",
+            "Bash('/Applications/Hal App.app/Contents/MacOS/hal':*)",
+            "Bash(git push:*)"
+          ],
+          "ask": [
+            "Bash('/Applications/Hal App.app/Contents/MacOS/hal' grant:*)",
+            "Bash('/Applications/Hal App.app/Contents/MacOS/hal' thread se*)"
+          ]
+        },
+        "showThinkingSummaries": true,
+        "hooks": {
+          "PreToolUse": [
+            {
+              "matcher": "SendMessage",
+              "hooks": [
+                {
+                  "type": "command",
+                  "command": "'/Applications/Hal App.app/Contents/MacOS/hal' hook send-message",
+                  "timeout": 10
+                }
+              ]
+            },
+            {
+              "matcher": "mcp__hal__hal",
+              "hooks": [
+                {
+                  "type": "command",
+                  "command": "'/Applications/Hal App.app/Contents/MacOS/hal' hook hal-tool",
+                  "timeout": 10
+                }
+              ]
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

@@ -95,8 +95,11 @@ to that thread provider’s fast model. Antigravity advertises Gemini Hydrogen f
   sessions. Its Settings panel owns the enable switch, config folder and prompt-cache choice.
 - Hal stores the conversation and creates worktrees with Git under `.hal/worktrees/`. Old
   Claude-managed worktrees keep their paths and branch names.
-- `src/plugins/skill.rs` publishes skills and the Hal MCP server description. The Claude
-  adapter builds its package manifest and CLI permissions in `src/claude/integration.rs`.
+- `src/plugins/skill.rs` publishes skills and the Hal MCP server description. `hal.claude`
+  builds its `--settings` (permission rules, `hal hook` hooks) from `HalTools` and writes the
+  skills folder's `.claude-plugin/plugin.json` as it launches (`plugins/claude/src/hal_settings.rs`).
+  The host's `src/claude/integration.rs` only feeds the deprecated `HalTools.claude_settings`
+  and writes the same `plugin.json` for older plugins, until that field goes.
 - Saved sessions carry their provider and its resume token. Hal recognizes older Claude
   sessions, including pending worktree requests, and uses the saved Claude config folder
   when relocating their transcripts.

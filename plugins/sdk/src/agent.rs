@@ -304,14 +304,38 @@ pub struct HalTools {
     pub skills_dir: Option<String>,
     /// Claude Code `--settings` for the thread: the rules, the `hal` commands
     /// that are safe to run unasked, and hooks for the `hal` tool.
+    ///
+    /// Deprecated: build them from the other fields and [`Self::preapproved`]
+    /// (`hal.claude` does). The app still sends it for older plugins; a later
+    /// release drops it.
+    #[deprecated(
+        note = "build the settings from the other fields and `preapproved`; a later release \
+                drops this"
+    )]
     pub claude_settings: Option<String>,
+    /// The `hal` commands (their first words, `thread list`) every thread
+    /// may run without asking, for writing your agent's own rules for the
+    /// `hal` CLI. Empty from an older app.
+    pub preapproved: Vec<String>,
     /// Skills installed in the thread's repository and home folders, for you
     /// to pass on those your agent doesn't find itself
     /// ([`ImportedSkills::select`]). `None` from an app that doesn't send
     /// them.
     pub imported_skills: Option<ImportedSkills>,
 }
-persist!(HalTools { thread, mcp, rules, skills_dir, claude_settings, imported_skills });
+#[allow(deprecated, reason = "still read and written, for older apps and plugins")]
+mod hal_tools_persist {
+    use super::{HalTools, persist};
+    persist!(HalTools {
+        thread,
+        mcp,
+        rules,
+        skills_dir,
+        claude_settings,
+        preapproved,
+        imported_skills
+    });
+}
 
 /// The [`ImportedSkills`] format this SDK knows.
 pub const IMPORTED_SKILLS_VERSION: u32 = 1;
@@ -1486,6 +1510,7 @@ mod tests {
         assert_eq!(config.hal.mcp.args, ["mcp"]);
         assert_eq!(config.hal.rules.deny, ["Bash(rm:*)"]);
         assert!(config.hal.rules.allow.is_empty(), "left out when empty");
+        assert_eq!(config.hal.preapproved, ["thread list"]);
         assert_eq!(Request::parse("other", &args), None);
         assert!(matches!(Request::parse("agent.command", &args[..1]), Some(Err(_))));
     }

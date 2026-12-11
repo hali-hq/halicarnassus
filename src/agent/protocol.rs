@@ -560,8 +560,17 @@ pub struct HalTools {
     pub skills_dir: Option<String>,
     /// Claude Code `--settings` for the thread: the rules above, the `hal`
     /// commands that are safe to run unasked, and hooks for the `hal` tool.
+    ///
+    /// Deprecated: `hal.claude` builds its own from the fields here and
+    /// [`Self::preapproved`]. Still sent to Claude sessions, so an older
+    /// `hal.claude` launches with its hooks; a later release drops it.
     #[serde(default)]
     pub claude_settings: Option<String>,
+    /// The `hal` commands (their first words, `thread list`) every thread
+    /// may run without asking (`hal_rules::PREAPPROVED`), for a provider
+    /// that writes its own rules for the `hal` CLI. Empty from an older app.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub preapproved: Vec<String>,
     /// Skills installed in the thread's repository and home folders, for the
     /// provider to pass on those its agent doesn't already have
     /// (`crate::skills`). `None` from an app that didn't resolve them.
@@ -850,6 +859,7 @@ mod tests {
                     rules: crate::thread::PermissionRules::default(),
                     skills_dir: None,
                     claude_settings: None,
+                    preapproved: Vec::new(),
                     imported_skills: None,
                 },
             },
@@ -1076,6 +1086,7 @@ mod tests {
                 },
                 skills_dir: Some("/skills".into()),
                 claude_settings: Some("{}".into()),
+                preapproved: vec!["thread list".into()],
                 imported_skills: Some(ImportedSkills {
                     version: IMPORTED_SKILLS_VERSION,
                     generation: 3,
