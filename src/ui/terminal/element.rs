@@ -2,6 +2,8 @@
 //! one shaped text run per row segment of same-styled cells (forced to the
 //! cell width), merged background rectangles, selection, and the cursor.
 
+use std::rc::Rc;
+
 use alacritty_terminal::{
     Term,
     index::Point as GridPoint,
@@ -11,8 +13,8 @@ use alacritty_terminal::{
 use gpui::{
     App, Bounds, ElementId, ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Font,
     FontFeatures, FontStyle, FontWeight, GlobalElementId, Hsla, LayoutId, Pixels, Point,
-    SharedString, Size, StrikethroughStyle, Style, TextAlign, TextRun, UnderlineStyle, Window,
-    fill, outline, point, prelude::*, px, relative, size,
+    ShapedLine, SharedString, Size, StrikethroughStyle, Style, TextAlign, TextRun, UnderlineStyle,
+    Window, fill, outline, point, prelude::*, px, relative, size,
 };
 
 use super::{
@@ -344,6 +346,44 @@ pub fn layout_source(source: &dyn GridSource, focused: bool) -> GridLayout {
 
 // ---- The element ----------------------------------------------------------------
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PaintCacheKey {
+    grid_version: u64,
+    display_offset: usize,
+    focused: bool,
+    font_size_bits: u32,
+    cell_width_bits: u32,
+    scale_factor_bits: u32,
+    theme_gen: u64,
+    fonts_gen: u64,
+}
+
+pub(crate) struct ShapedGrid {
+    layout: GridLayout,
+    shaped: Vec<ShapedLine>,
+}
+
+fn shape_grid(
+    layout: GridLayout,
+    font_size: Pixels,
+    cell_width: Pixels,
+    window: &mut Window,
+) -> ShapedGrid {
+    let shaped = layout
+        .runs
+        .iter()
+        .map(|run| {
+            window.text_system().shape_line(
+                SharedString::from(run.text.clone()),
+                font_size,
+                std::slice::from_ref(&run.style),
+                Some(cell_width),
+            )
+        })
+        .collect();
+    ShapedGrid { layout, shaped }
+}
+
 /// What a [`TerminalElement`] draws: a local terminal's view, or a paired
 /// computer's terminal as this pane shows it.
 pub trait Surface: EntityInputHandler + 'static {
@@ -361,6 +401,16 @@ pub trait Surface: EntityInputHandler + 'static {
     fn layout(&self, focused: bool) -> GridLayout;
     /// IME composition in progress.
     fn marked(&self) -> Option<String>;
+    /// Cached shaped grid, if this surface caches it.
+    fn shaped_grid(
+        &mut self,
+        _focused: bool,
+        _font_size: Pixels,
+        _cell_width: Pixels,
+        _window: &mut Window,
+    ) -> Option<Rc<ShapedGrid>> {
+        None
+    }
 }
 
 impl Surface for TerminalView {
@@ -392,6 +442,37 @@ impl Surface for TerminalView {
     fn marked(&self) -> Option<String> {
         self.marked.clone()
     }
+
+    fn shaped_grid(
+        &mut self,
+        focused: bool,
+        font_size: Pixels,
+        cell_width: Pixels,
+        window: &mut Window,
+    ) -> Option<Rc<ShapedGrid>> {
+        let key = PaintCacheKey {
+            grid_version: self.grid_version,
+            display_offset: self.state.term.grid().display_offset(),
+            focused,
+            font_size_bits: f32::from(font_size).to_bits(),
+            cell_width_bits: f32::from(cell_width).to_bits(),
+            scale_factor_bits: window.scale_factor().to_bits(),
+            theme_gen: crate::ui::theme::generation(),
+            fonts_gen: fonts::generation(),
+        };
+        if let Some((cached_key, grid)) = &self.paint_cache
+            && *cached_key == key
+        {
+            return Some(grid.clone());
+        }
+        #[cfg(test)]
+        {
+            self.shape_calls += 1;
+        }
+        let grid = Rc::new(shape_grid(self.layout(focused), font_size, cell_width, window));
+        self.paint_cache = Some((key, grid.clone()));
+        Some(grid)
+    }
 }
 
 pub struct TerminalElement<V: Surface = TerminalView> {
@@ -401,7 +482,7 @@ pub struct TerminalElement<V: Surface = TerminalView> {
 pub struct Prepainted {
     metrics: Metrics,
     font_size: Pixels,
-    layout: GridLayout,
+    grid: Rc<ShapedGrid>,
     marked: Option<String>,
 }
 
@@ -462,16 +543,17 @@ impl<V: Surface> Element for TerminalElement<V> {
             px
         };
         let cell_px = (px(f32::from(cell_width)), px(f32::from(line_height)));
-        self.view.update(cx, |view, cx| {
+        let (cached, marked) = self.view.update(cx, |view, cx| {
             view.place(metrics, cell_px, TermSize { rows, cols }, focused, cx);
+            let cached = view.shaped_grid(focused, font_size, cell_width, window);
+            let marked = view.marked().filter(|m| !m.is_empty());
+            (cached, marked)
         });
-        let view = self.view.read(cx);
-        Prepainted {
-            metrics,
-            font_size,
-            layout: view.layout(focused),
-            marked: view.marked().filter(|m| !m.is_empty()),
-        }
+        let grid = cached.unwrap_or_else(|| {
+            let layout = self.view.read(cx).layout(focused);
+            Rc::new(shape_grid(layout, font_size, cell_width, window))
+        });
+        Prepainted { metrics, font_size, grid, marked }
     }
 
     fn paint(
@@ -499,14 +581,15 @@ impl<V: Surface> Element for TerminalElement<V> {
         };
 
         window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
+            let layout = &state.grid.layout;
             window.paint_quad(fill(bounds, colors::background()));
-            for rect in &state.layout.backgrounds {
+            for rect in &layout.backgrounds {
                 window.paint_quad(fill(cell_bounds(rect.row, rect.col, rect.cells), rect.color));
             }
-            for rect in &state.layout.selections {
+            for rect in &layout.selections {
                 window.paint_quad(fill(cell_bounds(rect.row, rect.col, rect.cells), rect.color));
             }
-            if let Some(cursor) = &state.layout.cursor
+            if let Some(cursor) = &layout.cursor
                 && matches!(cursor.shape, CursorPaint::Block)
                 && state.marked.is_none()
             {
@@ -516,13 +599,7 @@ impl<V: Surface> Element for TerminalElement<V> {
                 ));
             }
 
-            for run in &state.layout.runs {
-                let line = window.text_system().shape_line(
-                    SharedString::from(run.text.clone()),
-                    state.font_size,
-                    std::slice::from_ref(&run.style),
-                    Some(cell_width),
-                );
+            for (run, line) in layout.runs.iter().zip(&state.grid.shaped) {
                 let at = point(
                     origin.x + cell_width * run.col as f32,
                     origin.y + line_height * run.row as f32,
@@ -530,7 +607,7 @@ impl<V: Surface> Element for TerminalElement<V> {
                 let _ = line.paint(at, line_height, TextAlign::Left, None, window, cx);
             }
 
-            if let Some(cursor) = &state.layout.cursor {
+            if let Some(cursor) = &layout.cursor {
                 let b = cell_bounds(cursor.row, cursor.col, cursor.cells);
                 match cursor.shape {
                     CursorPaint::Block => {}

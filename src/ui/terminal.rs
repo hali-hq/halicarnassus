@@ -28,7 +28,7 @@ pub(crate) mod keys;
 pub(crate) mod remote;
 pub(crate) mod state;
 
-use std::{collections::HashMap, ops::Range};
+use std::{collections::HashMap, ops::Range, rc::Rc};
 
 use alacritty_terminal::{
     grid::Scroll,
@@ -44,7 +44,7 @@ use gpui::{
 };
 
 use self::{
-    element::{Metrics, TerminalElement},
+    element::{Metrics, PaintCacheKey, ShapedGrid, TerminalElement},
     state::{TermSize, TermState},
 };
 use crate::{plugins::runtime::t, processes, ui::theme};
@@ -62,8 +62,11 @@ pub fn element(
 ) -> AnyElement {
     init(cx);
     sweep(cx);
-    // Cheap when the theme hasn't changed: the cores' palette follows it.
-    processes::sync_palette();
+    let theme_gen = theme::generation();
+    if cx.global::<Store>().palette_gen != Some(theme_gen) {
+        cx.global_mut::<Store>().palette_gen = Some(theme_gen);
+        processes::sync_palette();
+    }
     let key = (plugin.to_owned(), spec.process.clone());
     let view = match cx.global::<Store>().views.get(&key).cloned() {
         Some(view) => view,
@@ -79,7 +82,9 @@ pub fn element(
         }
     };
     let font_size = spec.font_size.filter(|s| *s >= 4.).unwrap_or(DEFAULT_FONT_SIZE);
-    view.update(cx, |v, _| v.font_size = font_size);
+    if view.read(cx).font_size != font_size {
+        view.update(cx, |v, _| v.font_size = font_size);
+    }
     view.into_any_element()
 }
 
@@ -98,6 +103,8 @@ fn missing(process: &str) -> AnyElement {
 #[derive(Default)]
 struct Store {
     views: HashMap<(String, String), Entity<TerminalView>>,
+    /// The `theme::generation()` last synced to process terminal palettes.
+    palette_gen: Option<u64>,
 }
 
 impl Global for Store {}
@@ -230,6 +237,12 @@ pub struct TerminalView {
     selecting: bool,
     /// Which button a mouse report is in progress for.
     reporting: Option<MouseButton>,
+    /// Bumped on every mutation to the terminal grid, selection, scroll offset,
+    /// or size so unchanged paint frames reuse the shaped grid.
+    pub(crate) grid_version: u64,
+    pub(crate) paint_cache: Option<(PaintCacheKey, Rc<ShapedGrid>)>,
+    #[cfg(test)]
+    pub(crate) shape_calls: usize,
 }
 
 /// The most of a process's output [`screen_text`] replays.
@@ -286,7 +299,22 @@ impl TerminalView {
             scroll_carry: 0.,
             selecting: false,
             reporting: None,
+            grid_version: 0,
+            paint_cache: None,
+            #[cfg(test)]
+            shape_calls: 0,
         }
+    }
+
+    fn bump_grid_version(&mut self) {
+        self.grid_version = self.grid_version.wrapping_add(1);
+    }
+
+    /// Feed a chunk of process output into the emulator and invalidate the paint cache.
+    fn feed_chunk(&mut self, data: &[u8], end: u64) -> Vec<u8> {
+        let answer = self.state.feed_chunk(data, end);
+        self.bump_grid_version();
+        answer
     }
 
     /// Feed whatever output arrived since last time. `respond`: send the
@@ -313,12 +341,13 @@ impl TerminalView {
                 // from the new one.
                 self.stated = None;
                 self.shared = None;
+                self.bump_grid_version();
                 continue;
             }
             if chunk.data.is_empty() {
                 break;
             }
-            let answer = self.state.feed_chunk(&chunk.data, chunk.end);
+            let answer = self.feed_chunk(&chunk.data, chunk.end);
             reply.extend(answer);
         }
         if respond {
@@ -340,8 +369,11 @@ impl TerminalView {
         self.claim();
         if self.state.term.grid().display_offset() != 0 {
             self.state.term.scroll_display(Scroll::Bottom);
+            self.bump_grid_version();
         }
-        self.state.term.selection = None;
+        if self.state.term.selection.take().is_some() {
+            self.bump_grid_version();
+        }
         if !self.detached {
             let _ = processes::write_native(&self.plugin, &self.id, bytes, cx);
         }
@@ -354,7 +386,9 @@ impl TerminalView {
     /// a paired computer is the active side.
     pub(crate) fn set_size(&mut self, size: TermSize, cx: &mut Context<Self>) {
         if !self.pty || self.detached {
-            self.state.resize(size);
+            if self.state.resize(size) {
+                self.bump_grid_version();
+            }
             return;
         }
         let cell_px = self.state.cell_px;
@@ -370,6 +404,7 @@ impl TerminalView {
         };
         let actual = applied.map_or(size, |(rows, cols)| TermSize { rows, cols });
         if self.state.resize(actual) {
+            self.bump_grid_version();
             cx.notify();
         }
     }
@@ -411,6 +446,7 @@ impl TerminalView {
                 "up" | "down" => {
                     let to = if keystroke.key == "up" { Scroll::Top } else { Scroll::Bottom };
                     self.state.term.scroll_display(to);
+                    self.bump_grid_version();
                     cx.notify();
                     true
                 }
@@ -511,6 +547,7 @@ impl TerminalView {
             selection => *selection = Some(Selection::new(ty, point, side)),
         }
         self.selecting = true;
+        self.bump_grid_version();
         cx.notify();
     }
 
@@ -540,12 +577,15 @@ impl TerminalView {
         let y = (event.position.y - metrics.origin.y) / metrics.line_height;
         if y < 0. {
             self.state.term.scroll_display(Scroll::Delta(1));
+            self.bump_grid_version();
         } else if y > rows {
             self.state.term.scroll_display(Scroll::Delta(-1));
+            self.bump_grid_version();
         }
         let Some((point, side, _)) = self.grid_point(event.position) else { return };
         if let Some(selection) = &mut self.state.term.selection {
             selection.update(point, side);
+            self.bump_grid_version();
             cx.notify();
         }
     }
@@ -566,6 +606,7 @@ impl TerminalView {
         // A click without a drag leaves no selection.
         if self.state.term.selection.as_ref().is_some_and(|s| s.is_empty()) {
             self.state.term.selection = None;
+            self.bump_grid_version();
             cx.notify();
         }
     }
@@ -603,6 +644,7 @@ impl TerminalView {
             }
         } else {
             self.state.term.scroll_display(Scroll::Delta(lines));
+            self.bump_grid_version();
             cx.notify();
         }
     }
@@ -820,5 +862,105 @@ mod tests {
             [0x1b, b'[', b'M', 35, 33, 33]
         );
         assert_eq!(mouse_report(0, true, (0, 300), none, TermMode::NONE), None);
+    }
+
+    #[test]
+    fn shaped_grid_cache_reuses_idle_frames_and_invalidates_on_changes() {
+        let mut app = gpui::TestAppContext::single();
+        let cx = app.add_empty_window();
+        let term = cx.update(|_, cx| {
+            cx.new(|cx| {
+                let mut v = TerminalView::new("test", "p", true, true, cx);
+                for i in 0..40 {
+                    v.state.feed(format!("line {i}\r\n").as_bytes());
+                }
+                v
+            })
+        });
+
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            let space = gpui::size(
+                gpui::AvailableSpace::Definite(gpui::px(400.)),
+                gpui::AvailableSpace::Definite(gpui::px(200.)),
+            );
+            let view = term.clone();
+            cx.draw(point(gpui::px(0.), gpui::px(0.)), space, move |_, _| {
+                div().size_full().child(view)
+            });
+            cx.update(|_, cx| term.read(cx).shape_calls)
+        };
+
+        // First draw shapes once; repeat idle draw reuses cached shaped lines.
+        assert_eq!(draw(cx), 1);
+        assert_eq!(draw(cx), 1, "idle repaint should reuse shaped grid");
+
+        // PTY output via production feed_chunk path invalidates.
+        cx.update(|_, cx| {
+            term.update(cx, |v, cx| {
+                let next = v.state.offset + 13;
+                v.feed_chunk(b"more output\r\n", next);
+                cx.notify();
+            });
+        });
+        assert_eq!(draw(cx), 2, "PTY output should invalidate");
+        assert_eq!(draw(cx), 2);
+
+        // Focus change invalidates.
+        cx.update(|window, cx| {
+            let focus = term.read(cx).focus.clone();
+            window.focus(&focus, cx);
+        });
+        assert_eq!(draw(cx), 3, "focus change should invalidate");
+
+        // Selection via real mouse_down + mouse_move invalidates.
+        cx.update(|window, cx| {
+            term.update(cx, |v, cx| {
+                v.mouse_down(
+                    &MouseDownEvent {
+                        button: MouseButton::Left,
+                        position: point(gpui::px(10.), gpui::px(10.)),
+                        modifiers: gpui::Modifiers::default(),
+                        click_count: 1,
+                        first_mouse: false,
+                    },
+                    window,
+                    cx,
+                );
+                v.mouse_move(
+                    &MouseMoveEvent {
+                        position: point(gpui::px(80.), gpui::px(10.)),
+                        pressed_button: Some(MouseButton::Left),
+                        modifiers: gpui::Modifiers::default(),
+                    },
+                    window,
+                    cx,
+                );
+            });
+        });
+        assert_eq!(draw(cx), 4, "selection change should invalidate");
+
+        // Scroll via real keystroke (cmd-up to scrollback top) invalidates.
+        cx.update(|_, cx| {
+            term.update(cx, |v, cx| {
+                let mut key = Keystroke::parse("up").unwrap();
+                key.modifiers.platform = true;
+                assert!(v.keystroke(&key, cx));
+            });
+        });
+        assert_eq!(draw(cx), 5, "scroll change should invalidate");
+
+        // Font size change invalidates.
+        cx.update(|_, cx| {
+            term.update(cx, |v, cx| {
+                v.font_size = 16.;
+                cx.notify();
+            });
+        });
+        assert_eq!(draw(cx), 6, "font size change should invalidate");
+
+        // Theme change invalidates.
+        theme::set_overrides(vec![("text".into(), 0xeeee_eeff)]);
+        assert_eq!(draw(cx), 7, "theme change should invalidate");
+        theme::set_overrides(Vec::new());
     }
 }

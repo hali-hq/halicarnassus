@@ -199,9 +199,10 @@ pub struct Painted {
     /// show the same scene at different sizes.
     cache: RefCell<Vec<Built>>,
     /// Each text shape's lines' widths at the text's own size, as
-    /// `measure-text` gives them, for the scene version they're from: they
-    /// change with the scene, never with the box, zoom or pan.
-    rooms: RefCell<Option<(u64, Rooms)>>,
+    /// `measure-text` gives them, for the scene version and font generation
+    /// they're from: they change with the scene or fonts, never with the box,
+    /// zoom or pan.
+    rooms: RefCell<Option<(u64, u64, Rooms)>>,
     /// Where the user panned and zoomed to (`pan-zoom`).
     view: Cell<View>,
     /// The box it was painted in last, and the frame fitted to it: what
@@ -222,12 +223,21 @@ struct Press {
     dragged: bool,
 }
 
+struct ShapedLabelLine {
+    at: Point<Pixels>,
+    line_h: Pixels,
+    shaped: gpui::ShapedLine,
+}
+
 struct Built {
     version: u64,
     bounds: Bounds<Pixels>,
     view: View,
+    scale_factor_bits: u32,
+    theme_gen: u64,
+    fonts_gen: u64,
     paths: Rc<[(Path, t::Color)]>,
-    labels: Rc<[Label]>,
+    labels: Rc<[ShapedLabelLine]>,
 }
 
 impl Painted {
@@ -345,7 +355,7 @@ struct Prepared {
     stored: Arc<Stored>,
     frame: Frame,
     paths: Rc<[(Path, t::Color)]>,
-    labels: Rc<[Label]>,
+    labels: Rc<[ShapedLabelLine]>,
     hitbox: Option<Hitbox>,
 }
 
@@ -372,10 +382,18 @@ pub fn element(scene: Option<Arc<Stored>>, painted: Rc<Painted>, behavior: Behav
             painted.placed.set(Some((bounds, fitted)));
             let view = painted.view.get();
             let frame = fitted.viewed(view);
+            let scale_factor_bits = window.scale_factor().to_bits();
+            let theme_gen = theme::generation();
+            let fonts_gen = fonts::generation();
             let mut cache = painted.cache.borrow_mut();
             cache.retain(|built| built.version == stored.version);
-            let (paths, labels) = match cache.iter().find(|b| b.bounds == bounds && b.view == view)
-            {
+            let (paths, labels) = match cache.iter().find(|b| {
+                b.bounds == bounds
+                    && b.view == view
+                    && b.scale_factor_bits == scale_factor_bits
+                    && b.theme_gen == theme_gen
+                    && b.fonts_gen == fonts_gen
+            }) {
                 Some(built) => (built.paths.clone(), built.labels.clone()),
                 None => {
                     let paths: Rc<[_]> = pieces_in(&stored.scene, &frame)
@@ -385,15 +403,20 @@ pub fn element(scene: Option<Arc<Stored>>, painted: Rc<Painted>, behavior: Behav
                     let rooms = {
                         let mut rooms = painted.rooms.borrow_mut();
                         match &*rooms {
-                            Some((version, rooms)) if *version == stored.version => rooms.clone(),
+                            Some((version, fg, rooms))
+                                if *version == stored.version && *fg == fonts_gen =>
+                            {
+                                rooms.clone()
+                            }
                             _ => {
                                 let made = text_rooms(&stored.scene, cx);
-                                *rooms = Some((stored.version, made.clone()));
+                                *rooms = Some((stored.version, fonts_gen, made.clone()));
                                 made
                             }
                         }
                     };
-                    let labels: Rc<[_]> = labels_in(&stored.scene, &frame, &rooms).into();
+                    let labels =
+                        shape_labels(&labels_in(&stored.scene, &frame, &rooms), bounds, window);
                     if cache.len() >= 2 {
                         cache.remove(0);
                     }
@@ -401,6 +424,9 @@ pub fn element(scene: Option<Arc<Stored>>, painted: Rc<Painted>, behavior: Behav
                         version: stored.version,
                         bounds,
                         view,
+                        scale_factor_bits,
+                        theme_gen,
+                        fonts_gen,
                         paths: paths.clone(),
                         labels: labels.clone(),
                     });
@@ -421,7 +447,8 @@ pub fn element(scene: Option<Arc<Stored>>, painted: Rc<Painted>, behavior: Behav
                 window.paint_path(path.clone(), super::view::resolve_color(color));
             }
             for label in p.labels.iter() {
-                paint_label(label, bounds, window, cx);
+                // Only fails when a glyph can't be rasterized; the rest still draws.
+                label.shaped.paint(label.at, label.line_h, TextAlign::Left, None, window, cx).ok();
             }
             let Some(hitbox) = p.hitbox else { return };
             let hovered = painted.hover.get().and_then(|ix| spot(&p.stored.scene, &p.frame, ix));
@@ -817,48 +844,57 @@ fn label_font(weight: t::Weight, mono: bool) -> Font {
     f
 }
 
-fn paint_label(label: &Label, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
-    let line_h = label.size * LINE_HEIGHT;
-    let height = line_h * label.lines.len() as f32;
-    let top = label.at.1 - height / 2.;
-    // Off the box altogether (zoomed in): nothing to shape.
-    if top > f32::from(bounds.bottom()) || top + height < f32::from(bounds.origin.y) {
-        return;
-    }
-    let color = super::view::resolve_color(&label.color);
-    let font = label_font(label.weight, label.mono);
-    for (i, line) in label.lines.iter().enumerate() {
-        if line.is_empty() {
+fn shape_labels(
+    labels: &[Label],
+    bounds: Bounds<Pixels>,
+    window: &mut Window,
+) -> Rc<[ShapedLabelLine]> {
+    let mut out = Vec::new();
+    let top_bound = f32::from(bounds.origin.y);
+    let bottom_bound = f32::from(bounds.bottom());
+    for label in labels {
+        let line_h = label.size * LINE_HEIGHT;
+        let height = line_h * label.lines.len() as f32;
+        let top = label.at.1 - height / 2.;
+        // Off the box altogether (zoomed in): nothing to shape.
+        if top > bottom_bound || top + height < top_bound {
             continue;
         }
-        let run = TextRun {
-            len: line.len(),
-            font: font.clone(),
-            color,
-            background_color: None,
-            underline: None,
-            strikethrough: None,
-        };
-        let mut shaped = window.text_system().shape_line(
-            line.clone(),
-            px(label.size),
-            std::slice::from_ref(&run),
-            None,
-        );
-        let room = label.room.get(i).copied().unwrap_or(f32::INFINITY);
-        if let Some(size) = fit_size(label.size, room, f32::from(shaped.width)) {
-            shaped = window.text_system().shape_line(line.clone(), px(size), &[run], None);
+        let color = super::view::resolve_color(&label.color);
+        let font = label_font(label.weight, label.mono);
+        for (i, line) in label.lines.iter().enumerate() {
+            if line.is_empty() {
+                continue;
+            }
+            let run = TextRun {
+                len: line.len(),
+                font: font.clone(),
+                color,
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            let mut shaped = window.text_system().shape_line(
+                line.clone(),
+                px(label.size),
+                std::slice::from_ref(&run),
+                None,
+            );
+            let room = label.room.get(i).copied().unwrap_or(f32::INFINITY);
+            if let Some(size) = fit_size(label.size, room, f32::from(shaped.width)) {
+                shaped = window.text_system().shape_line(line.clone(), px(size), &[run], None);
+            }
+            let width = f32::from(shaped.width);
+            let x = match label.align {
+                t::VectorAlign::Start => label.at.0,
+                t::VectorAlign::Center => label.at.0 - width / 2.,
+                t::VectorAlign::End => label.at.0 - width,
+            };
+            let y = top + line_h * i as f32;
+            out.push(ShapedLabelLine { at: point(px(x), px(y)), line_h: px(line_h), shaped });
         }
-        let width = f32::from(shaped.width);
-        let x = match label.align {
-            t::VectorAlign::Start => label.at.0,
-            t::VectorAlign::Center => label.at.0 - width / 2.,
-            t::VectorAlign::End => label.at.0 - width,
-        };
-        let y = top + line_h * i as f32;
-        // Only fails when a glyph can't be rasterized; the rest still draws.
-        let _ = shaped.paint(point(px(x), px(y)), px(line_h), TextAlign::Left, None, window, cx);
     }
+    out.into()
 }
 
 /// `measure-text`: each text's (width, height) in px at actual size, laid
@@ -933,13 +969,23 @@ pub struct Spot {
     pub clickable: bool,
 }
 
-/// Shape `ix`, if it's a hotspot, placed.
-fn spot(scene: &t::VectorScene, frame: &Frame, ix: usize) -> Option<Spot> {
+/// Bounding box of shape `ix` if it's a hotspot, placed in px (no tooltip clone).
+fn spot_bounds(scene: &t::VectorScene, frame: &Frame, ix: usize) -> Option<(Pt, Pt)> {
     let t::VectorShape::Hotspot(h) = scene.shapes.get(ix)? else { return None };
     let (a, b) = (frame.map((h.x, h.y)), frame.map((h.x + h.w, h.y + h.h)));
-    [a.0, a.1, b.0, b.1].iter().all(|v| v.is_finite()).then(|| Spot {
-        min: (a.0.min(b.0), a.1.min(b.1)),
-        max: (a.0.max(b.0), a.1.max(b.1)),
+    [a.0, a.1, b.0, b.1]
+        .iter()
+        .all(|v| v.is_finite())
+        .then(|| ((a.0.min(b.0), a.1.min(b.1)), (a.0.max(b.0), a.1.max(b.1))))
+}
+
+/// Shape `ix`, if it's a hotspot, placed.
+fn spot(scene: &t::VectorScene, frame: &Frame, ix: usize) -> Option<Spot> {
+    let (min, max) = spot_bounds(scene, frame, ix)?;
+    let t::VectorShape::Hotspot(h) = scene.shapes.get(ix)? else { return None };
+    Some(Spot {
+        min,
+        max,
         radius: (h.radius * frame.unit).max(0.),
         tooltip: h.tooltip.clone(),
         clickable: !h.action.is_empty(),
@@ -949,8 +995,8 @@ fn spot(scene: &t::VectorScene, frame: &Frame, ix: usize) -> Option<Spot> {
 /// The topmost hotspot at `p` (px), by its place among the shapes.
 pub fn spot_at(scene: &t::VectorScene, frame: &Frame, p: Pt) -> Option<usize> {
     (0..scene.shapes.len()).rev().find(|&ix| {
-        spot(scene, frame, ix)
-            .is_some_and(|s| p.0 >= s.min.0 && p.0 <= s.max.0 && p.1 >= s.min.1 && p.1 <= s.max.1)
+        spot_bounds(scene, frame, ix)
+            .is_some_and(|(min, max)| p.0 >= min.0 && p.0 <= max.0 && p.1 >= min.1 && p.1 <= max.1)
     })
 }
 
@@ -1856,5 +1902,36 @@ mod tests {
         assert_eq!(wide('漢'), Some(1.));
         assert_eq!(wide('a'), None);
         assert_eq!(wide('é'), None);
+    }
+
+    #[test]
+    fn spot_at_finds_topmost_hotspot() {
+        let mut shapes = Vec::with_capacity(20);
+        for i in 0..20 {
+            shapes.push(t::VectorShape::Hotspot(t::VectorHotspot {
+                x: (i % 5) as f32 * 100.,
+                y: (i / 5) as f32 * 50.,
+                w: 80.,
+                h: 40.,
+                radius: 4.,
+                action: format!("act:{i}"),
+                tooltip: format!("tip {i}"),
+            }));
+        }
+        // Overlapping hotspot on top of index 0.
+        shapes.push(t::VectorShape::Hotspot(t::VectorHotspot {
+            x: 0.,
+            y: 0.,
+            w: 40.,
+            h: 40.,
+            radius: 0.,
+            action: "top".into(),
+            tooltip: "top".into(),
+        }));
+        let s = t::VectorScene { width: 500., height: 200., fit: t::VectorFit::Stretch, shapes };
+        let frame = Frame::fit(&s, (0., 0.), (500., 200.)).unwrap();
+        assert_eq!(spot_at(&s, &frame, (10., 10.)), Some(20));
+        assert_eq!(spot_at(&s, &frame, (60., 10.)), Some(0));
+        assert_eq!(spot_at(&s, &frame, (499., 199.)), None);
     }
 }

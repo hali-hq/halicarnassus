@@ -245,10 +245,17 @@ impl Language {
 pub type Spans = Vec<(Range<usize>, Kind)>;
 
 /// Highlights line after line, carrying the state.
-#[derive(Clone)]
 struct Lines {
     parse: ParseState,
     highlight: HighlightState,
+    /// Reusable scratch buffer for appending `'\n'` without per-line allocation.
+    buf: String,
+}
+
+impl Clone for Lines {
+    fn clone(&self) -> Self {
+        Lines { parse: self.parse.clone(), highlight: self.highlight.clone(), buf: String::new() }
+    }
 }
 
 impl Lines {
@@ -256,6 +263,7 @@ impl Lines {
         Lines {
             parse: ParseState::new(language.0),
             highlight: HighlightState::new(highlighter(), ScopeStack::new()),
+            buf: String::new(),
         }
     }
 
@@ -266,16 +274,17 @@ impl Lines {
             return;
         }
         // The grammars expect each line with its line break.
-        let mut owned = String::with_capacity(text.len() + 1);
-        owned.push_str(text);
-        owned.push('\n');
-        let Ok(ops) = self.parse.parse_line(&owned, syntaxes()) else {
+        self.buf.clear();
+        self.buf.reserve(text.len() + 1);
+        self.buf.push_str(text);
+        self.buf.push('\n');
+        let Ok(ops) = self.parse.parse_line(&self.buf, syntaxes()) else {
             // A rule the regex engine can't run: this line stays plain, and
             // the next is parsed with whatever state is left.
             return;
         };
         for (style, _, range) in
-            RangedHighlightIterator::new(&mut self.highlight, &ops, &owned, highlighter())
+            RangedHighlightIterator::new(&mut self.highlight, &ops, &self.buf, highlighter())
         {
             let end = range.end.min(text.len());
             if range.start >= end {
@@ -765,5 +774,19 @@ mod tests {
     fn leaves_long_lines_plain() {
         let long = format!("let x = \"{}\";", "a".repeat(MAX_LINE));
         assert!(code("rust", &long).unwrap().is_empty());
+    }
+
+    #[test]
+    fn lines_reuses_scratch_buffer_and_clones_empty() {
+        let mut lines = Lines::new(Language::named("rust").unwrap());
+        let mut spans = Spans::new();
+        lines.line("let x = 1;", 0, &mut spans);
+        let cap = lines.buf.capacity();
+        assert!(cap >= "let x = 1;\n".len());
+        lines.line("let y = 2;", 0, &mut spans);
+        assert_eq!(lines.buf.capacity(), cap);
+        // Saved states cloned into BTreeMap do not retain scratch capacity.
+        let saved = lines.clone();
+        assert_eq!(saved.buf.capacity(), 0);
     }
 }

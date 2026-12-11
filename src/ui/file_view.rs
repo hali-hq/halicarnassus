@@ -28,7 +28,7 @@
 //! global map, so the position survives re-renders and hot reloads. It's
 //! dropped once the plugin closes the file.
 
-use std::{borrow::Cow, collections::HashMap, ops::Range, sync::Arc, time::Duration};
+use std::{borrow::Cow, cell::Cell, collections::HashMap, ops::Range, sync::Arc, time::Duration};
 
 use gpui::{
     AnyElement, App, AppContext as _, Bounds, ClipboardItem, Context, CursorStyle, Entity,
@@ -476,6 +476,19 @@ pub struct FileView {
     guessed: bool,
     /// Redraws once the blocks asked for are highlighted.
     highlight_wait: Option<gpui::Task<()>>,
+    /// Memoized [`Self::max_pos`].
+    cached_max_pos: Cell<Option<(MaxPosKey, Pos)>>,
+    #[cfg(test)]
+    max_pos_computes: Cell<usize>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct MaxPosKey {
+    version: u64,
+    total: u64,
+    wrap: bool,
+    cols: usize,
+    page: u64,
 }
 
 impl FileView {
@@ -508,6 +521,9 @@ impl FileView {
             highlights: None,
             guessed: false,
             highlight_wait: None,
+            cached_max_pos: Cell::new(None),
+            #[cfg(test)]
+            max_pos_computes: Cell::new(0),
         }
     }
 
@@ -547,8 +563,25 @@ impl FileView {
         if total == 0 {
             return (0, 0);
         }
+        let page = self.page();
+        let key = MaxPosKey {
+            version: self.file.version(),
+            total,
+            wrap: self.wrap,
+            cols: self.cols,
+            page,
+        };
+        if let Some((cached_key, pos)) = self.cached_max_pos.get()
+            && cached_key == key
+        {
+            return pos;
+        }
+        #[cfg(test)]
+        self.max_pos_computes.set(self.max_pos_computes.get() + 1);
         let last = total - 1;
-        self.back((last, self.rows_of(last) - 1), self.page().saturating_sub(1)).0
+        let pos = self.back((last, self.rows_of(last) - 1), page.saturating_sub(1)).0;
+        self.cached_max_pos.set(Some((key, pos)));
+        pos
     }
 
     /// Put the top at `pos` (a whole row), no further than the end allows.
@@ -1398,5 +1431,73 @@ mod tests {
         assert_eq!(offset(5, -10), 0);
         assert_eq!(offset(5, 3), 8);
         assert_eq!(offset(u64::MAX, 1), u64::MAX);
+    }
+
+    #[test]
+    fn max_pos_memoizes_wrapped_calls_and_invalidates_on_changes() {
+        use std::fmt::Write as _;
+
+        let mut text = String::new();
+        for i in 0..200 {
+            writeln!(
+                text,
+                "line {i:04}: the quick brown fox jumps over the lazy dog repeatedly to wrap"
+            )
+            .unwrap();
+        }
+        let dir = std::env::temp_dir().join(format!("hal-fv-cache-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("wrapped.txt");
+        std::fs::write(&path, &text).unwrap();
+        let file = TextFile::open(&path).unwrap();
+        for _ in 0..500 {
+            if file.is_indexed() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(file.is_indexed());
+
+        let mut app = gpui::TestAppContext::single();
+        let cx = app.add_empty_window();
+        let view = cx.update(|_, cx| {
+            cx.new(|cx| {
+                let mut v = FileView::new("test", 1, file, cx);
+                v.wrap = true;
+                v.cols = 30;
+                v.bounds =
+                    Some(Bounds::new(gpui::point(px(0.), px(0.)), gpui::size(px(300.), px(600.))));
+                v
+            })
+        });
+        cx.update(|_, cx| {
+            let first = view.read(cx).max_pos();
+            assert_eq!(view.read(cx).max_pos_computes.get(), 1);
+            for _ in 0..50 {
+                assert_eq!(view.read(cx).max_pos(), first);
+            }
+            assert_eq!(view.read(cx).max_pos_computes.get(), 1, "unchanged calls should hit cache");
+
+            // Changing wrap cols invalidates.
+            view.update(cx, |v, _| v.cols = 60);
+            let wider = view.read(cx).max_pos();
+            assert_eq!(view.read(cx).max_pos_computes.get(), 2);
+            assert!(wider <= first);
+
+            // Changing viewport height (rows_visible) invalidates.
+            view.update(cx, |v, _| {
+                v.bounds =
+                    Some(Bounds::new(gpui::point(px(0.), px(0.)), gpui::size(px(300.), px(300.))));
+            });
+            let shorter = view.read(cx).max_pos();
+            assert_eq!(view.read(cx).max_pos_computes.get(), 3);
+            assert!(shorter >= wider);
+
+            // Toggling wrap off invalidates.
+            view.update(cx, |v, _| v.wrap = false);
+            let _ = view.read(cx).max_pos();
+            assert_eq!(view.read(cx).max_pos_computes.get(), 4);
+        });
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

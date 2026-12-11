@@ -7,7 +7,7 @@ use std::{
     path::PathBuf,
     process::Command,
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
@@ -109,8 +109,10 @@ struct Shared {
     /// Its exit code once reaped (`None` inside if killed by a signal).
     reaped_code: Mutex<Option<Option<i32>>>,
     /// Its group was signalled: what's left of it should go soon, so the
-    /// waiter checks often (quitting waits for it).
-    signalled: AtomicBool,
+    /// waiter wakes immediately and checks often (quitting waits for it).
+    signalled: (Mutex<bool>, Condvar),
+    #[cfg(test)]
+    group_wait_wakeups: AtomicU64,
     /// A handoff asked the reader to stop between reads; it's stopped.
     pause: AtomicBool,
     parked: AtomicBool,
@@ -695,7 +697,9 @@ impl Proc {
         }
         let _ = sys::kill(self.pid, signal, true);
         if matches!(signal, sys::SIGHUP | sys::SIGINT | sys::SIGTERM | sys::SIGKILL) {
-            self.shared.signalled.store(true, Ordering::Release);
+            let (lock, cvar) = &self.shared.signalled;
+            *super::lock(lock) = true;
+            cvar.notify_one();
         }
     }
 
@@ -810,7 +814,9 @@ fn start(
         poked: AtomicBool::new(false),
         reaped: AtomicBool::new(false),
         reaped_code: Mutex::new(None),
-        signalled: AtomicBool::new(false),
+        signalled: (Mutex::new(false), Condvar::new()),
+        #[cfg(test)]
+        group_wait_wakeups: AtomicU64::new(0),
         pause: AtomicBool::new(false),
         parked: AtomicBool::new(false),
         reader_done: AtomicBool::new(false),
@@ -1010,7 +1016,9 @@ fn adopt_one(
         poked: AtomicBool::new(false),
         reaped: AtomicBool::new(h.reaped.is_some()),
         reaped_code: Mutex::new(h.reaped),
-        signalled: AtomicBool::new(false),
+        signalled: (Mutex::new(false), Condvar::new()),
+        #[cfg(test)]
+        group_wait_wakeups: AtomicU64::new(0),
         pause: AtomicBool::new(false),
         parked: AtomicBool::new(false),
         reader_done: AtomicBool::new(false),
@@ -1180,22 +1188,39 @@ fn run(
             // Background jobs it left keep the group: forgetting, killing
             // or quitting still ends them. Reap once they're gone: soon
             // after a signal to end them (quitting waits for it).
-            let mut fast_until = None;
+            let mut fast_until: Option<Instant> = None;
             let mut next_check = Instant::now();
             // The member found last time, checked first next time.
             let mut member = None;
+            let (lock, cvar) = &waiter_shared.signalled;
             loop {
+                #[cfg(test)]
+                waiter_shared.group_wait_wakeups.fetch_add(1, Ordering::Relaxed);
                 let now = Instant::now();
-                if waiter_shared.signalled.swap(false, Ordering::AcqRel) {
-                    fast_until = Some(now + GROUP_FAST_FOR);
+                {
+                    let mut signalled = super::lock(lock);
+                    if std::mem::replace(&mut *signalled, false) {
+                        fast_until = Some(now + GROUP_FAST_FOR);
+                    }
                 }
-                if fast_until.is_some_and(|until| now < until) || now >= next_check {
+                let fast = fast_until.is_some_and(|until| now < until);
+                if fast || now >= next_check {
                     if !group_has_others(pid, &mut member) {
                         break;
                     }
                     next_check = now + GROUP_POLL;
                 }
-                std::thread::sleep(GROUP_TICK);
+                let wait = if fast {
+                    GROUP_TICK
+                } else {
+                    next_check.saturating_duration_since(Instant::now())
+                };
+                if !wait.is_zero() {
+                    let signalled = super::lock(lock);
+                    if !*signalled {
+                        cvar.wait_timeout(signalled, wait).ok();
+                    }
+                }
             }
             // Under the lock `signal` holds: nothing signals the group's id
             // once it's free.
@@ -1838,6 +1863,39 @@ mod tests {
         r.kill_all_blocking(Duration::from_secs(2));
         // Reaped soon after the job went, not at the next slow poll
         // (`GROUP_POLL`, 2 s in tests).
+        assert!(started.elapsed() < GROUP_POLL / 2, "{:?}", started.elapsed());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        // SAFETY: signal 0 only checks that it exists.
+        while unsafe { libc::kill(job, 0) } == 0 {
+            assert!(Instant::now() < deadline, "the job survived quitting");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exited_process_with_background_job_waits_on_condvar_without_spinning() {
+        let (r, _) = registry();
+        r.spawn("p", "idle-bg", opts(&["sh", "-c", "sleep 30 & echo $!"], None)).unwrap();
+        wait_exit(&r, "p", "idle-bg");
+        eventually("the job's pid", || all_output(&r, "p", "idle-bg").ends_with('\n'));
+        let job: i32 = all_output(&r, "p", "idle-bg").trim().parse().expect("the job's pid");
+        let shared =
+            r.procs.lock().unwrap().get(&("p".into(), "idle-bg".into())).unwrap().shared.clone();
+        // Let the waiter settle into the condvar wait, then sleep 200 ms unsignalled:
+        // a 10 ms spin loop would wake ~20 times; a condvar wait wakes 0 times.
+        std::thread::sleep(Duration::from_millis(50));
+        let before = shared.group_wait_wakeups.load(Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(200));
+        let after = shared.group_wait_wakeups.load(Ordering::Relaxed);
+        assert!(
+            after - before <= 1,
+            "expected no 10ms spinning while unsignalled, got {} wakeups",
+            after - before
+        );
+        // Signalling wakes the waiter immediately and reaps well before GROUP_POLL.
+        let started = Instant::now();
+        r.kill_all_blocking(Duration::from_secs(2));
         assert!(started.elapsed() < GROUP_POLL / 2, "{:?}", started.elapsed());
         let deadline = Instant::now() + Duration::from_secs(5);
         // SAFETY: signal 0 only checks that it exists.

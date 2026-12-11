@@ -11,13 +11,13 @@
 //! `EntityInputHandler` plumbing, laid out as one `WrappedLine` per
 //! paragraph so the composer can hold multi-line prompts.
 
-use std::ops::Range;
+use std::{ops::Range, rc::Rc};
 
 use gpui::{
     App, AvailableSpace, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, DispatchPhase,
     ElementId, ElementInputHandler, Entity, EntityId, EntityInputHandler, EventEmitter,
-    FocusHandle, Focusable, Font, GlobalElementId, Hitbox, HitboxBehavior, KeyBinding, LayoutId,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point,
+    FocusHandle, Focusable, Font, GlobalElementId, Hitbox, HitboxBehavior, Hsla, KeyBinding,
+    LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point,
     ScrollEvent, SharedString, Style, TextAlign, TextRun, TextStyle, UTF16Selection,
     UnderlineStyle, Window, WrappedLine, actions, div, fill, point, prelude::*, px, relative, size,
 };
@@ -245,6 +245,7 @@ impl EditHistory {
     }
 }
 
+#[expect(clippy::struct_excessive_bools, reason = "independent input state flags")]
 pub struct TextInput {
     focus_handle: FocusHandle,
     content: String,
@@ -252,7 +253,8 @@ pub struct TextInput {
     selected_range: Range<usize>,
     selection_reversed: bool,
     marked_range: Option<Range<usize>>,
-    layout: Option<InputLayout>,
+    layout: Option<Rc<InputLayout>>,
+    layout_key: Option<LayoutCacheKey>,
     /// Where the whole text was last painted (window coordinates): above
     /// the field's top by `scroll_top` when it's scrolled.
     last_bounds: Option<Bounds<Pixels>>,
@@ -293,7 +295,23 @@ pub struct TextInput {
     #[cfg(test)]
     measure_calls: std::cell::Cell<usize>,
     #[cfg(test)]
+    layout_calls: std::cell::Cell<usize>,
+    #[cfg(test)]
     last_box_height: Pixels,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct LayoutCacheKey {
+    text_version: u64,
+    marked_range: Option<(usize, usize)>,
+    single_line: bool,
+    wrap_width_bits: Option<u32>,
+    font: Font,
+    color: Hsla,
+    font_size_bits: u32,
+    line_height_bits: u32,
+    scale_factor_bits: u32,
+    theme_gen: u64,
 }
 
 /// The last painted layout: one wrapped line per `\n`-separated paragraph
@@ -394,6 +412,8 @@ struct ChipRect {
     /// The chip's range when it was painted: the layout can lag a frame
     /// behind the chips, so it's matched by range rather than by index.
     range: Range<usize>,
+    /// Whether clicking this chip emits [`TextInputEvent::SpanClicked`].
+    clickable: bool,
 }
 
 struct LayoutLine {
@@ -460,6 +480,7 @@ impl TextInput {
             selection_reversed: false,
             marked_range: None,
             layout: None,
+            layout_key: None,
             last_bounds: None,
             max_lines: 0,
             scroll_top: px(0.),
@@ -478,6 +499,8 @@ impl TextInput {
             text_version: 0,
             #[cfg(test)]
             measure_calls: std::cell::Cell::new(0),
+            #[cfg(test)]
+            layout_calls: std::cell::Cell::new(0),
             #[cfg(test)]
             last_box_height: px(0.),
         }
@@ -664,7 +687,99 @@ impl TextInput {
     /// Make it a password field: each character is drawn as a dot (line
     /// breaks stay), and ⌘C and ⌘X copy nothing.
     pub fn set_masked(&mut self) {
-        self.masked = true;
+        if !self.masked {
+            self.masked = true;
+            self.bump_text_version();
+        }
+    }
+
+    fn layout_cache_key(
+        &self,
+        style: &TextStyle,
+        metrics: TextMetrics,
+        wrap_width: Option<Pixels>,
+        scale_factor: f32,
+    ) -> LayoutCacheKey {
+        let is_placeholder = self.content.is_empty();
+        let color = if is_placeholder { theme::text_faint() } else { style.color };
+        LayoutCacheKey {
+            text_version: self.text_version,
+            marked_range: self.marked_range.as_ref().map(|r| (r.start, r.end)),
+            single_line: self.single_line(),
+            wrap_width_bits: wrap_width.map(|w| f32::from(w).to_bits()),
+            font: style.font(),
+            color,
+            font_size_bits: f32::from(metrics.font_size).to_bits(),
+            line_height_bits: f32::from(metrics.line_height).to_bits(),
+            scale_factor_bits: scale_factor.to_bits(),
+            theme_gen: theme::generation(),
+        }
+    }
+
+    /// Return the cached shaped layout if all inputs match, else shape and cache it.
+    fn ensure_layout(
+        &mut self,
+        style: &TextStyle,
+        metrics: TextMetrics,
+        wrap_width: Option<Pixels>,
+        window: &mut Window,
+    ) -> Rc<InputLayout> {
+        let key = self.layout_cache_key(style, metrics, wrap_width, window.scale_factor());
+        if self.layout_key.as_ref() == Some(&key)
+            && let Some(cached) = self.layout.clone()
+        {
+            return cached;
+        }
+        #[cfg(test)]
+        self.layout_calls.set(self.layout_calls.get() + 1);
+        let is_placeholder = self.content.is_empty();
+        let ((text, map), color) = if is_placeholder {
+            ((self.placeholder.to_string(), DisplayMap::default()), theme::text_faint())
+        } else {
+            (self.shown(), style.color)
+        };
+        let base = TextRun {
+            len: 0,
+            font: style.font(),
+            color,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let marked =
+            self.marked_range.as_ref().map(|m| map.to_display(m.start)..map.to_display(m.end));
+        let shown: Vec<Range<usize>> = if is_placeholder {
+            Vec::new()
+        } else {
+            self.spans
+                .iter()
+                .map(|s| map.to_display(s.range.start)..map.to_display(s.range.end))
+                .collect()
+        };
+        let mut layout = layout_text(
+            &text,
+            map,
+            |r| runs_for_range(r, &base, marked.as_ref(), &shown),
+            wrap_width,
+            metrics,
+            window,
+        );
+        if !is_placeholder {
+            for (span, shown) in self.spans.iter().zip(&shown) {
+                let clickable = !span.action.is_empty();
+                for rect in chip_rows(&layout, &text, shown) {
+                    layout.chips.push(ChipRect {
+                        bounds: rect,
+                        range: span.range.clone(),
+                        clickable,
+                    });
+                }
+            }
+        }
+        let layout = Rc::new(layout);
+        self.layout = Some(layout.clone());
+        self.layout_key = Some(key);
+        layout
     }
 
     /// The text to draw for the content (see [`display_text`]).
@@ -1366,7 +1481,9 @@ impl EntityInputHandler for TextInput {
     }
 
     fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.marked_range = None;
+        if self.marked_range.take().is_some() {
+            self.bump_text_version();
+        }
         window.notify_text_input_changed(&self.focus_handle);
         cx.notify();
     }
@@ -1536,7 +1653,7 @@ struct InputElement {
 }
 
 struct PrepaintState {
-    layout: InputLayout,
+    layout: Rc<InputLayout>,
     cursor: Option<PaintQuad>,
     selections: Vec<PaintQuad>,
     /// Clickable chips, for the pointing-hand cursor.
@@ -1736,37 +1853,18 @@ impl Element for InputElement {
                     AvailableSpace::Definite(w) => Some(w),
                     _ => None,
                 });
-                let input = input.read(cx);
-                #[cfg(test)]
-                input.measure_calls.set(input.measure_calls.get() + 1);
-                if input.single_line() {
-                    return size(width.unwrap_or_default(), metrics.line_height);
-                }
-                let (text, map) = if input.content.is_empty() {
-                    (input.placeholder.to_string(), DisplayMap::default())
-                } else {
-                    input.shown()
-                };
-                let base = TextRun {
-                    len: 0,
-                    font: text_style.font(),
-                    color: text_style.color,
-                    background_color: None,
-                    underline: None,
-                    strikethrough: None,
-                };
-                let layout = layout_text(
-                    &text,
-                    map,
-                    |r| runs_for_range(r, &base, None, &[]),
-                    width,
-                    metrics,
-                    window,
-                );
-                let height = match input.max_lines {
-                    0 => layout.height(),
-                    n => layout.height().min(layout.line_height * n as f32),
-                };
+                let height = input.update(cx, |input, _| {
+                    #[cfg(test)]
+                    input.measure_calls.set(input.measure_calls.get() + 1);
+                    if input.single_line() {
+                        return metrics.line_height;
+                    }
+                    let layout = input.ensure_layout(&text_style, metrics, width, window);
+                    match input.max_lines {
+                        0 => layout.height(),
+                        n => layout.height().min(layout.line_height * n as f32),
+                    }
+                });
                 size(width.unwrap_or_default(), height)
             },
         );
@@ -1782,51 +1880,52 @@ impl Element for InputElement {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
-        let input = self.input.read(cx);
         let style = window.text_style();
-        let is_placeholder = input.content.is_empty();
-        let ((text, map), color) = if is_placeholder {
-            ((input.placeholder.to_string(), DisplayMap::default()), theme::text_faint())
-        } else {
-            (input.shown(), style.color)
-        };
-        let base = TextRun {
-            len: 0,
-            font: style.font(),
-            color,
-            background_color: None,
-            underline: None,
-            strikethrough: None,
-        };
-        let marked =
-            input.marked_range.as_ref().map(|m| map.to_display(m.start)..map.to_display(m.end));
-        let selected = input.selected_range.clone();
-        let cursor_offset = if is_placeholder { 0 } else { input.cursor_offset() };
-        let spans = if is_placeholder { Vec::new() } else { input.spans.clone() };
-        let shows = (input.selected_range.clone(), input.content.len());
-        let follow_caret = input.revealed.as_ref() != Some(&shows);
-        let single_line = input.single_line();
-        let focused = input.focus_handle.is_focused(window);
-        let all_selected = !is_placeholder
-            && !input.is_selecting
-            && selected.start == 0
-            && selected.end == input.content.len();
-        let scroll_top = input.scroll_top;
-        let scroll_left = input.scroll_left;
-        // Where each chip is in the drawn text.
-        let shown: Vec<Range<usize>> = spans
-            .iter()
-            .map(|s| map.to_display(s.range.start)..map.to_display(s.range.end))
-            .collect();
-
-        let mut layout = layout_text(
-            &text,
-            map,
-            |r| runs_for_range(r, &base, marked.as_ref(), &shown),
-            (!single_line).then_some(bounds.size.width),
-            TextMetrics::new(&style, window),
-            window,
-        );
+        let metrics = TextMetrics::new(&style, window);
+        let (
+            layout,
+            is_placeholder,
+            selected,
+            cursor_offset,
+            shows,
+            follow_caret,
+            single_line,
+            focused,
+            all_selected,
+            scroll_top,
+            scroll_left,
+        ) = self.input.update(cx, |input, _| {
+            let single_line = input.single_line();
+            let layout = input.ensure_layout(
+                &style,
+                metrics,
+                (!single_line).then_some(bounds.size.width),
+                window,
+            );
+            let is_placeholder = input.content.is_empty();
+            let selected = input.selected_range.clone();
+            let cursor_offset = if is_placeholder { 0 } else { input.cursor_offset() };
+            let shows = (input.selected_range.clone(), input.content.len());
+            let follow_caret = input.revealed.as_ref() != Some(&shows);
+            let focused = input.focus_handle.is_focused(window);
+            let all_selected = !is_placeholder
+                && !input.is_selecting
+                && selected.start == 0
+                && selected.end == input.content.len();
+            (
+                layout,
+                is_placeholder,
+                selected,
+                cursor_offset,
+                shows,
+                follow_caret,
+                single_line,
+                focused,
+                all_selected,
+                input.scroll_top,
+                input.scroll_left,
+            )
+        });
         let lh = layout.line_height;
         let caret = layout.position_for_offset(cursor_offset);
         let (scroll_top, max_scroll, scroll_left, max_scroll_x, content_width) = if single_line {
@@ -1869,13 +1968,10 @@ impl Element for InputElement {
 
         let mut chip_hitboxes = Vec::new();
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
-            for (span, shown) in spans.iter().zip(&shown) {
-                for rect in chip_rows(&layout, &text, shown) {
-                    if !span.action.is_empty() {
-                        let on_screen = Bounds::new(origin + rect.origin, rect.size);
-                        chip_hitboxes.push(window.insert_hitbox(on_screen, HitboxBehavior::Normal));
-                    }
-                    layout.chips.push(ChipRect { bounds: rect, range: span.range.clone() });
+            for chip in &layout.chips {
+                if chip.clickable {
+                    let on_screen = Bounds::new(origin + chip.bounds.origin, chip.bounds.size);
+                    chip_hitboxes.push(window.insert_hitbox(on_screen, HitboxBehavior::Normal));
                 }
             }
         });
@@ -1884,32 +1980,11 @@ impl Element for InputElement {
             .is_empty()
             .then(|| fill(Bounds::new(origin + caret, size(px(1.5), lh)), theme::accent()));
 
-        let mut selections = Vec::new();
-        if !selected.is_empty() && !is_placeholder {
-            let start = layout.position_for_offset(selected.start);
-            let end = layout.position_for_offset(selected.end);
-            let sel_color = theme::selection();
-            let row = |top: Pixels, left: Pixels, right: Pixels| {
-                fill(
-                    Bounds::from_corners(
-                        origin + point(left, top),
-                        origin + point(right.max(left + px(4.)), top + lh),
-                    ),
-                    sel_color,
-                )
-            };
-            if start.y == end.y {
-                selections.push(row(start.y, start.x, end.x));
-            } else {
-                selections.push(row(start.y, start.x, bounds.size.width));
-                let mut y = start.y + lh;
-                while y < end.y {
-                    selections.push(row(y, px(0.), bounds.size.width));
-                    y += lh;
-                }
-                selections.push(row(end.y, px(0.), end.x));
-            }
-        }
+        let selections = if !selected.is_empty() && !is_placeholder {
+            selection_quads(&layout, &selected, origin, bounds.size.width)
+        } else {
+            Vec::new()
+        };
 
         Some(PrepaintState { layout, cursor, selections, chip_hitboxes, hitbox, content })
     }
@@ -1987,7 +2062,6 @@ impl Element for InputElement {
             });
         });
         self.input.update(cx, |input, _| {
-            input.layout = Some(state.layout);
             input.last_bounds = Some(content);
             #[cfg(test)]
             {
@@ -1995,6 +2069,41 @@ impl Element for InputElement {
             }
         });
     }
+}
+
+/// Selection highlight quads across one or more visual lines.
+fn selection_quads(
+    layout: &InputLayout,
+    selected: &Range<usize>,
+    origin: Point<Pixels>,
+    width: Pixels,
+) -> Vec<PaintQuad> {
+    let lh = layout.line_height;
+    let start = layout.position_for_offset(selected.start);
+    let end = layout.position_for_offset(selected.end);
+    let sel_color = theme::selection();
+    let row = |top: Pixels, left: Pixels, right: Pixels| {
+        fill(
+            Bounds::from_corners(
+                origin + point(left, top),
+                origin + point(right.max(left + px(4.)), top + lh),
+            ),
+            sel_color,
+        )
+    };
+    let mut selections = Vec::new();
+    if start.y == end.y {
+        selections.push(row(start.y, start.x, end.x));
+    } else {
+        selections.push(row(start.y, start.x, width));
+        let mut y = start.y + lh;
+        while y < end.y {
+            selections.push(row(y, px(0.), width));
+            y += lh;
+        }
+        selections.push(row(end.y, px(0.), end.x));
+    }
+    selections
 }
 
 /// Normalize pasted text: `\r\n` → `\n` for multi-line inputs, and strip
@@ -2376,5 +2485,71 @@ mod tests {
         let h2 = draw_input(cx, &input, px(240.), px(24.));
         assert!(h2 > h1);
         assert!(calls(cx) > c1);
+    }
+
+    #[test]
+    fn layout_cache_reuses_shaped_text_and_invalidates_on_every_input_change() {
+        let mut app = gpui::TestAppContext::single();
+        let cx = app.add_empty_window();
+        let input = cx.update(|_, cx| cx.new(|cx| TextInput::new("Type here…", cx)));
+        let shapes =
+            |cx: &mut gpui::VisualTestContext| cx.update(|_, cx| input.read(cx).layout_calls.get());
+
+        // First draw shapes once (reused between request_layout and prepaint).
+        let _ = draw_input(cx, &input, px(240.), px(14.));
+        assert_eq!(shapes(cx), 1, "initial draw should shape once, not twice");
+
+        // Repeat draw with nothing changed hits the cache.
+        let _ = draw_input(cx, &input, px(240.), px(14.));
+        assert_eq!(shapes(cx), 1, "unchanged repaint should reuse cached layout");
+
+        // Text edit shapes once (shared between measure and prepaint).
+        cx.update(|window, cx| {
+            input.update(cx, |i, cx| i.set_text("hello world\nsecond line", window, cx));
+        });
+        let _ = draw_input(cx, &input, px(240.), px(14.));
+        assert_eq!(shapes(cx), 2, "keystroke/edit should shape once, not twice");
+
+        // Cursor move, selection, and scroll reuse the cached layout.
+        cx.update(|_, cx| {
+            input.update(cx, |i, cx| {
+                i.selected_range = 2..7;
+                i.scroll_top = px(4.);
+                cx.notify();
+            });
+        });
+        let _ = draw_input(cx, &input, px(240.), px(14.));
+        assert_eq!(shapes(cx), 2, "cursor/selection/scroll should reuse cached layout");
+
+        // Width change invalidates.
+        let _ = draw_input(cx, &input, px(120.), px(14.));
+        assert_eq!(shapes(cx), 3, "width change should invalidate");
+
+        // IME marked_range invalidates on mark and unmark.
+        cx.update(|window, cx| {
+            input.update(cx, |i, cx| {
+                i.replace_and_mark_text_in_range(None, "あ", None, window, cx);
+            });
+        });
+        let _ = draw_input(cx, &input, px(120.), px(14.));
+        assert_eq!(shapes(cx), 4, "marking text should invalidate");
+        cx.update(|window, cx| {
+            input.update(cx, |i, cx| i.unmark_text(window, cx));
+        });
+        let _ = draw_input(cx, &input, px(120.), px(14.));
+        assert_eq!(shapes(cx), 5, "unmarking text should invalidate");
+
+        // Masked mode invalidates.
+        cx.update(|_, cx| {
+            input.update(cx, |i, _| i.set_masked());
+        });
+        let _ = draw_input(cx, &input, px(120.), px(14.));
+        assert_eq!(shapes(cx), 6, "set_masked should invalidate");
+
+        // Theme change invalidates.
+        theme::set_overrides(vec![("accent".into(), 0xff00_ff00)]);
+        let _ = draw_input(cx, &input, px(120.), px(14.));
+        assert_eq!(shapes(cx), 7, "theme change should invalidate");
+        theme::set_overrides(Vec::new());
     }
 }
