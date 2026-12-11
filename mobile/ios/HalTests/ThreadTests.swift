@@ -627,6 +627,14 @@ final class ThreadTests: XCTestCase {
         XCTAssertTrue(asksFirst(onWork, opus(home)))
         XCTAssertEqual(accountChange(onWork, opus(home)), "home")
         XCTAssertNil(accountChange(onWork, opus(work)))
+        // The same id on another provider is another account: it goes with
+        // the handover, which asks as one.
+        let codexWork = ModelInfo(
+            value: "codex:gpt", displayName: "GPT", provider: "Codex", effortLevels: [], default: false,
+            account: work)
+        XCTAssertEqual(accountChange(onWork, codexWork), "work")
+        XCTAssertFalse(movesAccount(onWork, codexWork))
+        XCTAssertTrue(asksFirst(onWork, codexWork))
         XCTAssertFalse(asksFirst(thread(started: false), opus(home)), "a thread that hasn't started just takes the account")
         let groups = byProvider([opus(work), opus(home), model("codex:gpt", provider: "Codex")])
         XCTAssertEqual(groups.map(\.provider), ["Claude Code · Work", "Claude Code · Personal", "Codex"])

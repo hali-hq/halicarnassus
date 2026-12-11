@@ -540,6 +540,7 @@ fn plain_summary() -> ThreadSummary {
         provider: None,
         started: false,
         account: None,
+        provider_account: None,
         mode: None,
         context: None,
         outbox: vec![],
@@ -2659,6 +2660,61 @@ fn an_account_without_its_models_reads_as_offering_all() {
     assert!(old.models.is_empty());
     let local = Account { models: vec!["hal.claude:qwen3:8b".into()], ..old };
     assert_eq!(round_trip(&local)["models"], json!(["hal.claude:qwen3:8b"]));
+}
+
+/// An older client reads only `accounts` (Claude's) and skips the
+/// catalog; a newer one reads the catalog, else `accounts` as Claude's.
+#[test]
+fn accounts_come_by_provider_with_claudes_kept_for_older_clients() {
+    let account = |id: &str, name: &str| Account {
+        id: id.into(),
+        name: name.into(),
+        initials: name[..1].into(),
+        models: vec![],
+    };
+    let claude = vec![account("work", "Work"), account("home", "Home")];
+    let codex = vec![account("work", "Codex work"), account("spare", "Spare")];
+    let catalog = vec![
+        ProviderAccounts { provider: CLAUDE.into(), accounts: claude.clone() },
+        ProviderAccounts { provider: "hal.codex".into(), accounts: codex.clone() },
+    ];
+    let models = Response::Models {
+        models: vec![],
+        accounts: claude.clone(),
+        effort: None,
+        provider_accounts: catalog.clone(),
+    };
+    let wire = round_trip(&models);
+    assert_eq!(wire["provider_accounts"][1]["provider"], "hal.codex");
+    assert_eq!(wire["provider_accounts"][1]["accounts"][0]["id"], "work", "ids can repeat");
+    // An older client: an unknown field is skipped; `accounts` is Claude's.
+    #[derive(serde::Deserialize)]
+    struct Older {
+        accounts: Vec<Account>,
+    }
+    let older: Older = serde_json::from_value(wire).unwrap();
+    assert_eq!(older.accounts, claude);
+
+    // From an older host: no catalog, so Claude's list stands for it.
+    let old: Response = serde_json::from_value(json!({"response": "models", "models": [],
+        "accounts": [{"id": "work", "name": "Work", "initials": "W"}]}))
+    .unwrap();
+    let Response::Models { accounts, provider_accounts, .. } = old else { panic!() };
+    assert!(provider_accounts.is_empty());
+    let read = ProviderAccounts::catalog(accounts, provider_accounts);
+    assert_eq!(read.len(), 1);
+    assert_eq!((read[0].provider.as_str(), read[0].accounts[0].id.as_str()), (CLAUDE, "work"));
+    assert!(ProviderAccounts::catalog(vec![], vec![]).is_empty());
+    assert_eq!(ProviderAccounts::catalog(claude, catalog.clone()), catalog, "the catalog wins");
+    assert_eq!(provider_of("hal.claude:qwen3:8b"), "hal.claude");
+    assert_eq!(provider_of("bare"), "bare");
+
+    // A summary: the provider-wide account beside Claude's old field.
+    let s = ThreadSummary { provider_account: Some(account("spare", "Spare")), ..plain_summary() };
+    let wire = round_trip(&s);
+    assert_eq!(wire["provider_account"]["id"], "spare");
+    assert!(wire.get("account").is_none());
+    assert_eq!(round_trip(&plain_summary()).get("provider_account"), None);
 }
 
 #[test]

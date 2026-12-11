@@ -116,6 +116,12 @@ class ComposerMetaTest {
         assertTrue(asksFirst(onWork, opusHome))
         assertEquals("home", accountChange(onWork, opusHome))
         assertEquals(null, accountChange(onWork, opusWork))
+        // The same id on another provider is another account: it goes with
+        // the handover, which asks as one.
+        val codexWork = model("hal.codex:gpt-6.2", "Codex").copy(account = work)
+        assertEquals("work", accountChange(onWork, codexWork))
+        assertFalse(movesAccount(onWork, codexWork))
+        assertTrue(asksFirst(onWork, codexWork))
         // A thread that hasn't started just takes the account.
         assertFalse(asksFirst(onWork.copy(started = false), opusHome))
         // Grouped by account, in the Mac's order.

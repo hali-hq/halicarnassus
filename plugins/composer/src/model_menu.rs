@@ -35,7 +35,7 @@ use crate::accounts::{self, Accounts};
 /// computer's by its prefix (its providers needn't be installed here).
 pub(crate) fn provider_in(info: &ThreadInfo, value: &str) -> String {
     if hal_sdk::is_remote(&info.id) {
-        value.split_once(':').map_or(CLAUDE, |(provider, _)| provider).to_owned()
+        accounts::remote_provider(value).to_owned()
     } else {
         provider_of(value)
     }
@@ -297,7 +297,7 @@ impl Composer {
     /// a thread on another computer, that computer's.
     pub(crate) fn accounts_of(&self, thread: &str) -> Cow<'_, [Accounts]> {
         if hal_sdk::is_remote(thread) {
-            Cow::Owned(vec![accounts::remote(thread)])
+            Cow::Owned(accounts::remote(thread))
         } else {
             Cow::Borrowed(&self.accounts)
         }

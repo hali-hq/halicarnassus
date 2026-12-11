@@ -143,8 +143,8 @@ pub struct ThreadInfo {
     /// Defaults to false in Kotlin and Swift.
     #[uniffi(default = false)]
     pub started: bool,
-    /// The Claude account it runs on, when it runs on Claude and the Mac
-    /// has more than one: its initials go beside the model. Defaults to
+    /// The account it runs on (its provider's), when its provider has more
+    /// than one on the Mac: its initials go beside the model. Defaults to
     /// `None` in Kotlin and Swift.
     #[uniffi(default = None)]
     pub account: Option<AccountInfo>,
@@ -287,7 +287,8 @@ impl From<proto::ThreadSummary> for ThreadInfo {
             effort_levels: t.effort_levels,
             provider: t.provider,
             started: t.started,
-            account: t.account.map(Into::into),
+            // An older Mac names only a Claude thread's, in `account`.
+            account: t.provider_account.or(t.account).map(Into::into),
             mode: t.mode.and_then(PermissionMode::from_wire),
             context: t.context.map(Into::into),
             outbox: t.outbox.into_iter().filter_map(OutgoingMessage::from_wire).collect(),
@@ -458,8 +459,8 @@ pub struct ModelInfo {
     pub provider: String,
     pub effort_levels: Vec<String>,
     pub default: bool,
-    /// The Claude account it runs on: with more than one, each of Claude's
-    /// models is listed once per account. Defaults to `None` in Kotlin and
+    /// The account it runs on: a provider with more than one has each of
+    /// its models listed once per account. Defaults to `None` in Kotlin and
     /// Swift.
     #[uniffi(default = None)]
     pub account: Option<AccountInfo>,
@@ -478,7 +479,7 @@ impl From<proto::Model> for ModelInfo {
     }
 }
 
-/// One of Claude's accounts on the Mac.
+/// One of a provider's accounts on the Mac.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct AccountInfo {
     pub id: String,
@@ -494,21 +495,32 @@ impl From<proto::Account> for AccountInfo {
     }
 }
 
-/// The models to offer: Claude's once per account that offers them (the
-/// default first, which alone keeps the default mark), the others as they are.
+/// The models to offer: each provider's once per account of it that offers
+/// them (the default first, which alone keeps the default mark), a provider
+/// with no accounts listed as it is. `accounts` is by provider
+/// ([`proto::ProviderAccounts::catalog`]); ids can repeat across providers.
 pub(crate) fn models_by_account(
     models: Vec<proto::Model>,
-    accounts: Vec<proto::Account>,
+    accounts: Vec<proto::ProviderAccounts>,
 ) -> Vec<ModelInfo> {
-    // Each with the models it offers: all of Claude's when the Mac didn't say.
-    let accounts: Vec<(Vec<String>, AccountInfo)> =
-        accounts.into_iter().map(|mut a| (std::mem::take(&mut a.models), a.into())).collect();
+    // Each with the models it offers: all of its provider's when the Mac
+    // didn't say.
+    let accounts: Vec<(String, Vec<(Vec<String>, AccountInfo)>)> = accounts
+        .into_iter()
+        .map(|p| {
+            let list = p.accounts.into_iter();
+            (p.provider, list.map(|mut a| (std::mem::take(&mut a.models), a.into())).collect())
+        })
+        .collect();
     let mut out = Vec::new();
     for m in models {
-        if accounts.is_empty() || !m.value.starts_with("hal.claude:") {
+        let provider = proto::provider_of(&m.value);
+        let Some((_, accounts)) =
+            accounts.iter().find(|(p, list)| p == provider && !list.is_empty())
+        else {
             out.push(m.into());
             continue;
-        }
+        };
         for (ix, (offers, account)) in accounts.iter().enumerate() {
             if !offers.is_empty() && !offers.contains(&m.value) {
                 continue;

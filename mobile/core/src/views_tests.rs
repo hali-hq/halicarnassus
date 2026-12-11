@@ -266,6 +266,7 @@ fn wire_summary() -> proto::ThreadSummary {
         provider: None,
         started: false,
         account: None,
+        provider_account: None,
         mode: None,
         context: None,
         outbox: Vec::new(),
@@ -707,26 +708,34 @@ fn threads_carry_their_worktree_status() {
     assert_eq!(status(None), None);
 }
 
-#[test]
-fn claude_models_are_listed_once_per_account_the_default_first() {
-    let model = |value: &str, provider: &str, default: bool| proto::Model {
+fn model(value: &str, provider: &str, default: bool) -> proto::Model {
+    proto::Model {
         value: value.into(),
         display_name: value.into(),
         description: String::new(),
         provider: provider.into(),
         effort_levels: Vec::new(),
         default,
-    };
-    let account = |id: &str, name: &str| proto::Account {
+    }
+}
+
+fn account(id: &str, name: &str) -> proto::Account {
+    proto::Account {
         id: id.into(),
         name: name.into(),
         initials: name[..1].into(),
         models: Vec::new(),
-    };
+    }
+}
+
+#[test]
+fn claude_models_are_listed_once_per_account_the_default_first() {
     let models =
         vec![model("hal.claude:opus", "Claude Code", true), model("hal.codex:gpt", "Codex", false)];
     let accounts = vec![account("work", "Work"), account("home", "Personal")];
-    let listed = models_by_account(models.clone(), accounts);
+    // An older Mac: Claude's list only.
+    let old_mac = |accounts| proto::ProviderAccounts::catalog(accounts, Vec::new());
+    let listed = models_by_account(models.clone(), old_mac(accounts));
     let rows: Vec<_> = listed
         .iter()
         .map(|m| (m.value.as_str(), m.account.as_ref().map(|a| a.name.as_str()), m.default))
@@ -740,7 +749,9 @@ fn claude_models_are_listed_once_per_account_the_default_first() {
         ]
     );
     // One account (or an older Mac): as listed.
-    assert!(models_by_account(models.clone(), Vec::new()).iter().all(|m| m.account.is_none()));
+    assert!(
+        models_by_account(models.clone(), old_mac(Vec::new())).iter().all(|m| m.account.is_none())
+    );
 
     // An account that lists its own models gets only those; one that
     // doesn't (not probed yet) gets all of Claude's.
@@ -748,7 +759,7 @@ fn claude_models_are_listed_once_per_account_the_default_first() {
     models.insert(1, model("hal.claude:qwen3:8b", "Claude Code", false));
     let local =
         proto::Account { models: vec!["hal.claude:qwen3:8b".into()], ..account("local", "Local") };
-    let listed = models_by_account(models, vec![account("work", "Work"), local]);
+    let listed = models_by_account(models, old_mac(vec![account("work", "Work"), local]));
     let rows: Vec<_> = listed
         .iter()
         .map(|m| (m.value.as_str(), m.account.as_ref().map(|a| a.name.as_str())))
@@ -768,6 +779,62 @@ fn claude_models_are_listed_once_per_account_the_default_first() {
         ..wire_summary()
     });
     assert_eq!(info.account.map(|a| a.initials), Some("P".into()));
+}
+
+/// A newer Mac lists every provider's accounts: each provider's models
+/// once per account of it, the same id under two providers as two
+/// accounts, and a thread's account whatever its provider.
+#[test]
+fn every_providers_models_are_listed_per_account() {
+    let models = vec![
+        model("hal.claude:opus", "Claude Code", true),
+        model("hal.codex:gpt", "Codex", false),
+        model("hal.antigravity:gemini", "Antigravity", false),
+    ];
+    let catalog = vec![
+        proto::ProviderAccounts {
+            provider: "hal.claude".into(),
+            accounts: vec![account("work", "Work"), account("home", "Personal")],
+        },
+        proto::ProviderAccounts {
+            provider: "hal.codex".into(),
+            accounts: vec![account("spare", "Spare"), account("work", "Codex work")],
+        },
+    ];
+    // The catalog wins over the old list, which an older client reads.
+    let catalog = proto::ProviderAccounts::catalog(vec![account("old", "Old")], catalog);
+    let listed = models_by_account(models, catalog);
+    let rows: Vec<_> = listed
+        .iter()
+        .map(|m| {
+            let account = m.account.as_ref().map(|a| (a.id.as_str(), a.name.as_str()));
+            (m.value.as_str(), account, m.default)
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            ("hal.claude:opus", Some(("work", "Work")), true),
+            ("hal.claude:opus", Some(("home", "Personal")), false),
+            ("hal.codex:gpt", Some(("spare", "Spare")), false),
+            ("hal.codex:gpt", Some(("work", "Codex work")), false),
+            ("hal.antigravity:gemini", None, false),
+        ]
+    );
+    // Empty model list: nothing to list, whatever the accounts.
+    let accounts = vec![proto::ProviderAccounts {
+        provider: "hal.codex".into(),
+        accounts: vec![account("a", "A"), account("b", "B")],
+    }];
+    assert!(models_by_account(Vec::new(), accounts).is_empty());
+
+    // A Codex thread's account comes in the new field; an older Mac's
+    // Claude one in the old.
+    let codex = ThreadInfo::from(proto::ThreadSummary {
+        provider_account: Some(account("work", "Codex work")),
+        ..wire_summary()
+    });
+    assert_eq!(codex.account.map(|a| a.name), Some("Codex work".into()));
 }
 
 /// A divider notice (a move to another account or provider) keeps its flag,

@@ -43,13 +43,13 @@ pub const HELP: &str = "\
                                     provider offers; checked before the thread starts;
                                     `hal models` lists them),
                                     --effort <e> (it always starts in auto mode),
-                                    --account <id> (a Claude account, as `hal models`
-                                    lists them; default: the default account),
+                                    --account <id> (an account of the model's provider, as
+                                    `hal models` lists them; default: its default account),
                                     --title <t>, --instructions <text> or --instructions-file
                                     <path> (added to its system prompt), --env KEY=VALUE
                                     (repeatable; set for every process it starts, resumes and
-                                    forks included, not for subthreads; a Claude thread also
-                                    gets its account's variables, under these, at its first
+                                    forks included, not for subthreads; a thread on an account
+                                    also gets its account's variables, under these, at its first
                                     launch), --allow/--deny/--ask
                                     <rule> (repeatable, Claude Code rule syntax such as
                                     'Bash(git push:*)'), --parent <id>|none (default: the

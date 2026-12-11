@@ -121,12 +121,15 @@ fun isCurrentModel(thread: ThreadInfo, model: ModelInfo): Boolean =
     model.value == (thread.modelId ?: thread.model) &&
         (model.account == null || model.account.id == thread.account?.id)
 
-/** The account choosing `model` moves the thread to, if another than its own. */
+/**
+ * The account choosing `model` moves the thread to, if another than its own. On
+ * another provider the same id is another account, so it goes along.
+ */
 fun accountChange(thread: ThreadInfo, model: ModelInfo): String? =
-    model.account?.id?.takeIf { it != thread.account?.id }
+    model.account?.id?.takeIf { it != thread.account?.id || model.provider != thread.provider }
 
 /**
- * Whether choosing `model` moves a started thread to another Claude account, so the
+ * Whether choosing `model` moves a started thread to another account, so the
  * user is asked first, as on the desktop.
  */
 fun movesAccount(thread: ThreadInfo, model: ModelInfo): Boolean =

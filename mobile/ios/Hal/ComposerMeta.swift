@@ -52,13 +52,16 @@ func isCurrentModel(_ thread: ThreadInfo, _ model: ModelInfo) -> Bool {
 }
 
 /// The account choosing `model` moves the thread to, if another than its own.
+/// On another provider the same id is another account, so it goes along.
 func accountChange(_ thread: ThreadInfo, _ model: ModelInfo) -> String? {
-    guard let id = model.account?.id, id != thread.account?.id else { return nil }
+    guard let id = model.account?.id, id != thread.account?.id || model.provider != thread.provider else {
+        return nil
+    }
     return id
 }
 
-/// Whether choosing `model` moves a started thread to another Claude
-/// account, so the sheet asks first, as on the desktop.
+/// Whether choosing `model` moves a started thread to another account, so
+/// the sheet asks first, as on the desktop.
 func movesAccount(_ thread: ThreadInfo, _ model: ModelInfo) -> Bool {
     thread.started && thread.account != nil && model.provider == thread.provider
         && accountChange(thread, model) != nil

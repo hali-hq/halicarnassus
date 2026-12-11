@@ -3711,11 +3711,15 @@ async fn answer(
                 handover.then(|| t.can_hand_over()),
                 &switchable(cx),
             )?;
+            // The account is the target model's provider's: checked first,
+            // so a refused one changes nothing, and set after the switch,
+            // so the departing session isn't moved. A switch that didn't
+            // happen (a refused handover) leaves the account alone too.
+            if let Some(id) = &account {
+                crate::agent::accounts::check_new(id, Some(&model), cx)?;
+            }
             entity.update(cx, |t, cx| {
-                if account.is_some() {
-                    t.set_account(account, cx);
-                }
-                t.set_model(Some(model), cx)?;
+                t.set_model_and_account(model, account, cx)?;
                 t.set_effort(switch.effort, cx)
             })?;
             Ok(Response::Done)
@@ -4378,9 +4382,11 @@ fn models(dir: Option<&std::path::Path>, hidden: &[String], cx: &mut App) -> Res
             })
         })
         .collect::<Vec<_>>();
-    let accounts = crate::agent::accounts::for_remote(cx, convert::account_model_value(&listed));
+    let value = convert::account_model_value(&listed);
+    let accounts = crate::agent::accounts::for_remote(cx, &value);
+    let provider_accounts = crate::agent::accounts::catalog_for_remote(cx, &value);
     let models = convert::picker_models(listed, default.as_deref(), hidden);
-    Response::Models { models, accounts, effort }
+    Response::Models { models, accounts, effort, provider_accounts }
 }
 
 async fn new_thread(
@@ -4514,8 +4520,8 @@ fn start_new_thread(
     Ok(send_first(new, &thread, attachments, conn, device, cx))
 }
 
-/// Puts a new thread on its Claude account, then sends its first message,
-/// if it has one.
+/// Puts a new thread on its account (its model's provider's), then sends
+/// its first message, if it has one.
 fn send_first(
     new: &mut proto::NewThread,
     thread: &gpui::Entity<crate::thread::Thread>,

@@ -518,7 +518,8 @@ impl HalClient {
     /// may have its own default, marked [`ModelInfo::default`]).
     pub async fn models(&self, cwd: Option<String>) -> Result<Vec<ModelInfo>, ClientError> {
         match self.call(Request::Models { cwd }).await? {
-            Response::Models { models, accounts, .. } => {
+            Response::Models { models, accounts, provider_accounts, .. } => {
+                let accounts = proto::ProviderAccounts::catalog(accounts, provider_accounts);
                 Ok(views::models_by_account(models, accounts))
             }
             _ => Err(ClientError::Unexpected),
@@ -577,8 +578,8 @@ impl HalClient {
     /// send `handover`; without it the Mac refuses such a switch, and it
     /// refuses one while the thread is busy.
     ///
-    /// `account` ([`ModelInfo::account`]) moves it to that Claude account
-    /// too; a started thread's session moves with it, stopping a reply that's
+    /// `account` ([`ModelInfo::account`]) moves it to that account of the
+    /// model's provider too, after the model changes; a started thread's session moves with it, stopping a reply that's
     /// running, so ask the user first.
     #[uniffi::method(default(effort = None, handover = false, account = None))]
     pub async fn set_model(

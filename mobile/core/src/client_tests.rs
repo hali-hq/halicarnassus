@@ -263,7 +263,12 @@ fn pairs_then_answers_requests() {
     mac.reply(
         &client,
         request.id,
-        Response::Models { models: vec![], accounts: vec![], effort: None },
+        Response::Models {
+            models: vec![],
+            accounts: vec![],
+            effort: None,
+            provider_accounts: vec![],
+        },
     );
     assert_eq!(futures_executor::block_on(models).unwrap(), vec![]);
 

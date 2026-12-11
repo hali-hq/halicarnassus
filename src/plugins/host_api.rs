@@ -106,13 +106,13 @@ impl HostState {
     }
 
     /// Whether `thread` runs on account `account` already: a remote
-    /// one as its list (or its draft) says, a local one as
-    /// [`crate::thread::Thread::set_account`] counts it (so moving there
-    /// would do nothing).
-    fn on_account(&self, thread: &str, account: Option<&str>) -> bool {
+    /// one as its list (or its draft) says, on `model`'s provider, a local
+    /// one as [`crate::thread::Thread::set_account`] counts it (so moving
+    /// there would do nothing).
+    fn on_account(&self, thread: &str, model: &str, account: Option<&str>) -> bool {
         let cx = self.app();
         if ids::is_remote(thread) {
-            return crate::computers::actions::runs_on(thread, cx).as_deref() == account;
+            return crate::computers::actions::runs_on(thread, model, cx).as_deref() == account;
         }
         let Some(t) = app_state::get(cx).read(cx).thread(thread, cx) else { return false };
         let t = t.read(cx);
@@ -1086,22 +1086,14 @@ impl Host for HostState {
         // another account.
         let moves = account.is_some()
             && (self.switches_provider(&thread, &model)
-                || !self.on_account(&thread, account.as_deref()));
+                || !self.on_account(&thread, &model, account.as_deref()));
         if moves && self.drive_threads("move threads to another account").is_err() {
             return;
         }
-        if ids::is_remote(&thread) {
-            self.effects.push(Effect::SetModelAndAccount { thread, model, account });
-            return;
-        }
-        // The model first: the account is the new model's provider's, and
-        // a move before a switch would prepare the departing session. Sent
-        // whenever named: after a switch to another provider, the same id
-        // may name another account (`set_account` ignores the current one).
-        self.effects.push(Effect::SetModel(thread.clone(), Some(model)));
-        if account.is_some() {
-            self.effects.push(Effect::SetAccount(thread, account));
-        }
+        // A remote thread's goes to its computer; a local one's switches
+        // the model, then sets the account only if the switch happened
+        // ([`crate::thread::Thread::set_model_and_account`]).
+        self.effects.push(Effect::SetModelAndAccount { thread, model, account });
     }
     fn thread_account(&mut self, thread: String) -> Option<String> {
         self.reads("thread-account", &[Topic::Threads], Read::Thread(&thread));

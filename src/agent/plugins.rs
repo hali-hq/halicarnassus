@@ -557,9 +557,16 @@ pub fn forget(plugin: &str) {
 /// themselves and are loaded now:
 /// (plugin id, what it said).
 pub fn providers(cx: &App) -> Vec<(String, ProviderInfo)> {
+    #[cfg(test)]
+    let running = |id: &str| {
+        LOADED_FOR_TEST.with(|ids| ids.borrow().contains(id))
+            || registry::instance(id, cx).is_some()
+    };
+    #[cfg(not(test))]
+    let running = |id: &str| registry::instance(id, cx).is_some();
     lock(&PROVIDERS)
         .iter()
-        .filter(|(id, _)| registry::instance(id, cx).is_some())
+        .filter(|(id, _)| running(id))
         .map(|(id, info)| (id.clone(), info.clone()))
         .collect()
 }

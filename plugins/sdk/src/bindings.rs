@@ -16778,7 +16778,8 @@ pub mod hal {
                         .finish()
                 }
             }
-            /// A Claude account on another computer (`remote-accounts`).
+            /// An account on another computer (`remote-accounts`), of the
+            /// provider its `models` belong to.
             #[derive(Clone)]
             pub struct RemoteAccount {
                 /// What `set-model-and-account` takes.
@@ -16787,7 +16788,8 @@ pub mod hal {
                 pub name: _rt::String,
                 /// Its badge ("W").
                 pub initials: _rt::String,
-                /// The `remote-model.value`s it offers; empty: all of Claude's.
+                /// The `remote-model.value`s it offers (`<provider>:<model>`),
+                /// never empty: its provider is theirs.
                 pub models: _rt::Vec<_rt::String>,
             }
             impl ::core::fmt::Debug for RemoteAccount {
@@ -23638,7 +23640,8 @@ pub mod hal {
             #[allow(unused_unsafe, clippy::all)]
             /// Switch `thread` to `model` and, if `account` names one, to that
             /// account of the model's provider too, as one choice (a model menu's
-            /// row). A local thread gets `set-model` then `set-account`. Another computer's
+            /// row). A local thread switches the model, then takes the account if
+            /// the switch happened (a refused handover keeps its account). Another computer's
             /// started thread gets one request there, which moves the account (an
             /// id from `remote-accounts`) and changes the model; its account shows
             /// once the computer's list says so. A remote draft keeps the pair for
@@ -23689,7 +23692,8 @@ pub mod hal {
             /// else its provider's default; none when it names none and its provider
             /// lists no accounts, or no such thread), another
             /// computer's thread's as its list last said (none until it says, or
-            /// when it doesn't run on Claude), or a remote draft's chosen one.
+            /// when its provider has under two there), or a remote draft's chosen
+            /// one.
             #[allow(async_fn_in_trait)]
             pub fn thread_account(thread: &str) -> ::core::option::Option<_rt::String> {
                 unsafe {
@@ -42986,9 +42990,11 @@ pub mod hal {
                 }
             }
             #[allow(unused_unsafe, clippy::all)]
-            /// The Claude accounts of remote thread (or draft) `thread`'s computer,
-            /// the default first: empty when it has fewer than two, or until its
-            /// models have come (`remote-models`), or from an older computer.
+            /// The accounts of remote thread (or draft) `thread`'s computer, every
+            /// provider's with two or more there, each provider's default first:
+            /// empty until its models have come (`remote-models`), or from an
+            /// older computer. Ids can repeat across providers: group them by the
+            /// provider of their `models`.
             #[allow(async_fn_in_trait)]
             pub fn remote_accounts(thread: &str) -> _rt::Vec<RemoteAccount> {
                 unsafe {

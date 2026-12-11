@@ -57,17 +57,19 @@ use crate::{
 /// Where the app's alerts and toasts about other computers come from.
 pub const SOURCE: &str = "hal.remote";
 
-/// The models a computer offers for a folder there, with its Claude
-/// accounts (the default first; empty under two).
+/// The models a computer offers for a folder there, with its providers'
+/// accounts (each the default first).
 #[derive(Debug)]
 enum Models {
     /// Asked, no answer yet (nothing came before).
     Loading,
-    /// The models, the Claude accounts, and the effort a new thread starts
-    /// at with none given ([`Response::Models::effort`]).
+    /// The models, the accounts by provider (an older computer's Claude
+    /// list as `hal.claude`'s: [`proto::ProviderAccounts::catalog`]), and
+    /// the effort a new thread starts at with none given
+    /// ([`Response::Models::effort`]).
     Ready {
         models: Vec<proto::Model>,
-        accounts: Vec<proto::Account>,
+        accounts: Vec<proto::ProviderAccounts>,
         effort: Option<String>,
     },
     Failed,
@@ -864,7 +866,8 @@ fn from_mode(mode: proto::PermissionMode) -> Option<t::PermissionMode> {
 /// A setting for a remote thread or a draft.
 pub enum Setting {
     Model(Option<String>),
-    /// A model menu's row: a model, on a Claude account if it names one.
+    /// A model menu's row: a model, on an account of its provider if it
+    /// names one.
     ModelAndAccount {
         model: String,
         account: Option<String>,
@@ -873,15 +876,9 @@ pub enum Setting {
     Mode(t::PermissionMode),
 }
 
-/// Whether `model` (a `Model::value`) runs on Claude, so an account goes
-/// with it.
-fn on_claude(model: &str) -> bool {
-    model.starts_with("hal.claude:")
-}
-
 /// What setting `setting` on started thread `id` asks of its computer,
-/// and what it's called for a toast; `now`: the Claude account its list
-/// last said. None: going back to the default, which remote threads can't.
+/// and what it's called for a toast; `now`: the account its list last
+/// said, when the model is its provider's ([`runs_on`]). None: going back to the default, which remote threads can't.
 fn setting_request(
     id: &str,
     setting: Setting,
@@ -921,9 +918,11 @@ pub fn set(plugin: &str, thread: Remote, setting: Setting, cx: &mut App) {
         match setting {
             Setting::Model(model) => {
                 // A new model takes its own efforts; another provider's
-                // runs on no account.
+                // starts on its own default account.
                 draft.effort = None;
-                if !model.as_deref().is_some_and(on_claude) {
+                let provider = |m: Option<&str>| m.map(proto::provider_of).map(str::to_owned);
+                let now = provider(draft.model.as_deref().or(default.as_deref()));
+                if provider(model.as_deref()) != now {
                     draft.account = None;
                 }
                 draft.model = model;
@@ -952,10 +951,10 @@ pub fn set(plugin: &str, thread: Remote, setting: Setting, cx: &mut App) {
         plugin_log!(plugin, "[remote] settings: {why} ({qualified})");
         return;
     }
-    let now = super::mirror(cx)
-        .and_then(|m| m.summary(thread))
-        .and_then(|s| s.account.as_ref())
-        .map(|a| a.id.clone());
+    let now = match &setting {
+        Setting::ModelAndAccount { model, .. } => runs_on(&qualified, model, cx),
+        _ => None,
+    };
     let Some((request, what)) = setting_request(thread.id, setting, now.as_deref()) else {
         plugin_log!(
             plugin,
@@ -1153,7 +1152,8 @@ fn fetch_models(key: (String, String), cx: &mut App) {
         None,
         move |result, cx| {
             let models = match result {
-                Ok(Response::Models { models, accounts, effort }) => {
+                Ok(Response::Models { models, accounts, effort, provider_accounts }) => {
+                    let accounts = proto::ProviderAccounts::catalog(accounts, provider_accounts);
                     Models::Ready { models, accounts, effort }
                 }
                 _ => Models::Failed,
@@ -1167,9 +1167,12 @@ fn fetch_models(key: (String, String), cx: &mut App) {
     );
 }
 
-/// The models and Claude accounts remote thread (or draft) `thread`'s
-/// computer offers for its folder, once they came.
-fn catalog<'a>(thread: &str, cx: &'a App) -> Option<(&'a [proto::Model], &'a [proto::Account])> {
+/// The models and accounts (by provider) remote thread (or draft)
+/// `thread`'s computer offers for its folder, once they came.
+fn catalog<'a>(
+    thread: &str,
+    cx: &'a App,
+) -> Option<(&'a [proto::Model], &'a [proto::ProviderAccounts])> {
     let remote = ids::remote(thread)?;
     let remotes = cx.try_global::<Remotes>()?;
     let cwd = match remotes.acting.sends.draft(thread) {
@@ -1188,43 +1191,72 @@ fn default_model(thread: &str, cx: &App) -> Option<String> {
     models.iter().find(|m| m.default).or_else(|| models.first()).map(|m| m.value.clone())
 }
 
-/// The Claude accounts of remote thread (or draft) `thread`'s computer,
-/// the default first: none under two, or before its models came.
+/// The accounts of remote thread (or draft) `thread`'s computer, each
+/// provider's the default first: none for a provider with under two, or
+/// before its models came. Each lists the model values it offers, always
+/// (an account that names none offers all of its provider's there), so its
+/// models say which provider it is: ids can repeat across providers.
 pub fn accounts(thread: &str, cx: &App) -> Vec<h::RemoteAccount> {
-    let Some((_, accounts)) = catalog(thread, cx) else { return Vec::new() };
-    if accounts.len() < 2 {
-        return Vec::new();
+    let Some((models, accounts)) = catalog(thread, cx) else { return Vec::new() };
+    let mut out = Vec::new();
+    for p in accounts.iter().filter(|p| p.accounts.len() > 1) {
+        let all: Vec<String> = models
+            .iter()
+            .filter(|m| proto::provider_of(&m.value) == p.provider)
+            .map(|m| m.value.clone())
+            .collect();
+        for a in &p.accounts {
+            let models = if a.models.is_empty() { all.clone() } else { a.models.clone() };
+            // Nothing to pick it with here.
+            if models.is_empty() {
+                continue;
+            }
+            let (id, name, initials) = (a.id.clone(), a.name.clone(), a.initials.clone());
+            out.push(h::RemoteAccount { id, name, initials, models });
+        }
     }
-    accounts
-        .iter()
-        .map(|a| h::RemoteAccount {
-            id: a.id.clone(),
-            name: a.name.clone(),
-            initials: a.initials.clone(),
-            models: a.models.clone(),
-        })
-        .collect()
+    out
 }
 
-/// The Claude account remote thread (or draft) `thread` runs on: a
-/// draft's pick, a started thread's as its computer's list last said
-/// (none until it says, never a guessed default).
+/// The account remote thread (or draft) `thread` runs on: a draft's
+/// pick, a started thread's as its computer's list last said (none until
+/// it says, never a guessed default). It is its model's provider's.
 pub fn account(thread: &str, cx: &App) -> Option<String> {
     let remote = ids::remote(thread)?;
     let remotes = cx.try_global::<Remotes>()?;
     if sends::is_draft(remote.id) {
         return remotes.acting.sends.draft(thread)?.account.clone();
     }
-    Some(remotes.mirror.summary(remote)?.account.as_ref()?.id.clone())
+    let summary = remotes.mirror.summary(remote)?;
+    Some(summary.provider_account.as_ref().or(summary.account.as_ref())?.id.clone())
 }
 
-/// The Claude account remote thread (or draft) `thread` is on, for
-/// telling a move from a model change: [`account`], and for a draft that
-/// names none, its computer's default (the first of [`accounts`]).
-pub fn runs_on(thread: &str, cx: &App) -> Option<String> {
-    let draft = ids::remote(thread).is_some_and(|r| sends::is_draft(r.id));
-    account(thread, cx)
-        .or_else(|| draft.then(|| accounts(thread, cx).into_iter().next())?.map(|a| a.id))
+/// The account remote thread (or draft) `thread` is on, if it runs on
+/// `model`'s provider, for telling a move from a model change:
+/// [`account`], and for a draft that names none, its computer's default
+/// for that provider. None on another provider: there the same id is
+/// another account.
+pub fn runs_on(thread: &str, model: &str, cx: &App) -> Option<String> {
+    let remote = ids::remote(thread)?;
+    let remotes = cx.try_global::<Remotes>()?;
+    let draft = sends::is_draft(remote.id);
+    let now = if draft {
+        remotes.acting.sends.draft(thread)?.model.clone().or_else(|| default_model(thread, cx))
+    } else {
+        let summary = remotes.mirror.summary(remote)?;
+        summary.model_id.clone().or_else(|| summary.model.clone())
+    };
+    // A thread whose model its list doesn't name (an older computer's)
+    // counts as on it.
+    let provider = proto::provider_of(model);
+    if now.as_deref().is_some_and(|now| proto::provider_of(now) != provider) {
+        return None;
+    }
+    account(thread, cx).or_else(|| {
+        let (_, accounts) = catalog(thread, cx).filter(|_| draft)?;
+        let list = &accounts.iter().find(|p| p.provider == provider)?.accounts;
+        list.first().filter(|_| list.len() > 1).map(|a| a.id.clone())
+    })
 }
 
 /// The models remote thread (or draft) `thread` can use, once they came.
@@ -1509,7 +1541,7 @@ pub(crate) fn set_catalog(
     server: &str,
     cwd: &str,
     models: Vec<proto::Model>,
-    accounts: Vec<proto::Account>,
+    accounts: Vec<proto::ProviderAccounts>,
     cx: &mut App,
 ) {
     let key = (server.to_owned(), cwd.to_owned());
@@ -1575,6 +1607,13 @@ mod tests {
         assert_eq!(set_model(request), (opus.into(), Some("work".into()), true));
         let (request, _) = setting_request("t1", pick(None), Some("work")).unwrap();
         assert_eq!(set_model(request), (opus.into(), None, true));
+        // On another provider (`runs_on` gave none): the same id goes.
+        let codex = Setting::ModelAndAccount {
+            model: "hal.codex:gpt-6".into(),
+            account: Some("work".into()),
+        };
+        let (request, _) = setting_request("t1", codex, None).unwrap();
+        assert_eq!(set_model(request), ("hal.codex:gpt-6".into(), Some("work".into()), true));
         // Back to the default isn't a request there.
         assert!(setting_request("t1", Setting::Model(None), None).is_none());
     }

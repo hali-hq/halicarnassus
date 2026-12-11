@@ -652,7 +652,8 @@ pub enum Request {
         effort: Option<String>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         handover: bool,
-        /// Move it to this Claude account ([`Account::id`]) too. A started
+        /// Move it to this account ([`Account::id`]) of `model`'s provider
+        /// too, after the model changes. A started
         /// thread's session moves with it, stopping a reply that's running:
         /// the client asks its user first. An older host ignores it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1152,8 +1153,8 @@ pub struct NewThread {
     /// A [`Model::value`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
-    /// The Claude account ([`Account::id`]) it runs on; left out, the
-    /// default. An older host ignores it.
+    /// The account ([`Account::id`]) of `model`'s provider it runs on;
+    /// left out, the default. An older host ignores it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<String>,
     /// One of the model's [`Model::effort_levels`].
@@ -1229,7 +1230,8 @@ pub enum Response {
         models: Vec<Model>,
         /// Claude's accounts, the default first, when there's more than one
         /// to choose from: Claude's models run on any of them. Empty from an
-        /// older host.
+        /// older host. Kept for shipped clients; a newer one reads
+        /// `provider_accounts`, and this only when that is empty.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         accounts: Vec<Account>,
         /// The effort a new thread here starts at when none is given, as
@@ -1238,6 +1240,13 @@ pub enum Response {
         /// pick, and from an older host.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         effort: Option<String>,
+        /// Every provider's accounts (Claude's too), for each provider with
+        /// more than one. A model's provider is its [`Model::value`] up to
+        /// the first `:` (`hal.codex` in `hal.codex:gpt-6`). Account ids
+        /// can repeat across providers. Empty from an older host: take
+        /// `accounts` as `hal.claude`'s.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        provider_accounts: Vec<ProviderAccounts>,
     },
     Archived {
         threads: Vec<ThreadSummary>,
@@ -1430,7 +1439,37 @@ pub struct Model {
     pub default: bool,
 }
 
-/// One of Claude's accounts ([`Response::Models::accounts`]).
+/// One provider's accounts ([`Response::Models::provider_accounts`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderAccounts {
+    /// The provider's id (`hal.claude`), as [`Model::value`]s start.
+    pub provider: String,
+    /// The default first.
+    pub accounts: Vec<Account>,
+}
+
+impl ProviderAccounts {
+    /// The accounts a [`Response::Models`] gives, by provider: its
+    /// `provider_accounts`, else (from an older host) its `accounts` as
+    /// `hal.claude`'s.
+    pub fn catalog(accounts: Vec<Account>, provider_accounts: Vec<Self>) -> Vec<Self> {
+        if !provider_accounts.is_empty() || accounts.is_empty() {
+            return provider_accounts;
+        }
+        vec![Self { provider: CLAUDE.to_owned(), accounts }]
+    }
+}
+
+/// Claude's provider id, which [`Response::Models::accounts`] belongs to.
+pub const CLAUDE: &str = "hal.claude";
+
+/// The provider a [`Model::value`] belongs to: up to its first `:`.
+pub fn provider_of(value: &str) -> &str {
+    value.split_once(':').map_or(value, |(provider, _)| provider)
+}
+
+/// One of a provider's accounts ([`Response::Models::accounts`] for
+/// Claude's, [`ProviderAccounts`] for any provider's).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Account {
     pub id: String,
@@ -1440,7 +1479,7 @@ pub struct Account {
     pub initials: String,
     /// The [`Model::value`]s it offers, when the Mac knows: an account on
     /// another endpoint lists its own. Empty (or left out by an older Mac):
-    /// all of Claude's.
+    /// all of its provider's.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub models: Vec<String>,
 }
@@ -1856,6 +1895,12 @@ pub struct ThreadSummary {
     /// more than one account. Left out by an older Mac.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<Account>,
+    /// The account it runs on, on any provider with more than one: one of
+    /// its provider's (the provider of its [`Self::model_id`]). A newer
+    /// client reads this, and `account` only when it's left out (by an
+    /// older Mac).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_account: Option<Account>,
     /// What it may do unasked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<PermissionMode>,

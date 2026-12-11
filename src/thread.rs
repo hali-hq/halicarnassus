@@ -4559,6 +4559,25 @@ impl Thread {
         Ok(())
     }
 
+    /// Switch to `model`, then, if `account` names one, to that account of
+    /// the model's provider: only once the switch happened, so a refused
+    /// handover (a notice, not an error) never applies the new provider's
+    /// account id to the old provider. The model goes first, so a move
+    /// doesn't prepare the departing session.
+    pub fn set_model_and_account(
+        &mut self,
+        model: String,
+        account: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let to = agent::plugins::provider_of(&agent::plugins::qualify_model(model.clone()));
+        self.set_model(Some(model), cx)?;
+        if account.is_some() && self.effective_provider(cx) == to {
+            self.set_account(account, cx);
+        }
+        Ok(())
+    }
+
     /// Run on account `account` of its provider from now on (`None`: the
     /// default).
     /// A thread with a session moves at once: its process stops (a running
@@ -7083,6 +7102,40 @@ mod tests {
                 assert_eq!(t.provider.as_deref(), Some("hal.claude"));
                 assert_eq!(t.session_id.as_deref(), Some("s1"));
                 assert!(t.past_sessions.is_empty() && !t.handover_pending);
+            });
+        });
+    }
+
+    /// The account goes with a switch that happened: a busy thread that
+    /// refuses the handover keeps its own account, since the same id is
+    /// another provider's.
+    #[test]
+    fn a_refused_handover_keeps_the_account() {
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            let busy = |_: &mut Context<Thread>| {
+                let mut t = started_on_claude();
+                t.account = Some("main".into());
+                t
+            };
+            cx.new(busy).update(cx, |t, cx| {
+                t.status = ThreadStatus::Running;
+                let codex = "hal.codex:gpt-5.5".to_owned();
+                t.set_model_and_account(codex, Some("work".into()), cx).unwrap();
+                assert_eq!(t.provider.as_deref(), Some("hal.claude"));
+                assert_eq!(t.account.as_deref(), Some("main"));
+            });
+            // Not started: the switch happens, and the account goes with it.
+            let fresh = |_: &mut Context<Thread>| {
+                let mut t = started_on_claude();
+                t.session_id = None;
+                t
+            };
+            cx.new(fresh).update(cx, |t, cx| {
+                t.set_model_and_account("hal.codex:gpt-5.5".into(), Some("work".into()), cx)
+                    .unwrap();
+                assert_eq!(t.provider.as_deref(), Some("hal.codex"));
+                assert_eq!(t.account.as_deref(), Some("work"));
             });
         });
     }

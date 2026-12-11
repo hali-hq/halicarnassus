@@ -209,6 +209,7 @@ mod tests {
             provider: None,
             started: false,
             account: None,
+            provider_account: None,
             mode: None,
             context: None,
             outbox: Vec::new(),

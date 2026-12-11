@@ -158,9 +158,9 @@ pub enum Effect {
     SetModel(String, Option<String>),
     SetEffort(String, Option<String>),
     SetAccount(String, Option<String>),
-    /// A remote thread's model and Claude account as one choice
-    /// (`set-model-and-account`); a local one's go as `SetAccount` and
-    /// `SetModel`.
+    /// A thread's model and an account of the model's provider as one
+    /// choice (`set-model-and-account`): a remote thread's goes to its
+    /// computer, a local one's is [`crate::thread::Thread::set_model_and_account`].
     SetModelAndAccount {
         thread: String,
         model: String,

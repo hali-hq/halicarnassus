@@ -155,10 +155,32 @@ pub fn name_of(provider: &str, account: Option<&str>, cx: &App) -> Option<String
 
 /// Claude's accounts to offer a remote client, the default first: none
 /// unless there's more than one. Each lists its models as `value` turns a
-/// bare id (`opus`) into the phone's [`hal_remote_proto::Model::value`].
-/// Shipped clients take this list as Claude's.
-pub fn for_remote(cx: &App, value: impl Fn(&str) -> String) -> Vec<hal_remote_proto::Account> {
-    published(super::CLAUDE, cx).map(|a| a.for_remote(value)).unwrap_or_default()
+/// provider and a bare id (`hal.claude`, `opus`) into the phone's
+/// [`hal_remote_proto::Model::value`]. Shipped clients take this list as
+/// Claude's.
+pub fn for_remote(
+    cx: &App,
+    value: impl Fn(&str, &str) -> String,
+) -> Vec<hal_remote_proto::Account> {
+    let claude = super::CLAUDE;
+    published(claude, cx).map(|a| a.for_remote(|m| value(claude, m))).unwrap_or_default()
+}
+
+/// Every provider's accounts to offer a remote client, as [`for_remote`]
+/// gives Claude's: each provider with more than one, by provider id.
+pub fn catalog_for_remote(
+    cx: &App,
+    value: impl Fn(&str, &str) -> String,
+) -> Vec<hal_remote_proto::ProviderAccounts> {
+    let mut all = all(cx);
+    all.sort_by(|a, b| a.0.cmp(&b.0));
+    all.into_iter()
+        .filter_map(|(provider, list)| {
+            let accounts = list.for_remote(|m| value(&provider, m));
+            (!accounts.is_empty())
+                .then_some(hal_remote_proto::ProviderAccounts { provider, accounts })
+        })
+        .collect()
 }
 
 /// The account a thread on `provider` pinned to `id` runs on, as a remote
@@ -256,9 +278,37 @@ mod tests {
             assert_eq!(name_of("hal.codex", Some("work"), cx).as_deref(), Some("Codex work"));
             assert_eq!(env_for("hal.codex", Some("work"), cx)["B"], "2");
             assert!(lists("hal.codex", "spare", cx) && !lists("hal.claude", "spare", cx));
-            let remote = for_remote(cx, str::to_owned);
+            let remote = for_remote(cx, |_, m| m.to_owned());
             let names: Vec<_> = remote.iter().map(|a| a.name.as_str()).collect();
             assert_eq!(names, ["Main", "Claude work"], "Claude's only");
+            // The catalog: every provider's, each by its id, the default
+            // first and its models as the phone names them.
+            publish(
+                "hal.codex",
+                r#"{"default":"work","list":[{"id":"work","name":"Codex work","env":{"B":"2"}},
+                    {"id":"spare","name":"Spare","models":["gpt-6"]}]}"#,
+                cx,
+            );
+            publish("hal.antigravity", r#"{"list":[{"id":"only","name":"Only"}]}"#, cx);
+            let catalog = catalog_for_remote(cx, |p, m| format!("{p}:{m}"));
+            let by: Vec<_> = catalog
+                .iter()
+                .map(|p| {
+                    (
+                        p.provider.as_str(),
+                        p.accounts.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                by,
+                [
+                    ("hal.claude", vec!["Main", "Claude work"]),
+                    ("hal.codex", vec!["Codex work", "Spare"])
+                ],
+                "one account: nothing to choose"
+            );
+            assert_eq!(catalog[1].accounts[1].models, ["hal.codex:gpt-6"]);
             assert_eq!(
                 remote_account("hal.codex", Some("gone"), cx).map(|a| a.name).as_deref(),
                 Some("Codex work"),

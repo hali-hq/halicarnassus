@@ -3449,13 +3449,15 @@ fn apply_effects_for(plugin_id: &str, effects: Vec<Effect>, thread: Option<&str>
             Effect::SetAccount(id, account) => {
                 with_thread(&id, cx, |t, cx| t.set_account(account, cx));
             }
-            // `set-model-and-account` gives a local thread the two above;
-            // this one is a remote thread's ([`crate::computers::routing`]).
-            Effect::SetModelAndAccount { thread, .. } => {
-                plugin_log!(
-                    plugin_id,
-                    "[plugins] set-model-and-account: no remote thread {thread}"
-                );
+            // A local thread's; a remote thread's goes to its computer
+            // ([`crate::computers::routing`]).
+            Effect::SetModelAndAccount { thread, model, account } => {
+                with_thread(&thread, cx, |t, cx| {
+                    if let Err(err) = t.set_model_and_account(model, account, cx) {
+                        t.notice(err, true);
+                        cx.notify();
+                    }
+                });
             }
             Effect::SetThreadEnv(id, env) => with_thread(&id, cx, |t, cx| {
                 if let Err(err) = t.set_env(env, cx) {

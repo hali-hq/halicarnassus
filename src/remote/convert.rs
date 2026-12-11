@@ -385,9 +385,11 @@ fn summary(
         effort_levels,
         provider,
         started: t.has_started(),
+        // Shipped clients take `account` as Claude's.
         account: (t.effective_provider(cx).as_deref() == Some(crate::agent::CLAUDE))
             .then(|| t.remote_account(cx))
             .flatten(),
+        provider_account: t.remote_account(cx),
         mode: Some(mode(t.mode)),
         context: t.context.as_ref().map(context),
         outbox: t.outbox.iter().map(outgoing).collect(),
@@ -616,6 +618,7 @@ pub fn archived(entry: &ArchivedEntry) -> proto::ThreadSummary {
         provider: None,
         started: false,
         account: None,
+        provider_account: None,
         mode: None,
         context: None,
         outbox: Vec::new(),
@@ -1079,15 +1082,15 @@ pub struct Listed {
     pub model: proto::Model,
 }
 
-/// What turns a Claude account's bare model id (`opus`) into the
+/// What turns a provider's account's bare model id (`opus`) into the
 /// [`proto::Model::value`] the phone lists it under
 /// (`hal.claude:claude-opus-5-5`); one not in `listed` stays
-/// `hal.claude:<id>`.
-pub fn account_model_value(listed: &[Listed]) -> impl Fn(&str) -> String + use<> {
+/// `<provider>:<id>`.
+pub fn account_model_value(listed: &[Listed]) -> impl Fn(&str, &str) -> String + use<> {
     let values: HashMap<String, String> =
         listed.iter().map(|l| (l.raw.clone(), l.model.value.clone())).collect();
-    move |bare| {
-        let raw = format!("{}:{bare}", crate::agent::CLAUDE);
+    move |provider, bare| {
+        let raw = format!("{provider}:{bare}");
         values.get(&raw).cloned().unwrap_or(raw)
     }
 }
@@ -1377,9 +1380,10 @@ mod tests {
         let listed =
             [listed("hal.claude:opus", "Opus 5.5"), listed("hal.claude:qwen3:8b", "qwen3:8b")];
         let value = account_model_value(&listed);
-        assert_eq!(value("opus"), "hal.claude:claude-opus-5-5");
-        assert_eq!(value("qwen3:8b"), "hal.claude:qwen3:8b");
-        assert_eq!(value("sonnet"), "hal.claude:sonnet");
+        assert_eq!(value("hal.claude", "opus"), "hal.claude:claude-opus-5-5");
+        assert_eq!(value("hal.claude", "qwen3:8b"), "hal.claude:qwen3:8b");
+        assert_eq!(value("hal.claude", "sonnet"), "hal.claude:sonnet");
+        assert_eq!(value("hal.codex", "gpt-6"), "hal.codex:gpt-6");
     }
 
     #[test]

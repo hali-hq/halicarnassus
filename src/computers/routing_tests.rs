@@ -1006,6 +1006,8 @@ fn catalog(accounts: &[(&str, &str)], cx: &mut App) {
     };
     let accounts = accounts.iter().map(|(id, name)| account(id, name)).collect();
     let models = vec![model(OPUS, true), model("hal.codex:gpt-6", false)];
+    // As an older computer sends it: Claude's list only.
+    let accounts = proto::ProviderAccounts::catalog(accounts, Vec::new());
     actions::set_catalog(A, SHARED_PATH, models, accounts, cx);
 }
 
@@ -1101,6 +1103,87 @@ fn a_remote_threads_account_is_what_its_list_says() {
     });
 }
 
+/// From an older computer (Claude's list only), an account that names no
+/// models offers every Claude model there, and none of another provider's.
+#[test]
+fn an_older_computers_accounts_offer_every_claude_model() {
+    let app = colliding_app();
+    app.update(|cx| {
+        catalog(&[("work", "Work"), ("home", "Home")], cx);
+        let listed = host(cx).remote_accounts(remote_id());
+        let by: Vec<_> = listed.iter().map(|a| (a.id.as_str(), a.models.clone())).collect();
+        assert_eq!(by, [("work", vec![OPUS.to_owned()]), ("home", vec![OPUS.to_owned()])]);
+    });
+}
+
+/// A newer computer lists every provider's: the same id under two
+/// providers is two accounts, each with its own models, and a thread's
+/// account counts only on its own provider.
+#[test]
+fn the_same_account_id_on_two_providers_is_two_accounts() {
+    let app = colliding_app();
+    app.update(|cx| {
+        let model = |value: &str, default| proto::Model {
+            value: value.into(),
+            display_name: value.into(),
+            description: String::new(),
+            provider: String::new(),
+            effort_levels: Vec::new(),
+            default,
+        };
+        let models = vec![model(OPUS, true), model("hal.codex:gpt-6", false)];
+        let accounts = vec![
+            proto::ProviderAccounts {
+                provider: "hal.claude".into(),
+                accounts: vec![account("work", "Work"), account("home", "Home")],
+            },
+            proto::ProviderAccounts {
+                provider: "hal.codex".into(),
+                accounts: vec![account("spare", "Spare"), account("work", "Codex work")],
+            },
+            // Under two: nothing to choose.
+            proto::ProviderAccounts {
+                provider: "hal.antigravity".into(),
+                accounts: vec![account("solo", "Solo")],
+            },
+        ];
+        actions::set_catalog(A, SHARED_PATH, models, accounts, cx);
+        let listed = host(cx).remote_accounts(remote_id());
+        let by: Vec<_> = listed.iter().map(|a| (a.name.as_str(), a.models[0].as_str())).collect();
+        assert_eq!(
+            by,
+            [
+                ("Work", OPUS),
+                ("Home", OPUS),
+                ("Spare", "hal.codex:gpt-6"),
+                ("Codex work", "hal.codex:gpt-6")
+            ]
+        );
+        // On Claude's "work": Codex's "work" is another account, so a pick
+        // of it is a move there, not a model change on the same account.
+        say(
+            |s| {
+                s.model_id = Some(OPUS.into());
+                s.provider_account = Some(account("work", "Work"));
+            },
+            cx,
+        );
+        let thread = remote_id();
+        assert_eq!(actions::runs_on(&thread, OPUS, cx).as_deref(), Some("work"));
+        assert_eq!(actions::runs_on(&thread, "hal.codex:gpt-6", cx), None);
+        assert_eq!(host(cx).thread_account(thread.clone()).as_deref(), Some("work"));
+        // An older computer's summary: Claude's old field still counts.
+        say(
+            |s| {
+                s.model_id = Some(OPUS.into());
+                s.account = Some(account("home", "Home"));
+            },
+            cx,
+        );
+        assert_eq!(host(cx).thread_account(thread).as_deref(), Some("home"));
+    });
+}
+
 /// The phones match `model_id` first: an alias the computer stores still
 /// finds its catalog row.
 #[test]
@@ -1121,9 +1204,9 @@ fn a_remote_threads_model_is_its_catalog_value_first() {
     });
 }
 
-/// `set-model-and-account`: one effect for a remote thread, `set-model`
-/// then `set-account` for a local one (the account is the new model's
-/// provider's); an account needs the threads grant.
+/// `set-model-and-account`: one effect, for a remote thread or a local
+/// one (whose account is the new model's provider's); an account needs the
+/// threads grant.
 #[test]
 fn set_model_and_account_goes_as_one_choice() {
     let app = colliding_app();
@@ -1141,7 +1224,7 @@ fn set_model_and_account_goes_as_one_choice() {
         host.set_model_and_account(SHARED_ID.into(), OPUS.into(), Some("home".into()));
         assert!(matches!(
             host.effects.as_slice(),
-            [Effect::SetModel(_, Some(m)), Effect::SetAccount(_, Some(a))] if a == "home" && m == OPUS
+            [Effect::SetModelAndAccount { model: m, account: Some(a), .. }] if a == "home" && m == OPUS
         ));
         host.effects.clear();
         // A third-party plugin without the grant moves no account.
@@ -1162,7 +1245,7 @@ fn set_model_and_account_goes_as_one_choice() {
         // same id may be another provider's account.
         assert!(
             matches!(other.effects.as_slice(),
-                [Effect::SetModel(_, Some(m)), Effect::SetAccount(_, Some(a))] if m == OPUS && a == "work"),
+                [Effect::SetModelAndAccount { model: m, account: Some(a), .. }] if m == OPUS && a == "work"),
             "{:?}",
             other.effects
         );

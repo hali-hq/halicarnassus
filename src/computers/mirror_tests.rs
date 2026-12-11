@@ -52,6 +52,7 @@ pub(crate) fn summary(id: &str, project: &str) -> proto::ThreadSummary {
         provider: None,
         started: false,
         account: None,
+        provider_account: None,
         mode: None,
         context: None,
         outbox: Vec::new(),
