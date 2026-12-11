@@ -1309,7 +1309,7 @@ mod tests {
 
     fn column(table: &Table, column: usize, order: Option<&[usize]>) -> Vec<String> {
         (0..table.rows.len())
-            .map(|i| table.rows[order.map_or(i, |o| o[i])][column].text.clone())
+            .map(|i| table.rows[order.map_or(i, |o| o[i])][column].text.to_string())
             .collect()
     }
 

@@ -85,6 +85,11 @@ pub struct SelectionState {
     /// The table whose copy button is hovered, so it shows its choices: its
     /// key and fingerprint, as in `tables`.
     pub copy_open: Option<(BlockKey, u64)>,
+    /// Per-list prunes deferred while a selection (including a caret) lives in
+    /// that list: `base -> (stride, keep_item_range)` (`None` = drop whole
+    /// list). Flushed once the selection clears or moves to another list (not
+    /// during a mouse drag).
+    deferred_prunes: BTreeMap<usize, (usize, Option<Range<usize>>)>,
 }
 
 pub type SharedSelection = Rc<RefCell<SelectionState>>;
@@ -217,6 +222,121 @@ impl SelectionState {
         Selection {
             anchor: SelPoint { key: at.key, offset: 0 },
             head: SelPoint { key: at.key, offset: len },
+        }
+    }
+
+    /// Whether `self.selection` (including a caret, which shift-click or
+    /// wheel-scroll drag can extend) overlaps `base..base + stride`.
+    fn list_has_selection(&self, base: usize, stride: usize) -> bool {
+        let Some(selection) = self.selection else {
+            return false;
+        };
+        let end = base.saturating_add(stride);
+        let (start, finish) = selection.ordered();
+        start.key.0 < end && finish.key.0 >= base
+    }
+
+    fn remove_text_range(&mut self, items: Range<usize>, keep_frame: bool) {
+        if items.start >= items.end {
+            return;
+        }
+        let remove: Vec<BlockKey> = self
+            .texts
+            .range((items.start, 0)..(items.end, 0))
+            .filter_map(|(&key, _)| {
+                (!keep_frame || !self.frame.iter().any(|e| e.key.0 == key.0)).then_some(key)
+            })
+            .collect();
+        for key in remove {
+            self.texts.remove(&key);
+        }
+    }
+
+    /// Forget cached text and table state for a list whose selection keys live
+    /// in `base..base + stride` (when the list is dropped or fully replaced).
+    pub fn prune_list(&mut self, base: usize, stride: usize) {
+        let end = base.saturating_add(stride);
+        self.tables.retain(|&(item, _), _| !(base..end).contains(&item));
+        if self.copy_open.is_some_and(|((item, _), _)| (base..end).contains(&item)) {
+            self.copy_open = None;
+        }
+        if self.list_has_selection(base, stride) {
+            self.deferred_prunes.insert(base, (stride, None));
+            return;
+        }
+        self.deferred_prunes.remove(&base);
+        self.remove_text_range(base..end, false);
+    }
+
+    /// Forget cached text for rows of a list (`base..base + stride`) outside
+    /// `keep_rows` (0-based row indices; row `r` uses item id `base + r + 1`).
+    pub fn prune_outside(&mut self, base: usize, stride: usize, keep_rows: Range<usize>) {
+        let list_end = base.saturating_add(stride);
+        let keep_start = base.saturating_add(keep_rows.start).saturating_add(1).min(list_end);
+        let keep_end = base.saturating_add(keep_rows.end).saturating_add(1).min(list_end);
+        if self.list_has_selection(base, stride) {
+            let entry =
+                self.deferred_prunes.entry(base).or_insert((stride, Some(keep_start..keep_end)));
+            if entry.1.is_some() {
+                *entry = (stride, Some(keep_start..keep_end));
+            }
+            return;
+        }
+        if keep_start >= keep_end {
+            self.remove_text_range(base..list_end, false);
+        } else {
+            self.remove_text_range(base..keep_start, false);
+            self.remove_text_range(keep_end..list_end, false);
+        }
+    }
+
+    /// Forget table sort/hover state for rows at or after `from_row` in a list.
+    pub fn prune_tables_from(&mut self, base: usize, stride: usize, from_row: usize) {
+        let start = base.saturating_add(from_row).saturating_add(1);
+        let end = base.saturating_add(stride);
+        if start >= end {
+            return;
+        }
+        self.tables.retain(|&(item, _), _| !(start..end).contains(&item));
+        if self.copy_open.is_some_and(|((item, _), _)| (start..end).contains(&item)) {
+            self.copy_open = None;
+        }
+    }
+
+    /// Update the active selection and release any deferred pruned keys whose
+    /// list no longer holds the selection (keeping keys painted this frame).
+    /// Returns whether a selection was active before.
+    pub fn set_selection(&mut self, selection: Option<Selection>) -> bool {
+        let had = self.selection.is_some();
+        self.selection = selection;
+        self.flush_deferred_prunes();
+        had
+    }
+
+    /// Clear the active selection and release any deferred pruned keys.
+    /// Returns whether a selection was active before.
+    pub fn clear_selection(&mut self) -> bool {
+        self.set_selection(None)
+    }
+
+    fn flush_deferred_prunes(&mut self) {
+        if self.deferred_prunes.is_empty() {
+            return;
+        }
+        let pending = std::mem::take(&mut self.deferred_prunes);
+        for (base, (stride, keep)) in pending {
+            if self.list_has_selection(base, stride) {
+                self.deferred_prunes.insert(base, (stride, keep));
+                continue;
+            }
+            let list_end = base.saturating_add(stride);
+            match keep {
+                Some(keep_items) if keep_items.start < keep_items.end => {
+                    self.remove_text_range(base..keep_items.start, true);
+                    self.remove_text_range(keep_items.end..list_end, true);
+                }
+                _ => self.remove_text_range(base..list_end, true),
+            }
         }
     }
 }
@@ -586,5 +706,96 @@ mod tests {
         assert_eq!((w.anchor.offset, w.head.offset), (3, 6));
         let b = s.block_at(at);
         assert_eq!((b.anchor.offset, b.head.offset), (0, 12));
+    }
+
+    #[test]
+    fn prune_outside_preserves_active_selection_and_releases_on_clear() {
+        const BASE: usize = 1_000_000;
+        const STRIDE: usize = 1_000_000;
+        let mut s = SelectionState::default();
+        for row in 0..50 {
+            s.texts.insert((BASE + row + 1, 0), SharedString::from(format!("row-{row}")));
+        }
+        // Select across rows 5..=7, then scroll far away to rows 40..50.
+        s.set_selection(Some(Selection {
+            anchor: SelPoint { key: (BASE + 6, 0), offset: 0 },
+            head: SelPoint { key: (BASE + 8, 0), offset: 5 },
+        }));
+        s.prune_outside(BASE, STRIDE, 40..50);
+
+        // While selection is active in this list, its texts stay intact so
+        // Copy and shift-click/drag extension keep every row.
+        assert_eq!(s.texts.len(), 50);
+        assert_eq!(s.selected_text().as_deref(), Some("row-5\nrow-6\nrow-7"));
+
+        // Clearing selection flushes the deferred prune, keeping rows 40..50.
+        assert!(s.clear_selection());
+        assert_eq!(s.texts.len(), 10);
+        assert!(!s.texts.contains_key(&(BASE + 6, 0)));
+    }
+
+    #[test]
+    fn shift_click_over_scrolled_off_rows_keeps_all_intermediate_text() {
+        const BASE: usize = 1_000_000;
+        const STRIDE: usize = 1_000_000;
+        let mut s = SelectionState::default();
+        for row in 0..=200 {
+            s.texts.insert((BASE + row + 1, 0), SharedString::from(format!("row-{row}")));
+        }
+        // Place a caret (empty selection) in row 5.
+        let anchor = SelPoint { key: (BASE + 6, 0), offset: 0 };
+        s.set_selection(Some(Selection { anchor, head: anchor }));
+
+        // Scroll down through several windows to row 200; deferred_prunes stays bounded.
+        for start in (0..=180).step_by(20) {
+            s.prune_outside(BASE, STRIDE, start..(start + 21).min(201));
+        }
+        assert_eq!(s.deferred_prunes.len(), 1);
+
+        // Shift-click row 200: every row 5..=200 must be copied.
+        s.set_selection(Some(Selection {
+            anchor,
+            head: SelPoint { key: (BASE + 201, 0), offset: "row-200".len() },
+        }));
+        let expected: String = (5..=200).map(|r| format!("row-{r}")).collect::<Vec<_>>().join("\n");
+        assert_eq!(s.selected_text().as_deref(), Some(expected.as_str()));
+
+        // Clearing selection prunes off-screen rows outside the latest window (180..201).
+        assert!(s.clear_selection());
+        assert_eq!(s.texts.len(), 21);
+        assert!(!s.texts.contains_key(&(BASE + 6, 0)));
+        assert!(s.texts.contains_key(&(BASE + 201, 0)));
+    }
+
+    #[test]
+    fn prune_list_drops_texts_tables_and_copy_open_while_preserving_selection() {
+        const STRIDE: usize = 1_000_000;
+        let base_a = STRIDE;
+        let base_b = 2 * STRIDE;
+        let mut s = SelectionState::default();
+        s.texts.insert((base_a + 1, 0), SharedString::from("thread-a-row-0"));
+        s.texts.insert((base_a + 2, 0), SharedString::from("thread-a-row-1"));
+        s.texts.insert((base_b + 1, 0), SharedString::from("thread-b-row-0"));
+        s.tables.insert((base_a + 1, 0), (42, TableSort { column: 0, descending: false }));
+        s.tables.insert((base_b + 1, 0), (99, TableSort { column: 1, descending: true }));
+        s.copy_open = Some(((base_a + 1, 0), 42));
+
+        // Active selection in list A protects its texts during drop.
+        s.set_selection(Some(Selection {
+            anchor: SelPoint { key: (base_a + 1, 0), offset: 0 },
+            head: SelPoint { key: (base_a + 1, 0), offset: 8 },
+        }));
+        s.prune_list(base_a, STRIDE);
+
+        assert_eq!(s.selected_text().as_deref(), Some("thread-a"));
+        assert!(s.texts.contains_key(&(base_b + 1, 0)));
+        assert!(!s.tables.contains_key(&(base_a + 1, 0)));
+        assert!(s.tables.contains_key(&(base_b + 1, 0)));
+        assert_eq!(s.copy_open, None);
+
+        // Once selection clears, all of list A's deferred texts are released.
+        s.clear_selection();
+        assert_eq!(s.texts.len(), 1);
+        assert!(s.texts.contains_key(&(base_b + 1, 0)));
     }
 }

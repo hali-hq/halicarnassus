@@ -106,9 +106,9 @@ struct InlinePicture {
 #[derive(Debug, Default)]
 struct Inline {
     anchor: Option<String>,
-    text: String,
-    /// `text`, shared, once it's drawn (see `Inline::source`).
-    source: std::cell::OnceCell<SharedString>,
+    /// Shared once built: cloned cheaply on every frame instead of keeping a
+    /// second copy alongside a `String`.
+    text: SharedString,
     /// Contiguous (len, style) spans covering `text`.
     spans: Vec<(usize, Style)>,
     links: Vec<Link>,
@@ -121,6 +121,18 @@ struct Inline {
     leading: Vec<LeadingPicture>,
 }
 
+/// Accumulates inline text while parsing, then converts `text` into a single
+/// [`SharedString`] on [`Self::finish`].
+#[derive(Default)]
+struct InlineBuilder {
+    text: String,
+    spans: Vec<(usize, Style)>,
+    links: Vec<Link>,
+    icons: Vec<(usize, Icon)>,
+    pictures: Vec<InlinePicture>,
+    leading: Vec<LeadingPicture>,
+}
+
 #[derive(Debug, PartialEq)]
 struct LeadingPicture {
     index: usize,
@@ -129,6 +141,13 @@ struct LeadingPicture {
 }
 
 impl Inline {
+    /// The finished text, shared: a cheap reference-counted handle clone.
+    fn source(&self) -> SharedString {
+        self.text.clone()
+    }
+}
+
+impl InlineBuilder {
     fn push(&mut self, text: &str, style: Style) {
         if text.is_empty() {
             return;
@@ -144,10 +163,17 @@ impl Inline {
         self.text.trim().is_empty() && self.pictures.is_empty() && self.leading.is_empty()
     }
 
-    /// The finished text, shared: made once, not on every frame that draws
-    /// it. (Nothing changes `text` once the document is parsed.)
-    fn source(&self) -> SharedString {
-        self.source.get_or_init(|| self.text.clone().into()).clone()
+    fn finish(mut self) -> Inline {
+        self.linkify();
+        Inline {
+            anchor: None,
+            text: self.text.into(),
+            spans: self.spans,
+            links: self.links,
+            icons: self.icons,
+            pictures: self.pictures,
+            leading: self.leading,
+        }
     }
 
     /// Turn bare web addresses in the text into links, as GitHub does.
@@ -313,7 +339,7 @@ fn parse_document(text: &str, routed_links: bool, base: Option<&url::Url>, web: 
     let options =
         Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
     let mut stack = vec![Container::Root(Vec::new())];
-    let mut inline: Option<Inline> = None;
+    let mut inline: Option<InlineBuilder> = None;
     let mut heading: Option<u8> = None;
     let mut code: Option<(Option<String>, String, bool)> = None;
     let mut table: Option<TableState> = None;
@@ -334,11 +360,15 @@ fn parse_document(text: &str, routed_links: bool, base: Option<&url::Url>, web: 
     }
 
     // Flush pending inline text as a paragraph (or heading).
-    fn flush(stack: &mut Vec<Container>, inline: &mut Option<Inline>, heading: &mut Option<u8>) {
-        if let Some(mut text) = inline.take()
+    fn flush(
+        stack: &mut Vec<Container>,
+        inline: &mut Option<InlineBuilder>,
+        heading: &mut Option<u8>,
+    ) {
+        if let Some(text) = inline.take()
             && !text.is_blank()
         {
-            text.linkify();
+            let text = text.finish();
             let block = match heading.take() {
                 Some(level) => Block::Heading(level, text),
                 None => Block::Paragraph(text),
@@ -457,13 +487,13 @@ fn parse_document(text: &str, routed_links: bool, base: Option<&url::Url>, web: 
                     in_paragraph = true;
                     if table.is_none() {
                         flush(&mut stack, &mut inline, &mut heading);
-                        inline = Some(Inline::default());
+                        inline = Some(InlineBuilder::default());
                     }
                 }
                 Tag::Heading { level, .. } => {
                     flush(&mut stack, &mut inline, &mut heading);
                     heading = Some(heading_level(level));
-                    inline = Some(Inline::default());
+                    inline = Some(InlineBuilder::default());
                 }
                 Tag::CodeBlock(kind) => {
                     flush(&mut stack, &mut inline, &mut heading);
@@ -511,7 +541,7 @@ fn parse_document(text: &str, routed_links: bool, base: Option<&url::Url>, web: 
                     }
                 }
                 Tag::TableCell => {
-                    inline = Some(Inline::default());
+                    inline = Some(InlineBuilder::default());
                     if let Some(row) = table.as_mut().and_then(|t| t.source.last_mut()) {
                         row.push(text.get(range).unwrap_or("").trim().to_owned());
                     }
@@ -603,8 +633,8 @@ fn parse_document(text: &str, routed_links: bool, base: Option<&url::Url>, web: 
                     }
                 }
                 TagEnd::TableCell => {
-                    if let (Some(t), Some(mut cell)) = (&mut table, inline.take()) {
-                        cell.linkify();
+                    if let (Some(t), Some(cell)) = (&mut table, inline.take()) {
+                        let cell = cell.finish();
                         if t.in_head {
                             t.header.push(cell);
                         } else if let Some(row) = t.rows.last_mut() {
@@ -1753,5 +1783,17 @@ mod tests {
         assert!(opens_itself("https://example.com"));
         assert!(!opens_itself("node:A"));
         assert!(opens_itself("file:///etc/hosts"));
+    }
+
+    #[test]
+    fn inline_source_shares_single_allocation_without_duplication() {
+        let payload = "a".repeat(1024 * 1024);
+        let blocks = parse_plain(&payload);
+        let Block::Paragraph(p) = &blocks[0] else { panic!() };
+        let shared = p.source();
+        assert_eq!(p.text.len(), payload.len());
+        assert_eq!(shared.len(), payload.len());
+        // `source()` must clone the `SharedString` handle, not allocate a second copy.
+        assert!(std::ptr::eq(p.text.as_ptr(), shared.as_ptr()));
     }
 }

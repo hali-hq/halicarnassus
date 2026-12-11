@@ -387,6 +387,10 @@ thread_local! {
 /// Rows of different lists get disjoint selection keys.
 const LIST_KEY_STRIDE: usize = 1_000_000;
 
+/// Off-screen rows kept in a local list's cache on each side of what was drawn
+/// (sized to cover GPUI's 800 px overdraw window of compact tool rows).
+const LOCAL_ROW_SLACK: usize = 64;
+
 struct ListEntry {
     state: ListState,
     keys: Vec<String>,
@@ -396,6 +400,9 @@ struct ListEntry {
     /// list is per thread, so a pane would otherwise keep every thread it
     /// ever showed).
     drawn: bool,
+    /// First and last row rendered in the latest pass (for local cache and
+    /// selection text eviction).
+    drawn_rows: Option<(usize, usize)>,
     /// Where it was before a restart in place: the top row's key and how far
     /// into it, put back once that row is in the list.
     restore: Option<scrolls::Pending<(String, Pixels)>>,
@@ -407,6 +414,78 @@ struct ListEntry {
     /// A row asked to go at the bottom (`scroll-child-to-bottom`), until
     /// it's laid out ([`at_bottom`]).
     bottom: Rc<std::cell::Cell<Option<usize>>>,
+}
+
+impl ListEntry {
+    fn note_drawn_row(&mut self, row: usize) {
+        self.drawn_rows = Some(match self.drawn_rows {
+            Some((first, last)) => (first.min(row), last.max(row)),
+            None => (row, row),
+        });
+    }
+
+    /// Evict cached rows and selection text outside `first..=last` ± `slack`.
+    fn evict_offscreen(
+        &mut self,
+        first: usize,
+        last: usize,
+        slack: usize,
+        sel: &mut SelectionState,
+    ) {
+        let keep_start = first.saturating_sub(slack);
+        let keep_end = last.saturating_add(1).saturating_add(slack).min(self.keys.len());
+        if self.cache.len() > keep_end.saturating_sub(keep_start) {
+            let keep: std::collections::HashSet<&str> =
+                self.keys[keep_start..keep_end].iter().map(String::as_str).collect();
+            self.cache.retain(|k, _| keep.contains(k.as_str()));
+        }
+        sel.prune_outside(self.base, LIST_KEY_STRIDE, keep_start..keep_end);
+    }
+
+    /// Reconcile `keys`, `state`, `cache`, and `sel` with the latest item keys.
+    /// Returns where rows were spliced in or out, if any.
+    fn sync_keys(&mut self, new: &[String], sel: &mut SelectionState) -> Option<usize> {
+        if self.keys == new {
+            return None;
+        }
+        let old_len = self.keys.len();
+        let changes = list_changes(&self.keys, new);
+        let complete_replace = old_len > 0
+            && changes.splice.as_ref().is_some_and(|(r, _)| r.start == 0 && r.end == old_len);
+        // Rows changed in place keep their place and the scroll position.
+        // Splicing them would reset the scroll anchor to the start of the
+        // range whenever the row at the top is inside it: the view jumped
+        // up to a tool row that changed far above.
+        for row in changes.remeasure {
+            self.state.remeasure_items(row..row + 1);
+        }
+        let spliced_from = changes.splice.map(|(range, count)| {
+            let start = range.start;
+            self.state.splice(range, count);
+            start
+        });
+        let keep: std::collections::HashSet<&String> = new.iter().collect();
+        self.cache.retain(|k, _| keep.contains(k));
+        self.keys = new.to_vec();
+        if complete_replace {
+            sel.prune_list(self.base, LIST_KEY_STRIDE);
+        } else if new.len() < old_len {
+            sel.prune_outside(self.base, LIST_KEY_STRIDE, 0..new.len());
+            sel.prune_tables_from(self.base, LIST_KEY_STRIDE, new.len());
+        }
+        spliced_from
+    }
+}
+
+/// Drop lists that were not drawn in the latest render, pruning their
+/// selection text and table state at the same time.
+fn forget_undrawn_lists(lists: &mut HashMap<String, ListEntry>, sel: &mut SelectionState) {
+    lists.retain(|_, list| {
+        if !list.drawn {
+            sel.prune_list(list.base, LIST_KEY_STRIDE);
+        }
+        list.drawn
+    });
 }
 
 /// A scrolling box with an id, whose handle `scroll-to-child` moves.
@@ -721,6 +800,8 @@ pub struct PluginView {
     /// so a list made after one was dropped never shares another's.
     next_list_base: usize,
     list_generation: u64,
+    /// A deferred pass to evict off-screen local list rows is scheduled.
+    local_rows_flush: bool,
     /// The panels this view's slots mounted, by slot id. A slot keeps a
     /// view for each thing it showed lately (see `prune_slots`).
     slots: HashMap<String, Vec<Slot>>,
@@ -1089,6 +1170,7 @@ impl PluginView {
             list_marks: HashMap::new(),
             next_list_base: 1,
             list_generation: 0,
+            local_rows_flush: false,
             slots: HashMap::new(),
             mounted_slots: Vec::new(),
             offscreen_before: Vec::new(),
@@ -3046,8 +3128,43 @@ impl PluginView {
                     sources.retain(|k, _| keep.contains(k));
                 }
             }
+            let keep_start = first.saturating_sub(LOCAL_ROW_SLACK);
+            let keep_end =
+                last.saturating_add(1).saturating_add(LOCAL_ROW_SLACK).min(entry.keys.len());
+            self.selection.borrow_mut().prune_outside(
+                entry.base,
+                LIST_KEY_STRIDE,
+                keep_start..keep_end,
+            );
             let start = u32::try_from(first).unwrap_or(u32::MAX);
             panels::rows_shown(mount, list, keys, start, cx);
+        }
+    }
+
+    fn note_local_row(
+        &mut self,
+        list: &str,
+        row: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(entry) = self.lists.get_mut(list) {
+            entry.note_drawn_row(row);
+        }
+        if !self.local_rows_flush {
+            self.local_rows_flush = true;
+            cx.defer_in(window, |this, _, _| this.flush_local_rows());
+        }
+    }
+
+    /// Evict off-screen rows from local list caches and selection text after
+    /// this frame's rows are drawn.
+    fn flush_local_rows(&mut self) {
+        self.local_rows_flush = false;
+        let mut sel = self.selection.borrow_mut();
+        for entry in self.lists.values_mut() {
+            let Some((first, last)) = entry.drawn_rows.take() else { continue };
+            entry.evict_offscreen(first, last, LOCAL_ROW_SLACK, &mut sel);
         }
     }
 
@@ -3652,6 +3769,7 @@ impl PluginView {
                     cache: HashMap::new(),
                     base,
                     drawn: false,
+                    drawn_rows: None,
                     restore,
                     fonts_at: fonts::generation(),
                     seen,
@@ -3665,25 +3783,7 @@ impl PluginView {
             entry.fonts_at = fonts::generation();
             entry.state.remeasure();
         }
-        let mut spliced_from = None;
-        let (old, new) = (&entry.keys, &spec.items);
-        if old != new {
-            let changes = list_changes(old, new);
-            // Rows changed in place keep their place and the scroll position.
-            // Splicing them would reset the scroll anchor to the start of the
-            // range whenever the row at the top is inside it: the view jumped
-            // up to a tool row that changed far above.
-            for row in changes.remeasure {
-                entry.state.remeasure_items(row..row + 1);
-            }
-            if let Some((range, count)) = changes.splice {
-                spliced_from = Some(range.start);
-                entry.state.splice(range, count);
-            }
-            let keep: std::collections::HashSet<&String> = new.iter().collect();
-            entry.cache.retain(|k, _| keep.contains(k));
-            entry.keys = new.clone();
-        }
+        let spliced_from = entry.sync_keys(&spec.items, &mut self.selection.borrow_mut());
         if let Some(pending) = &entry.restore {
             let (row, offset) = &pending.at;
             if let Some(item_ix) = entry.keys.iter().position(|key| key == row) {
@@ -3759,10 +3859,13 @@ impl PluginView {
         let (key, cached) = (key.clone(), entry.cache.get(key).cloned());
         let cached = cached.filter(|_| self.remote_row_fresh(list_id, &key, cx));
         // Every row a remote list draws tells its computer what's on
-        // screen, the cached ones too.
+        // screen, the cached ones too. Local lists track drawn rows to evict
+        // off-screen cache entries and selection text.
         if self.remote.is_some() {
             let missing = cached.is_none();
             self.note_remote_row(list_id, row, missing, window, cx);
+        } else {
+            self.note_local_row(list_id, row, window, cx);
         }
         let tree = match cached {
             Some(tree) => tree,
@@ -3828,7 +3931,7 @@ impl PluginView {
     ) {
         let mut state = self.selection.borrow_mut();
         let Some(at) = state.hit(event.position) else {
-            let had = state.selection.take().is_some();
+            let had = state.clear_selection();
             drop(state);
             if had {
                 cx.notify();
@@ -3846,7 +3949,7 @@ impl PluginView {
             }
             _ => Selection { anchor: at, head: at },
         };
-        state.selection = Some(selection);
+        state.set_selection(Some(selection));
         state.dragging = true;
         drop(state);
         // Take focus so ⌘C reaches us (typing hands focus back to the input).
@@ -4079,8 +4182,8 @@ impl Render for PluginView {
             content
         };
         self.sweep_backdrops(backdrops_before);
-        // Forget lists no longer drawn, rows and scroll position with them.
-        self.lists.retain(|_, list| list.drawn);
+        // Forget lists no longer drawn, rows, selection text, and scroll position with them.
+        forget_undrawn_lists(&mut self.lists, &mut self.selection.borrow_mut());
         self.list_marks.retain(|id, _| self.lists.contains_key(id));
         // Forget splits no longer drawn (pane ids only grow).
         self.split_bounds
@@ -6168,5 +6271,133 @@ mod tests {
         // Still there a minute later, as long as its pane is.
         prune_slots_shown(&mut slots, |v| *v == "thread a", later + KEEP_UNSHOWN * 2);
         assert_eq!(names(&slots), ["header a", "thread a"]);
+    }
+
+    fn test_list_entry(base: usize, keys: Vec<String>) -> ListEntry {
+        ListEntry {
+            state: ListState::new(keys.len(), ListAlignment::Top, px(800.)),
+            keys,
+            cache: HashMap::new(),
+            base,
+            drawn: true,
+            drawn_rows: None,
+            restore: None,
+            fonts_at: 0,
+            seen: None,
+            bottom: Rc::default(),
+        }
+    }
+
+    fn markdown_tree(text: String) -> Rc<Tree> {
+        let node = t::Node {
+            id: None,
+            kind: t::NodeKind::Markdown(text),
+            style: Vec::new(),
+            hover: Vec::new(),
+            children: Vec::new(),
+            on: Vec::new(),
+            tooltip: None,
+        };
+        Rc::new(Tree::new(vec![node]).unwrap().unwrap())
+    }
+
+    #[test]
+    fn local_list_evicts_offscreen_rows_and_bounds_retention() {
+        const TOTAL_ROWS: usize = 200;
+        const VISIBLE: usize = 10;
+        const ROW_BYTES: usize = 4 * 1024;
+        let keys: Vec<String> = (0..TOTAL_ROWS).map(|i| format!("row-{i}")).collect();
+        let mut entry = test_list_entry(LIST_KEY_STRIDE, keys);
+        let mut sel = SelectionState::default();
+
+        for start in (0..TOTAL_ROWS).step_by(VISIBLE) {
+            let end = (start + VISIBLE).min(TOTAL_ROWS);
+            for row in start..end {
+                let key = entry.keys[row].clone();
+                let payload = "x".repeat(ROW_BYTES);
+                entry.cache.entry(key).or_insert_with(|| markdown_tree(payload.clone()));
+                sel.texts.insert((entry.base + row + 1, 0), SharedString::from(payload));
+                entry.note_drawn_row(row);
+            }
+            let (first, last) = entry.drawn_rows.take().unwrap();
+            entry.evict_offscreen(first, last, LOCAL_ROW_SLACK, &mut sel);
+        }
+
+        let max_kept = VISIBLE + LOCAL_ROW_SLACK;
+        assert!(entry.cache.len() <= max_kept, "cache len {}", entry.cache.len());
+        assert!(sel.texts.len() <= max_kept, "texts len {}", sel.texts.len());
+        let retained_bytes: usize = sel.texts.values().map(|s| s.len()).sum();
+        assert!(retained_bytes <= max_kept * ROW_BYTES);
+        assert!(retained_bytes < TOTAL_ROWS * ROW_BYTES / 2);
+    }
+
+    #[test]
+    fn switching_threads_bounds_cache_and_selection_retention() {
+        const THREADS: usize = 10;
+        const REPLY_BYTES: usize = 512 * 1024;
+
+        // Path A: per-thread lists dropped when the pane moves to another thread.
+        let mut lists: HashMap<String, ListEntry> = HashMap::new();
+        let mut sel = SelectionState::default();
+        for t in 0..THREADS {
+            for list in lists.values_mut() {
+                list.drawn = false;
+            }
+            let id = format!("transcript-{t}");
+            let base = (t + 1) * LIST_KEY_STRIDE;
+            let mut entry = test_list_entry(base, vec![format!("msg-{t}")]);
+            let payload = "m".repeat(REPLY_BYTES);
+            entry.cache.insert(format!("msg-{t}"), markdown_tree(payload.clone()));
+            sel.texts.insert((base + 1, 0), SharedString::from(payload));
+            lists.insert(id, entry);
+            forget_undrawn_lists(&mut lists, &mut sel);
+        }
+        assert_eq!(lists.len(), 1);
+        assert_eq!(sel.texts.len(), 1);
+        let retained_a: usize = sel.texts.values().map(|s| s.len()).sum();
+        assert_eq!(retained_a, REPLY_BYTES);
+
+        // Path B: one list whose keys completely switch via `sync_keys`.
+        let mut entry = test_list_entry(LIST_KEY_STRIDE, Vec::new());
+        let mut sel_b = SelectionState::default();
+        for t in 0..THREADS {
+            let key = format!("thread-{t}-msg-0");
+            entry.sync_keys(std::slice::from_ref(&key), &mut sel_b);
+            let payload = "r".repeat(REPLY_BYTES);
+            entry.cache.insert(key, markdown_tree(payload.clone()));
+            sel_b.texts.insert((entry.base + 1, 0), SharedString::from(payload));
+        }
+        assert_eq!(entry.cache.len(), 1);
+        assert_eq!(sel_b.texts.len(), 1);
+        let retained_b: usize = sel_b.texts.values().map(|s| s.len()).sum();
+        assert_eq!(retained_b, REPLY_BYTES);
+    }
+
+    #[test]
+    fn sync_keys_shrink_prunes_removed_tail_rows_and_tables() {
+        let keys: Vec<String> = (0..5).map(|i| format!("row-{i}")).collect();
+        let mut entry = test_list_entry(LIST_KEY_STRIDE, keys);
+        let mut sel = SelectionState::default();
+        for row in 0..5 {
+            entry.cache.insert(format!("row-{row}"), markdown_tree(format!("body-{row}")));
+            sel.texts.insert((entry.base + row + 1, 0), SharedString::from(format!("body-{row}")));
+            sel.tables.insert(
+                (entry.base + row + 1, 0),
+                (row as u64, crate::ui::markdown::TableSort { column: 0, descending: false }),
+            );
+        }
+        sel.copy_open = Some(((entry.base + 5, 0), 4));
+
+        // Shrink from 5 rows to 2 rows while keeping the prefix.
+        let kept = vec!["row-0".to_owned(), "row-1".to_owned()];
+        entry.sync_keys(&kept, &mut sel);
+
+        assert_eq!(entry.cache.len(), 2);
+        assert_eq!(sel.texts.len(), 2);
+        assert_eq!(sel.tables.len(), 2);
+        assert!(sel.tables.contains_key(&(entry.base + 1, 0)));
+        assert!(sel.tables.contains_key(&(entry.base + 2, 0)));
+        assert!(!sel.tables.contains_key(&(entry.base + 3, 0)));
+        assert_eq!(sel.copy_open, None);
     }
 }
