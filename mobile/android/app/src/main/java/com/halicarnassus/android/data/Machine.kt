@@ -109,6 +109,75 @@ interface MachineOwner {
      * (a plugin's phone panel claims the link) or else the browser.
      */
     fun openUrl(machine: Machine, open: OpenUrl) {}
+
+    /** Connection state changed (e.g. Connected <-> Waiting), so [Hub] can scope LAN discovery. */
+    fun connectionChanged(machine: Machine) {}
+}
+
+/** Insert [key] -> [value] into an LRU-ordered map, evicting the oldest entries past [maxEntries]. */
+internal fun <V> putBoundedLru(
+    current: Map<String, V>,
+    key: String,
+    value: V,
+    maxEntries: Int,
+): Map<String, V> {
+    val next = LinkedHashMap<String, V>(current)
+    next.remove(key)
+    next[key] = value
+    while (next.size > maxEntries) {
+        val oldest = next.keys.firstOrNull() ?: break
+        next.remove(oldest)
+    }
+    return next
+}
+
+/**
+ * Bounded vector scene and built-in icon caches for a [Machine].
+ *
+ * On pause, built-in icons are cleared (screens re-fetch them on demand when resumed),
+ * while plugin vector scenes are kept because the Rust core skips resending already-emitted
+ * `(plugin, name, version)` scenes after resume.
+ */
+internal class MachineCaches(
+    private val maxScenes: Int = Machine.MAX_CACHED_SCENES,
+    private val maxIcons: Int = Machine.MAX_CACHED_ICONS,
+) {
+    val loadingIcons = HashSet<String>()
+
+    private val _scenes = MutableStateFlow<Map<String, SceneData>>(emptyMap())
+    val scenes: StateFlow<Map<String, SceneData>> = _scenes.asStateFlow()
+
+    private val _icons = MutableStateFlow<Map<String, SceneData>>(emptyMap())
+    val icons: StateFlow<Map<String, SceneData>> = _icons.asStateFlow()
+
+    fun putScenes(entries: List<Pair<String, SceneData>>) {
+        if (entries.isEmpty()) return
+        val next = LinkedHashMap(_scenes.value)
+        for ((key, scene) in entries) {
+            next.remove(key)
+            next[key] = scene
+        }
+        while (next.size > maxScenes) {
+            val oldest = next.keys.firstOrNull() ?: break
+            next.remove(oldest)
+        }
+        _scenes.value = next
+    }
+
+    fun putIcon(name: String, scene: SceneData) {
+        _icons.value = putBoundedLru(_icons.value, name, scene, maxIcons)
+    }
+
+    fun onPause() {
+        loadingIcons.clear()
+        _icons.value = emptyMap()
+    }
+
+    fun clearAll() {
+        loadingIcons.clear()
+        _scenes.value = emptyMap()
+        _icons.value = emptyMap()
+    }
 }
 
 /**
@@ -145,15 +214,13 @@ class Machine internal constructor(
     private val emptyCommands: StateFlow<List<UiCommand>> = MutableStateFlow(emptyList())
     private val emptyRefused: StateFlow<CapabilityNotice?> = MutableStateFlow(null)
     private val emptyTerminalTicks: StateFlow<Map<String, Long>> = MutableStateFlow(emptyMap())
-    private val loadingIcons = HashSet<String>()
+    private val caches = MachineCaches()
 
     /** Vector scenes delivered by the Mac for mounted plugin views, keyed by `UiScene.key`. */
-    private val _scenes = MutableStateFlow<Map<String, SceneData>>(emptyMap())
-    val scenes: StateFlow<Map<String, SceneData>> = _scenes.asStateFlow()
+    val scenes: StateFlow<Map<String, SceneData>> = caches.scenes
 
     /** Built-in Mac icons fetched on demand as vector scenes, keyed by icon name. */
-    private val _icons = MutableStateFlow<Map<String, SceneData>>(emptyMap())
-    val icons: StateFlow<Map<String, SceneData>> = _icons.asStateFlow()
+    val icons: StateFlow<Map<String, SceneData>> = caches.icons
 
     // Debug builds also take test hosts outside the tailnet's rules (see `HalClient::new`).
     private val client = HalClient(this, deviceName, false, BuildConfig.DEBUG, secretRequests = true)
@@ -316,11 +383,12 @@ class Machine internal constructor(
             if (!wasConnected && nextConn is ConnectionState.Connected) {
                 // Whatever changed in the archive while away: read it again.
                 _archiveRevision.value++
-                loadingIcons.clear()
+                caches.loadingIcons.clear()
                 // Older Macs send no Catalog event: treat Connected as catalog known (empty)
                 // until a Catalog event arrives with panels.
                 _catalogLoaded.value = true
             }
+            owner.connectionChanged(this)
         }
         changes.projects?.let { _projects.value = it }
         if (changes.archiveChanged) _archiveRevision.value++
@@ -339,16 +407,7 @@ class Machine internal constructor(
             }
         }
         if (changes.scenes.isNotEmpty()) {
-            val next = LinkedHashMap(_scenes.value)
-            for (scene in changes.scenes) {
-                next.remove(scene.key)
-                next[scene.key] = scene.toSceneData()
-            }
-            while (next.size > MAX_CACHED_SCENES) {
-                val oldest = next.keys.firstOrNull() ?: break
-                next.remove(oldest)
-            }
-            _scenes.value = next
+            caches.putScenes(changes.scenes.map { it.key to it.toSceneData() })
         }
         for (update in changes.views) {
             when (update) {
@@ -466,7 +525,10 @@ class Machine internal constructor(
         }
     }
 
-    internal fun pause() = quietly { client.pause() }
+    internal fun pause() {
+        quietly { client.pause() }
+        caches.onPause()
+    }
 
     /** Bonjour (the Hub's, shared by every Mac) found this Mac at `addr`. */
     internal fun lanFound(addr: String) = quietly { client.lanFound(addr) }
@@ -517,9 +579,7 @@ class Machine internal constructor(
         viewRefused.clear()
         viewTerminalTicks.clear()
         viewInputFlushers.clear()
-        loadingIcons.clear()
-        _scenes.value = emptyMap()
-        _icons.value = emptyMap()
+        caches.clearAll()
         panelsByProject.values.forEach { it.flow.value = emptyList() }
         _appPanels.value = emptyList()
         _catalogLoaded.value = false
@@ -731,12 +791,12 @@ class Machine internal constructor(
 
     /** Fetch a built-in Mac icon scene once and publish it in [icons]. Main thread only. */
     fun requestIcon(name: String) {
-        if (_icons.value.containsKey(name) || !loadingIcons.add(name)) return
+        if (caches.icons.value.containsKey(name) || !caches.loadingIcons.add(name)) return
         scope.launch {
             val scene = orNull { client.icon(name) }?.toSceneData()
-            loadingIcons.remove(name)
+            caches.loadingIcons.remove(name)
             if (scene != null) {
-                _icons.value = _icons.value + (name to scene)
+                caches.putIcon(name, scene)
             }
         }
     }
@@ -1052,10 +1112,11 @@ class Machine internal constructor(
         tailnet = pairing.paths.tailnet,
     )
 
-    private companion object {
+    internal companion object {
         val nextInstance = java.util.concurrent.atomic.AtomicLong()
         const val FRAME_MS = 16L
         const val MAX_PHOTO_SIDE = 2048
         const val MAX_CACHED_SCENES = 128
+        const val MAX_CACHED_ICONS = 256
     }
 }

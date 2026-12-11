@@ -69,7 +69,7 @@ class NotificationService : Service() {
             return START_NOT_STICKY
         }
 
-        if (!shouldKeepRunning(app.notificationPrefs.settings.value.enabled, hub.startup.value, hub.machines.value.isNotEmpty())) {
+        if (!shouldKeepRunning(app.notificationPrefs.settings.value.enabled, hub.startup.value, hub.hasPairedMacs.value)) {
             stopSelf()
             return START_NOT_STICKY
         }
@@ -101,9 +101,9 @@ class NotificationService : Service() {
                 combine(
                     app.notificationPrefs.settings,
                     hub.startup,
-                    hub.machines,
-                ) { settings, startup, machines ->
-                    shouldKeepRunning(settings.enabled, startup, machines.isNotEmpty())
+                    hub.hasPairedMacs,
+                ) { settings, startup, hasMacs ->
+                    shouldKeepRunning(settings.enabled, startup, hasMacs)
                 }.collect { shouldRun ->
                     if (!shouldRun) {
                         stopSelf()

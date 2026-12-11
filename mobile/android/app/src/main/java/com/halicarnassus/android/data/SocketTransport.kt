@@ -1,6 +1,7 @@
 package com.halicarnassus.android.data
 
 import android.app.Application
+import android.os.Looper
 import android.os.SystemClock
 import com.halicarnassus.android.R
 import com.halicarnassus.core.HalClient
@@ -12,11 +13,81 @@ import java.net.Socket
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.ExecutorService
-import java.util.concurrent.Executors
+import java.util.concurrent.Executor
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
+
+/**
+ * Serializes tasks in FIFO order onto a shared [Executor] without allocating a
+ * dedicated OS thread per connection.
+ */
+internal class SerialExecutor(private val executor: Executor) {
+    private val lock = Any()
+    private val tasks = ArrayDeque<Runnable>()
+    private var active = false
+    private var closed = false
+
+    fun execute(task: Runnable): Boolean {
+        val startDrain = synchronized(lock) {
+            if (closed) return false
+            tasks.addLast(task)
+            if (active) {
+                false
+            } else {
+                active = true
+                true
+            }
+        }
+        if (startDrain) drain()
+        return true
+    }
+
+    fun shutdown() {
+        synchronized(lock) {
+            closed = true
+            tasks.clear()
+        }
+    }
+
+    private fun drain() {
+        try {
+            executor.execute {
+                while (true) {
+                    val next = synchronized(lock) {
+                        if (closed || tasks.isEmpty()) {
+                            active = false
+                            return@execute
+                        }
+                        tasks.removeFirst()
+                    }
+                    next.run()
+                }
+            }
+        } catch (_: RejectedExecutionException) {
+            synchronized(lock) {
+                active = false
+            }
+        }
+    }
+}
+
+/** Close [socket] on [ioExecutor] if called on the main thread, else close inline. */
+internal fun closeSocketOffMain(
+    socket: Socket,
+    ioExecutor: Executor,
+    isMainThread: () -> Boolean = { Looper.myLooper() == Looper.getMainLooper() },
+) {
+    if (isMainThread()) {
+        ioExecutor.execute { val _ = runCatching { socket.close() } }
+    } else {
+        val _ = runCatching { socket.close() }
+    }
+}
 
 /**
  * TCP socket transport for a [HalClient] (shared by full [Machine] connections
@@ -68,9 +139,7 @@ internal class SocketTransport(
         private val port: Int,
     ) {
         private val socket = Socket()
-        private val writer: ExecutorService = Executors.newSingleThreadExecutor { task ->
-            Thread(task, "$threadPrefix-write-$conn").apply { isDaemon = true }
-        }
+        private val writer = SerialExecutor(sharedIo)
 
         /** Bytes handed to [write] and not yet written. */
         private val pending = AtomicLong()
@@ -136,25 +205,21 @@ internal class SocketTransport(
                 fail(app.getString(R.string.error_not_reading))
                 return
             }
-            try {
-                writer.execute {
-                    try {
-                        writingSince.set(SystemClock.elapsedRealtime())
-                        socket.getOutputStream().apply {
-                            write(bytes)
-                            flush()
-                        }
-                        writingSince.set(0)
-                        pending.addAndGet(-bytes.size.toLong())
-                        client.onWritten(conn, bytes.size.toULong())
-                    } catch (e: Exception) {
-                        // The read thread wakes on the close and reports this.
-                        writingSince.set(0)
-                        fail(describe(e))
+            writer.execute {
+                try {
+                    writingSince.set(SystemClock.elapsedRealtime())
+                    socket.getOutputStream().apply {
+                        write(bytes)
+                        flush()
                     }
+                    writingSince.set(0)
+                    pending.addAndGet(-bytes.size.toLong())
+                    client.onWritten(conn, bytes.size.toULong())
+                } catch (e: Exception) {
+                    // The read thread wakes on the close and reports this.
+                    writingSince.set(0)
+                    fail(describe(e))
                 }
-            } catch (_: RejectedExecutionException) {
-                // Closed already.
             }
         }
 
@@ -170,8 +235,8 @@ internal class SocketTransport(
         }
 
         private fun shutDown() {
-            writer.shutdownNow()
-            val _ = runCatching { socket.close() }
+            writer.shutdown()
+            closeSocketOffMain(socket, sharedIo)
         }
     }
 
@@ -184,6 +249,23 @@ internal class SocketTransport(
 
     private companion object {
         const val CONNECT_TIMEOUT_MS = 10_000
+
+        /**
+         * Shared bounded I/O pool for serialized socket writes and off-main socket closes.
+         * Scales down to 0 threads after 30 s idle so background reconnects never leak threads.
+         */
+        private val ioThreadSeq = AtomicInteger()
+        val sharedIo: Executor = ThreadPoolExecutor(
+            4,
+            4,
+            30L,
+            TimeUnit.SECONDS,
+            LinkedBlockingQueue(),
+        ) { task ->
+            Thread(task, "hal-io-${ioThreadSeq.incrementAndGet()}").apply { isDaemon = true }
+        }.apply {
+            allowCoreThreadTimeOut(true)
+        }
 
         /**
          * Bytes handed over and not yet written: the core keeps it under a

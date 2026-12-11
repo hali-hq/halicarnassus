@@ -56,6 +56,12 @@ interface TokenSealer {
     fun open(sealed: SealedToken, aad: ByteArray): ByteArray
 
     fun deleteKey()
+
+    /**
+     * Run [block] with a sealer that reuses any key looked up during this batch
+     * (e.g. [CredentialStore.load]), avoiding repeated Android Keystore IPCs.
+     */
+    fun <T> withCachedKey(block: (TokenSealer) -> T): T = block(this)
 }
 
 /**
@@ -70,7 +76,7 @@ interface TokenSealer {
  */
 class CredentialStore(private val prefs: KeyValues, private val sealer: TokenSealer) {
     constructor(context: Context) : this(
-        PrefsKeyValues(context.getSharedPreferences("pairing", Context.MODE_PRIVATE)),
+        PrefsKeyValues(context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)),
         KeystoreSealer(),
     )
 
@@ -79,31 +85,33 @@ class CredentialStore(private val prefs: KeyValues, private val sealer: TokenSea
         migrate()
         val ids = hostIds()
         if (ids.isEmpty()) return Stored.Found(emptyList(), null)
-        val hasKey = try {
-            sealer.hasKey()
-        } catch (e: Exception) {
-            // It will never open, as when it's gone; anything else is a hiccup: keep it.
-            if (e is KeyPermanentlyInvalidatedException || e is UnrecoverableKeyException) false
-            else return Stored.Unreadable(e)
-        }
-        if (!hasKey) {
-            // The key is gone (a restore onto another phone, a cleared Keystore): pair again.
-            clear()
-            return Stored.Found(emptyList(), null)
-        }
-        val found = ArrayList<Pairing>(ids.size)
-        val broken = ArrayList<String>()
-        for (id in ids) {
-            when (val read = read(id)) {
-                is Read.Ok -> found += read.pairing
-                Read.Broken -> broken += id
-                is Read.Later -> return Stored.Unreadable(read.error)
+        return sealer.withCachedKey { activeSealer ->
+            val hasKey = try {
+                activeSealer.hasKey()
+            } catch (e: Exception) {
+                // It will never open, as when it's gone; anything else is a hiccup: keep it.
+                if (e is KeyPermanentlyInvalidatedException || e is UnrecoverableKeyException) false
+                else return@withCachedKey Stored.Unreadable(e)
             }
+            if (!hasKey) {
+                // The key is gone (a restore onto another phone, a cleared Keystore): pair again.
+                clear()
+                return@withCachedKey Stored.Found(emptyList(), null)
+            }
+            val found = ArrayList<Pairing>(ids.size)
+            val broken = ArrayList<String>()
+            for (id in ids) {
+                when (val read = read(id, activeSealer)) {
+                    is Read.Ok -> found += read.pairing
+                    Read.Broken -> broken += id
+                    is Read.Later -> return@withCachedKey Stored.Unreadable(read.error)
+                }
+            }
+            broken.forEach(::remove)
+            val active = prefs.get(ACTIVE)?.takeIf { id -> found.any { it.paths.macId == id } }
+                ?: found.firstOrNull()?.paths?.macId
+            Stored.Found(found, active)
         }
-        broken.forEach(::remove)
-        val active = prefs.get(ACTIVE)?.takeIf { id -> found.any { it.paths.macId == id } }
-            ?: found.firstOrNull()?.paths?.macId
-        return Stored.Found(found, active)
     }
 
     private sealed interface Read {
@@ -116,12 +124,12 @@ class CredentialStore(private val prefs: KeyValues, private val sealer: TokenSea
         data class Later(val error: Exception) : Read
     }
 
-    private fun read(macId: String): Read {
+    private fun read(macId: String, activeSealer: TokenSealer): Read {
         val deviceId = prefs.get(key(macId, DEVICE_ID)) ?: return Read.Broken
         val sealed = prefs.get(key(macId, TOKEN)) ?: return Read.Broken
         val iv = prefs.get(key(macId, TOKEN_IV)) ?: return Read.Broken
         val token = try {
-            String(sealer.open(SealedToken(decode(sealed), decode(iv)), aad(macId, deviceId)), Charsets.UTF_8)
+            String(activeSealer.open(SealedToken(decode(sealed), decode(iv)), aad(macId, deviceId)), Charsets.UTF_8)
         } catch (e: GeneralSecurityException) {
             // Tampered, or the key was invalidated: it will never open.
             if (e is AEADBadTagException || e is KeyPermanentlyInvalidatedException || e is UnrecoverableKeyException) {
@@ -232,24 +240,38 @@ class CredentialStore(private val prefs: KeyValues, private val sealer: TokenSea
 
     private fun decode(text: String) = Base64.getDecoder().decode(text)
 
-    internal companion object {
-        const val HOSTS = "hosts"
-        const val ACTIVE = "active"
-        const val SEPARATOR = ","
-        const val OLDEST_HOST = "host"
-        const val OLD_MAC_ID = "mac_id"
-        const val TAILNET = "tailnet"
-        const val LAN = "lan"
-        const val DEVICE_ID = "device_id"
-        const val HOST_NAME = "host_name"
-        const val TOKEN = "token"
-        const val TOKEN_IV = "token_iv"
-        val FIELDS = listOf(TAILNET, LAN, DEVICE_ID, HOST_NAME, TOKEN, TOKEN_IV)
+    companion object {
+        internal const val PREFS_NAME = "pairing"
+        internal const val HOSTS = "hosts"
+        internal const val ACTIVE = "active"
+        internal const val SEPARATOR = ","
+        internal const val OLDEST_HOST = "host"
+        internal const val OLD_MAC_ID = "mac_id"
+        internal const val TAILNET = "tailnet"
+        internal const val LAN = "lan"
+        internal const val DEVICE_ID = "device_id"
+        internal const val HOST_NAME = "host_name"
+        internal const val TOKEN = "token"
+        internal const val TOKEN_IV = "token_iv"
+        internal val FIELDS = listOf(TAILNET, LAN, DEVICE_ID, HOST_NAME, TOKEN, TOKEN_IV)
 
-        fun key(macId: String, field: String) = "mac/$macId/$field"
+        internal fun key(macId: String, field: String) = "mac/$macId/$field"
 
         /** Ids are what the core checked (hex); nothing that could break the list or the keys. */
-        fun validId(macId: String) = macId.isNotEmpty() && macId.all { it.isLetterOrDigit() || it == '-' || it == '_' }
+        internal fun validId(macId: String) = macId.isNotEmpty() && macId.all { it.isLetterOrDigit() || it == '-' || it == '_' }
+
+        /** Cheap check for boot receivers: true if any paired Mac record exists in preferences. */
+        fun hasPairedMacs(context: Context): Boolean =
+            hasPairedMacs(PrefsKeyValues(context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)))
+
+        internal fun hasPairedMacs(prefs: KeyValues): Boolean {
+            val hosts = prefs.get(HOSTS)
+            if (!hosts.isNullOrBlank()) {
+                return hosts.split(SEPARATOR).any { it.isNotEmpty() }
+            }
+            val oldMacId = prefs.get(OLD_MAC_ID)
+            return oldMacId != null && validId(oldMacId)
+        }
     }
 }
 
@@ -274,10 +296,38 @@ class KeystoreSealer : TokenSealer {
         return SealedToken(cipher.doFinal(plain), cipher.iv)
     }
 
-    override fun open(sealed: SealedToken, aad: ByteArray): ByteArray {
-        val key = existingKey() ?: throw UnrecoverableKeyException("no key")
+    override fun open(sealed: SealedToken, aad: ByteArray): ByteArray =
+        openWithKey(existingKey(), sealed, aad)
+
+    override fun <T> withCachedKey(block: (TokenSealer) -> T): T {
+        var loaded = false
+        var cached: SecretKey? = null
+        fun lookup(): SecretKey? {
+            if (!loaded) {
+                cached = existingKey()
+                loaded = true
+            }
+            return cached
+        }
+        val scoped = object : TokenSealer {
+            override fun hasKey(): Boolean = lookup() != null
+            override fun seal(plain: ByteArray, aad: ByteArray): SealedToken =
+                this@KeystoreSealer.seal(plain, aad)
+            override fun open(sealed: SealedToken, aad: ByteArray): ByteArray =
+                openWithKey(lookup(), sealed, aad)
+            override fun deleteKey() {
+                loaded = true
+                cached = null
+                this@KeystoreSealer.deleteKey()
+            }
+        }
+        return block(scoped)
+    }
+
+    private fun openWithKey(key: SecretKey?, sealed: SealedToken, aad: ByteArray): ByteArray {
+        val secretKey = key ?: throw UnrecoverableKeyException("no key")
         val cipher = Cipher.getInstance(TRANSFORMATION)
-        cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, sealed.iv))
+        cipher.init(Cipher.DECRYPT_MODE, secretKey, GCMParameterSpec(128, sealed.iv))
         cipher.updateAAD(aad)
         return cipher.doFinal(sealed.data)
     }

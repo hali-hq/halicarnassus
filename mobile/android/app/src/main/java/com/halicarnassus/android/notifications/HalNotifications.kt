@@ -51,7 +51,13 @@ fun summarizeServiceStatus(macs: List<MacLinkState>, tailscaleOn: Boolean): Serv
             else -> ServiceStatus.ConnectedSome(connected.size, macs.size)
         }
     }
-    val connecting = macs.firstOrNull { it.connection is ConnectionState.Connecting }
+    // Only show "Connecting" on the initial attempt (attempt == 0). Automatic background
+    // reconnect retries (attempt > 0) stay in Waiting so the service notification doesn't
+    // flip-flop twice per backoff cycle.
+    val connecting = macs.firstOrNull {
+        val conn = it.connection
+        conn is ConnectionState.Connecting && conn.attempt == 0u
+    }
     if (connecting != null) {
         return ServiceStatus.Connecting(if (macs.size == 1) connecting.hostName else null)
     }
@@ -169,6 +175,65 @@ internal fun adjustedActiveThreadCount(
 }
 
 /**
+ * Tracks active thread notification tags in memory so [HalNotifications.cancelThread]
+ * and [HalNotifications.cancelHost] skip `NotificationManager` Binder IPCs when no
+ * alert is active for that thread or host.
+ *
+ * Lazily seeds once from [readActiveTags] on the first lookup so notifications that
+ * survived a process restart are still found and cancelled. Not thread-safe; call on
+ * the main thread.
+ */
+internal class ActiveThreadTracker(
+    private val readActiveTags: () -> Set<String>?,
+) {
+    private var seeded = false
+    private val activeTags = HashSet<String>()
+
+    fun onPosted(tag: String) {
+        activeTags.add(tag)
+    }
+
+    fun hasActive(tag: String): Boolean {
+        if (!ensureSeeded()) return true
+        return tag in activeTags
+    }
+
+    fun onCancelled(tag: String) {
+        activeTags.remove(tag)
+    }
+
+    fun activeForHost(hostId: String): Set<String>? {
+        if (!ensureSeeded()) return null
+        val prefix = "$hostId:"
+        return activeTags.filterTo(HashSet()) { it.startsWith(prefix) }
+    }
+
+    fun onCancelledAll(tags: Collection<String>) {
+        activeTags.removeAll(tags.toSet())
+    }
+
+    fun sync(
+        existingTags: Collection<String>,
+        addedTag: String? = null,
+        removedTags: Set<String> = emptySet(),
+    ) {
+        // Additive: never drop tracked tags missing from a lagging activeNotifications snapshot.
+        activeTags.addAll(existingTags)
+        activeTags.removeAll(removedTags)
+        if (addedTag != null) activeTags.add(addedTag)
+        seeded = true
+    }
+
+    private fun ensureSeeded(): Boolean {
+        if (seeded) return true
+        val tags = readActiveTags() ?: return false
+        activeTags.addAll(tags)
+        seeded = true
+        return true
+    }
+}
+
+/**
  * Creates Android notification channels, posts/updates/cancels thread
  * notifications, and builds the persistent foreground-service notification.
  */
@@ -179,8 +244,18 @@ class HalNotifications(
 ) {
     private val manager = context.getSystemService(NotificationManager::class.java)
     private val deduper = NotificationDeduper()
+    @Volatile
+    private var channelsEnsured = false
+    private val activeTracker = ActiveThreadTracker {
+        runCatching {
+            manager.activeNotifications
+                .filter { it.id == THREAD_NOTIFICATION_ID }
+                .mapNotNullTo(HashSet()) { it.tag }
+        }.getOrNull()
+    }
 
     fun ensureChannels() {
+        if (channelsEnsured) return
         val channels = listOf(
             NotificationChannel(
                 CHANNEL_SERVICE,
@@ -222,6 +297,7 @@ class HalNotifications(
             },
         )
         manager.createNotificationChannels(channels)
+        channelsEnsured = true
     }
 
     /** Post or replace the notification for `info.thread` on `hostId`. */
@@ -230,7 +306,6 @@ class HalNotifications(
         if (!hasPermission(context)) return
         if (isThreadOnScreen(hostId, info.thread)) return
         if (!deduper.shouldPost(hostId, info)) return
-        ensureChannels()
 
         val channel = if (info.asked) CHANNEL_ASKED else channelFor(info.kind)
         val kindLabel = if (info.asked) context.getString(R.string.notif_kind_asked) else kindLabel(info.kind)
@@ -276,6 +351,7 @@ class HalNotifications(
             .build()
 
         manager.notify(tag, THREAD_NOTIFICATION_ID, notification)
+        activeTracker.onPosted(tag)
         updateSummary(addedTag = tag, preferredChannel = channel)
     }
 
@@ -283,6 +359,8 @@ class HalNotifications(
     fun cancelThread(hostId: String, threadId: String) {
         deduper.forget(hostId, threadId)
         val tag = threadTag(hostId, threadId)
+        if (!activeTracker.hasActive(tag)) return
+        activeTracker.onCancelled(tag)
         manager.cancel(tag, THREAD_NOTIFICATION_ID)
         updateSummary(removedTags = setOf(tag))
     }
@@ -290,15 +368,27 @@ class HalNotifications(
     /** Cancel all active thread notifications for an unpaired Mac. */
     fun cancelHost(hostId: String) {
         deduper.forgetHost(hostId)
-        val prefix = "$hostId:"
-        val removed = HashSet<String>()
-        val active = runCatching { manager.activeNotifications }.getOrNull() ?: return
-        for (sbn in active) {
-            val tag = sbn.tag
-            if (sbn.id == THREAD_NOTIFICATION_ID && tag != null && tag.startsWith(prefix)) {
+        val tracked = activeTracker.activeForHost(hostId)
+        val removed = if (tracked != null) {
+            if (tracked.isEmpty()) return
+            for (tag in tracked) {
                 manager.cancel(tag, THREAD_NOTIFICATION_ID)
-                removed.add(tag)
             }
+            activeTracker.onCancelledAll(tracked)
+            tracked
+        } else {
+            val prefix = "$hostId:"
+            val found = HashSet<String>()
+            val active = runCatching { manager.activeNotifications }.getOrNull() ?: return
+            for (sbn in active) {
+                val tag = sbn.tag
+                if (sbn.id == THREAD_NOTIFICATION_ID && tag != null && tag.startsWith(prefix)) {
+                    manager.cancel(tag, THREAD_NOTIFICATION_ID)
+                    found.add(tag)
+                }
+            }
+            activeTracker.onCancelledAll(found)
+            found
         }
         if (removed.isNotEmpty()) {
             updateSummary(removedTags = removed)
@@ -307,7 +397,6 @@ class HalNotifications(
 
     /** Build the quiet persistent notification shown while [NotificationService] runs. */
     fun buildServiceNotification(status: ServiceStatus): Notification {
-        ensureChannels()
         val openApp = Intent(context, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or
                 Intent.FLAG_ACTIVITY_CLEAR_TOP or
@@ -362,6 +451,7 @@ class HalNotifications(
         val existingTags = active
             .filter { it.id == THREAD_NOTIFICATION_ID }
             .mapNotNull { it.tag }
+        activeTracker.sync(existingTags, addedTag, removedTags)
         val summaryActive = active.any { it.id == SUMMARY_NOTIFICATION_ID && it.tag == null }
         val activeThreads = adjustedActiveThreadCount(existingTags, addedTag, removedTags)
         when (summaryAction(activeThreads, summaryActive)) {

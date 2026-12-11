@@ -182,4 +182,101 @@ class NotificationsTest {
             ),
         )
     }
+
+    @Test
+    fun serviceStatusStaysCalmAcrossBackgroundReconnectRetries() {
+        // Initial attempt (attempt == 0) shows Connecting.
+        var last = summarizeServiceStatus(
+            listOf(MacLinkState("Ada's MacBook Pro", true, ConnectionState.Connecting(0u))),
+            tailscaleOn = true,
+        )
+        assertEquals(ServiceStatus.Connecting("Ada's MacBook Pro"), last)
+
+        // First failure moves to Waiting once.
+        val firstWaiting = summarizeServiceStatus(
+            listOf(MacLinkState("Ada's MacBook Pro", true, ConnectionState.Waiting(1u, 1_000u, "offline", false))),
+            tailscaleOn = true,
+        )
+        assertEquals(ServiceStatus.Waiting, firstWaiting)
+        last = firstWaiting
+
+        // 10 subsequent retry cycles (Connecting(attempt >= 1) <-> Waiting(attempt >= 2)):
+        // 0 status changes (0 foreground-service notification redraws, vs 20 before).
+        var redraws = 0
+        for (attempt in 1u..10u) {
+            val trying = summarizeServiceStatus(
+                listOf(MacLinkState("Ada's MacBook Pro", true, ConnectionState.Connecting(attempt))),
+                tailscaleOn = true,
+            )
+            assertEquals(ServiceStatus.Waiting, trying)
+            if (trying != last) {
+                redraws++
+                last = trying
+            }
+            val waiting = summarizeServiceStatus(
+                listOf(MacLinkState("Ada's MacBook Pro", true, ConnectionState.Waiting(attempt + 1u, 5_000u, "offline", false))),
+                tailscaleOn = true,
+            )
+            assertEquals(ServiceStatus.Waiting, waiting)
+            if (waiting != last) {
+                redraws++
+                last = waiting
+            }
+        }
+        assertEquals(0, redraws)
+    }
+
+    @Test
+    fun activeThreadTrackerSkipsIpcForUnnotifiedThreadsAndHandlesRestart() {
+        var activeNotificationsReads = 0
+        // Simulate one surviving notification from before process restart.
+        val preExisting = setOf("m1:surviving")
+        val tracker = ActiveThreadTracker {
+            activeNotificationsReads++
+            preExisting
+        }
+
+        // Open 50 un-notified threads: seeds once (1 IPC), then 0 IPCs for the rest.
+        var cancelsNeeded = 0
+        for (i in 1..50) {
+            if (tracker.hasActive("m1:t$i")) cancelsNeeded++
+        }
+        assertEquals(1, activeNotificationsReads)
+        assertEquals(0, cancelsNeeded)
+
+        // Surviving post-restart notification IS detected and cancelled.
+        assertTrue(tracker.hasActive("m1:surviving"))
+        tracker.onCancelled("m1:surviving")
+        assertFalse(tracker.hasActive("m1:surviving"))
+        assertEquals(1, activeNotificationsReads)
+
+        // Newly posted thread is tracked without any extra activeNotifications read.
+        tracker.onPosted("m1:t99")
+        assertTrue(tracker.hasActive("m1:t99"))
+        assertEquals(setOf("m1:t99"), tracker.activeForHost("m1"))
+        assertEquals(emptySet<String>(), tracker.activeForHost("m2"))
+        tracker.onCancelled("m1:t99")
+        assertFalse(tracker.hasActive("m1:t99"))
+        assertEquals(1, activeNotificationsReads)
+    }
+
+    @Test
+    fun activeThreadTrackerSyncPreservesFreshPostMissingFromLaggingSnapshot() {
+        val tracker = ActiveThreadTracker { emptySet() }
+
+        // Post B, then post A while activeNotifications still lags and omits B.
+        tracker.onPosted("m1:B")
+        tracker.onPosted("m1:A")
+        tracker.sync(existingTags = listOf("m1:A"), addedTag = "m1:A")
+
+        // B must still be tracked so cancelThread("m1", "B") cancels it.
+        assertTrue(tracker.hasActive("m1:B"))
+        assertTrue(tracker.hasActive("m1:A"))
+
+        // Explicit cancel removes only B and keeps A.
+        tracker.onCancelled("m1:B")
+        tracker.sync(existingTags = listOf("m1:A"), removedTags = setOf("m1:B"))
+        assertFalse(tracker.hasActive("m1:B"))
+        assertTrue(tracker.hasActive("m1:A"))
+    }
 }

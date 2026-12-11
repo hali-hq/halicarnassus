@@ -25,32 +25,23 @@ class HalApp : Application(), SingletonImageLoader.Factory {
         private set
     val notifications: HalNotifications
         get() = hub.notifications
-    lateinit var themes: ThemeStore
-        private set
-    lateinit var appIcons: AppIconStore
-        private set
-    lateinit var newThreadPrefs: NewThreadPrefs
-        private set
-    lateinit var projectTabPrefs: ProjectTabPrefs
-        private set
+
+    // UI-only stores are lazily initialized so headless NotificationService boot does not
+    // eagerly parse 6 SharedPreferences XML files on the main thread.
+    val themes: ThemeStore by lazy { ThemeStore(this) }
+    val appIcons: AppIconStore by lazy { AppIconStore(this) }
+    val newThreadPrefs: NewThreadPrefs by lazy { NewThreadPrefs.from(this) }
+    val projectTabPrefs: ProjectTabPrefs by lazy { ProjectTabPrefs.from(this) }
     /** Unsent composer text and new threads, kept across restarts. */
-    lateinit var drafts: DraftStore
-        private set
+    val drafts: DraftStore by lazy { DraftStore.from(this) }
     /** Questions dismissed on this phone (the Threads tab's "Asked you"). */
-    lateinit var dismissedQuestions: DismissedQuestions
-        private set
+    val dismissedQuestions: DismissedQuestions by lazy { DismissedQuestions.from(this) }
 
     override fun onCreate() {
         super.onCreate()
         notificationPrefs = NotificationPrefs.from(this)
         hub = Hub(this, notificationPrefs)
         notifications.ensureChannels()
-        themes = ThemeStore(this)
-        appIcons = AppIconStore(this)
-        newThreadPrefs = NewThreadPrefs.from(this)
-        projectTabPrefs = ProjectTabPrefs.from(this)
-        drafts = DraftStore.from(this)
-        dismissedQuestions = DismissedQuestions.from(this)
         // A thread the Mac no longer lists takes its dismissal with it.
         hub.onThreadsGone = { hostId, ids -> dismissedQuestions.forgetThreads(hostId, ids) }
         // A new thread that didn't start is its draft again, with its choices.

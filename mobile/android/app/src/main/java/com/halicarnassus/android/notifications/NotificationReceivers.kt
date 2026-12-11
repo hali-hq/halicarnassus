@@ -4,6 +4,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import com.halicarnassus.android.HalApp
+import com.halicarnassus.android.data.CredentialStore
 
 /**
  * Restarts [NotificationService] after phone reboot or app update if the user
@@ -16,7 +17,10 @@ class NotificationBootReceiver : BroadcastReceiver() {
             return
         }
         val app = context.applicationContext as? HalApp ?: return
-        if (app.notificationPrefs.settings.value.enabled && HalNotifications.hasPermission(context)) {
+        if (app.notificationPrefs.settings.value.enabled &&
+            HalNotifications.hasPermission(context) &&
+            CredentialStore.hasPairedMacs(context)
+        ) {
             NotificationService.start(context)
         }
     }

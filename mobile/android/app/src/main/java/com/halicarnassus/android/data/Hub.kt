@@ -10,6 +10,7 @@ import android.net.nsd.NsdManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.provider.Settings
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
@@ -21,6 +22,7 @@ import com.halicarnassus.android.notifications.NotificationPrefs
 import com.halicarnassus.android.notifications.NotificationService
 import com.halicarnassus.android.notifications.ServiceStatus
 import com.halicarnassus.android.notifications.summarizeServiceStatus
+import com.halicarnassus.core.ConnectionState
 import com.halicarnassus.core.ImageData
 import com.halicarnassus.core.MacPaths
 import com.halicarnassus.core.NotificationInfo
@@ -90,6 +92,43 @@ data class PairedMac(
 /** Where a pairing being tried goes, to show: its local address, else its Tailscale name. */
 fun PairingInfo.label(): String = paths.lan ?: paths.tailnet ?: paths.macId
 
+/** Delay before pausing full connections after the app leaves the foreground. */
+internal const val PAUSE_AFTER_MS = 10_000L
+
+/** Pause immediately when the screen turns off; keep a short grace window for app switches / photo picker. */
+internal fun pauseDelayMs(isInteractive: Boolean): Long =
+    if (isInteractive) PAUSE_AFTER_MS else 0L
+
+/**
+ * Browse mDNS/NSD only while the UI is visible on a LAN and either pairing is
+ * active or at least one paired Mac may still upgrade to or find a LAN path
+ * (not connected yet, or Tailscale is up so a connected Mac may be on Tailscale).
+ */
+internal fun shouldBrowseLan(
+    visible: Boolean,
+    onLan: Boolean,
+    onTailnet: Boolean,
+    isPairing: Boolean,
+    connections: Collection<ConnectionState>,
+): Boolean = visible && onLan && (
+    isPairing || (connections.isNotEmpty() && (onTailnet || connections.any { it !is ConnectionState.Connected }))
+)
+
+/** Watch network changes only while foreground connections or background notifications are active. */
+internal fun shouldWatchNetwork(
+    visible: Boolean,
+    fullPaused: Boolean,
+    notificationServiceRunning: Boolean,
+    hasBgClients: Boolean,
+): Boolean = visible || !fullPaused || notificationServiceRunning || hasBgClients
+
+/** Key identifying the active [Hub] service-status flow subscription so repeated syncs don't churn it. */
+internal data class StatusWatchKey(
+    val useBg: Boolean,
+    val entries: List<Triple<String, String, Boolean>>,
+    val flows: List<StateFlow<ConnectionState>>,
+)
+
 /** Reading the stored pairings when the app starts. */
 sealed interface Startup {
     data object Loading : Startup
@@ -120,6 +159,10 @@ class Hub(
     /** Every paired Mac, in the order they were paired. */
     private val _machines = MutableStateFlow<List<Machine>>(emptyList())
     val machines: StateFlow<List<Machine>> = _machines.asStateFlow()
+
+    /** Whether at least one Mac is paired (true even on headless boot before full [Machine]s are created). */
+    private val _hasPairedMacs = MutableStateFlow(false)
+    val hasPairedMacs: StateFlow<Boolean> = _hasPairedMacs.asStateFlow()
 
     /** The Mac the drawer shows (its id); null only when none is paired. */
     private val _active = MutableStateFlow<String?>(null)
@@ -183,6 +226,7 @@ class Hub(
      * claims it there, else the browser.
      */
     fun openLink(hostId: String?, url: String) {
+        materializeMachines()
         val machine = hostId?.let { registry[it] } ?: active.value?.let { registry[it] }
         if (machine?.linkPanel(url) != null) {
             _pendingLink.value = PendingLink(machine.hostId, url)
@@ -212,8 +256,11 @@ class Hub(
     private var onScreenThread: Pair<String, String>? = null
     /** Lightweight background notification connections, active only while [fullPaused]. */
     private val bgClients = LinkedHashMap<String, NotificationClient>()
+    /** Pairings loaded on headless boot, deferred until UI becomes visible so no Mode::Full clients start. */
+    private var deferredPairings: Pair<List<Pairing>, String?>? = null
     private var notificationServiceRunning = false
     private var statusJob: Job? = null
+    private var statusWatchKey: StatusWatchKey? = null
 
     val notifications = HalNotifications(app, notificationPrefs) { hostId, threadId ->
         visible && onScreenThread?.let { it.first == hostId && it.second == threadId } == true
@@ -223,6 +270,7 @@ class Hub(
         fullPaused = true
         everyMachine().forEach(Machine::pause)
         syncNotifications()
+        syncNetworkWatch()
     }
 
     /** Bonjour for every Mac at once: one browse, one resolve at a time. */
@@ -236,6 +284,15 @@ class Hub(
         lost = { macId -> everyMachine().filter { it.hostId == macId }.forEach(Machine::lanLost) },
     )
 
+    /** Watches Wi-Fi, Ethernet, and VPN changes only while foreground or background connections need them. */
+    private val networkWatch = NetworkWatch(app.getSystemService(ConnectivityManager::class.java), main) { onLan, onTailnet ->
+        _tailscaleOn.value = onTailnet
+        network = onLan to onTailnet
+        everyMachine().forEach { it.networkChanged(onLan, onTailnet) }
+        bgClients.values.forEach { it.networkChanged(onLan, onTailnet) }
+        discover()
+    }
+
     init {
         loadPairing()
         ProcessLifecycleOwner.get().lifecycle.addObserver(object : DefaultLifecycleObserver {
@@ -244,6 +301,7 @@ class Hub(
                 visible = true
                 fullPaused = false
                 stopBgClients()
+                materializeMachines()
                 everyMachine().forEach {
                     it.resume()
                     replayLan(it)
@@ -255,25 +313,28 @@ class Hub(
                         notifications.cancelThread(hostId, threadId)
                     }
                 }
+                syncNetworkWatch()
                 discover()
                 syncNotifications()
             }
 
             override fun onStop(owner: LifecycleOwner) {
-                // Not at once: picking a photo or a quick switch shouldn't drop the connection.
-                main.postDelayed(pause, PAUSE_AFTER_MS)
+                main.removeCallbacks(pause)
+                val interactive = app.getSystemService(PowerManager::class.java)?.isInteractive != false
+                val delayMs = pauseDelayMs(interactive)
+                if (delayMs == 0L) {
+                    // Screen turned off: hand over to NotificationClient right away.
+                    main.post(pause)
+                } else {
+                    // Picking a photo or quick app switch: keep a short grace window.
+                    main.postDelayed(pause, delayMs)
+                }
                 // Browsing costs battery: only while the app is on screen.
                 visible = false
                 discover()
             }
         })
-        // Each core picks its path (local network or Tailscale) from these.
-        NetworkWatch(app.getSystemService(ConnectivityManager::class.java), main) { onLan, onTailnet ->
-            _tailscaleOn.value = onTailnet
-            network = onLan to onTailnet
-            everyMachine().forEach { it.networkChanged(onLan, onTailnet) }
-            bgClients.values.forEach { it.networkChanged(onLan, onTailnet) }
-        }.start()
+        syncNetworkWatch()
         scope.launch {
             notificationPrefs.settings.collect {
                 syncNotifications()
@@ -307,14 +368,46 @@ class Hub(
         discovery.addressOf(machine.hostId)?.let(machine::lanFound)
     }
 
-    /** Browse for every Mac there is, while the app is on screen (browsing costs battery). */
+    /** Browse for Macs while the app is on screen, on a LAN, and needing discovery or LAN upgrade. */
     private fun discover() {
-        discovery.update(visible, everyMachine().map { it.hostId }.filter { it.isNotEmpty() }.toSet())
+        val browse = shouldBrowseLan(
+            visible = visible,
+            onLan = network?.first == true,
+            onTailnet = network?.second == true,
+            isPairing = _pairer.value != null,
+            connections = registry.items.map { it.connection.value },
+        )
+        discovery.update(browse, everyMachine().map { it.hostId }.filter { it.isNotEmpty() }.toSet())
+    }
+
+    private fun syncNetworkWatch() {
+        if (shouldWatchNetwork(visible, fullPaused, notificationServiceRunning, bgClients.isNotEmpty())) {
+            networkWatch.start()
+        } else {
+            networkWatch.stop()
+        }
+    }
+
+    private fun currentPairings(): List<Pairing> =
+        deferredPairings?.first ?: registry.items.mapNotNull { it.currentPairing() }
+
+    private fun hasAnyPairedMacs(): Boolean =
+        registry.items.isNotEmpty() || deferredPairings?.first?.isNotEmpty() == true
+
+    private fun materializeMachines() {
+        val (pairings, activeId) = deferredPairings ?: return
+        deferredPairings = null
+        val machines = pairings.map { pairing -> newMachine(pairing) }
+        registry.reset(machines, activeId)
+        _machines.value = registry.items
+        _active.value = registry.active
+        _hasPairedMacs.value = hasAnyPairedMacs()
     }
 
     private fun publish() {
         _machines.value = registry.items
         _active.value = registry.active
+        _hasPairedMacs.value = hasAnyPairedMacs()
         discover()
         syncNotifications()
     }
@@ -337,6 +430,7 @@ class Hub(
             syncBgClients()
         }
         refreshServiceStatus()
+        syncNetworkWatch()
     }
 
     /** Reconcile the foreground service and background `Mode::Notifications` connections. */
@@ -344,7 +438,7 @@ class Hub(
         val enabled = notificationPrefs.settings.value.enabled
         val hasPerm = HalNotifications.hasPermission(app)
         val loaded = _startup.value is Startup.Ready
-        val hasMacs = registry.items.isNotEmpty()
+        val hasMacs = hasAnyPairedMacs()
 
         if (!enabled || !hasPerm || (loaded && !hasMacs)) {
             stopBgClients()
@@ -352,6 +446,7 @@ class Hub(
                 NotificationService.stop(app)
             }
             refreshServiceStatus()
+            syncNetworkWatch()
             return
         }
 
@@ -365,10 +460,11 @@ class Hub(
             stopBgClients()
         }
         refreshServiceStatus()
+        syncNetworkWatch()
     }
 
     private fun syncBgClients() {
-        val wanted = registry.items.mapNotNull { it.currentPairing() }.associateBy { it.paths.macId }
+        val wanted = currentPairings().associateBy { it.paths.macId }
         val stale = bgClients.keys - wanted.keys
         for (id in stale) {
             bgClients.remove(id)?.dispose()
@@ -384,13 +480,19 @@ class Hub(
                     deviceName = deviceName,
                     pairing = pairing,
                     onNotify = { hostId, hostName, info ->
-                        notifications.post(hostId, hostName, multiMac = registry.items.size > 1, info)
+                        notifications.post(hostId, hostName, multiMac = currentPairings().size > 1, info)
                     },
                     onWithdraw = { hostId, threadId ->
                         notifications.cancelThread(hostId, threadId)
                     },
                     onPathsChanged = { paths ->
                         registry[paths.macId]?.updatePaths(paths)
+                        deferredPairings?.let { (list, activeId) ->
+                            val updated = list.map { p ->
+                                if (p.paths.macId == paths.macId) p.copy(paths = paths) else p
+                            }
+                            deferredPairings = updated to activeId
+                        }
                         scope.launch(storeIo) { val _ = runCatching { store.savePaths(paths) } }
                         refreshServiceStatus()
                     },
@@ -408,31 +510,41 @@ class Hub(
     }
 
     private fun refreshServiceStatus() {
-        statusJob?.cancel()
-        statusJob = null
-        val macs = registry.items
-        if (!notificationServiceRunning || macs.isEmpty()) {
+        if (!notificationServiceRunning || !hasAnyPairedMacs()) {
+            statusJob?.cancel()
+            statusJob = null
+            statusWatchKey = null
             _serviceStatus.value = ServiceStatus.Idle
             return
         }
         val useBg = fullPaused && bgClients.isNotEmpty()
-        val entries: List<Pair<Triple<String, String, Boolean>, StateFlow<com.halicarnassus.core.ConnectionState>>> =
+        val entries: List<Pair<Triple<String, String, Boolean>, StateFlow<ConnectionState>>> =
             if (useBg) {
-                macs.mapNotNull { machine ->
-                    val bg = bgClients[machine.hostId] ?: return@mapNotNull null
-                    val pairing = machine.currentPairing()
-                    Triple(machine.hostId, machine.currentHostName(), pairing?.paths?.tailnet != null) to bg.connection
+                currentPairings().mapNotNull { pairing ->
+                    val bg = bgClients[pairing.paths.macId] ?: return@mapNotNull null
+                    Triple(pairing.paths.macId, pairing.hostName, pairing.paths.tailnet != null) to bg.connection
                 }
             } else {
-                macs.map { machine ->
+                registry.items.map { machine ->
                     val pairing = machine.currentPairing()
                     Triple(machine.hostId, machine.currentHostName(), pairing?.paths?.tailnet != null) to machine.connection
                 }
             }
         if (entries.isEmpty()) {
+            statusJob?.cancel()
+            statusJob = null
+            statusWatchKey = null
             _serviceStatus.value = ServiceStatus.Idle
             return
         }
+        val nextKey = StatusWatchKey(
+            useBg = useBg,
+            entries = entries.map { it.first },
+            flows = entries.map { it.second },
+        )
+        if (statusJob?.isActive == true && statusWatchKey == nextKey) return
+        statusJob?.cancel()
+        statusWatchKey = nextKey
         statusJob = scope.launch {
             val flows = entries.map { it.second } + _tailscaleOn
             combine(flows) { values ->
@@ -441,7 +553,7 @@ class Hub(
                     MacLinkState(
                         hostName = meta.second,
                         hasTailnet = meta.third,
-                        connection = values[idx] as com.halicarnassus.core.ConnectionState,
+                        connection = values[idx] as ConnectionState,
                     )
                 }
                 summarizeServiceStatus(links, tailscale)
@@ -459,15 +571,23 @@ class Hub(
             when (val stored = withContext(storeIo) { store.load() }) {
                 is Stored.Found -> {
                     registry.items.forEach(Machine::dispose)
-                    val machines = stored.pairings.map { pairing ->
-                        newMachine(pairing).also {
-                            if (!fullPaused) {
-                                it.start()
-                                replayLan(it)
+                    if (fullPaused && !visible) {
+                        // Headless boot: keep lightweight Pairing records for NotificationClient
+                        // until the UI actually becomes visible.
+                        registry.reset(emptyList(), null)
+                        deferredPairings = stored.pairings to stored.active
+                    } else {
+                        deferredPairings = null
+                        val machines = stored.pairings.map { pairing ->
+                            newMachine(pairing).also {
+                                if (!fullPaused) {
+                                    it.start()
+                                    replayLan(it)
+                                }
                             }
                         }
+                        registry.reset(machines, stored.active)
                     }
-                    registry.reset(machines, stored.active)
                     _startup.value = Startup.Ready
                     publish()
                 }
@@ -487,6 +607,7 @@ class Hub(
 
     /** Show this Mac in the drawer. */
     fun select(hostId: String) {
+        materializeMachines()
         if (!registry.select(hostId)) return
         publish()
         scope.launch(storeIo) { val _ = runCatching { store.setActive(hostId) } }
@@ -501,6 +622,7 @@ class Hub(
      * until it succeeds.
      */
     fun pair(link: PairingInfo) {
+        materializeMachines()
         if (_pairer.value != null) cancelPairing()
         val machine = newMachine(null)
         _pairer.value = machine
@@ -551,6 +673,10 @@ class Hub(
         if (notificationServiceRunning) refreshServiceStatus()
     }
 
+    override fun connectionChanged(machine: Machine) {
+        discover()
+    }
+
     /**
      * Told of a new thread that didn't start, by its draft id, so its draft is
      * listed again even with no screen open (the app may have only the
@@ -573,6 +699,7 @@ class Hub(
 
     /** Forget a Mac: this device must pair with it again. Nothing it sent stays. */
     fun unpair(hostId: String) {
+        materializeMachines()
         registry[hostId]?.let(::unpair)
     }
 
@@ -623,12 +750,12 @@ class Hub(
     }
 
     /** An image from the Mac `hostId` hands out by ref; [maxPx] as [Machine.image]. */
-    suspend fun image(hostId: String, ref: String, maxPx: Int? = null): ImageData =
-        (registry[hostId] ?: throw IOException("Not paired with that computer")).image(ref, maxPx)
+    suspend fun image(hostId: String, ref: String, maxPx: Int? = null): ImageData {
+        materializeMachines()
+        return (registry[hostId] ?: throw IOException("Not paired with that computer")).image(ref, maxPx)
+    }
 
     private companion object {
-        const val PAUSE_AFTER_MS = 60_000L
-
         fun deviceName(context: Context): String =
             Settings.Global.getString(context.contentResolver, Settings.Global.DEVICE_NAME)
                 ?.takeIf { it.isNotBlank() }

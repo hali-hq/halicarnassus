@@ -209,4 +209,69 @@ class CredentialStoreTest {
         assertEquals(Stored.Found(emptyList(), null), store.load())
         assertTrue(values.map.isEmpty())
     }
+
+    @Test
+    fun hasPairedMacsChecksPrefsCheaply() {
+        assertFalse(CredentialStore.hasPairedMacs(values))
+        store.save(pairing("aaaa"))
+        assertTrue(CredentialStore.hasPairedMacs(values))
+        store.clear()
+        assertFalse(CredentialStore.hasPairedMacs(values))
+        // Legacy single-Mac key is recognized too.
+        values.map["mac_id"] = "abcd1234"
+        assertTrue(CredentialStore.hasPairedMacs(values))
+    }
+
+    @Test
+    fun loadUsesCachedKeyScopeOnceForMultipleMacs() {
+        var keyLookups = 0
+        val countingSealer = object : TokenSealer {
+            override fun hasKey(): Boolean {
+                keyLookups++
+                return sealer.hasKey()
+            }
+
+            override fun seal(plain: ByteArray, aad: ByteArray): SealedToken = sealer.seal(plain, aad)
+
+            override fun open(sealed: SealedToken, aad: ByteArray): ByteArray {
+                keyLookups++
+                return sealer.open(sealed, aad)
+            }
+
+            override fun deleteKey() = sealer.deleteKey()
+
+            override fun <T> withCachedKey(block: (TokenSealer) -> T): T {
+                var loaded = false
+                var has = false
+                fun ensureKey(): Boolean {
+                    if (!loaded) {
+                        keyLookups++
+                        has = sealer.hasKey()
+                        loaded = true
+                    }
+                    return has
+                }
+                val scoped = object : TokenSealer {
+                    override fun hasKey(): Boolean = ensureKey()
+                    override fun seal(plain: ByteArray, aad: ByteArray) = sealer.seal(plain, aad)
+                    override fun open(sealed: SealedToken, aad: ByteArray): ByteArray {
+                        ensureKey()
+                        return sealer.open(sealed, aad)
+                    }
+                    override fun deleteKey() = sealer.deleteKey()
+                }
+                return block(scoped)
+            }
+        }
+
+        val multiStore = CredentialStore(values, countingSealer)
+        for (i in 1..5) {
+            multiStore.save(pairing("mac$i"))
+        }
+        keyLookups = 0
+        val loaded = multiStore.load() as Stored.Found
+        assertEquals(5, loaded.pairings.size)
+        // 1 key lookup for all 5 Macs (vs 1 + 5 = 6 without caching).
+        assertEquals(1, keyLookups)
+    }
 }
