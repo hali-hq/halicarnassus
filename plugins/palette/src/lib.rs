@@ -28,6 +28,9 @@ const INPUT: &str = "palette";
 const ROWS: &str = "palette-rows";
 /// Rows shown at most.
 const MAX_ROWS: usize = 60;
+/// How tall the palette grows with its rows, unless the user made its
+/// window taller.
+const MAX_H: f32 = 480.;
 /// Candidates requested from `host::search_files` while searching in the
 /// Files tab.
 const FILE_SEARCH_LIMIT: u32 = 120;
@@ -996,7 +999,7 @@ impl Plugin for Palette {
         }
     }
 
-    fn render(&mut self, _view: &ViewInfo) -> El {
+    fn render(&mut self, view: &ViewInfo) -> El {
         self.prepare_render();
         self.workspace_moved();
         let cwd = self.cwd.clone();
@@ -1065,32 +1068,32 @@ impl Plugin for Palette {
         // ⌘[ and ⌘] step through the device chips while there are some.
         let device_keys = if chips.is_some() { scopes::device_keys() } else { Vec::new() };
         intercept.extend(device_keys.iter().map(String::as_str));
-        // The host draws the card (a compact window); this caps its height.
-        div()
-            .w_full()
-            .max_h(480.)
-            .flex_col()
-            .child(
-                div()
-                    .flex_row()
-                    .items_center()
-                    .gap(10.)
-                    .px(16.)
-                    .py(12.)
-                    .child(icon("search").size(16.).text_color("text-faint"))
-                    .child(
-                        div().flex_1().text_base().child(
-                            text_input(INPUT, &placeholder).intercept(&intercept).max_lines(1),
-                        ),
-                    ),
-            )
-            .when_some(chips, |d, chips| d.child(div().px(12.).pb(6.).child(chips)))
-            .child(div().px(10.).pb(8.).border_b(1.).border_color("border").child(scopes::strip(
-                &self.tabs,
-                &self.scope,
-                |s| format!("scope:{s}"),
-            )))
-            .child(div().id(ROWS).flex_1().min_h_0().scroll_y().p(6.).flex_col().children(rows))
+        // The host draws the card (a compact window); this caps its height,
+        // unless the user made the window taller: then it fills it.
+        let el = div().w_full().h_full().flex_col();
+        let el = if view.height > MAX_H + 1. { el } else { el.max_h(MAX_H) };
+        el.child(
+            div()
+                .flex_row()
+                .items_center()
+                .gap(10.)
+                .px(16.)
+                .py(12.)
+                .child(icon("search").size(16.).text_color("text-faint"))
+                .child(
+                    div()
+                        .flex_1()
+                        .text_base()
+                        .child(text_input(INPUT, &placeholder).intercept(&intercept).max_lines(1)),
+                ),
+        )
+        .when_some(chips, |d, chips| d.child(div().px(12.).pb(6.).child(chips)))
+        .child(div().px(10.).pb(8.).border_b(1.).border_color("border").child(scopes::strip(
+            &self.tabs,
+            &self.scope,
+            |s| format!("scope:{s}"),
+        )))
+        .child(div().id(ROWS).flex_1().min_h_0().scroll_y().p(6.).flex_col().children(rows))
     }
 
     fn handle(&mut self, _view: Option<&ViewInfo>, event: UiEvent) {

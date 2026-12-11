@@ -24,6 +24,7 @@ use super::{
     registry::{self, PluginRegistry, RenderEpoch},
     runtime::t,
     view::{Mount, PluginView},
+    window_sizes::{Kind, WindowSizes},
 };
 use hal_remote_proto as proto;
 
@@ -307,6 +308,7 @@ impl Root {
             }
         });
         motion::follow_system(cx);
+        cx.set_global(super::window_sizes::WindowSizes::load());
         Root {
             layout: None,
             modal: None,
@@ -444,12 +446,11 @@ impl Root {
                 let (plugin, surface) = registry::split_qualified(&opened.panel)?;
                 let (plugin, surface, view_props) =
                     (plugin.to_owned(), surface.to_owned(), opened.props.clone());
-                let compact = !opened.fullscreen
-                    && registry::window_of(&opened.panel, cx) == Some(t::WindowSize::Compact);
+                let fit = fits_content(&opened, cx);
                 let view = cx.new(|cx| {
                     let mut view =
                         PluginView::new(plugin, surface, Mount::top("modal", view_props), cx);
-                    view.fit_height = compact;
+                    view.fit_height = fit;
                     view
                 });
                 Some((opened, view))
@@ -572,6 +573,24 @@ impl Root {
         });
         if let Some(back) = self.return_focus.take() {
             give_back(back, going, window, cx);
+        }
+    }
+
+    /// Keep the open window's view in step with its size: a drag that
+    /// gives a compact window a height stops it fitting its content, and a
+    /// window that closed ends its drag.
+    fn follow_resize(&self, cx: &mut Context<Self>) {
+        let opened = self.modal.as_ref();
+        let key = opened.map(|(o, _)| window_key(&o.panel));
+        super::window_sizes::forget_drag(key.as_deref(), cx);
+        if let Some((opened, view)) = opened {
+            let fit = fits_content(opened, cx);
+            if view.read(cx).fit_height != fit {
+                view.update(cx, |view, cx| {
+                    view.fit_height = fit;
+                    cx.notify();
+                });
+            }
         }
     }
 
@@ -1246,6 +1265,7 @@ impl Render for Root {
             )
         });
         let viewport = window.viewport_size();
+        self.follow_resize(cx);
         div()
             .key_context(super::keys::ROOT_CONTEXT)
             .relative()
@@ -1286,11 +1306,11 @@ impl Render for Root {
             }))
             .children(quit::notice(cx).map(quit_notice))
             .children(self.closing.as_ref().map(|(opened, view, shown)| {
-                modal_layer(opened, view, viewport, Motion::Out(*shown), cx)
+                modal_layer(opened, view, viewport, Motion::Out(*shown), None, cx)
             }))
             .children(self.modal.as_ref().map(|(opened, view)| {
                 super::screen::drew_top(view, cx);
-                modal_layer(opened, view, viewport, self.modal_motion, cx)
+                modal_layer(opened, view, viewport, self.modal_motion, Some(cx.entity_id()), cx)
             }))
             // Above the modal too: a broken plugin may be the reason it's open.
             .children(self.render_corner(cx).map(|p| deferred(p).priority(4)))
@@ -1489,6 +1509,66 @@ fn quit_notice(text: String) -> AnyElement {
     .into_any_element()
 }
 
+/// The frame the host draws around `opened`: none for a fullscreen panel
+/// or one that draws its own card.
+fn frame_kind(opened: &Opened, cx: &App) -> Option<Kind> {
+    if opened.fullscreen {
+        return None;
+    }
+    if registry::computer_settings(&opened.panel).is_some() {
+        return Some(Kind::Dialog);
+    }
+    match registry::window_of(&opened.panel, cx)? {
+        t::WindowSize::Compact => Some(Kind::Compact),
+        t::WindowSize::Dialog => Some(Kind::Dialog),
+    }
+}
+
+/// Whether `opened` is as tall as its content: a compact window the user
+/// hasn't given a height.
+fn fits_content(opened: &Opened, cx: &App) -> bool {
+    frame_kind(opened, cx) == Some(Kind::Compact)
+        && !cx.global::<WindowSizes>().saved_height(&window_key(&opened.panel))
+}
+
+/// A dialog window's title bar: its title, a paired computer's chip, and ✕.
+fn title_bar(title: String, chip: Option<impl IntoElement>) -> impl IntoElement {
+    div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .h(px(40.))
+        .pl_4()
+        .pr_2()
+        .border_b_1()
+        .border_color(theme::border())
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(div().flex_none().text_sm().font_weight(FontWeight::SEMIBOLD).child(title))
+                .children(chip),
+        )
+        .child(
+            div()
+                .id("modal-close")
+                .size(px(24.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(6.))
+                .cursor_pointer()
+                .hover(|s| s.bg(theme::surface_hover()))
+                .child(
+                    crate::ui::icons::Icon::X.svg().size(px(14.)).text_color(theme::text_faint()),
+                )
+                .on_click(|_, _, cx| close_modal(cx)),
+        )
+}
+
 /// How the modal layer moves (`motion::windows`). Each carries the count
 /// of windows shown when it started ([`Root::shown`]), which names its
 /// animation, so the next window's starts over.
@@ -1517,6 +1597,7 @@ fn modal_layer(
     view: &Entity<PluginView>,
     viewport: gpui::Size<gpui::Pixels>,
     motion: Motion,
+    root: Option<gpui::EntityId>,
     cx: &App,
 ) -> AnyElement {
     let surface = cx
@@ -1537,24 +1618,32 @@ fn modal_layer(
         .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation());
     // A paired computer's Settings: framed as this Mac's, with its chip.
     let computer = registry::computer_settings(&opened.panel);
-    let window = match &computer {
-        Some(_) => Some(t::WindowSize::Dialog),
-        None => surface.and_then(|(is_layout, s)| (!is_layout).then_some(s.window).flatten()),
+    let kind = frame_kind(opened, cx);
+    // The size the user gave it (`window_sizes`), or its own.
+    let key = window_key(&opened.panel);
+    let room = (f32::from(viewport.width), f32::from(viewport.height));
+    let size = |kind: Kind| {
+        cx.global::<WindowSizes>().get(&key, kind, room).unwrap_or_else(|| kind.default_size(room))
     };
-    let (frame, top) = match window {
+    let compact_top = viewport.height * super::window_sizes::COMPACT_TOP;
+    let (frame, top) = match kind {
         _ if opened.fullscreen => {
             (frame.w(viewport.width).h(viewport.height).child(view.clone()), px(0.))
         }
-        None => (
-            frame.w(px(640.)).max_h(viewport.height * 0.7).child(view.clone()),
-            viewport.height * 0.14,
-        ),
-        Some(t::WindowSize::Compact) => (
-            card(frame.w(px(640.)).max_h(viewport.height * 0.7)).child(view.clone()),
-            viewport.height * 0.14,
-        ),
-        Some(t::WindowSize::Dialog) => {
-            let height = (viewport.height * 0.8).min(px(620.));
+        None => (frame.w(px(640.)).max_h(viewport.height * 0.7).child(view.clone()), compact_top),
+        Some(Kind::Compact) => {
+            let size = size(Kind::Compact);
+            let frame = card(frame.w(px(size.width)));
+            let frame = match size.height {
+                Some(height) => frame.h(px(height)),
+                None => frame.max_h(viewport.height * 0.7),
+            };
+            (frame.child(view.clone()), compact_top)
+        }
+        Some(Kind::Dialog) => {
+            let size = size(Kind::Dialog);
+            // `get` and `default_size` always give a dialog a height.
+            let height = px(size.height.unwrap_or_default());
             let (title, chip) = match &computer {
                 Some(remote) => {
                     let panels = crate::computers::panels::computer_title(&opened.panel, cx);
@@ -1563,55 +1652,19 @@ fn modal_layer(
                 }
                 None => (surface.map(|(_, s)| s.title.clone()).unwrap_or_default(), None),
             };
-            let frame = card(frame.w((viewport.width * 0.9).min(px(860.))).h(height))
-                .child(
-                    div()
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .h(px(40.))
-                        .pl_4()
-                        .pr_2()
-                        .border_b_1()
-                        .border_color(theme::border())
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .text_sm()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .child(title),
-                                )
-                                .children(chip),
-                        )
-                        .child(
-                            div()
-                                .id("modal-close")
-                                .size(px(24.))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .rounded(px(6.))
-                                .cursor_pointer()
-                                .hover(|s| s.bg(theme::surface_hover()))
-                                .child(
-                                    crate::ui::icons::Icon::X
-                                        .svg()
-                                        .size(px(14.))
-                                        .text_color(theme::text_faint()),
-                                )
-                                .on_click(|_, _, cx| close_modal(cx)),
-                        ),
-                )
+            let frame = card(frame.w(px(size.width)).h(height))
+                .child(title_bar(title, chip))
                 .child(div().flex_1().min_h_0().child(view.clone()));
-            (frame, ((viewport.height - height) * 0.4).max(px(0.)))
+            (frame, px(Kind::Dialog.top(f32::from(height), room.1)))
         }
+    };
+    // Its resize handles, unless it's going or fills the window.
+    let (frame, cover) = match (kind, root) {
+        (Some(kind), Some(root)) => (
+            frame.relative().children(super::window_sizes::handles(&key, kind, root, cx)),
+            super::window_sizes::drag_cover(root, cx),
+        ),
+        _ => (frame, None),
     };
     let dim = gpui::black().opacity(if opened.fullscreen { 0.88 } else { 0.4 });
     let layer = div()
@@ -1628,12 +1681,13 @@ fn modal_layer(
         .pt(top);
     // A fullscreen panel fades without moving: it has no frame to move.
     let rise = if opened.fullscreen { 0. } else { motion::WINDOW_RISE };
-    let layer = moving(layer, frame, motion, dim, rise);
+    let layer = moving(layer, frame, cover, motion, dim, rise);
     deferred(layer).priority(MODAL_PRIORITY).into_any_element()
 }
 
 /// The modal layer (`layer`, dimmed `dim`) with its window (`frame`), as
-/// `motion` moves them: the window rising `rise` px as it comes in.
+/// `motion` moves them: the window rising `rise` px as it comes in. A
+/// resize under way puts `cover` over them both.
 #[expect(
     clippy::disallowed_methods,
     reason = "one-shot transitions, `motion::WINDOW_OPEN`/`WINDOW_CLOSE` long, as a modal opens \
@@ -1642,6 +1696,7 @@ fn modal_layer(
 fn moving(
     layer: gpui::Stateful<gpui::Div>,
     frame: gpui::Stateful<gpui::Div>,
+    cover: Option<AnyElement>,
     motion: Motion,
     dim: gpui::Hsla,
     rise: f32,
@@ -1652,6 +1707,7 @@ fn moving(
             .bg(dim)
             .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| close_modal(cx))
             .child(frame)
+            .children(cover)
             .into_any_element(),
         Motion::In(shown) => layer
             .occlude()
@@ -1666,6 +1722,7 @@ fn moving(
                 Animation::new(motion::WINDOW_OPEN).with_easing(motion::ease_out),
                 move |layer, t| layer.bg(dim.opacity(t)),
             )
+            .children(cover)
             .into_any_element(),
         // Clicks go through to the app, but not into the window going:
         // a cover over it takes them.

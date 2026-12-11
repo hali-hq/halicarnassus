@@ -76,6 +76,7 @@ pub mod usage_cache;
 pub mod vector;
 pub mod vector_export;
 pub mod view;
+pub mod window_sizes;
 pub mod worker;
 
 use gpui::{Action, App, KeyBinding, actions};

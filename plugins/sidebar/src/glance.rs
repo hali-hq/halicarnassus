@@ -354,9 +354,14 @@ pub(super) fn workers_hint(keys: &[String], shown: bool) -> Option<(String, &'st
     Some((util::pretty_keys(key), if shown { "hide workers" } else { "show workers" }))
 }
 
+/// How tall the window grows with its content, unless the user made it taller.
+const MAX_H: f32 = 560.;
+
 /// The window: the field and the counts, the groups, the key hints.
-/// `shown`: whether the background workers are listed.
-fn window(glance: &Glance, counts: &str, body: Vec<El>, shown: bool) -> El {
+/// `shown`: whether the background workers are listed. As tall as its rows
+/// up to [`MAX_H`], or filling a window the user gave a height (`height`,
+/// the view's), with the footer at its bottom and the rows scrolling above it.
+fn window(glance: &Glance, counts: &str, body: Vec<El>, shown: bool, height: f32) -> El {
     let hints = [("↵", "open"), ("⌘↵", "open in a pane"), ("1–9", "jump"), ("⌫", "dismiss")];
     let workers = workers_hint(&glance.workers_keys, shown).map(|(k, what)| {
         div()
@@ -368,52 +373,48 @@ fn window(glance: &Glance, counts: &str, body: Vec<El>, shown: bool) -> El {
             .child(key_hint(&k))
             .child(what)
     });
-    div()
-        .w_full()
-        .max_h(560.)
-        .flex_col()
-        .child(
-            div()
-                .flex_row()
-                .items_center()
-                .gap(10.)
-                .px(16.)
-                .py(12.)
-                .border_b(1.)
-                .border_color("border")
-                .child(div().flex_none().text_sm().text_color("text").child("At a glance"))
-                .child(
-                    div().flex_1().min_w_0().text_sm().child(
-                        text_input(INPUT, "Filter active threads…")
-                            .intercept(&glance.intercepted())
-                            .max_lines(1),
-                    ),
-                )
-                .child(
-                    div().flex_none().text_xs().text_color("text-faint").child(counts.to_owned()),
+    let el = div().w_full().h_full().flex_col();
+    // A window as tall as its content is never taller than the cap; one
+    // the user made taller fills its height.
+    let el = if height > MAX_H + 1. { el } else { el.max_h(MAX_H) };
+    el.child(
+        div()
+            .flex_row()
+            .items_center()
+            .gap(10.)
+            .px(16.)
+            .py(12.)
+            .border_b(1.)
+            .border_color("border")
+            .child(div().flex_none().text_sm().text_color("text").child("At a glance"))
+            .child(
+                div().flex_1().min_w_0().text_sm().child(
+                    text_input(INPUT, "Filter active threads…")
+                        .intercept(&glance.intercepted())
+                        .max_lines(1),
                 ),
-        )
-        .child(div().id(ROWS).flex_1().min_h_0().scroll_y().px(6.).pb(6.).flex_col().children(body))
-        .child(
-            div()
-                .flex_row()
-                .items_center()
-                .gap(14.)
-                .px(16.)
-                .py(8.)
-                .border_t(1.)
-                .border_color("border")
-                .text_xs()
-                .text_color("text-faint")
-                .children(hints.iter().map(|(k, what)| {
-                    div().flex_row().items_center().gap(4.).child(key_hint(k)).child(*what)
-                }))
-                .children(workers)
-                .child(div().flex_1())
-                .child(
-                    div().flex_row().items_center().gap(4.).child(key_hint("⌘J")).child("closes"),
-                ),
-        )
+            )
+            .child(div().flex_none().text_xs().text_color("text-faint").child(counts.to_owned())),
+    )
+    .child(div().id(ROWS).flex_1().min_h_0().scroll_y().px(6.).pb(6.).flex_col().children(body))
+    .child(
+        div()
+            .flex_row()
+            .items_center()
+            .gap(14.)
+            .px(16.)
+            .py(8.)
+            .border_t(1.)
+            .border_color("border")
+            .text_xs()
+            .text_color("text-faint")
+            .children(hints.iter().map(|(k, what)| {
+                div().flex_row().items_center().gap(4.).child(key_hint(k)).child(*what)
+            }))
+            .children(workers)
+            .child(div().flex_1())
+            .child(div().flex_row().items_center().gap(4.).child(key_hint("⌘J")).child("closes")),
+    )
 }
 
 /// What the window says when nothing is active, or nothing matches.
@@ -623,7 +624,7 @@ impl super::Sidebar {
         interests::subscribe_view(view.id, &wanted);
         self.build_glance();
         let Some(built) = self.glance.built.take() else {
-            return window(&self.glance, "", Vec::new(), self.show_workers);
+            return window(&self.glance, "", Vec::new(), self.show_workers, view.height);
         };
         let words: Vec<String> =
             self.glance.query.split_whitespace().map(str::to_lowercase).collect();
@@ -661,7 +662,7 @@ impl super::Sidebar {
             host::set_timer(60_000, &token);
             self.glance.ticking = Some(token);
         }
-        let drawn = window(&self.glance, &built.counts, body, self.show_workers);
+        let drawn = window(&self.glance, &built.counts, body, self.show_workers, view.height);
         self.glance.built = Some(built);
         drawn
     }
