@@ -100,6 +100,59 @@ class NowRowsTest {
     }
 
     @Test
+    fun aCoordinatorListsItsLiveWorkersUnderIt() {
+        val list = now(
+            thread("coord", updatedAt = 20),
+            thread("run", parent = "coord", background = true, running = true, updatedAt = 12),
+            thread("tasks", parent = "coord", background = true, bgCommands = 1, updatedAt = 15),
+            thread("deep", parent = "run", background = true, running = true, updatedAt = 11),
+            thread("ask-w", parent = "coord", background = true, needsInput = true, updatedAt = 13),
+            thread("done", parent = "coord", background = true, unseen = true, updatedAt = 30),
+            thread("fork", parent = "coord", running = true),
+        )
+        // A finished worker isn't listed; a waiting one is in Needs you and under its
+        // coordinator; a worker's own worker goes under the coordinator; a fork isn't nested.
+        assertEquals(
+            listOf(NowGroup.NEEDS_YOU to listOf("ask-w"), NowGroup.WORKING to listOf("coord", "fork")),
+            list.ids(),
+        )
+        assertEquals(mapOf("coord" to listOf("tasks", "ask-w", "run", "deep")), list.workers.mapValues { (_, w) -> w.map { it.id } })
+    }
+
+    @Test
+    fun anAskedCoordinatorNestsNothingUntilItsQuestionIsDismissed() {
+        val threads = arrayOf(
+            thread("coord", asked = 5u),
+            thread("w", parent = "coord", background = true, running = true),
+        )
+        val asked = now(*threads)
+        assertEquals(listOf(NowGroup.ASKED to listOf("coord")), asked.ids())
+        assertEquals(emptyMap<String, List<ThreadInfo>>(), asked.workers)
+        val dismissed = now(*threads, dismissed = { it.id == "coord" })
+        assertEquals(listOf(NowGroup.WORKING to listOf("coord")), dismissed.ids())
+        assertEquals(mapOf("coord" to listOf("w")), dismissed.workers.mapValues { (_, w) -> w.map { it.id } })
+    }
+
+    @Test
+    fun aWorkerWhoseCoordinatorIsntListedKeepsItsOwnRow() {
+        val list = now(thread("w", parent = "gone", background = true, running = true))
+        assertEquals(listOf(NowGroup.WORKING to listOf("w")), list.ids())
+        assertEquals(emptyMap<String, List<ThreadInfo>>(), list.workers)
+    }
+
+    @Test
+    fun nestedWorkersGoThroughTheSearchToo() {
+        val threads = arrayOf(
+            thread("coord", title = "Build feature"),
+            thread("a", title = "Build stage one", parent = "coord", background = true, running = true),
+            thread("b", title = "Review", parent = "coord", background = true, running = true),
+        )
+        assertEquals(mapOf("coord" to listOf("a")), now(*threads, query = "build").workers.mapValues { (_, w) -> w.map { it.id } })
+        // Not under a coordinator the search hides.
+        assertEquals(emptyMap<String, List<ThreadInfo>>(), now(*threads, query = "review").workers)
+    }
+
+    @Test
     fun searchFiltersWithinNowAndTheOlderCount() {
         val list = now(
             thread("a", title = "Fix login", unseen = true),

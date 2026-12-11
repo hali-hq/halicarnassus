@@ -39,8 +39,17 @@ fun isAsked(thread: ThreadInfo, dismissed: (ThreadInfo) -> Boolean): Boolean =
 /** The Now view's groups, in the order they show (and win: a thread goes in the first that fits). */
 enum class NowGroup { NEEDS_YOU, ASKED, WORKING, FINISHED, TODAY }
 
-/** The Now view: each non-empty group's rows, most recent first, and how many threads are older. */
-data class NowList(val groups: List<Pair<NowGroup, List<ThreadRow>>>, val older: Int)
+/**
+ * The Now view: each non-empty group's rows, most recent first, and how many
+ * threads are older. [workers] are the live (working or waiting) background
+ * workers of each coordinator in Working, by its id, most recent first: they
+ * show one level under it, as the Mac's sidebar shows them.
+ */
+data class NowList(
+    val groups: List<Pair<NowGroup, List<ThreadRow>>>,
+    val older: Int,
+    val workers: Map<String, List<ThreadInfo>> = emptyMap(),
+)
 
 /**
  * [project]'s threads matching [query], grouped for the Now view as the Mac's
@@ -75,10 +84,16 @@ fun nowRows(
     }
     val rolled = HashSet<String>()
     val workersRun = HashSet<String>()
+    val live = HashMap<String, ArrayList<ThreadInfo>>()
     for (row in tree) {
-        val to = rollsUpTo(row.thread) ?: continue
-        if (!row.thread.needsInput) rolled += row.thread.id
-        if (row.thread.running || hasBackgroundWork(row.thread)) workersRun += to
+        val t = row.thread
+        val to = rollsUpTo(t) ?: continue
+        if (!t.needsInput) rolled += t.id
+        val works = t.running || hasBackgroundWork(t)
+        if (works) workersRun += to
+        // A waiting one keeps its own row in Needs you too. Unlike the Mac, an idle
+        // worker with background work is nested too, on purpose: it still works.
+        if ((works || t.needsInput) && threadMatches(t, query)) live.getOrPut(to) { ArrayList() } += t
     }
     val groups = NowGroup.entries.associateWith { ArrayList<ThreadRow>() }
     var older = 0
@@ -101,6 +116,9 @@ fun nowRows(
             groups.getValue(g).takeIf { it.isNotEmpty() }?.let { rows -> g to rows.sortedByDescending { it.thread.updatedAt } }
         },
         older = older,
+        workers = groups.getValue(NowGroup.WORKING).mapNotNull { row ->
+            live[row.thread.id]?.let { w -> row.thread.id to w.sortedByDescending { it.updatedAt } }
+        }.toMap(),
     )
 }
 

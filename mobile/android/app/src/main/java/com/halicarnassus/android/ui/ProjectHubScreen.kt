@@ -92,7 +92,9 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.layout.onSizeChanged
@@ -1625,20 +1627,93 @@ private fun LazyListScope.nowItems(
         item(key = "now:${group.name}", contentType = "now-heading") {
             NowHeading(group, rows.size)
         }
-        items(rows, key = { it.thread.id }, contentType = { "thread" }) { row ->
-            HubThreadRow(
-                row = row,
-                draft = threadDrafts[row.thread.id],
-                selected = row.thread.id == activeThreadId,
-                asked = isAsked(row.thread, isDismissed),
-                onLongPress = archive?.let { a -> { a.onLiveActions(row.thread.id) } },
-            ) { onOpenThread(row.thread.id) }
-            HorizontalDivider(color = HalTheme.colors.border)
+        for (row in rows) {
+            val workers = list.workers[row.thread.id].orEmpty()
+            item(key = row.thread.id, contentType = "thread") {
+                HubThreadRow(
+                    row = row,
+                    draft = threadDrafts[row.thread.id],
+                    selected = row.thread.id == activeThreadId,
+                    asked = isAsked(row.thread, isDismissed),
+                    onLongPress = archive?.let { a -> { a.onLiveActions(row.thread.id) } },
+                ) { onOpenThread(row.thread.id) }
+                if (workers.isEmpty()) HorizontalDivider(color = HalTheme.colors.border)
+            }
+            // Its live workers, one level under it. A waiting one also has its own
+            // row in Needs you, so this copy has its own key.
+            items(workers, key = { "now-worker:${it.id}" }, contentType = { "now-worker" }) { w ->
+                NowWorkerRow(
+                    thread = w,
+                    selected = w.id == activeThreadId,
+                    onLongPress = archive?.let { a -> { a.onLiveActions(w.id) } },
+                ) { onOpenThread(w.id) }
+                if (w === workers.last()) {
+                    Spacer(Modifier.size(4.dp))
+                    HorizontalDivider(color = HalTheme.colors.border)
+                }
+            }
         }
     }
     if (list.older > 0) {
         item(key = "now:older", contentType = "now-older") {
             NowOlderRow(list.older, onShowAll)
+        }
+    }
+}
+
+/**
+ * A coordinator's live background worker, nested under its row in Now on a thin
+ * line: its title and its mark (working, or what it waits for).
+ */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun NowWorkerRow(thread: ThreadInfo, selected: Boolean, onLongPress: (() -> Unit)?, onClick: () -> Unit) {
+    val colors = HalTheme.colors
+    val view = LocalView.current
+    val actionsLabel = stringResource(R.string.action_open_thread_actions)
+    val line = colors.border
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .combinedClickable(
+                onClick = {
+                    HalHaptics.click(view)
+                    onClick()
+                },
+                onLongClick = onLongPress?.let { press ->
+                    {
+                        view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                        press()
+                    }
+                },
+                onLongClickLabel = if (onLongPress != null) actionsLabel else null,
+            )
+            .semantics { this.selected = selected }
+            // Compact, like the Mac's nested rows; the line sits under the coordinator's title.
+            .heightIn(min = 36.dp)
+            .padding(start = 16.dp)
+            .drawBehind { drawLine(line, Offset.Zero, Offset(0f, size.height), strokeWidth = 1.dp.toPx()) }
+            // The selection stays right of the line, as on the Mac.
+            .padding(start = 1.dp)
+            .background(if (selected) colors.selection else Color.Transparent)
+            .padding(start = 11.dp, end = 16.dp, top = 6.dp, bottom = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Text(
+            thread.title ?: stringResource(R.string.untitled_thread),
+            style = MaterialTheme.typography.bodyMedium,
+            color = if (selected) colors.text else colors.textMuted,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        if (thread.needsInput) {
+            ThreadStatusIcon(thread, size = 16.dp)
+        } else {
+            Box(Modifier.size(16.dp), contentAlignment = Alignment.Center) {
+                DottedCircleIcon(color = colors.info, size = 14.dp, contentDescription = stringResource(R.string.cd_working))
+            }
         }
     }
 }

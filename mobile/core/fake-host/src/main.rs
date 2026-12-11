@@ -664,6 +664,41 @@ impl World {
              the test or the watcher?",
         );
         self.thread_mut("t-flaky").bg_commands = 1;
+        // A coordinator's background workers: two working, one waiting on a
+        // question and one finished, for the phone's nested rows in Now.
+        for (id, title) in [
+            (
+                "t-w-parser",
+                "Port the parser module to the new streaming tokenizer and update every caller",
+            ),
+            ("t-w-tests", "Write the parser tests"),
+            ("t-w-icons", "Draw the status icons"),
+            ("t-w-docs", "Update the parser docs"),
+        ] {
+            self.add_thread(id, hal, title, None, Some("t-hal"));
+            self.thread_mut(id).background = true;
+        }
+        for id in ["t-w-parser", "t-w-tests"] {
+            let t = self.thread_mut(id);
+            t.status = ThreadStatus::Running;
+            t.started = true;
+        }
+        self.seed_question("t-w-icons");
+        let user = ItemKind::User {
+            text: "Update the parser docs for the streaming tokenizer".into(),
+            images: vec![],
+            sender: None,
+            from_other: None,
+        };
+        self.push("t-w-docs", user);
+        let reply = "Done: the parser docs describe the streaming tokenizer now.";
+        self.push(
+            "t-w-docs",
+            ItemKind::Assistant { text: reply.into(), streaming: false, images: vec![] },
+        );
+        let docs = self.thread_mut("t-w-docs");
+        docs.started = true;
+        docs.unseen = true;
         let site = self.thread_mut("t-site");
         set_model(site, &models()[1], None);
         self.thread_mut("t-dark").mode = Some(PermissionMode::AcceptEdits);
@@ -1495,10 +1530,6 @@ fn serve(stream: TcpStream, world: &Shared, conn: u64) -> Result<(), String> {
     if misbehave.is_none() && stream.peek(&mut peek).is_ok_and(|n| n > 0 && peek[0] == b'P') {
         return release_http(stream, world, conn);
     }
-    #[expect(
-        clippy::result_large_err,
-        reason = "tungstenite's handshake Callback fixes the error type"
-    )]
     let agree_to_deflate =
         |_: &tungstenite::handshake::server::Request,
          mut response: tungstenite::handshake::server::Response| {
