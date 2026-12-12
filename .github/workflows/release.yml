@@ -327,7 +327,7 @@ jobs:
       - name: Install vpk
         if: env.VERSION != ''
         run: |
-          dotnet tool install vpk --version 1.2.161 --tool-path "$RUNNER_TEMP/vpk"
+          dotnet tool install vpk --version 1.3.39-g8d2844f --tool-path "$RUNNER_TEMP/vpk"
           echo "$RUNNER_TEMP/vpk" >> "$GITHUB_PATH"
 
       # A release build: GPUI's build script compiles its shaders with the
