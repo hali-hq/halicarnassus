@@ -611,6 +611,11 @@ impl Plugin for Composer {
     /// - `mention <path>…`: an `@mention` per file, relative to the thread's
     ///   folder when it's inside it (absolute paths are best).
     fn call(&mut self, method: &str, args: Vec<String>, caller: &Caller) -> Result<String, String> {
+        if method == "thread-context" {
+            let [id] = args.as_slice() else { return Err("Expected one thread.".into()) };
+            return thread_context(id)
+                .ok_or_else(|| "The mentioned thread is no longer available.".into());
+        }
         self.models.note_own_wake();
         // The layout's accent moved to pane `slot` (`call-plugin` from the
         // tiling layout). It knows when that's an empty pane's picker or a

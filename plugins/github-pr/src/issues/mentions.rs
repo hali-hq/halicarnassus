@@ -129,6 +129,87 @@ pub(crate) fn token_issue(token: &str, repo: Option<&Repo>) -> Option<u64> {
     repo.is_none_or(|r| *r == old).then_some(n)
 }
 
+/// A number goes directly to the repository, including closed issues.
+/// A title searches the full index, not the pane's cached pages.
+pub(super) fn query(repo: &Repo, args: &[String]) -> Result<(super::Run, bool), String> {
+    use super::ops::{Cmd, For, Run, What};
+    let (q, expand) = match args {
+        [q] => (q.trim(), false),
+        [n, expected] if expected.eq_ignore_ascii_case(&repo.to_string()) => (n.as_str(), true),
+        _ => return Err("The issue belongs to a different repository. Select it again.".into()),
+    };
+    let run = |n| Run::new(For::Op(String::new()), repo.clone(), n);
+    let fields = "number title url state";
+    let (mut args, what, n) = if let Ok(n) = q.trim_start_matches('#').parse::<u64>() {
+        let fields = if expand { model::FIELDS } else { fields };
+        let mut args = model::graphql(&format!(
+            "query($owner:String!, $name:String!, $number:Int!) {{ repository(owner:$owner, name:$name) {{ issue(number:$number) {{ {fields} }} }} }}"
+        ));
+        args.extend(["-F".into(), format!("number={n}")]);
+        (args, What::Show, n)
+    } else if expand {
+        return Err("Choose an issue number.".into());
+    } else if q.is_empty() {
+        (
+            model::graphql(&format!(
+                "query($owner:String!, $name:String!) {{ repository(owner:$owner, name:$name) {{ issues(states:[OPEN], first:12, orderBy:{{field:UPDATED_AT,direction:DESC}}) {{nodes {{ {fields} }} }} }} }}"
+            )),
+            What::ListPage,
+            0,
+        )
+    } else {
+        let mut args = model::graphql(&format!(
+            "query($q:String!) {{ search(query:$q,type:ISSUE,first:12) {{ nodes {{ ... on Issue {{ {fields} }} }} }} }}"
+        ));
+        let title = q.replace(['"', ':', '\n', '\r'], " ");
+        args.extend(["-f".into(), format!("q=repo:{repo} is:issue in:title {title}")]);
+        return Ok((run(0).then(Cmd::Graphql(args), What::ListPage), false));
+    };
+    args.extend([
+        "-f".into(),
+        format!("owner={}", repo.owner),
+        "-f".into(),
+        format!("name={}", repo.name),
+    ]);
+    Ok((run(n).then(Cmd::Graphql(args), what), expand))
+}
+
+pub(super) fn result(repo: &Repo, issues: &[Issue], expand: bool) -> String {
+    use hal_sdk::json::{Persist as _, Value};
+    if expand && let Some(issue) = issues.first() {
+        let sent = mention::SentMention {
+            kind: KIND.into(),
+            token: issue.number.to_string(),
+            plugin: crate::ID.into(),
+            open_method: OPEN_METHOD.into(),
+            title: issue.title.clone(),
+            label: chip_label(issue),
+            icon: "circle".into(),
+        };
+        let block = sent.block(&context(repo, issue));
+        return if issue.open {
+            block
+        } else {
+            block.replacen("<mention-context ", "<mention-context closed=\"true\" ", 1)
+        };
+    }
+    Value::Array(
+        issues
+            .iter()
+            .map(|i| {
+                super::ops::object([
+                    ("repo", Value::String(repo.to_string())),
+                    ("number", i.number.to_json()),
+                    ("title", Value::String(i.title.clone())),
+                    ("closed", Value::Bool(!i.open)),
+                    ("url", Value::String(i.url.clone())),
+                ])
+            })
+            .collect(),
+    )
+    .to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -143,6 +224,36 @@ mod tests {
             labels: labels.iter().map(|l| (*l).to_owned()).collect(),
             ..Issue::default()
         }
+    }
+
+    #[test]
+    fn phone_reads_are_scoped_and_closed_issues_keep_their_context() {
+        let repo = Repo::parse("example-org/example-app").unwrap();
+        let args = |q: &str| {
+            let (run, expand) = query(&repo, &[q.into()]).unwrap();
+            assert!(!expand);
+            run.steps[0].cmd.args().0.join(" ")
+        };
+        assert!(args("").contains("states:[OPEN], first:12"));
+        assert!(
+            args("archived").contains("repo:example-org/example-app is:issue in:title archived")
+        );
+        assert!(args("#7").contains("number=7"));
+        assert!(query(&repo, &["7".into(), "example-org/other".into()]).is_err());
+        let mut closed = issue(7, "Archived", &["bug"], 0);
+        closed.open = false;
+        closed.blocked_by.push(model::Link {
+            number: 5,
+            title: "Dependency".into(),
+            repo: String::new(),
+            open: true,
+        });
+        let rows = [closed];
+        assert!(result(&repo, &rows, false).contains(r#""closed":true"#));
+        let block = result(&repo, &rows, true);
+        assert!(block.contains("Labels: bug"));
+        assert!(block.contains("Blocked by: #5"));
+        assert!(block.contains("https://github.com/example-org/example-app/issues/7"));
     }
 
     #[test]

@@ -80,6 +80,11 @@ class DraftStore(
         save(threadKey(key), value)
     }
 
+    fun restoreThreadDraft(hostId: String, threadId: String, returned: String) {
+        val current = threadDraft(hostId, threadId).orEmpty()
+        setThreadDraft(hostId, threadId, mergeReturned(current, returned))
+    }
+
     fun clearThreadDraft(hostId: String, threadId: String) = setThreadDraft(hostId, threadId, "")
 
     fun newThreadDraft(id: String): NewThreadDraft? = _drafts.value.newThreads[id]

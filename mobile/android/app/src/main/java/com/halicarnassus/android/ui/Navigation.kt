@@ -98,6 +98,7 @@ import com.halicarnassus.android.data.Machine
 import com.halicarnassus.android.data.Startup
 import com.halicarnassus.core.PanelScope
 import kotlinx.serialization.Serializable
+import org.json.JSONObject
 
 /**
  * The Project Hub, with the open conversation or new-thread draft sliding
@@ -108,6 +109,16 @@ data object HomeKey : NavKey
 
 @Serializable
 data object SettingsKey : NavKey
+
+@Serializable
+private data class LinkedThread(val hostId: String, val threadId: String) : NavKey
+
+@Serializable
+internal data class LinkedIssue(val hostId: String, val project: String, val repo: String, val number: Int) : NavKey {
+    val props get() = mapOf("repo" to repo, "issue" to number)
+}
+
+private const val ISSUES_PANEL = "panel:hal.github-pr/phone-issues"
 
 /** Pairing another Mac. */
 @Serializable
@@ -549,8 +560,9 @@ private fun PairedNav(
             backStack.lastOrNull() == HomeKey && !projectsShowing && currentPanel == null &&
             (pane.sideBySide || (!pane.drawerOpen && !pane.panelsOpen))
     }
-    LaunchedEffect(threadOnScreen) {
-        hub.setOnScreenThread(threadOnScreen?.hostId, threadOnScreen?.threadId)
+    val linked = backStack.lastOrNull() as? LinkedThread
+    LaunchedEffect(threadOnScreen, linked) {
+        hub.setOnScreenThread(linked?.hostId ?: threadOnScreen?.hostId, linked?.threadId ?: threadOnScreen?.threadId)
     }
     DisposableEffect(Unit) {
         onDispose { hub.setOnScreenThread(null, null) }
@@ -567,6 +579,29 @@ private fun PairedNav(
             override fun openUri(uri: String) {
                 val web = uri.startsWith("https://", ignoreCase = true) || uri.startsWith("http://", ignoreCase = true)
                 if (web) hub.openLink(linkHost, uri) else browser.openUri(uri)
+            }
+        }
+    }
+    // Keep the original screen and its ViewModels (including unsent photos)
+    // on the navigation stack while following a mention, even across projects.
+    fun openMention(machine: Machine, project: String?, target: Mention) {
+        when (target) {
+            is Mention.Thread -> {
+                val key = LinkedThread(machine.hostId, target.id)
+                val previous = if (key.hostId == openThread?.hostId && key.threadId == openThread.threadId) 0
+                    else backStack.indexOf(key)
+                when {
+                    previous >= 0 -> while (backStack.lastIndex > previous) back()
+                    target.id in machine.threads.value -> backStack.add(key)
+                    else -> android.widget.Toast.makeText(app, R.string.mention_missing, android.widget.Toast.LENGTH_SHORT).show()
+                }
+            }
+            is Mention.Issue -> {
+                if (project != null && machine.hasPanel(project, ISSUES_PANEL)) {
+                    backStack.add(LinkedIssue(machine.hostId, project, target.repo, target.number))
+                } else {
+                    hub.openInBrowser(target.url)
+                }
             }
         }
     }
@@ -637,6 +672,16 @@ private fun PairedNav(
                         Box(Modifier.fillMaxSize().then(if (appPanel != null) Hidden else Modifier)) {
                             CompositionLocalProvider(
                                 LocalSurfaceVisible provides (LocalSurfaceVisible.current && appPanel == null),
+                                LocalOpenMention provides rememberMentionHandler { target ->
+                                    if (fgMachine != null) {
+                                        val project = when (foreground) {
+                                            is OpenForeground.Thread -> fgMachine.threads.value[foreground.threadId]?.project
+                                            is OpenForeground.NewThread -> foreground.project
+                                            else -> currentProject?.path
+                                        }
+                                        openMention(fgMachine, project, target)
+                                    }
+                                },
                             ) {
                                 ProjectsStack(
                                     visible = projectsShowing,
@@ -716,6 +761,37 @@ private fun PairedNav(
                                     )
                                 }
                             }
+                        }
+                    }
+                }
+                entry<LinkedThread> { link ->
+                    val machine = hub.machine(link.hostId)
+                    if (machine == null) {
+                        LaunchedEffect(link) { back() }
+                    } else {
+                        val open = rememberMentionHandler {
+                            openMention(machine, machine.threads.value[link.threadId]?.project, it)
+                        }
+                        CompositionLocalProvider(LocalHostId provides link.hostId, LocalOpenMention provides open) {
+                            ThreadScreen(
+                                machine, link.threadId, onBack = back, onArchived = back, backLabel = R.string.action_back,
+                                onOpenThread = { open(Mention.Thread(it, "", "")) },
+                            )
+                        }
+                    }
+                }
+                entry<LinkedIssue> { issue ->
+                    val machine = hub.machine(issue.hostId)
+                    if (machine == null) {
+                        LaunchedEffect(issue) { back() }
+                    } else {
+                        CompositionLocalProvider(LocalHostId provides issue.hostId) {
+                            AppPanelScreen(
+                                machine, ISSUES_PANEL, stringResource(R.string.mention_issues), machines.size > 1,
+                                project = issue.project,
+                                props = JSONObject(issue.props).toString(),
+                                onClose = back,
+                            )
                         }
                     }
                 }

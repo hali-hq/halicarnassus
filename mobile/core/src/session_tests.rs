@@ -144,7 +144,8 @@ fn handshake(s: &mut Session, conn: u64, secret: &str, welcome: Response) -> (Ma
             "threads_listed",
             "rich_items",
             "item_detail",
-            "documents"
+            "documents",
+            "mentions"
         ])
     );
     mac.reply(s, hello[0].0, welcome);
@@ -285,6 +286,7 @@ fn hal_call_rows_follow_the_macs_plugin_names() {
 
 fn op_send(op: &str, text: String) -> Request {
     Request::Send {
+        mentions: Vec::new(),
         thread: "t".into(),
         text,
         images: Vec::new(),

@@ -24,8 +24,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.toggleable
-import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.input.TextFieldLineLimits
 import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
@@ -64,7 +62,6 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
@@ -76,7 +73,6 @@ import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -271,9 +267,11 @@ class NewThreadViewModel(
                     mode = mode,
                     newWorktree = if (git) useWorktree else null,
                 )
+                val original = prompt.text.toString()
+                val message = draftMessage(original)
                 val options = NewThreadOptions(
                     cwd = project,
-                    prompt = prompt.text.toString().trim(),
+                    prompt = message.text,
                     images = attachments.refs,
                     worktree = null,
                     newWorktree = git && useWorktree,
@@ -289,7 +287,7 @@ class NewThreadViewModel(
                 // The Machine owns it: it waits for the connection, says why it failed
                 // (notices), and is listed (with Cancel) in the project's threads if
                 // this screen is closed meanwhile.
-                val id = machine.newThread(options, draftId).await()
+                val id = machine.newThread(options, draftId, original, message.mentions).await()
                 startedOk = true
                 _started.send(id)
             } catch (e: ClientException) {
@@ -462,6 +460,7 @@ fun NewThreadScreen(
                     Notes(vm, offline = connection !is ConnectionState.Connected)
                     if (isGit) WorktreeRow(vm)
                     NewThreadComposer(
+                        machine = machine,
                         vm = vm,
                         focus = focus,
                         onAttach = {
@@ -623,6 +622,7 @@ private fun WorktreeRow(vm: NewThreadViewModel) {
 /** The composer card, as a thread's: the prompt, then attach, model, permissions and Start. */
 @Composable
 private fun NewThreadComposer(
+    machine: Machine,
     vm: NewThreadViewModel,
     focus: FocusRequester,
     onAttach: () -> Unit,
@@ -648,29 +648,10 @@ private fun NewThreadComposer(
                 )
             }
             val placeholder = stringResource(R.string.new_thread_prompt)
-            val textStyle = MaterialTheme.typography.bodyLarge
-            BasicTextField(
-                state = vm.prompt,
-                interactionSource = interactionSource,
-                lineLimits = TextFieldLineLimits.MultiLine(2, 8),
-                keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
-                textStyle = textStyle.copy(color = colors.text),
-                cursorBrush = SolidColor(colors.accent),
-                decorator = { inner ->
-                    Box(
-                        Modifier.fillMaxWidth().padding(start = 16.dp, end = 14.dp, bottom = 4.dp),
-                        contentAlignment = Alignment.TopStart,
-                    ) {
-                        if (vm.prompt.text.isEmpty()) {
-                            Text(placeholder, style = textStyle, color = colors.textFaint)
-                        }
-                        inner()
-                    }
-                },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .focusRequester(focus)
-                    .semantics { contentDescription = placeholder },
+            val editor = remember(vm) { MentionEditor(vm.prompt) }
+            editor.MessageField(
+                machine, vm.project, placeholder, interactionSource,
+                Modifier.focusRequester(focus), TextFieldLineLimits.MultiLine(2, 8),
             )
             Row(
                 Modifier
@@ -687,6 +668,7 @@ private fun NewThreadComposer(
                         tint = colors.textMuted,
                     )
                 }
+                editor.Button()
                 // Between Attach and Start: the model first; where the mode's name
                 // would squeeze the model's, the mode shows as its shield alone.
                 val style = MaterialTheme.typography.labelLarge

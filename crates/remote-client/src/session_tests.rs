@@ -701,6 +701,7 @@ fn requests_with_an_op_go_again_after_a_reconnect_with_the_same_op() {
     let mut s = session();
     let mut mac = connected(&mut s);
     let send = || Request::Send {
+        mentions: Vec::new(),
         thread: "t".into(),
         text: "hi".into(),
         images: vec![],
@@ -733,6 +734,7 @@ fn requests_with_an_op_go_again_after_a_reconnect_with_the_same_op() {
 #[test]
 fn messages_sent_while_offline_wait_for_the_connection() {
     let send = |text: &str| Request::Send {
+        mentions: Vec::new(),
         thread: "t".into(),
         text: text.into(),
         images: vec![],
@@ -769,6 +771,7 @@ fn messages_sent_while_offline_wait_for_the_connection() {
 
 fn op_send(op: &str) -> Request {
     Request::Send {
+        mentions: Vec::new(),
         thread: "t".into(),
         text: op.into(),
         images: vec![],
@@ -910,6 +913,7 @@ fn a_waiting_op_request_never_goes_to_another_mac() {
     let mut s = session();
     let mac = connected(&mut s);
     let send = Request::Send {
+        mentions: Vec::new(),
         thread: "t".into(),
         text: "hi".into(),
         images: vec![],
@@ -2531,4 +2535,42 @@ fn reconnect_open_thread_diffs_forward_shifted_window_without_reset() {
     assert_eq!(patch.len, 104);
     let patched_ixs: Vec<u64> = patch.items.iter().map(|i| i.ix).collect();
     assert_eq!(patched_ixs, vec![99, 100, 101, 102, 103]);
+}
+
+#[test]
+fn selected_messages_never_downgrade_to_plain_text_after_reconnect() {
+    let mut s = Session::new(Options { features: vec![Feature::Mentions], ..options() }, ());
+    let mut mac = connected_with(&mut s, &[Feature::Mentions]);
+    let mentions =
+        vec![proto::Mention { start: 0, end: 2, target: proto::MentionTarget::Thread("a".into()) }];
+    let (tx, mut sent) = futures_channel::oneshot::channel();
+    s.call(
+        Request::Send {
+            thread: "t".into(),
+            text: "@A".into(),
+            images: vec![],
+            queue: false,
+            op: Some("s".into()),
+            mentions: mentions.clone(),
+        },
+        Some(tx),
+    )
+    .unwrap();
+    assert_eq!(mac.read(&s.take_effects())[0].1["mentions"][0]["target"]["thread"], "a");
+    let conn = reconnect(&mut s, mac.conn);
+    let (tx, mut held) = futures_channel::oneshot::channel();
+    s.call(
+        Request::NewThread(proto::NewThread {
+            prompt: "@A".into(),
+            op: Some("n".into()),
+            mentions,
+            ..Default::default()
+        }),
+        Some(tx),
+    )
+    .unwrap();
+    let (mut old, effects) = handshake(&mut s, conn, TOKEN, welcome(None));
+    assert!(old.read(&effects).is_empty());
+    assert_eq!(sent.try_recv().unwrap(), Some(Err(Error::Unconfirmed)));
+    assert!(matches!(held.try_recv().unwrap(), Some(Err(Error::Host { .. }))));
 }

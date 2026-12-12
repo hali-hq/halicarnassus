@@ -71,6 +71,7 @@ fn requests_carry_their_id_beside_the_kind() {
     let send = ClientMessage {
         id: 3,
         request: Request::Send {
+            mentions: Vec::new(),
             thread: "t".into(),
             text: "x".into(),
             images: vec![],
@@ -1497,7 +1498,8 @@ fn another_computer_says_so_and_older_peers_take_it_for_a_phone() {
             "approvals",
             "projects",
             "documents",
-            "threads_listed"
+            "threads_listed",
+            "mentions"
         ])
     );
     // An older host reads it as a feature it doesn't know, and grants it
@@ -3017,4 +3019,26 @@ fn read_server_message_single_pass_for_large_non_terminal_and_rejects_oversized_
         r#"{{"message":"reply","id":1,"ok":{{"ok":true}},"pad":"{pad}","message":"event","event":"terminal_frame"}}"#
     );
     assert!(read_server_message(dup_message.as_bytes()).is_err());
+}
+
+#[test]
+fn selected_occurrences_group_by_identity_and_preserve_utf16_positions() {
+    let select =
+        |start, end, id: &str| Mention { start, end, target: MentionTarget::Thread(id.into()) };
+    let text = "😀 @A @A @A";
+    let picks = [select(3, 5, "a"), select(6, 8, "b"), select(9, 11, "a")];
+    assert_eq!(
+        mention_ranges(text, &picks).unwrap(),
+        vec![(&picks[0].target, "5-7,11-13".into()), (&picks[1].target, "8-10".into())]
+    );
+    for bad in [select(1, 3, "a"), select(-1, 0, "a"), select(4, 4, "a"), select(9, 12, "a")] {
+        assert!(mention_ranges(text, &[bad]).is_err());
+    }
+    assert!(mention_ranges(text, &[picks[0].clone(), picks[0].clone()]).is_err());
+    round_trip(&Response::Issues { rows: Vec::new() });
+    round_trip(&Request::NewThread(NewThread {
+        prompt: text.into(),
+        mentions: picks.to_vec(),
+        ..Default::default()
+    }));
 }

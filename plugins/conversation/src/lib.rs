@@ -2545,83 +2545,7 @@ impl Conversation {
 
 // ---- Rows ---------------------------------------------------------------------------
 
-/// A thread whose conversation the composer sent along with a message.
-struct SentThread {
-    title: String,
-    /// None in blocks written before they carried it.
-    id: Option<String>,
-}
-
-/// Split the `<thread-context id="…" title="…">…</thread-context>` blocks the
-/// composer appends for `@thread:` mentions off a user message, and drop the
-/// `<mention-context …>` blocks it appends for what plugins offer.
-fn split_thread_contexts(text: &str) -> (String, Vec<SentThread>) {
-    const OPEN: &str = "<thread-context";
-    let text = &without_mention_contexts(text);
-    let mut rest = text.as_str();
-    let mut kept = String::new();
-    let mut threads = Vec::new();
-    while let Some(start) = rest.find(OPEN) {
-        let Some(len) = thread_context_len(&rest[start..]) else { break };
-        let block = &rest[start..start + len];
-        let header = &block[..block.find('>').unwrap_or(block.len())];
-        let attr = |name: &str| {
-            header
-                .split_once(&format!(" {name}=\""))
-                .and_then(|(_, t)| t.split_once('"'))
-                .map(|(t, _)| t.to_owned())
-        };
-        threads.push(SentThread {
-            title: attr("title").unwrap_or_else(|| "Thread".into()),
-            id: attr("id"),
-        });
-        kept.push_str(&rest[..start]);
-        rest = &rest[start + len..];
-    }
-    kept.push_str(rest);
-    (kept.trim_end().to_owned(), threads)
-}
-
-/// The length of the `<thread-context …>` block `text` starts with, through
-/// its closing tag; None if it isn't closed. Blocks nest: a mentioned
-/// thread's own messages can carry blocks of theirs (the composer no longer
-/// sends those, but older messages have them). So tags are matched by depth,
-/// and only count where they start a line, as the composer writes them, not
-/// where a tool call's summary quotes one.
-fn thread_context_len(text: &str) -> Option<usize> {
-    const CLOSE: &str = "</thread-context>";
-    let mut depth = 0usize;
-    let mut at = 0;
-    for line in text.split_inclusive('\n') {
-        if line.starts_with("<thread-context ") {
-            depth += 1;
-        } else if line.starts_with(CLOSE) {
-            if depth <= 1 {
-                return Some(at + CLOSE.len());
-            }
-            depth -= 1;
-        }
-        at += line.len();
-    }
-    None
-}
-
-/// `text` without the `<mention-context …>…</mention-context>` blocks the
-/// composer appends for mentions of what plugins offer (a task's
-/// description, say): Claude reads them, the bubble doesn't show them.
-fn without_mention_contexts(text: &str) -> String {
-    const OPEN: &str = "\n\n<mention-context ";
-    const CLOSE: &str = "</mention-context>";
-    let mut rest = text;
-    let mut kept = String::with_capacity(text.len());
-    while let Some(start) = rest.find(OPEN) {
-        let Some(len) = rest[start..].find(CLOSE) else { break };
-        kept.push_str(&rest[..start]);
-        rest = &rest[start + len + CLOSE.len()..];
-    }
-    kept.push_str(rest);
-    kept
-}
+use hal_sdk::hal_call::sent::{SentThread, split_thread_contexts};
 
 /// The report in a subagent's hand-back, without the frame Claude Code
 /// wraps it in for Claude (one line, "[Subagent hand-back] … The report
@@ -2669,7 +2593,7 @@ fn user_message(
     let cwd = host::thread(thread).map(|t| t.cwd).unwrap_or_default();
     // What plugins offer now, read once the message turns out to mention any.
     let mut live: Option<Vec<MentionSource>> = None;
-    let resolved = mentions_markdown(&body, |m| match m {
+    let resolved = selected_links(&body, &message, &threads, &cwd, |m| match m {
         MentionKind::File(path) if let Some((kind, token)) = mention::tagged(path) => {
             let live = live.get_or_insert_with(|| host::mentionables(&cwd));
             resolve_plugin_mention(kind, token, &sent, live)
@@ -3013,13 +2937,21 @@ fn open_message_link(arg: &str) {
     let Some(Item::User((text, _))) = host::thread_item(thread, item) else {
         return;
     };
-    let from_user = host::item_sender(thread, item).is_none();
+    let from_user = typed_by_user(host::item_sender(thread, item).as_ref());
     let cwd = host::thread(thread).map(|t| t.cwd).unwrap_or_default();
     let sent = mention::sent_mentions(&text);
     if let Some((plugin, method)) =
         mention_opener(kind, &sent, &host::mentionables(&cwd), from_user)
     {
-        host::call_plugin(&plugin, &method, &[token.to_owned()]);
+        let mut args = vec![token.to_owned()];
+        if kind == "issue"
+            && let Some(issue) = hal_sdk::hal_call::sent::issues(&text)
+                .into_iter()
+                .find(|i| !i.ranges.is_empty() && i.number.to_string() == token)
+        {
+            args.push(issue.repo.to_owned());
+        }
+        host::call_plugin(&plugin, &method, &args);
     }
 }
 
@@ -3110,6 +3042,60 @@ fn looks_like_path(path: &str) -> bool {
     path.contains('/') || path.rsplit_once('.').is_some_and(|(_, ext)| !ext.is_empty())
 }
 
+/// Phone selections have exact ranges. Matching the first title slug
+/// would open the wrong thread when titles coincide.
+fn selected_links(
+    body: &str,
+    message: &str,
+    threads: &[SentThread],
+    cwd: &str,
+    mut resolve: impl FnMut(MentionKind<'_>) -> Option<Resolved>,
+) -> Option<String> {
+    let mut links = Vec::new();
+    let server = hal_sdk::remote::server_id(cwd);
+    for t in threads {
+        if let Some(id) = &t.id {
+            for range in &t.ranges {
+                let target = match server {
+                    Some(server) => format!("{}{server}:{id}", hal_sdk::remote::PREFIX),
+                    None => id.clone(),
+                };
+                links.push((range.clone(), Resolved::new(Ref::thread(target))));
+            }
+        }
+    }
+    for issue in hal_sdk::hal_call::sent::issues(message) {
+        for range in issue.ranges {
+            links.push((
+                range,
+                Resolved {
+                    url: if server.is_some() {
+                        issue.url.to_owned()
+                    } else {
+                        format!("mention:issue:{}", issue.number)
+                    },
+                    label: None,
+                    icon: None,
+                    tooltip: Some(issue.title.clone()),
+                },
+            ));
+        }
+    }
+    if links.is_empty() {
+        return mentions_markdown(body, resolve);
+    }
+    // An ordinary path or token outside the selected chips still links.
+    for m in mention::parse(body) {
+        if !links.iter().any(|(span, _)| span.start < m.range.end && span.end > m.range.start)
+            && let Some(link) = resolve(m.kind)
+        {
+            links.push((m.range, link));
+        }
+    }
+    links.sort_by_key(|(range, _)| range.start);
+    links_markdown(body, links)
+}
+
 /// `text` as markdown that shows it verbatim, with each mention `resolve`
 /// knows as a link to its reference (the host draws those as chips and
 /// opens them in the app), reading as its label if it has one. None when no
@@ -3118,20 +3104,28 @@ fn mentions_markdown(
     text: &str,
     mut resolve: impl FnMut(MentionKind<'_>) -> Option<Resolved>,
 ) -> Option<String> {
+    links_markdown(
+        text,
+        mention::parse(text).into_iter().filter_map(|m| Some((m.range, resolve(m.kind)?))),
+    )
+}
+
+fn links_markdown(
+    text: &str,
+    links: impl IntoIterator<Item = (std::ops::Range<usize>, Resolved)>,
+) -> Option<String> {
     let mut out = String::with_capacity(text.len() + 32);
     let mut at = 0;
     let mut linked = false;
-    for m in mention::parse(text) {
-        // `parse` never overlaps them; slicing `text[at..start]` would panic if it did.
-        if m.range.start < at {
+    for (range, Resolved { url, label, icon, tooltip }) in links {
+        if range.start < at || range.is_empty() || text.get(range.clone()).is_none() {
             continue;
         }
-        let Some(Resolved { url, label, icon, tooltip }) = resolve(m.kind) else { continue };
         // `<…>` destinations can't hold these.
         if url.contains(['<', '>', '\n']) {
             continue;
         }
-        out.push_str(&escape_markdown(&text[at..m.range.start], at == 0));
+        out.push_str(&escape_markdown(text.get(at..range.start)?, at == 0));
         out.push('[');
         if let Some(icon) =
             icon.filter(|i| i.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
@@ -3140,7 +3134,7 @@ fn mentions_markdown(
         }
         // Newlines in a label would end the link.
         let label = label.map(|l| l.replace(['\n', '\r'], " "));
-        let written = text.get(m.range.clone()).unwrap_or_default();
+        let written = text.get(range.clone()).unwrap_or_default();
         out.push_str(&escape_markdown(label.as_deref().unwrap_or(written), false));
         out.push_str("](<");
         out.push_str(&url);
@@ -3151,7 +3145,7 @@ fn mentions_markdown(
             write!(out, " \"{tooltip}\"").ok();
         }
         out.push(')');
-        at = m.range.end;
+        at = range.end;
         linked = true;
     }
     if !linked {
@@ -5169,6 +5163,42 @@ mod tests {
         );
         assert_eq!(body, "Hi @thread:fix");
         assert_eq!((threads[0].title.as_str(), threads[0].id.as_deref()), ("Fix", Some("t1")));
+    }
+
+    #[test]
+    fn selected_identical_titles_open_distinct_threads() {
+        let message = concat!(
+            "@A @A @A",
+            "\n\n<thread-context ranges=\"0-2\" id=\"first\" title=\"A\">\nOne\n</thread-context>",
+            "\n\n<thread-context ranges=\"6-8\" id=\"second\" title=\"A\">\nTwo\n</thread-context>"
+        );
+        let (body, threads) = split_thread_contexts(message);
+        let md = selected_links(&body, message, &threads, "", |_| None).unwrap();
+        let remote =
+            selected_links(&body, message, &threads, "remote:server:/project", |_| None).unwrap();
+        assert!(remote.contains(&Ref::thread("remote:server:second").as_string()));
+        assert!(md.contains(&Ref::thread("first").as_string()));
+        assert!(md.contains(&Ref::thread("second").as_string()));
+        assert_eq!(md.matches("](<").count(), 2);
+    }
+
+    #[test]
+    fn a_phone_issue_opens_in_the_local_pane_and_preserves_a_typed_file() {
+        let message = concat!(
+            "#7 @a.rs",
+            "\n\n<mention-context ranges=\"0-2\" mention=\"@issue:7\" plugin=\"hal.github-pr\">\n",
+            "https://github.com/example-org/example-app/issues/7\n</mention-context>"
+        );
+        let (body, threads) = split_thread_contexts(message);
+        let local =
+            selected_links(&body, message, &threads, "/p", |m| resolve_mention(m, "/p", &threads))
+                .unwrap();
+        assert!(local.contains("mention:issue:7"));
+        assert!(local.contains(&Ref::file("/p/a.rs").as_string()));
+        let remote =
+            selected_links(&body, message, &threads, "remote:server:/p", |_| None).unwrap();
+        assert!(remote.contains("https://github.com/example-org/example-app/issues/7"));
+        assert!(!remote.contains("mention:issue:7"));
     }
 
     #[test]

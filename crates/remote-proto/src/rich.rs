@@ -136,6 +136,8 @@ pub enum Feature {
     /// client that asks; an older host never sends it, and a client keeps
     /// what it held.
     ThreadsListed,
+    /// Selected references on both send paths and project issue search.
+    Mentions,
     /// One this peer doesn't know (from a newer one): never granted.
     #[serde(other)]
     Unknown,
@@ -143,7 +145,7 @@ pub enum Feature {
 
 impl Feature {
     /// Every feature this build knows, which a host grants when asked.
-    pub const ALL: [Feature; 20] = [
+    pub const ALL: [Feature; 21] = [
         Feature::RichItems,
         Feature::ItemDetail,
         Feature::SeenApart,
@@ -164,6 +166,7 @@ impl Feature {
         Feature::Projects,
         Feature::Documents,
         Feature::ThreadsListed,
+        Feature::Mentions,
     ];
 
     /// The features of `asked` that `known` has too, once each, in

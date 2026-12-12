@@ -1723,6 +1723,7 @@ fn hello(
             proto::Feature::ThreadsListed,
             proto::Feature::RichItems,
             proto::Feature::ItemDetail,
+            proto::Feature::Mentions,
         ]
     };
     let offered: Vec<_> = known.iter().chain(desktop::offered()).copied().collect();
@@ -1800,6 +1801,55 @@ fn hello(
         welcome
     };
     (ReplyResult::Ok(Response::Welcome(welcome)), false)
+}
+
+fn demo_issues() -> Vec<proto::MentionIssue> {
+    [
+        (42, "Fix the search bar", false),
+        (17, "Add keyboard shortcuts", false),
+        (7, "Search archived threads", true),
+    ]
+    .into_iter()
+    .map(|(number, title, closed)| proto::MentionIssue {
+        repo: "example-org/example-app".into(),
+        number,
+        title: title.into(),
+        closed,
+        url: format!("https://github.com/example-org/example-app/issues/{number}"),
+    })
+    .collect()
+}
+
+fn demo_message(w: &World, text: &str, mentions: &[proto::Mention]) -> Result<String, String> {
+    let mut out = if mentions.is_empty() { text } else { text.trim_start() }.to_owned();
+    for (target, ranges) in proto::mention_ranges(text, mentions)? {
+        let block = match target {
+            proto::MentionTarget::Thread(id) => {
+                let t = w.threads.get(id).ok_or("Missing thread")?;
+                let title = t.title.as_deref().unwrap_or("Untitled");
+                format!(
+                    r#"<thread-context ranges="{ranges}" id="{id}" title="{title}">
+Demo
+</thread-context>"#
+                )
+            }
+            proto::MentionTarget::Issue { repo, number } => {
+                let i = demo_issues()
+                    .into_iter()
+                    .find(|i| i.repo == *repo && i.number == *number)
+                    .ok_or("Missing issue")?;
+                format!(
+                    r#"<mention-context ranges="{ranges}" mention="@issue:{number}" plugin="hal.github-pr" title="{}" closed="{}">
+{}
+</mention-context>"#,
+                    i.title, i.closed, i.url
+                )
+            }
+        };
+        out.push_str("\n\n");
+        out.push_str(&block);
+    }
+    Ok(out)
 }
 
 fn request_ready(world: &Shared, conn: u64, request: Request) -> (ReplyResult, bool) {
@@ -1911,6 +1961,23 @@ fn request_ready(world: &Shared, conn: u64, request: Request) -> (ReplyResult, b
                 Err(reason) => err(&reason),
             }
         }
+        Request::IssueSearch { project, query } => {
+            if !w.projects.iter().any(|p| !p.projectless && p.path == project) {
+                return err("No project for issue search.");
+            }
+            let q = query.trim().trim_start_matches('#').to_lowercase();
+            let rows = demo_issues()
+                .into_iter()
+                .filter(|i| {
+                    if q.is_empty() {
+                        !i.closed
+                    } else {
+                        i.title.to_lowercase().contains(&q) || i.number.to_string() == q
+                    }
+                })
+                .collect();
+            ok(Response::Issues { rows })
+        }
         Request::NewThread(new) => {
             // As the Mac does: refused, not started in the default mode.
             if new.mode == Some(PermissionMode::Unknown) {
@@ -1933,6 +2000,9 @@ fn request_ready(world: &Shared, conn: u64, request: Request) -> (ReplyResult, b
                     return err("That folder isn't a project here");
                 };
                 project
+            };
+            let Ok(sent) = demo_message(&w, &new.prompt, &new.mentions) else {
+                return err("Missing mention.");
             };
             let title: String = new.prompt.chars().take(40).collect();
             let NewThread { worktree, new_worktree, prompt, images, model, effort, mode, .. } = new;
@@ -1965,17 +2035,17 @@ fn request_ready(world: &Shared, conn: u64, request: Request) -> (ReplyResult, b
                 w.thread_mut(&id).mode = Some(mode);
             }
             let images = images.into_iter().map(|u| ImageRef(u.0)).collect();
-            w.push(
-                &id,
-                ItemKind::User { text: prompt.clone(), images, sender: None, from_other: None },
-            );
+            w.push(&id, ItemKind::User { text: sent, images, sender: None, from_other: None });
             w.tell_projects();
             w.tell_thread(&id);
             drop(w);
             stream_reply(world.clone(), id.clone(), prompt);
             ok(Response::ThreadStarted { thread: id })
         }
-        Request::Send { thread, text, images, queue, op } => {
+        Request::Send { thread, text, images, queue, op, mentions } => {
+            let Ok(sent) = demo_message(&w, &text, &mentions) else {
+                return err("Missing mention.");
+            };
             if !w.threads.contains_key(&thread) {
                 return err("No such thread");
             }
@@ -1990,7 +2060,7 @@ fn request_ready(world: &Shared, conn: u64, request: Request) -> (ReplyResult, b
             let sender = queue.then(|| "Queued".to_owned());
             w.push_and_tell(
                 &thread,
-                ItemKind::User { text: text.clone(), images, sender, from_other: Some(false) },
+                ItemKind::User { text: sent, images, sender, from_other: Some(false) },
             );
             drop(w);
             if !running {

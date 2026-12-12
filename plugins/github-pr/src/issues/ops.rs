@@ -386,6 +386,25 @@ pub(crate) fn advance(run: &mut Run, what: What, answer: &Answer, ok: bool, writ
             Next::Go
         }
         What::Show => {
+            // GraphQL can return 200 with a NOT_FOUND error and gh exits
+            // nonzero. Only a missing issue in an accessible repository
+            // is an empty search. A selected issue must still fail the send.
+            if matches!(run.shape, Some(super::cli::Shape::Mentions { expand: false }))
+                && answer.ok()
+                && let Some(body) = json(answer)
+                && body
+                    .get("data")
+                    .and_then(|d| d.get("repository"))
+                    .and_then(|r| r.get("issue"))
+                    .is_some_and(Value::is_null)
+                && body.get("errors").and_then(Value::as_array).is_none_or(|errors| {
+                    errors
+                        .iter()
+                        .all(|e| e.get("type").and_then(Value::as_str) == Some("NOT_FOUND"))
+                })
+            {
+                return Next::Go;
+            }
             if !ok {
                 return Next::Fail(answer.error());
             }
@@ -652,6 +671,42 @@ mod tests {
         }
         assert!(answers.next().is_none(), "unused answers");
         Ok(())
+    }
+
+    #[test]
+    fn mention_search_reads_short_queries_and_distinguishes_missing_from_offline() {
+        let query = |q: &str| {
+            let (mut run, expand) = super::super::mentions::query(&repo(), &[q.into()]).unwrap();
+            run.shape = Some(super::super::cli::Shape::Mentions { expand });
+            run
+        };
+        let issue = r#"{"number":7,"state":"CLOSED","title":"Old","url":"https://github.com/o/r/issues/7"}"#;
+        for (q, body) in [
+            ("Old", format!(r#"{{"data":{{"search":{{"nodes":[{issue}]}}}}}}"#)),
+            ("7", format!(r#"{{"data":{{"repository":{{"issue":{issue}}}}}}}"#)),
+            (
+                "",
+                format!(r#"{{"data":{{"repository":{{"issues":{{"nodes":[{issue}]}}}}}}}}"#)
+                    .replace("CLOSED", "OPEN"),
+            ),
+        ] {
+            let mut run = query(q);
+            drive(&mut run, &[(200, &body)]).unwrap();
+            assert_eq!(run.issues[0].number, 7);
+            assert_eq!(run.issues[0].open, q.is_empty());
+        }
+        let missing = r#"{"data":{"repository":{"issue":null}},"errors":[{"type":"NOT_FOUND"}]}"#;
+        let mut run = query("404");
+        let step = run.steps.pop_front().unwrap();
+        assert!(matches!(
+            advance(&mut run, step.what, &answer(200, missing), false, false),
+            Next::Go
+        ));
+        assert!(run.issues.is_empty());
+        assert!(drive(&mut query("404"), &[(503, "offline")]).is_err());
+        let mut picked = query("404");
+        picked.shape = Some(super::super::cli::Shape::Mentions { expand: true });
+        assert!(drive(&mut picked, &[(200, missing)]).is_err());
     }
 
     #[test]

@@ -175,6 +175,7 @@ fn run() -> Result<(), String> {
                 serde_json::from_value(json!(m)).expect("auto|ask|accept_edits|plan|full_access")
             });
             Some(Request::NewThread(proto::NewThread {
+                mentions: Vec::new(),
                 cwd: (*cwd).into(),
                 prompt: prompt.join(" "),
                 images,
@@ -192,6 +193,7 @@ fn run() -> Result<(), String> {
         ["send", thread, text @ ..] => {
             let images = upload_all(&mut ws, &args.images)?;
             Some(Request::Send {
+                mentions: Vec::new(),
                 thread: (*thread).into(),
                 text: text.join(" "),
                 images,

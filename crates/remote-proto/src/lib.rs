@@ -222,6 +222,8 @@
 //!   `hal project add|remove` does.
 //! - [`Feature::Documents`]: the PDFs a tool call showed
 //!   ([`Tool::documents`]), served whole with [`Request::Document`].
+//! - [`Feature::Mentions`]: issue search and selected thread and issue ranges
+//!   on sends. Never send selections to a peer that has not granted this.
 //! - [`Feature::ThreadsListed`]: [`Event::ThreadsListed`] follows the last
 //!   [`Event::Thread`] a full connection's start sends, so the client drops
 //!   the threads it held that weren't sent again.
@@ -567,9 +569,13 @@ pub enum Request {
     /// Start a thread and send it its first message. Answered with
     /// [`Response::ThreadStarted`].
     NewThread(NewThread),
+    /// A small page of project issues. Empty query: recent open issues.
+    IssueSearch { project: String, query: String },
     /// Send a message. While a turn runs, it steers (the agent reads it at its
     /// next step), unless `queue`, which holds it until the turn ends.
     Send {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        mentions: Vec<Mention>,
         thread: String,
         text: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1131,10 +1137,41 @@ pub enum Mode {
     Notifications,
 }
 
+/// One selected occurrence in the visible text, UTF-16, end exclusive.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Mention {
+    pub start: i32,
+    pub end: i32,
+    pub target: MentionTarget,
+}
+
+/// A selection names its target independently of the visible label.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MentionTarget {
+    /// An id from this connection’s thread list.
+    Thread(String),
+    /// The repository from the search result and its issue number.
+    Issue { repo: String, number: u64 },
+}
+
+/// One project issue returned by [`Request::IssueSearch`], including
+/// the repository to use when selecting it and the URL for web links.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MentionIssue {
+    pub repo: String,
+    pub number: u64,
+    pub title: String,
+    pub closed: bool,
+    pub url: String,
+}
+
 /// How [`Request::NewThread`] sets a thread up. Left out: what a new thread
 /// in that project gets in the app.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct NewThread {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mentions: Vec<Mention>,
     /// The project's folder ([`Project::path`]), or a folder in it. Empty
     /// when `projectless`.
     pub cwd: String,
@@ -1293,6 +1330,10 @@ pub enum Response {
     },
     /// A chunk of an item's detail ([`Request::ItemDetail`]).
     ItemDetail(DetailChunk),
+    /// Matches for [`Request::IssueSearch`], empty if no issue matches.
+    Issues {
+        rows: Vec<MentionIssue>,
+    },
     /// [`Request::TerminalScreen`]'s screen: one string per row, trailing
     /// spaces trimmed, `cols` × `rows` as the terminal is now.
     TerminalScreen {
@@ -2419,3 +2460,45 @@ pub fn truncate(text: &mut String) -> bool {
 
 #[cfg(test)]
 mod tests;
+
+/// Group selected occurrences by target so a message only pays for each
+/// context once. Stored ranges use UTF-8 bytes, as the desktop parser does.
+pub fn mention_ranges<'a>(
+    text: &str,
+    mentions: &'a [Mention],
+) -> Result<Vec<(&'a MentionTarget, String)>, String> {
+    use std::fmt::Write as _;
+    let mut groups: Vec<(&MentionTarget, String)> = Vec::new();
+    let mut cursor = text.char_indices();
+    let mut units = 0;
+    let mut byte = 0;
+    let mut advance = |to: i32| {
+        while units < to {
+            let (i, c) = cursor.next()?;
+            units += i32::try_from(c.len_utf16()).ok()?;
+            byte = i + c.len_utf8();
+        }
+        (units == to).then_some(byte)
+    };
+    // A later pick may precede an earlier one. The host trims the message
+    // before storing it, so offsets are relative to the first visible byte.
+    let leading = text.len() - text.trim_start().len();
+    let mut sorted: Vec<_> = mentions.iter().collect();
+    sorted.sort_unstable_by_key(|m| m.start);
+    for m in sorted {
+        let invalid = "A mention changed. Select it again.";
+        let start = advance(m.start).ok_or(invalid)?;
+        let end = advance(m.end).ok_or(invalid)?;
+        if start >= end || text[start..end].trim().is_empty() {
+            return Err(invalid.into());
+        }
+        let start = start.checked_sub(leading).ok_or(invalid)?;
+        let end = end - leading;
+        if let Some((_, spans)) = groups.iter_mut().find(|(t, _)| **t == m.target) {
+            let _ = write!(spans, ",{start}-{end}");
+        } else {
+            groups.push((&m.target, format!("{start}-{end}")));
+        }
+    }
+    Ok(groups)
+}

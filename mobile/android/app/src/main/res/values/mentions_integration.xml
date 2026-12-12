@@ -1,0 +1,6 @@
+<resources>
+    <string name="mention_project_required">Choose a project to search issues.</string>
+    <string name="mention_upgrade">Update Hali on the computer to send mentions and search issues.</string>
+    <string name="mention_offline">Reconnect to search issues.</string>
+    <string name="mention_missing">This thread is no longer available.</string>
+</resources>

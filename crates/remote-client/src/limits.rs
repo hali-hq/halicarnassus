@@ -143,7 +143,8 @@ mod tests {
         assert!(kept.len() < 10, "cut by bytes, kept {}", kept.len());
         // The "No project" group, last, survives the cut and stays last.
         let group = proto::Project { projectless: true, ..project("hal:no-project".into(), 1) };
-        let mut many: Vec<_> = (0..MAX_PROJECTS + 5).map(|i| project(format!("/p{i}"), 1)).collect();
+        let mut many: Vec<_> =
+            (0..MAX_PROJECTS + 5).map(|i| project(format!("/p{i}"), 1)).collect();
         many.push(group);
         let kept = projects_kept(many);
         assert_eq!(kept.len(), MAX_PROJECTS);

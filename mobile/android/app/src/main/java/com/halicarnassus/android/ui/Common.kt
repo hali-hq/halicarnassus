@@ -172,6 +172,7 @@ internal fun ForegroundNavIcon(
     onClick: () -> Unit,
     dockedHub: Boolean = false,
     hubOpen: Boolean = false,
+    backLabel: Int = R.string.action_back_to_project,
 ) {
     val colors = HalTheme.colors
     val view = LocalView.current
@@ -192,7 +193,7 @@ internal fun ForegroundNavIcon(
                 modifier = Modifier.graphicsLayer { scaleX = -1f },
             )
         } else {
-            Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.action_back_to_project))
+            Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(backLabel))
         }
     }
 }

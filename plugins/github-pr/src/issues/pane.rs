@@ -23,6 +23,17 @@ fn open_in(ui: &mut view::Ui, n: u64) {
     }
 }
 
+/// A desktop link can name a different repository from the active pane.
+/// Back from that issue returns to the workspace list.
+fn open_link(ui: &mut view::Ui, n: u64, repo: Option<Repo>) {
+    if ui.linked_repo != repo {
+        ui.trail.clear();
+        ui.open = None;
+        ui.linked_repo = repo;
+    }
+    open_in(ui, n);
+}
+
 /// Whether `view` is one of the Issues views.
 pub(crate) fn is_issues(view: &ViewInfo) -> bool {
     view.surface == PANEL || view.surface == PHONE_PANEL
@@ -31,6 +42,16 @@ pub(crate) fn is_issues(view: &ViewInfo) -> bool {
 /// The pane's reference, as a panel shown in a pane.
 pub(crate) fn reference() -> String {
     format!("panel:{ID}/{PANEL}")
+}
+
+/// A selected issue opens in the repository it was read from, even if
+/// the project has since changed its origin.
+fn linked_issue(props: &str) -> Option<(Repo, u64)> {
+    use hal_sdk::json::Persist as _;
+    let props = json::Value::parse(props)?;
+    let repo = Repo::parse(props.get("repo")?.as_str()?)?;
+    let n = u64::from_json(props.get("issue")?)?;
+    (n > 0).then_some((repo, n))
 }
 
 impl Prs {
@@ -84,18 +105,28 @@ impl Prs {
         let folder = Self::issues_folder(view);
         let pending = if phone { None } else { self.issues.pending_open.take() };
         // Asked for a while ago and no pane drew it then: not now either.
-        let pending = pending.filter(|(_, at)| host::now() <= at + 5).map(|(n, _)| n);
+        let pending = pending.filter(|(_, at, _)| host::now() <= at + 5);
         let (first, ui) = {
             let slot = self.issues.views.entry(view.id);
             let first = matches!(slot, std::collections::hash_map::Entry::Vacant(_));
             let ui = slot.or_default();
             ui.folder.clone_from(&folder);
-            if let Some(n) = pending {
+            if first
+                && phone
+                && let Some((repo, n)) = linked_issue(&view.props)
+            {
+                ui.linked_repo = Some(repo);
                 open_in(ui, n);
+            }
+            if let Some((n, _, repo)) = pending {
+                open_link(ui, n, repo);
             }
             (first, ui.clone())
         };
-        let repo = self.issues_repo(folder.as_deref(), first);
+        let repo = match &ui.linked_repo {
+            Some(repo) => Ok(repo.clone()),
+            None => self.issues_repo(folder.as_deref(), first),
+        };
         if let Ok(repo) = &repo {
             self.issues.want_list(repo, ui.filter.state(), false);
             if let Some(n) = ui.open {
@@ -197,7 +228,11 @@ impl Prs {
     /// was clicked). `n` may be an old tracker id (`T-k3f9`) of the
     /// repository those became issues in.
     pub(crate) fn open_issue_call(&mut self, args: &[String]) -> Result<String, String> {
-        let [token] = args else { return Err("Usage: open-issue <number>".into()) };
+        let (token, linked) = match args {
+            [token] => (token, None),
+            [token, repo] => (token, Some(Repo::parse(repo).ok_or("Invalid repository.")?)),
+            _ => return Err("Usage: open-issue <number> [owner/repo]".into()),
+        };
         let repo = self.issues.offered.as_ref().map(|(_, r, _)| r.clone());
         let n = mentions::token_issue(token, repo.as_ref())
             .ok_or_else(|| format!("“{token}” isn't an issue of this repository."))?;
@@ -206,10 +241,10 @@ impl Prs {
             host::views().into_iter().filter(|v| v.reference == reference).map(|v| v.id).collect();
         host::open(&reference, Placement::Auto);
         if shown.is_empty() {
-            self.issues.pending_open = Some((n, host::now()));
+            self.issues.pending_open = Some((n, host::now(), linked.clone()));
         }
         for id in shown {
-            open_in(self.issues.views.entry(id).or_default(), n);
+            open_link(self.issues.views.entry(id).or_default(), n, linked.clone());
         }
         host::request_render();
         Ok(format!("Showing #{n} in the Issues pane."))
@@ -217,7 +252,11 @@ impl Prs {
 
     /// The repository a view showed when it last drew, if it's known.
     fn issues_repo_of(&self, view: u64) -> Option<Repo> {
-        let folder = self.issues.views.get(&view)?.folder.as_ref()?;
+        let ui = self.issues.views.get(&view)?;
+        if let Some(repo) = &ui.linked_repo {
+            return Some(repo.clone());
+        }
+        let folder = ui.folder.as_ref()?;
         self.repo_probes.get(folder)?.repo().and_then(Repo::parse)
     }
 
@@ -269,6 +308,9 @@ impl Prs {
             "iss-back" => {
                 if ui.open.is_some() {
                     ui.open = ui.trail.pop();
+                    if ui.open.is_none() {
+                        ui.linked_repo = None;
+                    }
                 }
             }
             "iss-refresh" => {
@@ -405,4 +447,12 @@ impl Prs {
             view::row(ix, issue, picked, claim, ready, &title)
         })
     }
+}
+
+#[test]
+fn phone_links_name_the_repository_and_issue() {
+    let (repo, n) = linked_issue(r#"{"repo":"example-org/example-app","issue":7}"#).unwrap();
+    assert_eq!(repo.to_string(), "example-org/example-app");
+    assert_eq!(n, 7);
+    assert!(linked_issue(r#"{"issue":7}"#).is_none());
 }

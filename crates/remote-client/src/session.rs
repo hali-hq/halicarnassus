@@ -1411,6 +1411,22 @@ impl<E: Extension> Session<E> {
             self.wake();
             return;
         }
+        // Recheck after every reconnect. Old hosts ignore unknown send fields.
+        let selections = match &held.request {
+            Request::Send { mentions, .. } => !mentions.is_empty(),
+            Request::NewThread(new) => !new.mentions.is_empty(),
+            _ => false,
+        };
+        if selections && !self.granted(Feature::Mentions) {
+            let error = if held.sent {
+                Error::Unconfirmed
+            } else {
+                Error::Host { reason: "Update the computer to send mentions.".into() }
+            };
+            let _ = held.responder.send(Err(error));
+            self.wake();
+            return;
+        }
         let offered = match &held.request {
             // A chat with no project names no folder: the list must have
             // the "No project" group.

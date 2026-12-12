@@ -204,23 +204,7 @@ fn unescape_attr(value: &str) -> String {
     value.replace("&quot;", "\"").replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
 }
 
-/// A title as a mention-safe slug: "Fix the build!" -> "fix-the-build".
-/// `hal thread` resolves these too (`title_slug` in src/plugins/cli_thread.rs): keep them alike.
-pub fn slug(title: &str) -> String {
-    let mut out = String::new();
-    for c in title.chars().flat_map(char::to_lowercase) {
-        if c.is_alphanumeric() {
-            out.push(c);
-        } else if !out.is_empty() && !out.ends_with('-') {
-            out.push('-');
-        }
-    }
-    let mut out: String = out.trim_end_matches('-').chars().take(48).collect();
-    while out.ends_with('-') {
-        out.pop();
-    }
-    if out.is_empty() { "untitled".into() } else { out }
-}
+pub use hal_call::sent::slug;
 
 /// The thread a `@thread:<token>` names when nobody picked one: the most
 /// recently updated of `threads` (as `host::threads` lists them) whose title

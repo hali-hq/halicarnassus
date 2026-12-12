@@ -378,6 +378,7 @@ private const val FOLDED_MESSAGE_LINES = 6
 private fun UserMessage(itemId: Long, body: ItemBody.User, modifier: Modifier) {
     val colors = HalTheme.colors
     val view = LocalView.current
+    val message = sentText(body.text)
     val fromOther = body.fromOther
     var expanded by rememberSaveable(itemId) { mutableStateOf(false) }
     var overflows by remember(itemId, body.text) { mutableStateOf(false) }
@@ -408,7 +409,7 @@ private fun UserMessage(itemId: Long, body: ItemBody.User, modifier: Modifier) {
             )
         }
         if (body.images.isNotEmpty()) ThumbnailStrip(body.images, Modifier.padding(bottom = 6.dp))
-        if (body.text.isNotBlank()) {
+        if (message.isNotBlank()) {
             val bubbleBg = if (fromOther) colors.surface else colors.userBubble
             Surface(
                 color = bubbleBg,
@@ -429,7 +430,7 @@ private fun UserMessage(itemId: Long, body: ItemBody.User, modifier: Modifier) {
                 Box {
                     val content: @Composable () -> Unit = {
                         Text(
-                            body.text,
+                            message,
                             style = MaterialTheme.typography.bodyLarge,
                             maxLines = if (folded) FOLDED_MESSAGE_LINES else Int.MAX_VALUE,
                             overflow = TextOverflow.Clip,

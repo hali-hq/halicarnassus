@@ -21,6 +21,7 @@ pub(crate) mod convert;
 mod devices;
 mod hal;
 mod lan;
+mod mentions;
 mod netwatch;
 pub(crate) mod pairing;
 pub(crate) mod projects;
@@ -3635,7 +3636,15 @@ async fn answer(
                 }
             }
         }
-        Request::NewThread(new) => new_thread(new, conn, &device, cx).await,
+        Request::IssueSearch { project, query } => mentions::search(conn, project, query, cx).await,
+        Request::NewThread(mut new) => {
+            if !new.mentions.is_empty() {
+                let project = if new.projectless { String::new() } else { new.cwd.clone() };
+                mentions::resolve_message(conn, &mut new.prompt, &new.mentions, project, cx)
+                    .await?;
+            }
+            new_thread(new, conn, &device, cx).await
+        }
         Request::Hal { args, from, cwd } => hal::run(conn, args, from, cwd, cx).await,
         request @ (Request::AddProject { .. } | Request::RemoveProject { .. }) => {
             projects::request(conn, &device, request, cx).await
@@ -3658,8 +3667,16 @@ async fn answer(
             cx.update(|cx| hal::result(conn, &op, error, cx));
             Ok(Response::Done)
         }
-        Request::Send { thread, text, images, queue, op: _ } => {
+        Request::Send { thread, mut text, images, queue, mentions, .. } => {
             let entity = loaded(conn, &thread, cx).await?;
+            if !mentions.is_empty() {
+                let project = cx
+                    .update(|cx| app_state::get(cx).read(cx).project_of(&entity))
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default();
+                mentions::resolve_message(conn, &mut text, &mentions, project, cx).await?;
+                cx.update(|cx| find(conn, &thread, cx))?;
+            }
             cx.update(|cx| {
                 allowed(conn, &device, cx)?;
                 // Queued, it waits for the turn that asked to end, like any
@@ -5338,6 +5355,7 @@ mod tests {
         let thread = || "t1".to_owned();
         let asks = [
             Request::Send {
+                mentions: Vec::new(),
                 thread: thread(),
                 text: "hi".into(),
                 images: vec![],

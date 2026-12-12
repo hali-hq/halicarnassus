@@ -398,8 +398,7 @@ fn a_failed_detail_is_asked_for_again() {
     let mut host = open_for_details(&mut s, vec![item(1, 0, Some(5))]);
     s.request_detail("t", 1, DetailPart::ToolOutput);
     let asked = host.read(&mut s);
-    let failed =
-        ServerMessage::Reply { id: asked[0].0, result: ReplyResult::Error("Gone".into()) };
+    let failed = ServerMessage::Reply { id: asked[0].0, result: ReplyResult::Error("Gone".into()) };
     host.say(&mut s, &failed);
     let update = s.take_changes().details.remove(0);
     assert_eq!(update.state, DetailState::Failed("Gone".into()));

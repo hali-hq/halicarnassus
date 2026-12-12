@@ -69,6 +69,7 @@ pub(crate) struct Ui {
     pub(crate) picking_label: bool,
     /// The folder its repository came from when it last drew.
     pub(crate) folder: Option<String>,
+    pub(crate) linked_repo: Option<Repo>,
 }
 
 /// The issues a view lists, in order.

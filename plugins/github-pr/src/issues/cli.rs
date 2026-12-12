@@ -132,13 +132,14 @@ Claims are kept on this device, per thread; the `in progress` label shows them o
 pub(crate) enum Shape {
     List { ready: bool, labels: Vec<String>, json: bool },
     Show { json: bool },
+    Mentions { expand: bool },
 }
 
 /// `--name value` options and `--flag` switches, after positional args.
 #[derive(Debug, Default)]
 pub(crate) struct Args {
     pub(crate) positional: Vec<String>,
-    options: Vec<(String, Option<String>)>,
+    pub(super) options: Vec<(String, Option<String>)>,
 }
 
 const SWITCHES: &[&str] = &["ready", "json", "no-comment"];
@@ -676,6 +677,7 @@ fn issue_json(issue: &Issue, repo: &Repo, claims: &Claims, full: bool) -> Value 
 pub(crate) fn put(run: &Run, shape: &Shape, claims: &Claims) -> String {
     let repo = &run.repo;
     match shape {
+        Shape::Mentions { expand } => super::mentions::result(repo, &run.issues, *expand),
         Shape::Show { json } => {
             let Some(issue) = run.issues.first() else { return "No issue.".into() };
             if *json {

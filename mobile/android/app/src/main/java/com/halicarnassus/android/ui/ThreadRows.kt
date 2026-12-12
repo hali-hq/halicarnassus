@@ -270,10 +270,10 @@ fun resolveProjectPath(project: String?, cwd: String?, projects: List<ProjectInf
 fun hubDraftRows(drafts: List<NewThreadDraft>, query: String): List<NewThreadDraft> {
     val q = query.trim()
     return drafts
-        .filter { q.isEmpty() || it.text.contains(q, ignoreCase = true) }
+        .filter { q.isEmpty() || draftMessage(it.text).text.contains(q, ignoreCase = true) }
         .sortedByDescending { it.updatedAt }
 }
 
 /** A draft's first non-blank line, trimmed, for a one-line preview. */
 fun draftPreview(text: String): String =
-    text.lineSequence().map { it.trim() }.firstOrNull { it.isNotEmpty() }.orEmpty()
+    draftMessage(text).text.lineSequence().map { it.trim() }.firstOrNull { it.isNotEmpty() }.orEmpty()

@@ -707,6 +707,7 @@ impl Sends {
         let send = &self.sends[i];
         let request = match &send.what {
             What::Message { thread, queue } => Request::Send {
+                mentions: Vec::new(),
                 thread: thread.clone(),
                 text: send.text.clone(),
                 images: uploads,

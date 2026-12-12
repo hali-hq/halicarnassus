@@ -24,7 +24,6 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
@@ -35,9 +34,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.foundation.text.input.TextFieldLineLimits
 import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.foundation.text.input.clearText
 import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
@@ -84,7 +80,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
@@ -100,8 +95,6 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
@@ -166,8 +159,8 @@ class ThreadViewModel(
     private var stoppedAt by mutableStateOf<Long?>(null)
 
     fun send() {
-        val text = draft.text.toString().trim()
-        if ((text.isEmpty() && attachments.items.isEmpty()) || attachments.uploading) return
+        val text = draft.text.toString()
+        if ((text.isBlank() && attachments.items.isEmpty()) || attachments.uploading) return
         val photos = attachments.take()
         draft.clearText()
         // Gone from the store now: a send that fails comes back through [restore].
@@ -176,7 +169,10 @@ class ThreadViewModel(
         // The Machine owns it from here: it waits for the connection, and comes
         // back as this thread's draft if it doesn't go, screen open or not.
         // Mid-turn it steers: the composer has no Queue toggle.
-        machine.send(thread, text, photos.mapNotNull { it.ref }, queue = false)
+        machine.send(
+            thread, text, draftMessage(text), photos.mapNotNull { it.ref },
+            queue = false, restoreClosed = drafts::restoreThreadDraft,
+        )
     }
 
     /** Shown above the composer: a returned draft may have been sent after all. */
@@ -480,6 +476,7 @@ fun ThreadScreen(
     onOpenSubthreads: (() -> Unit)? = null,
     /** The thread went to the archive from its menu (or was dropped, being empty): leave it. */
     onArchived: (() -> Unit)? = null,
+    backLabel: Int = R.string.action_back_to_project,
 ) {
     val colors = HalTheme.colors
     // One Mac's thread ids say nothing about another's, and a Mac paired
@@ -736,6 +733,7 @@ fun ThreadScreen(
                         navigationIcon = {
                             ForegroundNavIcon(
                                 onClick = onBack,
+                                backLabel = backLabel,
                                 dockedHub = dockedHub,
                                 hubOpen = hubOpen,
                             )
@@ -909,6 +907,7 @@ fun ThreadScreen(
                             val h = with(density) { it.height.toDp() }
                             if (h != composerHeight) composerHeight = h
                         },
+                    machine = machine,
                     draft = vm.draft,
                     attachments = vm.attachments,
                     running = running,
@@ -1027,6 +1026,7 @@ private fun Working() {
  */
 @Composable
 private fun Composer(
+    machine: Machine,
     draft: TextFieldState,
     attachments: Attachments,
     running: Boolean,
@@ -1052,7 +1052,6 @@ private fun Composer(
     val canSendState = remember(draft, attachments) {
         derivedStateOf { (draft.text.isNotBlank() || attachments.items.isNotEmpty()) && !attachments.uploading }
     }
-    val draftEmptyState = remember(draft) { derivedStateOf { draft.text.isEmpty() } }
     val outbox = thread?.outbox.orEmpty()
     val waiting = if (offline) pending else emptyList()
     val cardShape = HalTheme.shapes.composer
@@ -1128,30 +1127,8 @@ private fun Composer(
                     )
                 }
                 val placeholder = stringResource(if (running) R.string.composer_steer else R.string.composer_message)
-                val composerTextStyle = MaterialTheme.typography.bodyLarge
-                BasicTextField(
-                    state = draft,
-                    interactionSource = interactionSource,
-                    lineLimits = TextFieldLineLimits.MultiLine(1, 6),
-                    keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
-                    textStyle = composerTextStyle.copy(color = colors.text),
-                    cursorBrush = SolidColor(colors.accent),
-                    decorator = { inner ->
-                        Box(
-                            Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = 28.dp)
-                                .padding(start = 16.dp, end = 14.dp, bottom = 4.dp),
-                            contentAlignment = Alignment.CenterStart,
-                        ) {
-                            ComposerPlaceholder(draftEmptyState, placeholder, composerTextStyle)
-                            inner()
-                        }
-                    },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .semantics { contentDescription = placeholder },
-                )
+                val editor = remember(draft) { MentionEditor(draft) }
+                editor.MessageField(machine, thread?.project, placeholder, interactionSource)
                 Row(
                     Modifier
                         .fillMaxWidth()
@@ -1170,7 +1147,7 @@ private fun Composer(
                             tint = colors.textMuted,
                         )
                     }
-                    // The model takes what's left, starting right after Attach.
+                    editor.Button()
                     Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
                         thread?.let { ModelChip(it, onModel) }
                     }
@@ -1206,21 +1183,6 @@ private fun Composer(
                 }
             }
         }
-    }
-}
-
-@Composable
-private fun ComposerPlaceholder(
-    draftEmptyState: State<Boolean>,
-    placeholder: String,
-    style: TextStyle,
-) {
-    if (draftEmptyState.value) {
-        Text(
-            placeholder,
-            style = style,
-            color = HalTheme.colors.textFaint,
-        )
     }
 }
 

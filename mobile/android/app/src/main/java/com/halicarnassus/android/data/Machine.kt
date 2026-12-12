@@ -31,7 +31,9 @@ import com.halicarnassus.core.InputEvent
 import com.halicarnassus.core.LinkPanel
 import com.halicarnassus.core.MacPaths
 import com.halicarnassus.core.ModelInfo
+import com.halicarnassus.core.MessageMention
 import com.halicarnassus.core.NewThreadOptions
+import com.halicarnassus.core.SentMessage
 import com.halicarnassus.core.NotificationInfo
 import com.halicarnassus.core.OpenUrl
 import com.halicarnassus.core.PairingInfo
@@ -638,6 +640,10 @@ class Machine internal constructor(
      */
     fun linkPanel(url: String): LinkPanel? = orNull { client.linkPanel(url) }
 
+    /** Check the current catalog even if this project has no panel subscribers. */
+    fun hasPanel(project: String, show: String): Boolean =
+        orNull { client.panelsFor(project).any { it.show == show } } == true
+
     /**
      * Mount a plugin panel view on the Mac and return its handle plus a
      * [StateFlow] of its rendered trees. Main thread only.
@@ -880,23 +886,50 @@ class Machine internal constructor(
     private val _notices = MutableSharedFlow<String>(extraBufferCapacity = 16)
     val notices: SharedFlow<String> = _notices.asSharedFlow()
 
+    fun supportsMentions() = orNull { client.supportsMentions() } == true
+
+    suspend fun searchIssues(project: String, query: String) = live { client.searchIssues(project, query) }
+
     /** Send a message (it waits for the connection if there's none). */
-    fun send(thread: String, text: String, images: List<String>, queue: Boolean) {
-        val pending = PendingSend(newOp(), thread = thread, project = null, text = text)
-        hold(pending, draftKey(thread)) { live { client.send(thread, text, images, queue, pending.op) } }
+    fun send(
+        thread: String,
+        draft: String,
+        message: SentMessage,
+        images: List<String>,
+        queue: Boolean,
+        restoreClosed: (String, String, String) -> Unit,
+    ) {
+        val pending = PendingSend(newOp(), thread = thread, project = null, text = message.text)
+        hold(pending, draftKey(thread), draft, restoreClosed) {
+            live {
+                if (message.mentions.isEmpty()) client.send(thread, message.text, images, queue, pending.op)
+                else client.sendWithMentions(thread, message.text, images, queue, pending.op, message.mentions)
+            }
+        }
     }
 
     /**
      * Start a thread (it waits for the connection if there's none); completes with its id.
      * If it doesn't start, its prompt comes back under [newThreadDraftKey] of [draftId].
      */
-    fun newThread(options: NewThreadOptions, draftId: String): Deferred<String> {
+    fun newThread(options: NewThreadOptions, draftId: String, draft: String, mentions: List<MessageMention>): Deferred<String> {
         val op = newOp()
         val pending = PendingSend(op, thread = null, project = options.cwd, text = options.prompt)
-        return hold(pending, newThreadDraftKey(draftId)) { live { client.newThread(options.copy(op = op)) } }
+        return hold(pending, newThreadDraftKey(draftId), draft) {
+            live {
+                if (mentions.isEmpty()) client.newThread(options.copy(op = op))
+                else client.newThreadWithMentions(options.copy(op = op), mentions)
+            }
+        }
     }
 
-    private fun <T> hold(pending: PendingSend, draft: String, call: suspend () -> T): Deferred<T> {
+    private fun <T> hold(
+        pending: PendingSend,
+        draft: String,
+        original: String,
+        restoreClosed: ((String, String, String) -> Unit)? = null,
+        call: suspend () -> T,
+    ): Deferred<T> {
         _pending.value += pending
         return scope.async {
             try {
@@ -905,7 +938,15 @@ class Machine internal constructor(
                 // Not sent: the text goes back where it was written.
                 // It went out once and may have run: the screen says so.
                 val warning = (e as? ClientException.Unconfirmed)?.message
-                returnedDrafts[draft] = ReturnedDraft(pending.text, warning)
+                val returned = ReturnedDraft(original, warning)
+                val thread = pending.thread
+                if (thread == null || restoreClosed == null) {
+                    returnedDrafts[draft] = returned
+                } else {
+                    returned.restoreThread(thread in transcripts, { restoreClosed(hostId, thread, it) }) {
+                        returnedDrafts[draft] = it
+                    }
+                }
                 _draftReturned.tryEmit(draft)
                 owner.draftReturned(this@Machine, draft)
                 if (e !is ClientException.Cancelled) _notices.tryEmit(e.message.orEmpty())
@@ -1119,4 +1160,14 @@ class Machine internal constructor(
         const val MAX_CACHED_SCENES = 128
         const val MAX_CACHED_ICONS = 256
     }
+}
+
+// An unconfirmed send must stay with its warning until the user sees it.
+// A live composer must merge the returned text with any unsaved typing.
+internal fun ReturnedDraft.restoreThread(
+    threadOpen: Boolean,
+    save: (String) -> Unit,
+    keep: (ReturnedDraft) -> Unit,
+) {
+    if (threadOpen || warning != null) keep(this) else save(text)
 }

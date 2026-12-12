@@ -605,6 +605,7 @@ impl From<NewThreadOptions> for proto::NewThread {
     fn from(o: NewThreadOptions) -> Self {
         let projectless = o.projectless;
         proto::NewThread {
+            mentions: Vec::new(),
             cwd: if projectless { String::new() } else { o.cwd },
             prompt: o.prompt,
             images: o.images.into_iter().map(proto::Upload).collect(),

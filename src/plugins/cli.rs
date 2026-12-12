@@ -511,6 +511,40 @@ fn check_options(command: &str, args: &[String]) -> Option<Reply> {
     None
 }
 
+/// Await a local plugin read, including a pending operation, with the
+/// destination project as the caller's folder.
+pub(crate) async fn plugin_read(
+    plugin: &str,
+    method: &str,
+    args: &[String],
+    cwd: &Path,
+    cx: &mut AsyncApp,
+) -> Result<String, String> {
+    let caller = super::runtime::t::Caller {
+        plugin: None,
+        thread: None,
+        cwd: super::paths::PluginPath::plugin_path(cwd),
+    };
+    let started = cx.background_executor().now();
+    let out = cx.update(|cx| super::registry::call_method(plugin, method, args, &caller, cx))?;
+    match super::cli_pending::wait(plugin, &out, started, cx, |pending, cx| {
+        super::cli_pending::poll(plugin, pending, &caller, cx)
+    })
+    .await
+    {
+        Some(reply)
+            if !reply.ok
+                && (super::cli_pending::parse(&reply.output).is_some()
+                    || reply.output.contains("`hal call`")) =>
+        {
+            Err("The computer could not load the mention. Try again.".into())
+        }
+        Some(reply) if !reply.ok => Err(reply.output),
+        Some(reply) => Ok(reply.output),
+        None => Ok(out),
+    }
+}
+
 async fn run(
     args: &[String],
     cwd: &Path,

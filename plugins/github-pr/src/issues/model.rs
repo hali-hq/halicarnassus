@@ -172,7 +172,7 @@ pub(crate) fn strip_markers(text: &str) -> String {
 
 // ---- GraphQL -------------------------------------------------------------------------
 
-const FIELDS: &str = "number title url state stateReason createdAt updatedAt author { login } \
+pub(super) const FIELDS: &str = "number title url state stateReason createdAt updatedAt author { login } \
      labels(first: 50) { nodes { name } } \
      blockedBy(first: 50) { totalCount nodes { number title state repository { nameWithOwner } } } \
      blocking(first: 50) { totalCount nodes { number title state repository { nameWithOwner } } }";
@@ -220,7 +220,7 @@ pub(crate) fn show_args(repo: &Repo, number: u64) -> Vec<String> {
     args
 }
 
-fn graphql(query: &str) -> Vec<String> {
+pub(super) fn graphql(query: &str) -> Vec<String> {
     vec![
         "gh".into(),
         "api".into(),
@@ -257,6 +257,7 @@ pub(crate) fn parse_page(body: &str) -> Result<Page, String> {
     let repo = json.get("data").and_then(|d| d.get("repository"));
     let issues = repo
         .and_then(|r| r.get("issues"))
+        .or_else(|| json.get("data")?.get("search"))
         .ok_or("GitHub didn't find that repository (or gh can't see it).")?;
     let info = issues.get("pageInfo");
     let more = info.and_then(|i| i.get("hasNextPage")).and_then(Value::as_bool) == Some(true);

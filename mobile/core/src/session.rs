@@ -49,6 +49,7 @@ fn options(
             proto::Feature::RichItems,
             proto::Feature::ItemDetail,
             proto::Feature::Documents,
+            proto::Feature::Mentions,
         ],
         proto::Mode::Notifications => vec![proto::Feature::Projectless],
     };

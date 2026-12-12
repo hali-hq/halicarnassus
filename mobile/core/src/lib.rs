@@ -24,6 +24,8 @@ use hal_remote_proto::{self as proto, ImageRef, Request, Response, Upload};
 
 mod detail;
 mod markdown;
+mod mentions;
+pub use mentions::*;
 mod mounted;
 mod session;
 mod tool_input;
@@ -548,7 +550,8 @@ impl HalClient {
         op: String,
     ) -> Result<(), ClientError> {
         let images = images.into_iter().map(Upload).collect();
-        self.done(Request::Send { thread, text, images, queue, op: Some(op) }).await
+        self.done(Request::Send { thread, text, images, queue, op: Some(op), mentions: Vec::new() })
+            .await
     }
 
     /// Cancel a message or new thread still waiting for the connection, by

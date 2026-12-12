@@ -144,7 +144,7 @@ pub(crate) struct Issues {
     /// An issue `open-issue` asked for before an Issues pane was there to
     /// show it: the next pane that draws opens it.
     /// When it was asked for, so one no pane showed doesn't open later.
-    pub(crate) pending_open: Option<(u64, u64)>,
+    pub(crate) pending_open: Option<(u64, u64, Option<Repo>)>,
     /// By folder: the repository its clone configures for issues
     /// (`hal.issues-repo`), read once.
     configured: HashMap<String, Option<Repo>>,
@@ -637,6 +637,10 @@ impl Issues {
             let id = id.ok_or("Which operation? hal call github-pr issue-result <op id>")?;
             return self.result(id);
         }
+        if method == "issue-mentions" {
+            let args = Args { positional: args, ..Default::default() };
+            return self.read_call(method, &args, None, caller);
+        }
         let args = Args::parse(method, args)?;
         let named = args
             .get("repo")
@@ -658,6 +662,13 @@ impl Issues {
     /// `issue-result`: the operation's state. An unknown write not checked
     /// lately starts a check, and answers as running until it's done.
     fn result(&mut self, id: &str) -> Result<String, String> {
+        if let Some(op) = self.ops.get(id).filter(|op| op.method == "issue-mentions") {
+            match op.status {
+                Status::Done => return Ok(op.text.clone()),
+                Status::Failed | Status::Unknown => return Err(op.text.clone()),
+                Status::Running => {}
+            }
+        }
         let now = host::now();
         let check = self.ops.get(id).filter(|op| {
             op.status == Status::Unknown
@@ -730,7 +741,10 @@ impl Issues {
         let cwd = &caller.cwd;
         let (from_url, n) = if method == "issue-show" { Self::number(args)? } else { (None, 0) };
         // An old tracker id names its repository's issue: only read from there.
-        let old_id = args.positional.first().filter(|a| old_tasks::is_task_id(a.trim()));
+        let old_id = args
+            .positional
+            .first()
+            .filter(|a| method != "issue-mentions" && old_tasks::is_task_id(a.trim()));
         let from_url = from_url.filter(|_| old_id.is_none());
         let repo = match named.or(from_url) {
             Some(repo) => repo,
@@ -738,6 +752,9 @@ impl Issues {
                 // Without --repo, the checkout's config says which: that needs read-files.
                 files_readable()?;
                 target::read_target(cwd, &read).ok_or_else(|| {
+                    if method == "issue-mentions" {
+                        return "This project has no GitHub repository.".to_owned();
+                    }
                     format!(
                         "{cwd} isn't a GitHub checkout: name the repository with --repo \
                          owner/repo."
@@ -766,7 +783,10 @@ impl Issues {
             return Err(err);
         }
         let json = args.has("json");
-        let (mut run, about, shape) = if method == "issue-show" {
+        let (mut run, about, shape) = if method == "issue-mentions" {
+            let (run, expand) = mentions::query(&repo, &args.positional)?;
+            (run, repo.to_string(), Shape::Mentions { expand })
+        } else if method == "issue-show" {
             let run = Run::show(For::Op(String::new()), repo.clone(), n);
             (run, format!("#{n} in {repo}"), Shape::Show { json })
         } else {

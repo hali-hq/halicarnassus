@@ -656,6 +656,7 @@ fn paired(features: Vec<proto::Feature>) -> (Arc<Fake>, Arc<HalClient>, Mac) {
             proto::Feature::RichItems,
             proto::Feature::ItemDetail,
             proto::Feature::Documents,
+            proto::Feature::Mentions,
         ],
         "the phone asks for the archive, chats with no project, the end of the thread list, \
          rich items with their details, and PDFs"

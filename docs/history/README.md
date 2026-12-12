@@ -3,6 +3,7 @@
 One line per closed day, newest first. Open the day file for detail. How these files are
 kept is described in `AGENTS.md`.
 
+- [2026-12-11](2026-12-11.md): Phone streaming and reconnect costs, provider accounts and Claude plugin migration, At a glance, window resizing and release runners.
 - [2026-12-10](2026-12-10.md): Flaky host/iOS test fixes (#415, #619, #625, #629); Sidebar &
   Android Now views with "Asked you" and nested workers (#636, #645, #651); four-batch desktop
   performance sweep (#639–#644, #612, #647–#650, #353, #654–#656, #181); Android battery

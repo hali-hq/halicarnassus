@@ -439,3 +439,40 @@ fn the_end_of_the_list_follows_the_last_thread() {
         }
     }
 }
+
+#[test]
+fn missing_mentions_fail_before_a_message_or_new_thread_is_created() {
+    let setup = Setup::new();
+    let (id, thread) = setup.chat();
+    setup.app.update(|cx| {
+        cx.global_mut::<Remote>().conns.get_mut(&NEW).unwrap().granted.mentions = true;
+    });
+    let issue = proto::MentionTarget::Issue { repo: "example-org/example-app".into(), number: 7 };
+    for (target, error) in [
+        (issue, "Choose a project"),
+        (proto::MentionTarget::Thread("gone".into()), "no such thread"),
+    ] {
+        let mentions = vec![proto::Mention { start: 0, end: 2, target }];
+        let create = || {
+            projectless(|new| {
+                new.prompt = "@A".into();
+                new.mentions = mentions.clone();
+            })
+        };
+        assert_eq!(setup.ask(OLD, create()).unwrap_err(), super::NOT_GRANTED);
+        assert!(setup.ask(NEW, create()).unwrap_err().contains(error));
+        let send = Request::Send {
+            thread: id.clone(),
+            text: "@A".into(),
+            mentions,
+            images: vec![],
+            queue: false,
+            op: Some("s".into()),
+        };
+        assert!(setup.ask(NEW, send).unwrap_err().contains(error));
+    }
+    setup.app.update(|cx| {
+        assert_eq!(setup.state.read(cx).projectless.threads.len(), 1);
+        assert!(!thread.read(cx).is_running());
+    });
+}

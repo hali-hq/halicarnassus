@@ -14,6 +14,8 @@
 //! ([`preview_show`]): the preview itself, its transcript card, the host's
 //! phone conversion and the phones read those words the same way.
 
+pub mod sent;
+
 /// The tool's name as Claude Code reports it.
 pub const TOOL: &str = "mcp__hal__hal";
 

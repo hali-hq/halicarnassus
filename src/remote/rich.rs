@@ -73,6 +73,7 @@ pub(super) struct Granted {
     /// [`proto::Event::ThreadsListed`] after the start's threads
     /// ([`Feature::ThreadsListed`]).
     pub threads_listed: bool,
+    pub mentions: bool,
 }
 
 impl Granted {
@@ -97,6 +98,7 @@ impl Granted {
             projects: features.contains(&Feature::Projects),
             documents: features.contains(&Feature::Documents),
             threads_listed: features.contains(&Feature::ThreadsListed),
+            mentions: features.contains(&Feature::Mentions),
         }
     }
 
