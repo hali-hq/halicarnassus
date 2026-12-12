@@ -6,18 +6,12 @@
 //! The sort is the view's (`SelectionState::tables`), not the text's: the
 //! transcript keeps what the model wrote.
 
-use std::{
-    cell::RefCell,
-    cmp::Ordering,
-    collections::hash_map,
-    rc::Rc,
-    sync::{Arc, LazyLock},
-};
+use std::{cell::RefCell, cmp::Ordering, collections::hash_map, rc::Rc, sync::LazyLock};
 
 use gpui::{
-    AnyElement, App, Bounds, ClickEvent, ClipboardItem, Div, ElementId, Font, FontFeatures,
-    FontWeight, GlobalElementId, InspectorElementId, LayoutId, MouseButton, Pixels, Position,
-    Style, Transformation, Window, div, point, prelude::*, px, radians,
+    AnyElement, App, Bounds, ClickEvent, ClipboardItem, Div, ElementId, Font, FontFeatureTag,
+    FontFeatures, FontWeight, GlobalElementId, InspectorElementId, LayoutId, MouseButton, Pixels,
+    Position, Style, Transformation, Window, div, point, prelude::*, px, radians,
 };
 use pulldown_cmark::Alignment;
 
@@ -51,8 +45,8 @@ fn text_size() -> Pixels {
 const GROUP: &str = "md-table";
 
 /// Tabular (fixed-width) figures, so numbers in a column line up digit for digit.
-static TABULAR: LazyLock<FontFeatures> =
-    LazyLock::new(|| FontFeatures(Arc::new(vec![("tnum".into(), 1)])));
+const TNUM: FontFeatureTag = FontFeatureTag::expect_valid(*b"tnum");
+static TABULAR: LazyLock<FontFeatures> = LazyLock::new(|| FontFeatures::new([(TNUM, 1)]));
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Align {
