@@ -258,7 +258,8 @@ fn toast(n: &Notification, computer: Option<String>) -> El {
         .cursor_pointer()
         .hover(|s| s.bg("surface-hover"))
         .on_click(action("open", n.id))
-        .tooltip(if n.open.is_some() { "Open" } else { "Dismiss" })
+        // A held window (`hal.held-window`) opens on a click too.
+        .tooltip(if n.open.is_some() || n.kind == "hal.held-window" { "Open" } else { "Dismiss" })
         .child(wash);
     let card = match computer {
         // A paired computer's: its chip and the dismiss button on top, then

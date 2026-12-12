@@ -218,6 +218,10 @@ pub struct Root {
     hint: Option<(String, String, Entity<PluginView>)>,
     /// The panel drawing notifications' toasts (`set-toast-panel`), and its view.
     toasts: Option<(String, Entity<PluginView>)>,
+    /// Where the toasts scroll when they're taller than the window, and the
+    /// newest notification's id as of the last render: a newer one scrolls
+    /// to the bottom, where it is.
+    toasts_scroll: (gpui::ScrollHandle, std::cell::Cell<u64>),
     /// Holds the keyboard when nothing else does, so key events (modifier
     /// changes included) still travel through the root's listeners: GPUI
     /// sends them along the focused element's path, which is otherwise
@@ -317,6 +321,7 @@ impl Root {
             closing: None,
             hint: None,
             toasts: None,
+            toasts_scroll: Default::default(),
             focus: cx.focus_handle(),
             focus_lost: false,
             return_focus: None,
@@ -715,17 +720,30 @@ impl Root {
     fn render_corner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let toasts = self.toasts.as_ref().filter(|_| !modal_open(cx)).map(|(_, view)| {
             super::screen::drew_top(view, cx);
+            let newest = cx
+                .try_global::<super::notifications::Notifications>()
+                .and_then(|n| n.items().last().map(|n| n.id))
+                .unwrap_or_default();
+            let (scroll, seen) = &self.toasts_scroll;
+            if seen.replace(newest) < newest {
+                scroll.scroll_to_bottom();
+            }
             // Takes the clicks over what it covers (as tall as the toasts
-            // drawn, so nothing when there are none).
+            // drawn, so nothing when there are none). Taller than the
+            // window (large text, a small window): it scrolls, so the top
+            // toast's buttons stay in reach.
             div()
                 .id("toasts")
                 .occlude()
                 .relative()
                 .w_full()
+                .min_h_0()
+                .overflow_y_scroll()
+                .track_scroll(&self.toasts_scroll.0)
                 // As tall as the view (a flex column sizes it to its content).
                 .flex()
                 .flex_col()
-                .child(view.clone())
+                .child(div().flex_none().w_full().child(view.clone()))
         });
         let problems = self.render_problems(cx);
         if toasts.is_none() && problems.is_none() {
@@ -734,14 +752,16 @@ impl Root {
         Some(
             div()
                 .absolute()
+                .top_4()
                 .bottom_4()
                 .right_4()
                 .flex()
                 .flex_col()
+                .justify_end()
                 .gap_2()
                 .w(px(380.))
                 .children(toasts)
-                .children(problems)
+                .children(problems.map(|p| div().flex_none().child(p)))
                 .into_any_element(),
         )
     }

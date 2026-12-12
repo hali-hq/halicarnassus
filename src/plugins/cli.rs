@@ -615,6 +615,15 @@ async fn run(
                 thread,
                 cwd: super::paths::PluginPath::plugin_path(cwd),
             };
+            // An agent's preview never opens by itself: it waits on a
+            // notification of its own (see `held`).
+            if let Some(thread) = &caller.thread
+                && matches!(method, "show" | "show-at")
+                && cx.update(|cx| super::registry::resolve_id(plugin, cx)).as_deref()
+                    == Ok(hal_call::PREVIEW)
+            {
+                return cx.update(|cx| hold_preview(thread, method, &args[3..], caller.cwd.clone(), cx));
+            }
             let started = cx.background_executor().now();
             let reply = cx.update(|cx| {
                 let id = super::registry::resolve_id(plugin, cx).unwrap_or_default();
@@ -989,6 +998,43 @@ async fn run(
         }
         (Some(other), _) => fail(format!("Unknown command `{other}`.\n\n{HELP}")),
     }
+}
+
+/// `hal call preview show` (or `show-at`) from thread `thread`, run in
+/// folder `cwd`: checked now, and held behind a notification of its own
+/// until the user clicks it ([`super::held::hold_call`]).
+fn hold_preview(thread: &str, method: &str, args: &[String], cwd: String, cx: &mut App) -> Reply {
+    let show = match hal_call::preview_show(method, args) {
+        Ok(show) => show,
+        Err(why) => return fail(why),
+    };
+    let Some(first) = show.files.first() else {
+        return fail(format!("Name the files to show: {}.", hal_call::PREVIEW_USAGE));
+    };
+    let count = show.files.len();
+    let what = if count > 1 {
+        format!("{count} files")
+    } else {
+        hal_call::file_name(first.path.trim()).to_owned()
+    };
+    // The title, else the first caption, cut so the file count stays.
+    let about = (show.title.as_deref())
+        .or_else(|| show.files.iter().find_map(|f| f.caption.as_deref()))
+        .map(super::held::one_line)
+        .filter(|about| !about.is_empty())
+        .map(|about| if count > 1 { format!("{about} ({count} files)") } else { about });
+    let args = args.to_vec();
+    super::held::hold_call(hal_call::PREVIEW, thread, method, args, cwd, about.as_deref(), cx);
+    let mut reply = format!(
+        "Sent the preview ({what}) to the user as a notification. It opens when they click it."
+    );
+    if !show.is_described() {
+        reply.push_str(
+            "\nNext time, say what the user is looking at: --title <what this is> and \
+             --caption <what changed, what to look at> before each path.",
+        );
+    }
+    ok(reply)
 }
 
 /// `hal notify`'s arguments as a notification: the words that aren't
@@ -1905,6 +1951,34 @@ mod tests {
         assert!(!ok && out.contains("No project"), "{out}");
         let (_, out) = forwarded_in(&app, "models foo");
         assert!(out.contains("no arguments"), "{out}");
+    }
+
+    /// An agent's preview is checked at once and held, never opened.
+    #[test]
+    fn an_agents_preview_waits_on_a_notification() {
+        let app = super::super::registry::tests::bare_app();
+        let count = |app: &gpui::TestAppContext| {
+            app.update(|cx| {
+                cx.try_global::<super::super::notifications::Notifications>()
+                    .map_or(0, |n| n.items().len())
+            })
+        };
+        let hold = |app: &gpui::TestAppContext, method: &str, words: &str| {
+            app.update(|cx| hold_preview("t1", method, &args(words), "/w".into(), cx))
+        };
+        for (method, bad) in
+            [("show", ""), ("show", "--caption x"), ("show-at", "x a.png"), ("show", "--loud a")]
+        {
+            let reply = hold(&app, method, bad);
+            assert!(!reply.ok, "{method} {bad}: {}", reply.output);
+        }
+        assert_eq!(count(&app), 0);
+        let reply = hold(&app, "show", "--caption dark a.png b.png");
+        assert!(reply.ok && reply.output.contains("(2 files)"), "{}", reply.output);
+        assert!(!reply.output.contains("Next time"), "{}", reply.output);
+        let reply = hold(&app, "show-at", "0 a.png");
+        assert!(reply.output.contains("(a.png)") && reply.output.contains("Next time"));
+        assert_eq!(count(&app), 2);
     }
 
     #[gpui::test]

@@ -56,8 +56,8 @@ const SKILL: &str = r#"The app can show the user a file full size, over the whol
 PDFs and SVGs. Use it when you've made or found something the user should look at (a
 screenshot, a rendered chart, a recording), or when they ask to see one.
 
-- `hal call preview show [--title <t>] [--caption <c>] <path> [--caption <c>] <path>…`: show
-  the first; ← and → step through the rest. Relative paths are taken from the folder you run
+- `hal call preview show [--title <t>] [--caption <c>] <path> [--caption <c>] <path>…`: offer
+  the files; the preview starts at the first, and ← and → step through the rest. Relative paths are taken from the folder you run
   it in.
   - `--title <t>`: what the whole set is, shown as the heading (once).
   - `--caption <c>`: what the path right after it shows, under the picture.
@@ -65,9 +65,13 @@ screenshot, a rendered chart, a recording), or when they ask to see one.
 - `hal call preview show-at <n> …`: the same, starting at the n-th file (from 0).
 - `hal call preview close`: close it.
 
+It never opens by itself: each call sends the user a notification of its own, and the preview
+opens with those files when they click it. Don't call it again to make it show; one call per
+set is enough.
+
 Always caption what you show: a title for the set, and for each picture what changed and
 what to look at. A bare file name tells the user nothing, and the title is also what the
-notification says when they're elsewhere. For example:
+notification says. For example:
 
     hal call preview show --title "Tab bar: overflow fix" \
       --caption "6 tabs, dark: the last tab fades out instead of clipping" a.png \
