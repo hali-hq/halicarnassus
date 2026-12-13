@@ -18,6 +18,7 @@ struct Account {
     id: String,
     #[serde(default)]
     name: String,
+    #[serde(default)]
     dir: String,
 }
 
@@ -30,10 +31,12 @@ struct Accounts {
 }
 
 /// The config folder a Claude thread on `account` runs in: its folder,
-/// else the default's, else the first's; with no list, the one Claude uses
-/// with no `CLAUDE_CONFIG_DIR`.
+/// else the default's, else the first's; with no list or an empty folder,
+/// the one Claude uses with no `CLAUDE_CONFIG_DIR`.
 pub fn dir_for(account: Option<&str>, cx: &App) -> PathBuf {
-    resolve(account, cx).map_or_else(config_dir::default_dir, |a| config_dir::expand(&a.dir))
+    resolve(account, cx)
+        .filter(|a| !a.dir.is_empty())
+        .map_or_else(config_dir::default_dir, |a| config_dir::expand(&a.dir))
 }
 
 /// The name of the account a Claude thread on `account` runs on, as an
@@ -74,6 +77,15 @@ mod tests {
             assert_eq!(name_for(Some("removed"), cx).as_deref(), Some("Work"));
             assert_eq!(dir_for(None, cx), PathBuf::from("/b"));
             assert_eq!(dir_for(Some("removed"), cx), PathBuf::from("/b"));
+            // An account with an empty folder uses the default folder.
+            crate::plugins::channels::publish_for_test(
+                crate::agent::CLAUDE,
+                CHANNEL,
+                "list",
+                r#"{"default":"main","list":[{"id":"main","name":"Main","dir":""}]}"#,
+                cx,
+            );
+            assert_eq!(dir_for(Some("main"), cx), config_dir::default_dir());
         });
     }
 }

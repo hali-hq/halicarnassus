@@ -213,17 +213,20 @@ fn emit(session: &str, events: &[Event]) {
 
 /// The config folder a session runs in, absolute: its account's (`dir`),
 /// else the one its state records, else the CLI's default (the thread's
-/// `CLAUDE_CONFIG_DIR`, else `~/.claude`).
-fn config_dir(dir: &str, config: &StartRequest, home: &str) -> String {
+/// `CLAUDE_CONFIG_DIR`, else the host's default folder, else `~/.claude`).
+fn config_dir(dir: &str, config: &StartRequest, home: &str, default_dir: &str) -> String {
     let recorded = config
         .session_state
         .as_ref()
         .and_then(|s| s.get(session_copy::STATE_KEY))
-        .and_then(Value::as_str);
+        .and_then(Value::as_str)
+        .filter(|d| !d.is_empty());
+    let env_dir = config.env.get("CLAUDE_CONFIG_DIR").map(String::as_str).filter(|d| !d.is_empty());
     let dir = Some(dir)
         .filter(|d| !d.is_empty())
         .or(recorded)
-        .or_else(|| config.env.get("CLAUDE_CONFIG_DIR").map(String::as_str))
+        .or(env_dir)
+        .or_else(|| Some(default_dir).filter(|d| !d.is_empty()))
         .unwrap_or("~/.claude");
     match dir.strip_prefix('~') {
         Some(rest) if rest.is_empty() || rest.starts_with('/') => format!("{home}{rest}"),
@@ -530,7 +533,12 @@ impl Claude {
             .resolve(config.account.as_deref())
             .map(|a| a.id.clone())
             .unwrap_or_default();
-        let config_dir = config_dir(&prefs.config_dir, config, &host::home_dir());
+        let default_dir = if prefs.config_dir.is_empty() {
+            host::claude_config().default_dir
+        } else {
+            String::new()
+        };
+        let config_dir = config_dir(&prefs.config_dir, config, &host::home_dir(), &default_dir);
         // The host keeps where it runs with the session, for the next
         // resume or move (`agent.prepare`).
         let state = session_copy::state_in(config.session_state.as_ref(), &config_dir);
@@ -1501,13 +1509,18 @@ mod tests {
     #[test]
     fn a_session_runs_in_its_accounts_folder_else_the_recorded_one() {
         let mut config = StartRequest::default();
-        assert_eq!(config_dir("~/.claude-work/", &config, "/Users/me"), "/Users/me/.claude-work");
-        assert_eq!(config_dir("", &config, "/Users/me"), "/Users/me/.claude");
+        assert_eq!(
+            config_dir("~/.claude-work/", &config, "/Users/me", ""),
+            "/Users/me/.claude-work"
+        );
+        assert_eq!(config_dir("", &config, "/Users/me", ""), "/Users/me/.claude");
+        assert_eq!(config_dir("", &config, "/Users/me", "~/custom/"), "/Users/me/custom");
+        assert_eq!(config_dir("", &config, "/Users/me", "/Volumes/corp"), "/Volumes/corp");
         config.env.insert("CLAUDE_CONFIG_DIR".into(), "/Volumes/c".into());
-        assert_eq!(config_dir("", &config, "/Users/me"), "/Volumes/c");
+        assert_eq!(config_dir("", &config, "/Users/me", "/Volumes/corp"), "/Volumes/c");
         config.session_state = Value::parse(r#"{"config_dir":"/Users/me/.claude-a"}"#);
-        assert_eq!(config_dir("", &config, "/Users/me"), "/Users/me/.claude-a");
-        assert_eq!(config_dir("/b", &config, "/Users/me"), "/b");
+        assert_eq!(config_dir("", &config, "/Users/me", "/Volumes/corp"), "/Users/me/.claude-a");
+        assert_eq!(config_dir("/b", &config, "/Users/me", "/Volumes/corp"), "/b");
     }
 
     /// Tool results while a read is under way ask for one more; a new

@@ -65,10 +65,15 @@ persist!(Accounts { default, list });
 impl Accounts {
     /// What's stored, or the one account Claude had before accounts.
     pub(super) fn load() -> Self {
-        Self::parse(host::kv_get(KEY).as_deref()).unwrap_or_else(|| {
-            let dir = host::kv_get("config-dir").filter(|d| !d.is_empty());
-            Self::first(dir.unwrap_or_else(|| host::claude_config().current))
-        })
+        Self::from_stored(host::kv_get(KEY).as_deref(), host::kv_get("config-dir").as_deref())
+    }
+
+    /// Resolve stored accounts, falling back to the legacy `config-dir`
+    /// preference (empty means no `CLAUDE_CONFIG_DIR`, so a fresh Main uses
+    /// plain `claude`'s login rather than exporting `~/.claude`).
+    fn from_stored(stored: Option<&str>, legacy_config_dir: Option<&str>) -> Self {
+        Self::parse(stored)
+            .unwrap_or_else(|| Self::first(legacy_config_dir.unwrap_or_default().to_owned()))
     }
 
     fn parse(stored: Option<&str>) -> Option<Self> {
@@ -128,7 +133,8 @@ impl Accounts {
     }
 
     /// The folder for account `id` ([`Self::resolve`]); empty with no
-    /// accounts, for no `CLAUDE_CONFIG_DIR` at all.
+    /// accounts or a default account whose folder is empty, for no
+    /// `CLAUDE_CONFIG_DIR` override.
     pub(super) fn dir(&self, id: Option<&str>) -> String {
         self.resolve(id).map(|a| a.dir.clone()).unwrap_or_default()
     }
@@ -252,7 +258,8 @@ impl Accounts {
             } else {
                 format!("  env: {}", a.env.keys().cloned().collect::<Vec<_>>().join(" "))
             };
-            format!("{}  {}  {}{default}{env}", a.id, a.name, a.dir)
+            let dir = if a.dir.is_empty() { "(default folder)" } else { a.dir.as_str() };
+            format!("{}  {}  {}{default}{env}", a.id, a.name, dir)
         });
         lines.collect::<Vec<_>>().join("\n")
     }
@@ -302,6 +309,25 @@ fn initials(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_account_leaves_config_dir_empty_unless_chosen() {
+        let fresh = Accounts::from_stored(None, None);
+        assert_eq!(fresh.dir(None), "");
+        assert_eq!(fresh.describe(), "main  Main  (default folder)  (default)");
+
+        let empty_legacy = Accounts::from_stored(None, Some(""));
+        assert_eq!(empty_legacy.dir(None), "");
+
+        let custom_legacy = Accounts::from_stored(None, Some("~/.claude-work"));
+        assert_eq!(custom_legacy.dir(None), "~/.claude-work");
+
+        // An account explicitly saved on ~/.claude keeps its folder.
+        let explicit =
+            r#"{"default":"main","list":[{"id":"main","name":"Main","dir":"~/.claude"}]}"#;
+        let saved = Accounts::from_stored(Some(explicit), Some(""));
+        assert_eq!(saved.dir(None), "~/.claude");
+    }
 
     #[test]
     fn reads_the_stored_shape_and_ignores_extras() {
