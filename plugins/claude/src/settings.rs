@@ -258,7 +258,11 @@ impl Settings {
                                 d.child(text("default").text_xs().text_color("text-faint"))
                             }),
                     )
-                    .child(text(a.dir.clone()).text_xs().mono().text_color("text-muted").truncate())
+                    .child(if a.dir.is_empty() {
+                        text("Default folder").text_xs().text_color("text-muted").truncate()
+                    } else {
+                        text(a.dir.clone()).text_xs().mono().text_color("text-muted").truncate()
+                    })
                     .when(!env.is_empty(), |d| {
                         d.child(
                             text(env_vars::text(&env))
