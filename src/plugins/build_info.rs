@@ -574,6 +574,23 @@ mod tests {
         assert_ne!(g.commit, prev_commit);
     }
 
+    /// Sets a folder's mtime. Windows opens a folder only with
+    /// `FILE_FLAG_BACKUP_SEMANTICS`, and `set_modified` needs
+    /// `FILE_WRITE_ATTRIBUTES`; a plain `File::open` is refused there.
+    fn set_dir_modified(dir: &Path, time: SystemTime) {
+        let mut options = std::fs::File::options();
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+            const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+            options.access_mode(FILE_WRITE_ATTRIBUTES).custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
+        }
+        #[cfg(not(windows))]
+        options.read(true);
+        options.open(dir).unwrap().set_modified(time).unwrap();
+    }
+
     #[test]
     fn deleting_older_tracked_file_invalidates_git_status() {
         use std::time::Duration;
@@ -602,7 +619,7 @@ mod tests {
             .unwrap()
             .set_modified(newer_time)
             .unwrap();
-        std::fs::File::open(&plugin).unwrap().set_modified(newer_time).unwrap();
+        set_dir_modified(&plugin, newer_time);
 
         git(&main, &["init", "-q", "-b", "main"]);
         git(&main, &["add", "."]);
@@ -640,7 +657,7 @@ mod tests {
         let past = SystemTime::now() - Duration::from_secs(10);
         std::fs::File::options().write(true).open(&keep).unwrap().set_modified(past).unwrap();
         std::fs::File::options().write(true).open(&scratch).unwrap().set_modified(past).unwrap();
-        std::fs::File::open(&plugin).unwrap().set_modified(past).unwrap();
+        set_dir_modified(&plugin, past);
 
         let mut prober = Prober::default();
         let with_untracked = prober.probe(&sources(&[&plugin]), newest);
