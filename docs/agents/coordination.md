@@ -103,6 +103,9 @@ design would be; the findings go back into the design before the builder starts.
 - Cap at two fix rounds, then tell the user what's left.
 - Show the user the screenshots as soon as they arrive and ask whether they approve them, so
   their answer doesn't hold up the merge.
+- Show each screen once. In a later round, builders send and coordinators show only screens
+  that changed since the last one the user saw, and say which earlier picture each replaces. A
+  passing test or a new report is no reason to show screens again.
 - Merge only once each reviewer has signed off on the exact commit you merge
   (`docs/agents/merging.md`).
 

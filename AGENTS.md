@@ -215,7 +215,8 @@ smooth on a 5K display at 120 Hz, where a frame has 8 ms and input waits behind 
   case included, and show it with `hal call preview show`, with a `--title` and a `--caption`
   per picture. Then ask the user whether they approve. Only an explicit yes for this round
   counts: not opening the preview, silence, a reviewer's sign-off or an earlier round's yes.
-  Workers send their screenshots to the coordinator, which shows them and asks.
+  Workers send their screenshots to the coordinator, which shows them and asks. Later rounds
+  show only screens that changed.
 - **Before telling the user how to try something, run that exact path yourself.** A new pane
   or command needs search keywords, so ⌘K finds it.
 - **Clean up after yourself.** Remove the copies, target dirs and data dirs you made. Scratch
