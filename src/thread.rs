@@ -2433,16 +2433,41 @@ impl Thread {
             turn.ended_at_ms = Some(ended_at_ms);
             turn.status = status;
             let provider = turn.provider.as_deref().unwrap_or(&default_provider);
-            let at_secs = Some(ended_at_ms / 1000);
             for model in unpriced_models {
                 if !turn.model_prices.contains_key(&model)
-                    && let Some(rate) = crate::pricing::lookup(provider, &model, at_secs)
+                    && let Some(rate) = crate::pricing::rate_for(provider, &model)
                 {
                     turn.model_prices.insert(model, rate.into());
                 }
             }
         }
         self.persist_dirty = true;
+    }
+
+    /// The rates to price this thread's usage with (see
+    /// [`crate::pricing::thread_prices`]): the same as the SQL totals use.
+    pub fn model_prices(&self) -> Vec<crate::turn_usage::ModelPriceEntry> {
+        let turns: Vec<crate::pricing::TurnPrices<'_>> = self
+            .turns
+            .iter()
+            .map(|turn| crate::pricing::TurnPrices {
+                id: &turn.id,
+                provider: turn.provider.as_deref(),
+                saved: turn
+                    .model_prices
+                    .iter()
+                    .map(|(m, snap)| (m.as_str(), (*snap).into()))
+                    .collect(),
+            })
+            .collect();
+        let used =
+            self.tokens.requests.iter().map(|r| (r.turn_id.as_deref(), r.model.as_str())).chain(
+                self.tokens.turns.iter().flat_map(|summary| {
+                    summary.models.iter().map(|m| (summary.turn_id.as_deref(), m.model.as_str()))
+                }),
+            );
+        let provider = self.provider.as_deref().unwrap_or("hal.claude");
+        crate::pricing::thread_prices(provider, &turns, used)
     }
 
     /// The agent kept a message under `id`: note it on its item, the first
@@ -9345,8 +9370,24 @@ mod tests {
     }
 
     #[test]
-    fn snapshots_catalog_rate_on_unpriced_codex_turn_completion() {
+    fn snapshots_announced_rate_on_unpriced_codex_turn_completion() {
         use protocol::{RequestUsage, TokenCounts};
+        // A provider id of its own: the price tables are process-wide.
+        const PROVIDER: &str = "test.codex-snapshot";
+        let table = |input: f64| crate::pricing::Table {
+            prices: vec![protocol::ModelPrice {
+                model: "gpt-5.3-codex".into(),
+                rate: protocol::Rate {
+                    input_per_m: input,
+                    output_per_m: 14.0,
+                    cache_read_per_m: Some(0.175),
+                    ..Default::default()
+                },
+                variants: Vec::new(),
+            }],
+            models_dev: Vec::new(),
+        };
+        crate::pricing::announce(PROVIDER, table(1.75));
         let app = gpui::TestAppContext::single();
         app.update(|cx| {
             let thread = cx.new(|_| {
@@ -9355,7 +9396,7 @@ mod tests {
                     Some("gpt-5.3-codex".into()),
                     Some("medium".into()),
                     PermissionMode::Auto,
-                    Some("hal.codex".into()),
+                    Some(PROVIDER.into()),
                 )
             });
             thread.update(cx, |t, cx| {
@@ -9385,10 +9426,169 @@ mod tests {
                 let snap = t.turns[0]
                     .model_prices
                     .get("gpt-5.3-codex")
-                    .expect("bundled catalog rate snapshotted onto Codex turn");
+                    .copied()
+                    .expect("announced rate saved with the Codex turn");
                 assert!((snap.input_per_m - 1.75).abs() < 1e-9);
                 assert!((snap.output_per_m - 14.0).abs() < 1e-9);
                 assert_eq!(snap.cache_read_per_m, Some(0.175));
+
+                // The provider changes its price: the turn keeps the saved one.
+                crate::pricing::announce(PROVIDER, table(9.0));
+                let prices = t.model_prices();
+                assert_eq!(prices.len(), 1, "{prices:?}");
+                assert_eq!(prices[0].turn_id.as_deref(), Some(t.turns[0].id.as_str()));
+                assert!((prices[0].rate.input_per_m - 1.75).abs() < 1e-9);
+            });
+        });
+    }
+
+    #[test]
+    fn the_host_read_and_sql_price_a_handed_over_thread_alike() {
+        use protocol::{RequestUsage, TokenCounts};
+        // Two providers run the same model id; only the first prices it.
+        const PRICED: &str = "test.agree-priced";
+        const UNPRICED: &str = "test.agree-unpriced";
+        crate::pricing::announce(
+            PRICED,
+            crate::pricing::Table {
+                prices: ["shared-1", "summary-1"]
+                    .map(|model| protocol::ModelPrice {
+                        model: model.into(),
+                        rate: protocol::Rate {
+                            input_per_m: 2.0,
+                            output_per_m: 8.0,
+                            ..Default::default()
+                        },
+                        variants: Vec::new(),
+                    })
+                    .into(),
+                models_dev: Vec::new(),
+            },
+        );
+        crate::pricing::announce(UNPRICED, crate::pricing::Table::default());
+        let turn = |t: &mut Thread, id: &str, cx: &mut gpui::Context<Thread>| {
+            t.begin_turn(Some(10_000), Some(10_100), None);
+            t.handle_event(
+                0,
+                AgentEvent::Usage(RequestUsage {
+                    message_id: id.into(),
+                    parent_tool_use_id: None,
+                    model: Some("shared-1".into()),
+                    tokens: TokenCounts { input: 1_000, output: 100, ..Default::default() },
+                    writes_unsplit: false,
+                }),
+                cx,
+            );
+            t.handle_event(
+                0,
+                AgentEvent::Result(TurnResult { subtype: "success".into(), ..Default::default() }),
+                cx,
+            );
+        };
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            let thread = cx.new(|_| {
+                Thread::with_provider(
+                    "/repo".into(),
+                    Some("shared-1".into()),
+                    None,
+                    PermissionMode::Auto,
+                    Some(PRICED.into()),
+                )
+            });
+            thread.update(cx, |t, cx| {
+                turn(t, "a1", cx);
+                // Handed over: the next turn runs on the other provider.
+                t.provider = Some(UNPRICED.into());
+                turn(t, "b1", cx);
+                assert_eq!(t.turns.len(), 2);
+                assert_eq!(t.turns[1].provider.as_deref(), Some(UNPRICED));
+                // Back, for a turn reported only as a summary (as Antigravity
+                // does): no per-request usage, an effort level on the id.
+                t.provider = Some(PRICED.into());
+                t.begin_turn(Some(20_000), Some(20_100), None);
+                t.handle_event(
+                    0,
+                    AgentEvent::TurnUsage {
+                        models: vec![protocol::ModelUsage {
+                            model: "summary-1-low".into(),
+                            tokens: TokenCounts { input: 2_000, output: 200, ..Default::default() },
+                            cost_usd: None,
+                        }],
+                    },
+                    cx,
+                );
+                t.handle_event(
+                    0,
+                    AgentEvent::Result(TurnResult {
+                        subtype: "success".into(),
+                        ..Default::default()
+                    }),
+                    cx,
+                );
+                assert_eq!(t.turns.len(), 3);
+                let saved = t.turns[2].model_prices.get("summary-1-low").copied();
+                assert_eq!(saved.map(|r| r.input_per_m), Some(2.0), "summary turn's rate saved");
+                // Clear the first turn's saved rate: both sources price it today.
+                t.turns[0].model_prices.clear();
+
+                let host = t.model_prices();
+                assert_eq!(host.len(), 2, "{host:?}");
+                let scoped = |turn: usize| {
+                    host.iter().any(|e| e.turn_id.as_deref() == Some(t.turns[turn].id.as_str()))
+                };
+                assert!(scoped(0) && scoped(2) && !scoped(1), "{host:?}");
+                assert!(host.iter().all(|e| e.turn_id.is_some()), "{host:?}");
+
+                let doc: serde_json::Value =
+                    serde_json::from_slice(&store::encode_thread(&t.snapshot().unwrap()).unwrap())
+                        .unwrap();
+                let items = doc["items"].as_array().cloned().unwrap_or_default();
+                let sql = store::database::reconcile_input("t", &doc, &items).prices;
+                assert_eq!(host, sql);
+            });
+        });
+    }
+
+    #[test]
+    fn a_model_nothing_prices_saves_no_rate() {
+        use protocol::{RequestUsage, TokenCounts};
+        const PROVIDER: &str = "test.unpriced";
+        crate::pricing::announce(PROVIDER, crate::pricing::Table::default());
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            let thread = cx.new(|_| {
+                Thread::with_provider(
+                    "/repo".into(),
+                    Some("mystery-1".into()),
+                    None,
+                    PermissionMode::Auto,
+                    Some(PROVIDER.into()),
+                )
+            });
+            thread.update(cx, |t, cx| {
+                t.begin_turn(Some(10_000), Some(10_100), None);
+                t.handle_event(
+                    0,
+                    AgentEvent::Usage(RequestUsage {
+                        message_id: "m1".into(),
+                        parent_tool_use_id: None,
+                        model: Some("mystery-1".into()),
+                        tokens: TokenCounts { input: 500, output: 100, ..Default::default() },
+                        writes_unsplit: false,
+                    }),
+                    cx,
+                );
+                t.handle_event(
+                    0,
+                    AgentEvent::Result(TurnResult {
+                        subtype: "success".into(),
+                        ..Default::default()
+                    }),
+                    cx,
+                );
+                assert!(t.turns[0].model_prices.is_empty());
+                assert!(t.model_prices().is_empty());
             });
         });
     }

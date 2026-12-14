@@ -61,9 +61,8 @@
 //! - `HAL_UPDATE_FEED=http://127.0.0.1:8000`  turn the updater on in any build and ask
 //!   `<feed>/releases/latest` (GitHub's JSON, no token) 3 seconds after start, so
 //!   checking and installing an update can be tried against a local server (`updater`)
-//! - `HAL_PRICING_BASE_URL=http://127.0.0.1:8000/api.json` / `HAL_PRICING_OVERLAY_URL=...`
-//!   override the remote `models.dev` / curated `pricing.json` endpoints; `HAL_PRICING_REFRESH=0`
-//!   disables background pricing fetches (`pricing`)
+//! - `HAL_PRICING_BASE_URL=http://127.0.0.1:8000/api.json`  fetch the `models.dev` price
+//!   list from there; `HAL_PRICING_REFRESH=0` disables background pricing fetches (`pricing`)
 //! - `HAL_DATA_DIR=/tmp/x`             keep data somewhere other than the real store
 //! - `HAL_SKIP_ONBOARDING=1`          a new data folder opens without the welcome
 //!   (`hal.onboarding`), straight on the window. To open a folder as a project, pass

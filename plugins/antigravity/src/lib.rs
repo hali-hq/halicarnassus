@@ -42,6 +42,7 @@
 mod acp;
 mod children;
 mod import;
+mod prices;
 mod quota;
 mod skills;
 
@@ -2338,6 +2339,8 @@ impl Antigravity {
             // ACP has no `session/fork`: an imported session resumes in place.
             imports_in_place: true,
             sign_in: self.terminal_login_command().into_iter().collect(),
+            prices: prices::all(),
+            models_dev: vec!["google".into(), "anthropic".into()],
             ..ProviderInfo::default()
         };
         if let Err(err) = agent::provide(&info) {

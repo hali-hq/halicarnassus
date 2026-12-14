@@ -539,33 +539,16 @@ impl Host for HostState {
             cache_write_5m_per_m: r.cache_write_5m_per_m,
             cache_write_1h_per_m: r.cache_write_1h_per_m,
         };
-        let mut out = Vec::new();
-        for turn in &thread.turns {
-            for (model, snap) in &turn.model_prices {
-                let rate: crate::turn_usage::ModelRate = (*snap).into();
-                if rate.is_valid() {
-                    out.push(t::ThreadModelPrice {
-                        turn_id: Some(turn.id.clone()),
-                        model: model.clone(),
-                        effective_from: None,
-                        rate: to_wit_rate(rate),
-                    });
-                }
-            }
-        }
-        let models = thread.tokens.requests.iter().map(|r| r.model.as_str()).chain(
-            thread.tokens.turns.iter().flat_map(|t| t.models.iter().map(|m| m.model.as_str())),
-        );
-        let provider = thread.provider.as_deref().unwrap_or("hal.claude");
-        for entry in crate::pricing::catalog_entries_for(provider, models) {
-            out.push(t::ThreadModelPrice {
+        thread
+            .model_prices()
+            .into_iter()
+            .map(|entry| t::ThreadModelPrice {
                 turn_id: entry.turn_id,
                 model: entry.model,
                 effective_from: entry.effective_from,
                 rate: to_wit_rate(entry.rate),
-            });
-        }
-        out
+            })
+            .collect()
     }
 
     fn usage_overview(&mut self, query: t::UsageQuery) -> t::UsageOverviewState {

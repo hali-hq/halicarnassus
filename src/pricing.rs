@@ -1,29 +1,28 @@
-//! Layered model pricing catalog for API-equivalent USD estimates.
+//! Model prices for turns that report no cost, in USD per million tokens.
 //!
-//! Resolves per-million-token USD rates for providers that do not emit native
-//! billing (such as Codex and Antigravity) without hardcoding prices into the
-//! binary:
+//! The host keeps no price list of its own. Each provider announces one
+//! (`ProviderInfo::prices`, keyed by the model id a turn records) and the
+//! models.dev vendors to look the rest up under (`ProviderInfo::models_dev`).
+//! A rate found when a turn ends is saved with it (`TurnRecord::model_prices`),
+//! so its cost never changes after that; a turn from before rates were saved
+//! is priced from today's sources, and one nothing prices shows no cost.
 //!
-//! 1. Local user overrides: `<data_dir>/pricing-overrides.json` (watched via
-//!    [`crate::watcher`] so edits apply immediately without polling).
-//! 2. Remote curated overlay: `<HAL_RELEASE_REPO>/main/pricing.json` cached in
-//!    `<data_dir>/pricing-cache/curated.json` with ETag revalidation.
-//! 3. Bundled offline fallback: `pricing.json` compiled into the binary.
-//! 4. Community base catalog: `https://models.dev/api.json` cached in
-//!    `<data_dir>/pricing-cache/models-dev.json` with ETag revalidation.
+//! Announced tables are kept in `<data_dir>/provider-prices.json`, so they
+//! are there at launch before plugins answer, and for providers that are off
+//! or gone. `https://models.dev/api.json` is fetched daily and cached in
+//! `<data_dir>/pricing-cache/` with ETag revalidation.
 //!
 //! Both `turn_usage` SQL reconciliation (`src/store/database.rs`) and the
-//! `hal.usage` plugin (`src/plugins/host_api.rs`) read from this single
-//! in-memory catalog so SQL totals and Usage panel totals always agree.
+//! `hal.usage` plugin (`src/plugins/host_api.rs`) price through
+//! [`thread_prices`], so SQL totals and the Usage panel agree.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fs,
     io::Read as _,
     path::{Path, PathBuf},
-    rc::Rc,
     sync::{
-        OnceLock, RwLock,
+        Mutex, OnceLock, RwLock,
         atomic::{AtomicU64, Ordering},
     },
     time::Duration,
@@ -40,359 +39,200 @@ use ureq::{
 };
 
 use crate::{
+    agent::protocol::ModelPrice,
     plugins::{
         interests::{self, Change},
         runtime::wit::hal::plugin::host::Topic,
     },
     store,
     turn_usage::{ModelPriceEntry, ModelRate},
-    watcher::{self, Scope},
 };
 
-/// Bundled curated pricing fallback, used offline or before the first refresh.
-const BUNDLED_CURATED_JSON: &str = include_str!("../pricing.json");
 const DEFAULT_BASE_URL: &str = "https://models.dev/api.json";
-const REPO: &str = env!("HAL_RELEASE_REPO");
 const FIRST_CHECK_DELAY: Duration = Duration::from_secs(15);
 const REFRESH_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(25);
 const MAX_BASE_BYTES: usize = 16 * 1024 * 1024;
-const MAX_OVERLAY_BYTES: usize = 1024 * 1024;
-const OVERRIDES_FILE: &str = "pricing-overrides.json";
+const TABLES_FILE: &str = "provider-prices.json";
 const CACHE_DIR: &str = "pricing-cache";
-const CURATED_CACHE: &str = "curated.json";
-const CURATED_META: &str = "curated.meta.json";
 const BASE_CACHE: &str = "models-dev.json";
 const BASE_META: &str = "models-dev.meta.json";
 
-/// First-party providers in `models.dev` preferred ahead of resellers/gateways
-/// when resolving cross-provider model IDs.
-const PREFERRED_PROVIDERS: [&str; 8] =
-    ["openai", "anthropic", "google", "google-vertex", "xai", "deepseek", "mistral", "meta"];
+/// Effort levels a recorded model id may end with (`gemini-3.8-flash-low`).
+const EFFORTS: [&str; 6] = ["xhigh", "high", "medium", "low", "minimal", "max"];
 
-#[derive(Clone, Debug)]
-struct CatalogEntry {
-    provider: Option<String>,
-    model: String,
-    aliases: Vec<String>,
-    effective_from: Option<u64>,
-    rate: ModelRate,
-    /// Lower rank wins when multiple cross-provider entries share a model ID.
-    provider_rank: u8,
+/// One provider's announced prices.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Table {
+    pub prices: Vec<ModelPrice>,
+    pub models_dev: Vec<String>,
 }
 
+/// Every price source: announced tables by provider id, and models.dev's
+/// rates by vendor, then by lowercase model id.
 #[derive(Clone, Debug, Default)]
-struct CatalogLayer {
-    entries: Vec<CatalogEntry>,
-    by_model: HashMap<String, Vec<usize>>,
-    wildcards: Vec<usize>,
+struct Catalog {
+    tables: BTreeMap<String, Table>,
+    models_dev: HashMap<String, HashMap<String, ModelRate>>,
+    /// Fingerprint of the models.dev text the rates came from.
+    models_dev_hash: String,
 }
 
-impl CatalogLayer {
-    fn push(&mut self, entry: CatalogEntry) {
-        if !entry.rate.is_valid() || entry.model.is_empty() {
-            return;
-        }
-        let ix = self.entries.len();
-        self.by_model.entry(entry.model.clone()).or_default().push(ix);
-        let mut has_wildcard = false;
-        for alias in &entry.aliases {
-            if alias.ends_with('*') {
-                has_wildcard = true;
-            } else if !alias.is_empty() {
-                self.by_model.entry(alias.clone()).or_default().push(ix);
-            }
-        }
-        if has_wildcard {
-            self.wildcards.push(ix);
-        }
-        self.entries.push(entry);
-    }
-
-    fn match_entries(&self, canon_provider: &str, candidates: &[String]) -> Vec<&CatalogEntry> {
-        // 1. Exact candidate match (model name or exact alias): provider-scoped first, then any.
-        for cand in candidates {
-            if let Some(indices) = self.by_model.get(cand) {
-                let scoped: Vec<&CatalogEntry> = indices
-                    .iter()
-                    .map(|&i| &self.entries[i])
-                    .filter(|e| e.provider.as_deref() == Some(canon_provider))
-                    .collect();
-                if !scoped.is_empty() {
-                    return scoped;
-                }
-                let any: Vec<&CatalogEntry> = indices.iter().map(|&i| &self.entries[i]).collect();
-                if !any.is_empty() {
-                    return pick_best_provider_rank(any);
-                }
-            }
-        }
-        // 2. Prefix glob aliases (`model-*`), longest prefix first.
-        for cand in candidates {
-            let mut best_scoped: Option<(usize, Vec<&CatalogEntry>)> = None;
-            let mut best_any: Option<(usize, Vec<&CatalogEntry>)> = None;
-            for &ix in &self.wildcards {
-                let entry = &self.entries[ix];
-                let Some(prefix_len) = longest_matching_prefix(&entry.aliases, cand) else {
-                    continue;
-                };
-                if entry.provider.as_deref() == Some(canon_provider) {
-                    record_best(&mut best_scoped, prefix_len, entry);
-                } else if entry.provider.is_none() {
-                    record_best(&mut best_any, prefix_len, entry);
-                }
-            }
-            if let Some((_, entries)) = best_scoped {
-                return entries;
-            }
-            if let Some((_, entries)) = best_any {
-                return entries;
-            }
-        }
-        Vec::new()
-    }
-}
-
-fn pick_best_provider_rank(entries: Vec<&CatalogEntry>) -> Vec<&CatalogEntry> {
-    let min_rank = entries.iter().map(|e| e.provider_rank).min().unwrap_or(u8::MAX);
-    entries.into_iter().filter(|e| e.provider_rank == min_rank).collect()
-}
-
-fn longest_matching_prefix(aliases: &[String], candidate: &str) -> Option<usize> {
-    aliases
-        .iter()
-        .filter_map(|alias| alias.strip_suffix('*'))
-        .filter(|prefix| !prefix.is_empty() && candidate.starts_with(*prefix))
-        .map(str::len)
-        .max()
-}
-
-fn record_best<'a>(
-    slot: &mut Option<(usize, Vec<&'a CatalogEntry>)>,
-    prefix_len: usize,
-    entry: &'a CatalogEntry,
-) {
-    match slot {
-        Some((best, list)) if prefix_len > *best => *slot = Some((prefix_len, vec![entry])),
-        Some((best, list)) if prefix_len == *best => list.push(entry),
-        None => *slot = Some((prefix_len, vec![entry])),
-        _ => {}
-    }
-}
-
-/// Complete layered pricing catalog: local overrides > remote curated >
-/// bundled curated > `models.dev` base.
-#[derive(Clone, Debug, Default)]
-pub struct PricingCatalog {
-    local_overrides: CatalogLayer,
-    remote_curated: CatalogLayer,
-    bundled_curated: CatalogLayer,
-    models_dev: CatalogLayer,
-    fingerprint: String,
-}
-
-impl PricingCatalog {
-    fn from_sources(
-        local_overrides: Option<&str>,
-        remote_curated: Option<&str>,
-        bundled_curated: &str,
-        models_dev: Option<&str>,
-    ) -> Self {
-        let local_layer = local_overrides
-            .and_then(|s| match parse_curated(s) {
-                Ok(layer) => Some(layer),
-                Err(err) => {
-                    log!("[pricing] ignoring invalid {OVERRIDES_FILE}: {err:#}");
-                    None
-                }
+impl Catalog {
+    /// `model`'s rate on `provider`: its table (exact id or variant, then
+    /// without a date or effort suffix), then models.dev under its vendors.
+    fn rate(&self, provider: &str, model: &str) -> Option<ModelRate> {
+        let table = self.tables.get(provider)?;
+        let candidates = candidates(model);
+        let announced = candidates.iter().find_map(|cand| {
+            table.prices.iter().find_map(|p| {
+                let hit = p.model.eq_ignore_ascii_case(cand)
+                    || p.variants.iter().any(|v| v.eq_ignore_ascii_case(cand));
+                hit.then(|| ModelRate::from(p.rate))
             })
-            .unwrap_or_default();
-        let remote_layer = remote_curated
-            .and_then(|s| match parse_curated(s) {
-                Ok(layer) => Some(layer),
-                Err(err) => {
-                    log!("[pricing] ignoring invalid cached {CURATED_CACHE}: {err:#}");
-                    None
-                }
+        });
+        announced
+            .or_else(|| {
+                table.models_dev.iter().find_map(|vendor| {
+                    let rates = self.models_dev.get(&vendor.to_ascii_lowercase())?;
+                    candidates.iter().find_map(|cand| rates.get(cand).copied())
+                })
             })
-            .unwrap_or_default();
-        let bundled_layer = parse_curated(bundled_curated).unwrap_or_default();
-        let base_layer = models_dev
-            .and_then(|s| match parse_models_dev(s) {
-                Ok(layer) => Some(layer),
-                Err(err) => {
-                    log!("[pricing] ignoring invalid cached {BASE_CACHE}: {err:#}");
-                    None
-                }
-            })
-            .unwrap_or_default();
-        let fingerprint = compute_fingerprint(
-            local_overrides.unwrap_or(""),
-            remote_curated.unwrap_or(""),
-            bundled_curated,
-            models_dev.unwrap_or(""),
-        );
-        Self {
-            local_overrides: local_layer,
-            remote_curated: remote_layer,
-            bundled_curated: bundled_layer,
-            models_dev: base_layer,
-            fingerprint,
-        }
+            .filter(ModelRate::is_valid)
     }
 
-    /// Resolve all effective-dated catalog schedule entries for `(provider, model)`
-    /// from the highest-priority layer that matches.
-    pub fn schedules_for(&self, provider: &str, model: &str) -> Vec<ModelPriceEntry> {
-        let candidates = model_candidates(model);
-        if candidates.is_empty() {
-            return Vec::new();
-        }
-        let canon_provider = canonical_provider(provider);
-        for layer in
-            [&self.local_overrides, &self.remote_curated, &self.bundled_curated, &self.models_dev]
-        {
-            let matched = layer.match_entries(&canon_provider, &candidates);
-            if !matched.is_empty() {
-                return matched
-                    .into_iter()
-                    .map(|e| ModelPriceEntry {
-                        turn_id: None,
-                        model: model.to_owned(),
-                        effective_from: e.effective_from,
-                        rate: e.rate,
-                    })
-                    .collect();
-            }
-        }
-        Vec::new()
-    }
-
-    /// Look up the single effective rate for `(provider, model)` at `activity_at`.
-    pub fn lookup(
-        &self,
-        provider: &str,
-        model: &str,
-        activity_at: Option<u64>,
-    ) -> Option<ModelRate> {
-        let schedules = self.schedules_for(provider, model);
-        pick_effective_rate(&schedules, activity_at)
+    fn fingerprint(&self) -> String {
+        let tables = serde_json::to_string(&self.tables).unwrap_or_default();
+        compute_fingerprint(&[&tables, &self.models_dev_hash])
     }
 }
 
-fn pick_effective_rate(entries: &[ModelPriceEntry], activity_at: Option<u64>) -> Option<ModelRate> {
-    let mut best_le: Option<(u64, ModelRate)> = None;
-    let mut undated: Option<ModelRate> = None;
-    let mut earliest: Option<(u64, ModelRate)> = None;
-    let mut latest: Option<(u64, ModelRate)> = None;
-    for e in entries {
-        if !e.rate.is_valid() {
-            continue;
+/// `model` lowercased, then without a recognized suffix: an effort level,
+/// a date (`-20260514`, `-2026-05-14`), or both. Never any other hyphen:
+/// `gpt-4.1-mini` must not get `gpt-4.1`'s rate.
+fn candidates(model: &str) -> Vec<String> {
+    let base = model.trim().to_ascii_lowercase();
+    if base.is_empty() {
+        return Vec::new();
+    }
+    let mut out = vec![base.clone()];
+    let mut push = |cand: &str| {
+        if !cand.is_empty() && !out.iter().any(|c| c == cand) {
+            out.push(cand.to_owned());
         }
-        match e.effective_from {
-            None => {
-                if undated.is_none() {
-                    undated = Some(e.rate);
-                }
-            }
-            Some(from) => {
-                if earliest.is_none_or(|(cur, _)| from < cur) {
-                    earliest = Some((from, e.rate));
-                }
-                if latest.is_none_or(|(cur, _)| from >= cur) {
-                    latest = Some((from, e.rate));
-                }
-                if let Some(ts) = activity_at
-                    && from <= ts
-                    && best_le.is_none_or(|(cur, _)| from >= cur)
-                {
-                    best_le = Some((from, e.rate));
-                }
-            }
+    };
+    if let Some(rest) = strip_effort(&base) {
+        push(rest);
+        if let Some(rest) = strip_date(rest) {
+            push(rest);
         }
     }
-    if activity_at.is_some() {
-        best_le.map(|(_, r)| r).or(undated).or_else(|| earliest.map(|(_, r)| r))
-    } else {
-        latest.map(|(_, r)| r).or(undated)
+    if let Some(rest) = strip_date(&base) {
+        push(rest);
+        if let Some(rest) = strip_effort(rest) {
+            push(rest);
+        }
     }
+    out
+}
+
+fn strip_effort(model: &str) -> Option<&str> {
+    EFFORTS.iter().find_map(|e| {
+        model.strip_suffix(e).and_then(|rest| rest.strip_suffix('-')).filter(|r| !r.is_empty())
+    })
+}
+
+fn strip_date(model: &str) -> Option<&str> {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    // -YYYYMMDD
+    if let Some((rest, date)) = model.rsplit_once('-')
+        && date.len() == 8
+        && digits(date)
+        && !rest.is_empty()
+    {
+        return Some(rest);
+    }
+    // -YYYY-MM-DD
+    let mut parts = model.rsplitn(4, '-');
+    let (day, month, year, rest) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+    (day.len() == 2
+        && month.len() == 2
+        && year.len() == 4
+        && digits(day)
+        && digits(month)
+        && digits(year)
+        && !rest.is_empty())
+    .then_some(rest)
 }
 
 struct GlobalPricing {
-    catalog: RwLock<PricingCatalog>,
+    catalog: RwLock<Catalog>,
     revision: AtomicU64,
+    /// The fingerprint [`settle`] last acted on.
+    settled: RwLock<String>,
     data_dir: RwLock<Option<PathBuf>>,
 }
 
 static STATE: OnceLock<GlobalPricing> = OnceLock::new();
 
+/// Held over each read and write of [`TABLES_FILE`], with the snapshot
+/// taken under it: the last write is always of the newest tables.
+static TABLES_FILE_LOCK: Mutex<()> = Mutex::new(());
+
 fn state() -> &'static GlobalPricing {
     STATE.get_or_init(|| GlobalPricing {
-        catalog: RwLock::new(PricingCatalog::from_sources(None, None, BUNDLED_CURATED_JSON, None)),
+        catalog: RwLock::new(Catalog::default()),
         revision: AtomicU64::new(1),
+        settled: RwLock::new(String::new()),
         data_dir: RwLock::new(None),
     })
 }
 
-/// Initialize the pricing catalog synchronously from bundled data plus any
-/// cached remote catalogs and local overrides in `dir`.
+/// Load the cached announced tables and models.dev rates from `dir`.
 pub fn init(dir: &Path) {
     if let Ok(mut guard) = state().data_dir.write() {
         *guard = Some(dir.to_path_buf());
     }
-    let catalog = load_from_disk(dir);
-    replace_catalog(catalog);
+    let catalog = load(dir);
+    let fingerprint = catalog.fingerprint();
+    if let Ok(mut guard) = state().catalog.write() {
+        *guard = catalog;
+    }
+    if let Ok(mut guard) = state().settled.write() {
+        *guard = fingerprint;
+    }
 }
 
-/// Start background pricing services: initial DB backfill check, live file
-/// watch on `<data_dir>/pricing-overrides.json`, and daily ETag-cached remote
-/// refresh of `models.dev/api.json` + curated `pricing.json`.
+/// The price sources saved in `dir`: what providers last announced, and
+/// the cached models.dev list.
+fn load(dir: &Path) -> Catalog {
+    let guard = TABLES_FILE_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let tables: BTreeMap<String, Table> = read_opt_file(&dir.join(TABLES_FILE), MAX_BASE_BYTES)
+        .and_then(|text| match serde_json::from_str(&text) {
+            Ok(tables) => Some(tables),
+            Err(err) => {
+                log!("[pricing] ignoring invalid {TABLES_FILE}: {err}");
+                None
+            }
+        })
+        .unwrap_or_default();
+    drop(guard);
+    let (models_dev, models_dev_hash) = load_models_dev(dir);
+    Catalog { tables, models_dev, models_dev_hash }
+}
+
+/// Start background pricing work: reprice turns still missing a price if
+/// the sources changed since the database last looked, and refresh
+/// models.dev daily.
 pub fn start(cx: &mut App) {
     let dir = store::data_dir();
     if state().data_dir.read().ok().and_then(|g| g.clone()).is_none() {
         init(&dir);
     }
+    spawn_backfill(false, cx);
 
-    // 1. Backfill any missing_price / estimated turns if the loaded catalog is
-    //    newer than the database's stored pricing fingerprint.
-    spawn_backfill(cx);
-
-    // 2. Watch `<data_dir>/pricing-overrides.json` via FSEvents (zero polling).
-    let overrides = dir.join(OVERRIDES_FILE);
-    let dir_watch = dir.clone();
-    if let Err(err) = watcher::watch(
-        &overrides,
-        Scope::Path,
-        Rc::new(move |event, cx| {
-            if let Err(err) = event {
-                log!("[pricing] overrides watch failed: {err}");
-                return;
-            }
-            let dir = dir_watch.clone();
-            cx.spawn(async move |cx| {
-                let changed = cx
-                    .background_executor()
-                    .spawn(async move {
-                        let catalog = load_from_disk(&dir);
-                        replace_catalog(catalog)
-                    })
-                    .await;
-                if changed {
-                    cx.update(|cx| {
-                        interests::bump(Change::topic(Topic::Models), cx);
-                        spawn_backfill(cx);
-                    });
-                }
-            })
-            .detach();
-        }),
-        cx,
-    ) {
-        log!("[pricing] couldn't watch {}: {err}", overrides.display());
-    }
-
-    // 3. Daily background refresh of remote catalogs (unless disabled for tests).
     if std::env::var("HAL_PRICING_REFRESH").ok().as_deref() == Some("0") {
         return;
     }
@@ -405,12 +245,14 @@ pub fn start(cx: &mut App) {
         cx.background_executor().timer(first_delay).await;
         loop {
             let dir = dir.clone();
-            let changed = cx.background_executor().spawn(async move { refresh_remote(&dir) }).await;
-            if changed {
-                cx.update(|cx| {
-                    interests::bump(Change::topic(Topic::Models), cx);
-                    spawn_backfill(cx);
-                });
+            let fetched =
+                cx.background_executor().spawn(async move { refresh_models_dev(&dir) }).await;
+            if let Some((rates, hash)) = fetched {
+                if let Ok(mut guard) = state().catalog.write() {
+                    guard.models_dev = rates;
+                    guard.models_dev_hash = hash;
+                }
+                cx.update(settle);
             }
             cx.background_executor().timer(REFRESH_INTERVAL).await;
         }
@@ -418,16 +260,60 @@ pub fn start(cx: &mut App) {
     .detach();
 }
 
-fn spawn_backfill(cx: &mut App) {
+/// `provider` announced `table`: keep it (an empty one drops the
+/// provider's). Call [`settle`] afterwards, on the main thread.
+pub fn announce(provider: &str, table: Table) {
+    let Ok(mut guard) = state().catalog.write() else {
+        return;
+    };
+    if table == Table::default() {
+        guard.tables.remove(provider);
+    } else {
+        guard.tables.insert(provider.to_owned(), table);
+    }
+}
+
+/// Act on any change of the price sources since the last time: bump the
+/// revision and the models topic, save the announced tables, and reprice
+/// turns still missing a price, off the main thread.
+pub fn settle(cx: &mut App) {
+    let fingerprint = state().catalog.read().map(|c| c.fingerprint()).unwrap_or_default();
+    {
+        let Ok(mut settled) = state().settled.write() else {
+            return;
+        };
+        if *settled == fingerprint {
+            return;
+        }
+        *settled = fingerprint;
+    }
+    state().revision.fetch_add(1, Ordering::Relaxed);
+    interests::bump(Change::topic(Topic::Models), cx);
+    spawn_backfill(true, cx);
+}
+
+fn spawn_backfill(save_tables: bool, cx: &mut App) {
+    let dir = state().data_dir.read().ok().and_then(|g| g.clone());
     cx.spawn(async move |cx| {
         let updated = cx
             .background_executor()
-            .spawn(async move { store::database::backfill_pricing() })
+            .spawn(async move {
+                if save_tables && let Some(dir) = dir {
+                    let _guard =
+                        TABLES_FILE_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let tables =
+                        state().catalog.read().map(|c| c.tables.clone()).unwrap_or_default();
+                    if let Err(err) = write_json_atomic(&dir.join(TABLES_FILE), &tables) {
+                        log!("[pricing] couldn't save {TABLES_FILE}: {err:#}");
+                    }
+                }
+                store::database::backfill_pricing()
+            })
             .await;
         match updated {
             Ok(0) => {}
             Ok(n) => {
-                log!("[pricing] backfilled {n} thread(s) with updated pricing");
+                log!("[pricing] repriced {n} thread(s)");
                 cx.update(|cx| {
                     interests::bump(Change::topic(Topic::Models), cx);
                     crate::plugins::usage_cache::notify_if_changed(cx);
@@ -439,65 +325,143 @@ fn spawn_backfill(cx: &mut App) {
     .detach();
 }
 
-fn replace_catalog(catalog: PricingCatalog) -> bool {
-    let Ok(mut guard) = state().catalog.write() else {
-        return false;
-    };
-    if guard.fingerprint == catalog.fingerprint {
-        return false;
-    }
-    *guard = catalog;
-    drop(guard);
-    state().revision.fetch_add(1, Ordering::Relaxed);
-    true
-}
-
-/// Current monotonic pricing revision (increments whenever remote catalogs or
-/// local overrides change).
+/// Changes whenever the price sources do. Cheap.
 pub fn revision() -> u64 {
     state().revision.load(Ordering::Relaxed)
 }
 
-/// Fingerprint of the active merged pricing catalog.
+/// Fingerprint of the current price sources.
 pub fn fingerprint() -> String {
-    state().catalog.read().map(|c| c.fingerprint.clone()).unwrap_or_default()
+    state().catalog.read().map(|c| c.fingerprint()).unwrap_or_default()
 }
 
-/// Look up the single effective rate for `(provider, model)` at `activity_at`.
-pub fn lookup(provider: &str, model: &str, activity_at: Option<u64>) -> Option<ModelRate> {
-    state().catalog.read().ok().and_then(|c| c.lookup(provider, model, activity_at))
+/// `model`'s rate on `provider` now, if anything prices it.
+pub fn rate_for(provider: &str, model: &str) -> Option<ModelRate> {
+    state().catalog.read().ok().and_then(|c| c.rate(provider, model))
 }
 
-/// Resolve all catalog schedules for the unique `models` referenced by a thread.
-pub fn catalog_entries_for<'a>(
-    provider: &str,
-    models: impl IntoIterator<Item = &'a str>,
+/// A recorded turn, for [`thread_prices`].
+pub struct TurnPrices<'a> {
+    pub id: &'a str,
+    /// The provider it ran on (`None`: from before turns named one).
+    pub provider: Option<&'a str>,
+    /// The rates saved with it, by model.
+    pub saved: Vec<(&'a str, ModelRate)>,
+}
+
+/// The rates to price a thread's usage with: each recorded turn's saved
+/// rates, then today's rate for each model a recorded turn used without
+/// one (from the turn's own provider), all scoped to their turn. Usage
+/// outside recorded turns gets unscoped rates from `default_provider`,
+/// except for a model some recorded turn found no rate for: an unscoped
+/// rate would price that turn too.
+pub fn thread_prices<'a>(
+    default_provider: &str,
+    turns: &[TurnPrices<'a>],
+    used: impl IntoIterator<Item = (Option<&'a str>, &'a str)>,
 ) -> Vec<ModelPriceEntry> {
     let Ok(catalog) = state().catalog.read() else {
         return Vec::new();
     };
-    let mut seen: HashSet<&'a str> = HashSet::new();
+    prices_in(&catalog, default_provider, turns, used)
+}
+
+fn prices_in<'a>(
+    catalog: &Catalog,
+    default_provider: &str,
+    turns: &[TurnPrices<'a>],
+    used: impl IntoIterator<Item = (Option<&'a str>, &'a str)>,
+) -> Vec<ModelPriceEntry> {
+    let scoped = |turn: &str, model: &str, rate: ModelRate| ModelPriceEntry {
+        turn_id: Some(turn.to_owned()),
+        model: model.to_owned(),
+        effective_from: None,
+        rate,
+    };
     let mut out = Vec::new();
-    for model in models {
-        if model.is_empty() || !seen.insert(model) {
+    for turn in turns {
+        for (model, rate) in &turn.saved {
+            if rate.is_valid() {
+                out.push(scoped(turn.id, model, *rate));
+            }
+        }
+    }
+    let by_id: HashMap<&str, &TurnPrices<'_>> = turns.iter().map(|t| (t.id, t)).collect();
+    let mut seen: HashSet<(Option<&str>, String)> = HashSet::new();
+    let mut unpriced: HashSet<String> = HashSet::new();
+    let mut legacy: Vec<&str> = Vec::new();
+    for (turn_id, model) in used {
+        if model.is_empty() || !seen.insert((turn_id, model.to_ascii_lowercase())) {
             continue;
         }
-        out.extend(catalog.schedules_for(provider, model));
+        match turn_id.and_then(|id| by_id.get(id)) {
+            Some(turn) => {
+                if turn.saved.iter().any(|(m, r)| m.eq_ignore_ascii_case(model) && r.is_valid()) {
+                    continue;
+                }
+                match catalog.rate(turn.provider.unwrap_or(default_provider), model) {
+                    Some(rate) => out.push(scoped(turn.id, model, rate)),
+                    None => {
+                        unpriced.insert(model.to_ascii_lowercase());
+                    }
+                }
+            }
+            None => legacy.push(model),
+        }
+    }
+    for model in legacy {
+        if unpriced.contains(&model.to_ascii_lowercase()) {
+            continue;
+        }
+        if let Some(rate) = catalog.rate(default_provider, model) {
+            out.push(ModelPriceEntry {
+                turn_id: None,
+                model: model.to_owned(),
+                effective_from: None,
+                rate,
+            });
+        }
     }
     out
 }
 
-fn load_from_disk(dir: &Path) -> PricingCatalog {
-    let cache = dir.join(CACHE_DIR);
-    let local_overrides = read_opt_file(&dir.join(OVERRIDES_FILE), MAX_OVERLAY_BYTES);
-    let remote_curated = read_opt_file(&cache.join(CURATED_CACHE), MAX_OVERLAY_BYTES);
-    let models_dev = read_opt_file(&cache.join(BASE_CACHE), MAX_BASE_BYTES);
-    PricingCatalog::from_sources(
-        local_overrides.as_deref(),
-        remote_curated.as_deref(),
-        BUNDLED_CURATED_JSON,
-        models_dev.as_deref(),
-    )
+type ModelsDev = HashMap<String, HashMap<String, ModelRate>>;
+
+fn load_models_dev(dir: &Path) -> (ModelsDev, String) {
+    let Some(text) = read_opt_file(&dir.join(CACHE_DIR).join(BASE_CACHE), MAX_BASE_BYTES) else {
+        return (HashMap::new(), String::new());
+    };
+    match parse_models_dev(&text) {
+        Ok(rates) => (rates, compute_fingerprint(&[&text])),
+        Err(err) => {
+            log!("[pricing] ignoring invalid cached {BASE_CACHE}: {err:#}");
+            (HashMap::new(), String::new())
+        }
+    }
+}
+
+/// Fetch models.dev if the cached copy is a day old: its rates and
+/// fingerprint when they changed.
+fn refresh_models_dev(dir: &Path) -> Option<(ModelsDev, String)> {
+    let cache_dir = dir.join(CACHE_DIR);
+    let url = std::env::var("HAL_PRICING_BASE_URL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_BASE_URL.to_owned());
+    match fetch_cached(
+        &url,
+        &cache_dir.join(BASE_CACHE),
+        &cache_dir.join(BASE_META),
+        MAX_BASE_BYTES,
+        |text| parse_models_dev(text).map(|_| ()),
+    ) {
+        Ok(true) => Some(load_models_dev(dir)),
+        Ok(false) => None,
+        Err(err) => {
+            log!("[pricing] models.dev refresh skipped: {err:#}");
+            None
+        }
+    }
 }
 
 fn read_opt_file(path: &Path, max_bytes: usize) -> Option<String> {
@@ -516,45 +480,6 @@ struct CacheMeta {
     fetched_at: u64,
 }
 
-fn refresh_remote(dir: &Path) -> bool {
-    let cache_dir = dir.join(CACHE_DIR);
-    let base_url = std::env::var("HAL_PRICING_BASE_URL")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| DEFAULT_BASE_URL.to_owned());
-    let overlay_url = std::env::var("HAL_PRICING_OVERLAY_URL")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| format!("https://raw.githubusercontent.com/{REPO}/main/pricing.json"));
-
-    let mut any_updated = false;
-    match fetch_cached(
-        &base_url,
-        &cache_dir.join(BASE_CACHE),
-        &cache_dir.join(BASE_META),
-        MAX_BASE_BYTES,
-        |text| parse_models_dev(text).map(|_| ()),
-    ) {
-        Ok(updated) => any_updated |= updated,
-        Err(err) => log!("[pricing] models.dev refresh skipped: {err:#}"),
-    }
-    match fetch_cached(
-        &overlay_url,
-        &cache_dir.join(CURATED_CACHE),
-        &cache_dir.join(CURATED_META),
-        MAX_OVERLAY_BYTES,
-        |text| parse_curated(text).map(|_| ()),
-    ) {
-        Ok(updated) => any_updated |= updated,
-        Err(err) => log!("[pricing] curated overlay refresh skipped: {err:#}"),
-    }
-    if any_updated {
-        let catalog = load_from_disk(dir);
-        return replace_catalog(catalog);
-    }
-    false
-}
-
 fn fetch_cached(
     url: &str,
     data_path: &Path,
@@ -567,8 +492,7 @@ fn fetch_cached(
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default();
-    let force_now = std::env::var("HAL_PRICING_BASE_URL").is_ok()
-        || std::env::var("HAL_PRICING_OVERLAY_URL").is_ok();
+    let force_now = std::env::var("HAL_PRICING_BASE_URL").is_ok();
     if !force_now
         && data_path.is_file()
         && now.saturating_sub(meta.fetched_at) < REFRESH_INTERVAL.as_secs()
@@ -635,89 +559,27 @@ fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-#[derive(Deserialize)]
-struct CuratedFile {
-    #[serde(default)]
-    models: Vec<CuratedEntry>,
-}
-
-#[derive(Deserialize)]
-struct CuratedEntry {
-    #[serde(default)]
-    provider: Option<String>,
-    model: String,
-    #[serde(default)]
-    aliases: Vec<String>,
-    #[serde(default)]
-    effective_from: Option<String>,
-    #[serde(alias = "input")]
-    input_per_m: f64,
-    #[serde(alias = "output")]
-    output_per_m: f64,
-    #[serde(default, alias = "cache_read")]
-    cache_read_per_m: Option<f64>,
-    #[serde(default, alias = "cache_write")]
-    cache_write_5m_per_m: Option<f64>,
-    #[serde(default)]
-    cache_write_1h_per_m: Option<f64>,
-}
-
-fn parse_curated(text: &str) -> Result<CatalogLayer> {
-    let parsed: CuratedFile = serde_json::from_str(text).context("parsing curated pricing JSON")?;
-    let mut layer = CatalogLayer::default();
-    for item in parsed.models {
-        let model = normalize_model_id(&item.model);
-        if model.is_empty() {
-            continue;
-        }
-        let rate = ModelRate {
-            input_per_m: item.input_per_m,
-            output_per_m: item.output_per_m,
-            cache_read_per_m: item.cache_read_per_m,
-            cache_write_5m_per_m: item.cache_write_5m_per_m,
-            cache_write_1h_per_m: item.cache_write_1h_per_m,
-        };
-        if !rate.is_valid() {
-            continue;
-        }
-        let effective_from = item.effective_from.as_deref().and_then(parse_ymd_utc);
-        let provider = item.provider.as_deref().map(canonical_provider).filter(|p| !p.is_empty());
-        let aliases =
-            item.aliases.iter().map(|a| normalize_model_id(a)).filter(|a| !a.is_empty()).collect();
-        layer.push(CatalogEntry {
-            provider,
-            model,
-            aliases,
-            effective_from,
-            rate,
-            provider_rank: 0,
-        });
-    }
-    Ok(layer)
-}
-
-fn parse_models_dev(text: &str) -> Result<CatalogLayer> {
+fn parse_models_dev(text: &str) -> Result<ModelsDev> {
     let root: Value = serde_json::from_str(text).context("parsing models.dev JSON")?;
-    let providers = root
+    let vendors = root
         .get("providers")
         .and_then(Value::as_object)
         .or_else(|| root.as_object())
         .context("expected object in models.dev JSON")?;
-    let mut layer = CatalogLayer::default();
-    for (prov_key, prov_val) in providers {
-        let Some(models) = prov_val.get("models").and_then(Value::as_object) else {
+    let mut out: ModelsDev = HashMap::new();
+    for (vendor, val) in vendors {
+        let Some(models) = val.get("models").and_then(Value::as_object) else {
             continue;
         };
-        let canon_prov = canonical_provider(prov_key);
-        let rank = provider_rank(&canon_prov);
-        for (model_key, model_val) in models {
-            let Some(cost) = model_val.get("cost").and_then(Value::as_object) else {
+        let rates = out.entry(vendor.to_ascii_lowercase()).or_default();
+        for (model, val) in models {
+            let Some(cost) = val.get("cost").and_then(Value::as_object) else {
                 continue;
             };
-            let Some(input_per_m) = cost.get("input").and_then(Value::as_f64) else {
-                continue;
-            };
-            let Some(output_per_m) = cost.get("output").and_then(Value::as_f64) else {
+            let (Some(input_per_m), Some(output_per_m)) = (
+                cost.get("input").and_then(Value::as_f64),
+                cost.get("output").and_then(Value::as_f64),
+            ) else {
                 continue;
             };
             let rate = ModelRate {
@@ -727,182 +589,20 @@ fn parse_models_dev(text: &str) -> Result<CatalogLayer> {
                 cache_write_5m_per_m: cost.get("cache_write").and_then(Value::as_f64),
                 cache_write_1h_per_m: cost.get("cache_write_1h").and_then(Value::as_f64),
             };
-            if !rate.is_valid() {
-                continue;
+            if rate.is_valid() && !model.is_empty() {
+                rates.insert(model.to_ascii_lowercase(), rate);
             }
-            let model = normalize_model_id(model_key);
-            if model.is_empty() {
-                continue;
-            }
-            layer.push(CatalogEntry {
-                provider: Some(canon_prov.clone()),
-                model,
-                aliases: Vec::new(),
-                effective_from: None,
-                rate,
-                provider_rank: rank,
-            });
         }
     }
-    Ok(layer)
+    Ok(out)
 }
 
-fn provider_rank(canon_provider: &str) -> u8 {
-    PREFERRED_PROVIDERS
-        .iter()
-        .position(|&p| p == canon_provider)
-        .map_or(u8::MAX, |ix| u8::try_from(ix).unwrap_or(u8::MAX))
-}
-
-fn canonical_provider(provider: &str) -> String {
-    match provider.trim().to_ascii_lowercase().as_str() {
-        "hal.codex" | "openai" | "codex" => "openai".into(),
-        "hal.antigravity" | "google" | "google-vertex" | "gemini" | "antigravity" => {
-            "google".into()
-        }
-        "hal.claude" | "anthropic" | "claude" => "anthropic".into(),
-        "hal.local" | "local" | "ollama" | "lmstudio" => "local".into(),
-        other => other.to_owned(),
-    }
-}
-
-fn normalize_model_id(raw: &str) -> String {
-    let mut s = raw.trim().to_ascii_lowercase();
-    for prefix in [
-        "hal.codex:",
-        "hal.antigravity:",
-        "hal.claude:",
-        "hal.local:",
-        "openai/",
-        "anthropic/",
-        "google/",
-        "google-vertex/",
-        "models/",
-    ] {
-        if let Some(rest) = s.strip_prefix(prefix) {
-            s = rest.to_owned();
-        }
-    }
-    s
-}
-
-fn model_candidates(raw: &str) -> Vec<String> {
-    let base = normalize_model_id(raw);
-    if base.is_empty() {
-        return Vec::new();
-    }
-    let mut out = vec![base.clone()];
-    let mut push_unique = |cand: String| {
-        if !cand.is_empty() && !out.contains(&cand) {
-            out.push(cand);
-        }
-    };
-    if let Some(no_effort) = strip_effort_suffix(&base) {
-        push_unique(no_effort.to_owned());
-        if let Some(no_date) = strip_date_or_tag_suffix(no_effort) {
-            push_unique(no_date.to_owned());
-        }
-    }
-    if let Some(no_date) = strip_date_or_tag_suffix(&base) {
-        push_unique(no_date.to_owned());
-        if let Some(no_effort) = strip_effort_suffix(no_date) {
-            push_unique(no_effort.to_owned());
-        }
-    }
-    out
-}
-
-fn strip_effort_suffix(model: &str) -> Option<&str> {
-    for suffix in ["-xhigh", "-high", "-medium", "-low", "-minimal", "-max"] {
-        if let Some(rest) = model.strip_suffix(suffix)
-            && !rest.is_empty()
-        {
-            return Some(rest);
-        }
-    }
-    None
-}
-
-fn strip_date_or_tag_suffix(model: &str) -> Option<&str> {
-    for suffix in ["-latest", "-preview"] {
-        if let Some(rest) = model.strip_suffix(suffix)
-            && !rest.is_empty()
-        {
-            return Some(rest);
-        }
-    }
-    let bytes = model.as_bytes();
-    // -YYYYMMDD
-    if bytes.len() > 9
-        && bytes[bytes.len() - 9] == b'-'
-        && bytes[bytes.len() - 8..].iter().all(u8::is_ascii_digit)
-    {
-        return model.get(..bytes.len() - 9);
-    }
-    // -YYYY-MM-DD
-    if bytes.len() > 11
-        && bytes[bytes.len() - 11] == b'-'
-        && bytes[bytes.len() - 6] == b'-'
-        && bytes[bytes.len() - 3] == b'-'
-        && bytes[bytes.len() - 10..bytes.len() - 6].iter().all(u8::is_ascii_digit)
-        && bytes[bytes.len() - 5..bytes.len() - 3].iter().all(u8::is_ascii_digit)
-        && bytes[bytes.len() - 2..].iter().all(u8::is_ascii_digit)
-    {
-        return model.get(..bytes.len() - 11);
-    }
-    None
-}
-
-fn parse_ascii_u32(bytes: &[u8]) -> Option<u32> {
-    let mut val = 0u32;
-    for &b in bytes {
-        if !b.is_ascii_digit() {
-            return None;
-        }
-        val = val.checked_mul(10)?.checked_add(u32::from(b - b'0'))?;
-    }
-    Some(val)
-}
-
-/// Parse `YYYY-MM-DD` to UTC midnight Unix seconds (Howard Hinnant algorithm).
-pub fn parse_ymd_utc(s: &str) -> Option<u64> {
-    let b = s.as_bytes();
-    if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
-        return None;
-    }
-    let y = i64::from(parse_ascii_u32(&b[0..4])?);
-    let m = parse_ascii_u32(&b[5..7])?;
-    let d = parse_ascii_u32(&b[8..10])?;
-    if y < 1970 || !(1..=12).contains(&m) || d == 0 || d > days_in_month(y, m) {
-        return None;
-    }
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = y.div_euclid(400);
-    let yoe = y.rem_euclid(400) as u64;
-    let mp = u64::from(if m > 2 { m - 3 } else { m + 9 });
-    let doy = (153 * mp + 2) / 5 + u64::from(d) - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + i64::try_from(doe).ok()? - 719_468;
-    u64::try_from(days).ok()?.checked_mul(86_400)
-}
-
-fn days_in_month(y: i64, m: u32) -> u32 {
-    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
-    match m {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 if leap => 29,
-        2 => 28,
-        _ => 0,
-    }
-}
-
-fn compute_fingerprint(a: &str, b: &str, c: &str, d: &str) -> String {
+fn compute_fingerprint(parts: &[&str]) -> String {
     // Two independent 64-bit FNV-1a passes -> 128-bit hex digest (zero deps).
     const PRIME: u64 = 0x0000_0100_0000_01b3;
     let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
     let mut h2: u64 = 0x8422_2325_cbf2_9ce4;
-    for part in ["pricing-v1", a, b, c, d] {
+    for part in std::iter::once("pricing-v2").chain(parts.iter().copied()) {
         for &byte in part.as_bytes() {
             h1 ^= u64::from(byte);
             h1 = h1.wrapping_mul(PRIME);
@@ -918,83 +618,178 @@ fn compute_fingerprint(a: &str, b: &str, c: &str, d: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent::protocol::{ProviderInfo, Rate};
 
-    #[test]
-    fn bundled_pricing_json_parses_and_resolves_codex_and_gemini() {
-        let cat = PricingCatalog::from_sources(None, None, BUNDLED_CURATED_JSON, None);
-        let codex = cat.lookup("hal.codex", "gpt-5.3-codex", parse_ymd_utc("2026-06-01")).unwrap();
-        assert!((codex.input_per_m - 1.75).abs() < 1e-9);
-        assert!((codex.output_per_m - 14.0).abs() < 1e-9);
-        assert_eq!(codex.cache_read_per_m, Some(0.175));
+    fn price(model: &str, variants: &[&str], input: f64) -> ModelPrice {
+        ModelPrice {
+            model: model.into(),
+            rate: Rate { input_per_m: input, output_per_m: input * 4., ..Default::default() },
+            variants: variants.iter().map(|v| (*v).to_owned()).collect(),
+        }
+    }
 
-        let gemini = cat
-            .lookup("hal.antigravity", "gemini-2.5-pro-high", parse_ymd_utc("2026-06-01"))
-            .unwrap();
-        assert!((gemini.input_per_m - 1.25).abs() < 1e-9);
-        assert!((gemini.output_per_m - 10.0).abs() < 1e-9);
+    fn catalog(tables: &[(&str, Table)], models_dev: Option<&str>) -> Catalog {
+        Catalog {
+            tables: tables.iter().map(|(id, t)| ((*id).to_owned(), t.clone())).collect(),
+            models_dev: models_dev.map(|s| parse_models_dev(s).unwrap()).unwrap_or_default(),
+            models_dev_hash: String::new(),
+        }
+    }
 
-        // Antigravity running a Claude model resolves cross-provider.
-        let claude_on_ag = cat
-            .lookup("hal.antigravity", "claude-opus-4-6-20260514", parse_ymd_utc("2026-06-01"))
-            .unwrap();
-        assert!((claude_on_ag.input_per_m - 5.0).abs() < 1e-9);
-        assert_eq!(claude_on_ag.cache_write_1h_per_m, Some(10.0));
+    fn codex() -> Table {
+        Table {
+            prices: vec![
+                price("gpt-5.3-codex", &[], 1.75),
+                price("gpt-5.1-codex", &["gpt-5.1"], 1.25),
+                price("gpt-4.1", &[], 2.0),
+            ],
+            models_dev: vec!["openai".into()],
+        }
+    }
+
+    const MODELS_DEV: &str = r#"{
+        "openai": {"models": {"gpt-4.1-mini": {"cost": {"input": 0.4, "output": 1.6, "cache_read": 0.1}}}},
+        "anthropic": {"models": {"claude-opus-9": {"cost": {"input": 9.0, "output": 45.0}}}}
+    }"#;
+
+    fn input(c: &Catalog, provider: &str, model: &str) -> Option<f64> {
+        c.rate(provider, model).map(|r| r.input_per_m)
     }
 
     #[test]
-    fn layer_priority_effective_dates_and_models_dev_merge() {
-        let models_dev = r#"{
-            "openrouter": {
-                "models": {
-                    "gpt-6-demo": {"cost": {"input": 99.0, "output": 99.0}}
-                }
+    fn matches_exact_ids_variants_and_recognized_suffixes_only() {
+        let c = catalog(&[("hal.codex", codex())], None);
+        assert_eq!(input(&c, "hal.codex", "gpt-5.3-codex"), Some(1.75));
+        assert_eq!(input(&c, "hal.codex", "GPT-5.3-Codex"), Some(1.75));
+        assert_eq!(input(&c, "hal.codex", "gpt-5.1"), Some(1.25));
+        // A date, an effort level, or both.
+        assert_eq!(input(&c, "hal.codex", "gpt-5.3-codex-20260514"), Some(1.75));
+        assert_eq!(input(&c, "hal.codex", "gpt-5.3-codex-2026-05-14"), Some(1.75));
+        assert_eq!(input(&c, "hal.codex", "gpt-5.3-codex-high"), Some(1.75));
+        assert_eq!(input(&c, "hal.codex", "gpt-5.3-codex-20260514-low"), Some(1.75));
+        // A sibling isn't a suffix: no rate rather than a wrong one.
+        assert_eq!(input(&c, "hal.codex", "gpt-4.1-mini"), None);
+        assert_eq!(input(&c, "hal.codex", "gpt-5.3-codex-spark"), None);
+        // Another provider, or one that announced nothing, prices nothing.
+        assert_eq!(input(&c, "hal.antigravity", "gpt-5.3-codex"), None);
+        assert_eq!(input(&c, "hal.codex", ""), None);
+    }
+
+    #[test]
+    fn models_dev_fills_in_only_under_the_providers_vendors() {
+        let claude = Table { prices: Vec::new(), models_dev: vec!["anthropic".into()] };
+        let c = catalog(&[("hal.codex", codex()), ("hal.claude", claude)], Some(MODELS_DEV));
+        assert_eq!(input(&c, "hal.codex", "gpt-4.1-mini"), Some(0.4));
+        assert_eq!(input(&c, "hal.claude", "claude-opus-9-20261101"), Some(9.0));
+        // Not under its vendors: OpenAI's model isn't Claude's.
+        assert_eq!(input(&c, "hal.claude", "gpt-4.1-mini"), None);
+        // The announced price wins over models.dev.
+        let mut cheap = codex();
+        cheap.prices.push(price("gpt-4.1-mini", &[], 0.2));
+        let c = catalog(&[("hal.codex", cheap)], Some(MODELS_DEV));
+        assert_eq!(input(&c, "hal.codex", "gpt-4.1-mini"), Some(0.2));
+    }
+
+    fn saved(input: f64) -> ModelRate {
+        ModelRate { input_per_m: input, output_per_m: 1., ..Default::default() }
+    }
+
+    #[test]
+    fn saved_rates_win_and_turns_price_by_their_own_provider() {
+        let c = catalog(&[("hal.codex", codex()), ("hal.other", Table::default())], None);
+        let turns = [
+            TurnPrices {
+                id: "t1",
+                provider: Some("hal.codex"),
+                saved: vec![("gpt-5.3-codex", saved(0.5))],
             },
-            "openai": {
-                "models": {
-                    "gpt-6-demo": {"cost": {"input": 2.0, "output": 8.0, "cache_read": 0.2}}
-                }
-            }
-        }"#;
-        let curated = r#"{
-            "version": 1,
-            "models": [
-                {"provider": "hal.codex", "model": "gpt-6-dated", "effective_from": "2026-01-01", "input_per_m": 4.0, "output_per_m": 16.0},
-                {"provider": "hal.codex", "model": "gpt-6-dated", "effective_from": "2026-06-01", "input_per_m": 2.0, "output_per_m": 8.0}
-            ]
-        }"#;
-        let overrides = r#"{
-            "models": [
-                {"model": "gpt-6-demo", "input_per_m": 1.5, "output_per_m": 6.0, "cache_read_per_m": 0.15}
-            ]
-        }"#;
-
-        // Without overrides, first-party openai beats openrouter in models.dev.
-        let base_only = PricingCatalog::from_sources(None, Some(curated), "{}", Some(models_dev));
-        let demo = base_only.lookup("hal.codex", "gpt-6-demo", None).unwrap();
-        assert!((demo.input_per_m - 2.0).abs() < 1e-9);
-
-        // Effective dates select the right historical schedule.
-        let mar =
-            base_only.lookup("hal.codex", "gpt-6-dated", parse_ymd_utc("2026-03-15")).unwrap();
-        assert!((mar.input_per_m - 4.0).abs() < 1e-9);
-        let jul =
-            base_only.lookup("hal.codex", "gpt-6-dated", parse_ymd_utc("2026-07-15")).unwrap();
-        assert!((jul.input_per_m - 2.0).abs() < 1e-9);
-
-        // Local overrides beat everything.
-        let with_override =
-            PricingCatalog::from_sources(Some(overrides), Some(curated), "{}", Some(models_dev));
-        let overridden = with_override.lookup("hal.codex", "gpt-6-demo", None).unwrap();
-        assert!((overridden.input_per_m - 1.5).abs() < 1e-9);
+            TurnPrices { id: "t2", provider: Some("hal.codex"), saved: Vec::new() },
+            // Handed over: same model, a provider without a price.
+            TurnPrices { id: "t3", provider: Some("hal.other"), saved: Vec::new() },
+        ];
+        let used = [
+            (Some("t1"), "gpt-5.3-codex"),
+            (Some("t2"), "gpt-5.3-codex"),
+            (Some("t3"), "gpt-5.3-codex"),
+        ];
+        let out = prices_in(&c, "hal.other", &turns, used);
+        let of = |turn: &str| {
+            out.iter().find(|e| e.turn_id.as_deref() == Some(turn)).map(|e| e.rate.input_per_m)
+        };
+        assert_eq!(of("t1"), Some(0.5), "saved, not today's 1.75");
+        assert_eq!(of("t2"), Some(1.75), "no saved rate: today's, from its provider");
+        assert_eq!(of("t3"), None);
+        assert_eq!(out.len(), 2, "{out:?}");
     }
 
     #[test]
-    fn parses_civil_dates_and_rejects_invalid_inputs() {
-        assert_eq!(parse_ymd_utc("1970-01-01"), Some(0));
-        assert_eq!(parse_ymd_utc("2026-01-01"), Some(1_767_225_600));
-        assert_eq!(parse_ymd_utc("2024-02-29"), Some(1_709_164_800));
-        assert_eq!(parse_ymd_utc("2025-02-29"), None);
-        assert_eq!(parse_ymd_utc("2026-13-01"), None);
-        assert_eq!(parse_ymd_utc("bad"), None);
+    fn usage_outside_recorded_turns_is_priced_unscoped_without_leaking() {
+        let c = catalog(&[("hal.codex", codex()), ("hal.other", Table::default())], None);
+        // Legacy usage (no recorded turn) on the thread's provider.
+        let out =
+            prices_in(&c, "hal.codex", &[], [(None, "gpt-5.3-codex"), (None, "gpt-4.1-mini")]);
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert_eq!(out[0].turn_id, None);
+        assert_eq!(out[0].model, "gpt-5.3-codex");
+        // A recorded turn found no rate for the model: no unscoped rate for it,
+        // which the reconciler would apply to that turn too.
+        let turns = [TurnPrices { id: "t1", provider: Some("hal.other"), saved: Vec::new() }];
+        let out = prices_in(
+            &c,
+            "hal.codex",
+            &turns,
+            [(Some("t1"), "gpt-5.3-codex"), (None, "gpt-5.3-codex")],
+        );
+        assert!(out.is_empty(), "{out:?}");
+        // Nothing priced at all: nothing, so no cost rather than a wrong one.
+        assert!(
+            prices_in(&Catalog::default(), "hal.codex", &[], [(None, "gpt-5.3-codex")]).is_empty()
+        );
+    }
+
+    #[test]
+    fn a_provider_that_announces_no_prices_still_parses() {
+        let old: ProviderInfo = serde_json::from_str(r#"{"name": "Old", "models": []}"#).unwrap();
+        assert!(old.prices.is_empty() && old.models_dev.is_empty());
+        // The SDK writes missing cache rates and variants as null and [].
+        let sdk: ProviderInfo = serde_json::from_str(
+            r#"{"name": "New", "models_dev": ["openai"], "prices": [{"model": "m", "variants": [],
+                "rate": {"input_per_m": 1.0, "output_per_m": 2.0, "cache_read_per_m": null,
+                         "cache_write_5m_per_m": null, "cache_write_1h_per_m": 0.5}}]}"#,
+        )
+        .unwrap();
+        assert_eq!(sdk.prices[0].rate.cache_write_1h_per_m, Some(0.5));
+        assert_eq!(sdk.prices[0].rate.cache_read_per_m, None);
+    }
+
+    #[test]
+    fn a_cold_launch_prices_from_the_saved_tables_alone() {
+        let dir = std::env::temp_dir().join(format!("hal-pricing-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(dir.join(CACHE_DIR)).unwrap();
+        // Neither a saved table nor models.dev: nothing is priced.
+        assert_eq!(input(&load(&dir), "hal.codex", "gpt-5.3-codex"), None);
+        // Saved by an earlier launch; the plugin is off or not loaded yet.
+        let tables = BTreeMap::from([("hal.codex".to_owned(), codex())]);
+        write_json_atomic(&dir.join(TABLES_FILE), &tables).unwrap();
+        fs::write(dir.join(CACHE_DIR).join(BASE_CACHE), MODELS_DEV).unwrap();
+        let c = load(&dir);
+        assert_eq!(input(&c, "hal.codex", "gpt-5.3-codex"), Some(1.75));
+        assert_eq!(input(&c, "hal.codex", "gpt-4.1-mini"), Some(0.4));
+        // A broken file is ignored, not fatal.
+        fs::write(dir.join(TABLES_FILE), "not json").unwrap();
+        assert_eq!(input(&load(&dir), "hal.codex", "gpt-5.3-codex"), None);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_fingerprint_follows_tables_and_models_dev() {
+        let a = catalog(&[("hal.codex", codex())], None);
+        let mut b = a.clone();
+        assert_eq!(a.fingerprint(), b.fingerprint());
+        b.tables.get_mut("hal.codex").unwrap().prices[0].rate.input_per_m = 9.;
+        assert_ne!(a.fingerprint(), b.fingerprint());
+        let mut c = a.clone();
+        c.models_dev_hash = "x".into();
+        assert_ne!(a.fingerprint(), c.fingerprint());
     }
 }

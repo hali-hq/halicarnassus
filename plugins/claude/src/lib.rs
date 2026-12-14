@@ -12,6 +12,7 @@
 mod accounts;
 mod hal_settings;
 mod imports;
+mod prices;
 mod protocol;
 mod provider;
 mod session_copy;

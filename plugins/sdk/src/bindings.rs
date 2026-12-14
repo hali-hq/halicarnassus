@@ -13393,8 +13393,8 @@ pub mod hal {
                         .finish()
                 }
             }
-            /// Per-million-token USD pricing for a model (from the active pricing catalog
-            /// or snapshotted on a completed turn).
+            /// Per-million-token USD pricing for a model (announced by its provider,
+            /// from models.dev, or saved with a completed turn).
             #[repr(C)]
             #[derive(Clone, Copy)]
             pub struct ModelRate {
@@ -13421,11 +13421,11 @@ pub mod hal {
             /// A pricing schedule entry for a model referenced in a thread.
             #[derive(Clone)]
             pub struct ThreadModelPrice {
-                /// When set, scopes a snapshotted rate to that turn ID; `none` applies
-                /// as a catalog fallback matched by `effective-from`.
+                /// When set, the rate applies to that turn only; `none` applies to
+                /// usage outside recorded turns.
                 pub turn_id: ::core::option::Option<_rt::String>,
                 pub model: _rt::String,
-                /// Optional UTC midnight Unix seconds when this schedule took effect.
+                /// Always `none` now; kept for older readers.
                 pub effective_from: ::core::option::Option<u64>,
                 pub rate: ModelRate,
             }
@@ -20656,8 +20656,8 @@ pub mod hal {
                 }
             }
             #[allow(unused_unsafe, clippy::all)]
-            /// Monotonic pricing catalog revision; changes when remote catalogs or
-            /// local overrides update. Cheap to call.
+            /// Changes when a provider announces new prices or models.dev changes.
+            /// Cheap to call.
             #[allow(async_fn_in_trait)]
             pub fn pricing_revision() -> u64 {
                 unsafe {
@@ -20671,8 +20671,8 @@ pub mod hal {
                 }
             }
             #[allow(unused_unsafe, clippy::all)]
-            /// Effective per-million-token rates for every model referenced by `thread`
-            /// (snapshotted turn rates plus active catalog schedules).
+            /// Rates for every model `thread` used: saved turn rates first, then
+            /// today's rates from each turn's provider.
             #[allow(async_fn_in_trait)]
             pub fn thread_model_prices(thread: &str) -> _rt::Vec<ThreadModelPrice> {
                 unsafe {

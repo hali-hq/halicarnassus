@@ -710,7 +710,7 @@ fn kpi_strip(t: &UsageTotals, show_tokens: bool) -> El {
     } else {
         format!("{} turns measured", format_count(t.usd_measured_turns))
     };
-    let saved_color = if t.saved_usd < 0. { "danger" } else { "success" };
+    let (saved, saved_color) = total_saved(t);
     let saved_sub = match hit_rate {
         Some(r) => format!("{:.0}% cache hit rate", r * 100.),
         None => "no prompt cache".into(),
@@ -756,14 +756,8 @@ fn kpi_strip(t: &UsageTotals, show_tokens: bool) -> El {
         .flex_row()
         .flex_wrap()
         .gap(8.)
-        .child(metric("Total cost", format_usd(t.cost_usd, est), cost_sub, "text", !show_tokens))
-        .child(metric(
-            "Saved by cache",
-            format_usd(t.saved_usd, est),
-            saved_sub,
-            saved_color,
-            false,
-        ))
+        .child(metric("Total cost", format_total_usd(t), cost_sub, "text", !show_tokens))
+        .child(metric("Saved by cache", saved, saved_sub, saved_color, false))
         .child(metric(
             "Total tokens",
             format_tokens_big(t.total_tokens),
@@ -1536,6 +1530,16 @@ pub(crate) fn build_donut_chart(data: &UsageOverviewData, ctx: &OverviewCtx<'_>)
         scene = scene.shape(
             VectorCircle::new(cx, cy, (outer_r + inner_r) / 2.).stroke("border", outer_r - inner_r),
         );
+        if !ctx.show_tokens {
+            // A dash when nothing has a cost, as the Total cost tile says.
+            scene = scene.shape(
+                VectorText::new(cx, cy, format_total_usd(&data.totals), 12.)
+                    .color("text-muted")
+                    .weight(Weight::Semibold)
+                    .mono()
+                    .center(),
+            );
+        }
         return scene;
     }
 
@@ -1562,7 +1566,7 @@ pub(crate) fn build_donut_chart(data: &UsageOverviewData, ctx: &OverviewCtx<'_>)
     let center_text = if ctx.show_tokens {
         format_tokens_big(data.totals.total_tokens)
     } else {
-        format_usd(data.totals.cost_usd, data.totals.estimated_usd_turns > 0)
+        format_total_usd(&data.totals)
     };
     let center_size = if center_text.len() >= 9 { 10.5 } else { 12. };
     scene = scene.shape(
@@ -1717,6 +1721,27 @@ pub fn format_tokens_big(n: u64) -> String {
     }
 }
 
+/// The totals' cost, or a dash when no turn in them has one: nothing priced
+/// them, which isn't a cost of $0.
+pub(crate) fn format_total_usd(t: &UsageTotals) -> String {
+    if t.usd_measured_turns == 0 && t.cost_usd == 0. {
+        "—".into()
+    } else {
+        format_usd(t.cost_usd, t.estimated_usd_turns > 0)
+    }
+}
+
+/// What the cache saved in the totals, and its colour: a dash when no turn
+/// in them has a cost, as for [`format_total_usd`].
+pub(crate) fn total_saved(t: &UsageTotals) -> (String, &'static str) {
+    if t.usd_measured_turns == 0 && t.saved_usd == 0. {
+        ("—".into(), "text-muted")
+    } else {
+        let color = if t.saved_usd < 0. { "danger" } else { "success" };
+        (format_usd(t.saved_usd, t.estimated_usd_turns > 0), color)
+    }
+}
+
 pub(crate) fn format_usd(usd: f64, estimated: bool) -> String {
     let base = if usd.abs() >= 1000. {
         let cents = (usd.abs() * 100.).round().max(0.) as u64;
@@ -1845,6 +1870,40 @@ pub(crate) fn format_model_name(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn totals(measured: u64, cost: f64, saved: f64) -> UsageTotals {
+        UsageTotals {
+            turns: 1,
+            threads: 1,
+            tokens_measured_turns: 1,
+            usd_measured_turns: measured,
+            estimated_usd_turns: 0,
+            input_tokens: 0,
+            output_tokens: 0,
+            cache_read_tokens: 0,
+            cache_written_5m_tokens: 0,
+            cache_written_1h_tokens: 0,
+            total_tokens: 0,
+            cost_usd: cost,
+            main_cost_usd: cost,
+            sub_cost_usd: 0.,
+            saved_usd: saved,
+            request_count: 0,
+            tool_call_count: 0,
+        }
+    }
+
+    #[test]
+    fn no_cost_is_a_dash_and_a_reported_zero_is_zero() {
+        // Nothing priced or reported.
+        assert_eq!(format_total_usd(&totals(0, 0., 0.)), "—");
+        assert_eq!(total_saved(&totals(0, 0., 0.)), ("—".to_owned(), "text-muted"));
+        // A reported $0 is a cost.
+        assert_ne!(format_total_usd(&totals(1, 0., 0.)), "—");
+        assert_eq!(total_saved(&totals(1, 0., 0.)).1, "success");
+        // A partial (interrupted) turn with a cost isn't measured, but has one.
+        assert_ne!(format_total_usd(&totals(0, 0.5, 0.1)), "—");
+    }
 
     fn empty_data(buckets: Vec<UsageBucketRow>) -> UsageOverviewData {
         UsageOverviewData {

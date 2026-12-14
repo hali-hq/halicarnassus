@@ -552,6 +552,50 @@ pub struct ProviderInfo {
     /// sign-in and any other interactive screen of its CLI. Kept only from
     /// built-in plugins.
     pub sign_in: Vec<Vec<String>>,
+    /// What it charges per model, for turns that report no cost: keyed by
+    /// the model id a turn records (see [`crate::pricing`]).
+    pub prices: Vec<ModelPrice>,
+    /// The models.dev vendors (`openai`, `anthropic`, …) to look up a
+    /// model it doesn't price in. Empty: none.
+    pub models_dev: Vec<String>,
+}
+
+/// A provider's price for one model (`ProviderInfo::prices`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ModelPrice {
+    /// The model id a turn records, e.g. `gpt-5.3-codex`.
+    pub model: String,
+    pub rate: Rate,
+    /// Other ids that cost the same (exact, not prefixes).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub variants: Vec<String>,
+}
+
+/// USD per million tokens.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Rate {
+    pub input_per_m: f64,
+    pub output_per_m: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_read_per_m: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_write_5m_per_m: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_write_1h_per_m: Option<f64>,
+}
+
+impl From<Rate> for crate::turn_usage::ModelRate {
+    fn from(r: Rate) -> Self {
+        Self {
+            input_per_m: r.input_per_m,
+            output_per_m: r.output_per_m,
+            cache_read_per_m: r.cache_read_per_m,
+            cache_write_5m_per_m: r.cache_write_5m_per_m,
+            cache_write_1h_per_m: r.cache_write_1h_per_m,
+        }
+    }
 }
 
 /// How a provider plugin is asked to make a session resumable on an account

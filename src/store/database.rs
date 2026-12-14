@@ -1058,7 +1058,7 @@ fn reconcile_input_from_rows(
 }
 
 #[cfg(test)]
-pub(super) fn reconcile_input(
+pub(crate) fn reconcile_input(
     thread_id: &str,
     metadata: &Value,
     items: &[Value],
@@ -1074,47 +1074,42 @@ fn parse_and_resolve_prices(
     requests: &[crate::turn_usage::RequestInput],
     summaries: &[crate::turn_usage::TurnSummaryInput],
 ) -> Vec<crate::turn_usage::ModelPriceEntry> {
-    let mut prices = Vec::new();
-    if let Some(turns) = metadata.get("turns").and_then(Value::as_array) {
-        for turn in turns {
-            let Some(turn_id) = turn.get("id").and_then(Value::as_str).filter(|s| !s.is_empty())
-            else {
-                continue;
-            };
-            let Some(map) = turn.get("model_prices").and_then(Value::as_object) else {
-                continue;
-            };
-            for (model, val) in map {
-                let Some(input_per_m) = val.get("in").and_then(Value::as_f64) else {
-                    continue;
-                };
-                let Some(output_per_m) = val.get("out").and_then(Value::as_f64) else {
-                    continue;
-                };
-                let rate = crate::turn_usage::ModelRate {
-                    input_per_m,
-                    output_per_m,
-                    cache_read_per_m: val.get("read").and_then(Value::as_f64),
-                    cache_write_5m_per_m: val.get("w5m").and_then(Value::as_f64),
-                    cache_write_1h_per_m: val.get("w1h").and_then(Value::as_f64),
-                };
-                if rate.is_valid() {
-                    prices.push(crate::turn_usage::ModelPriceEntry {
-                        turn_id: Some(turn_id.to_owned()),
-                        model: model.clone(),
-                        effective_from: None,
-                        rate,
-                    });
-                }
-            }
-        }
-    }
-    let models = requests
-        .iter()
-        .map(|r| r.model.as_str())
-        .chain(summaries.iter().flat_map(|s| s.models.iter().map(|m| m.model.as_str())));
-    prices.extend(crate::pricing::catalog_entries_for(default_provider, models));
-    prices
+    let rate = |val: &Value| {
+        Some(crate::turn_usage::ModelRate {
+            input_per_m: val.get("in").and_then(Value::as_f64)?,
+            output_per_m: val.get("out").and_then(Value::as_f64)?,
+            cache_read_per_m: val.get("read").and_then(Value::as_f64),
+            cache_write_5m_per_m: val.get("w5m").and_then(Value::as_f64),
+            cache_write_1h_per_m: val.get("w1h").and_then(Value::as_f64),
+        })
+    };
+    let turns: Vec<crate::pricing::TurnPrices<'_>> = metadata
+        .get("turns")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|turn| {
+            let id = turn.get("id").and_then(Value::as_str).filter(|s| !s.is_empty())?;
+            let saved = turn
+                .get("model_prices")
+                .and_then(Value::as_object)
+                .into_iter()
+                .flatten()
+                .filter_map(|(model, val)| Some((model.as_str(), rate(val)?)))
+                .collect();
+            Some(crate::pricing::TurnPrices {
+                id,
+                provider: turn.get("provider").and_then(Value::as_str).filter(|s| !s.is_empty()),
+                saved,
+            })
+        })
+        .collect();
+    let used = requests.iter().map(|r| (r.turn_id.as_deref(), r.model.as_str())).chain(
+        summaries
+            .iter()
+            .flat_map(|s| s.models.iter().map(|m| (s.turn_id.as_deref(), m.model.as_str()))),
+    );
+    crate::pricing::thread_prices(default_provider, &turns, used)
 }
 
 fn parse_tokens(v: &Value) -> crate::turn_usage::Tokens {
@@ -1989,8 +1984,116 @@ mod tests {
         });
     }
 
+    /// `provider` prices `model` at $1 in, $4 out per million tokens.
+    fn announce_price(provider: &str, model: &str) {
+        crate::pricing::announce(
+            provider,
+            crate::pricing::Table {
+                prices: vec![crate::agent::protocol::ModelPrice {
+                    model: model.into(),
+                    rate: crate::agent::protocol::Rate {
+                        input_per_m: 1.0,
+                        output_per_m: 4.0,
+                        ..Default::default()
+                    },
+                    variants: Vec::new(),
+                }],
+                models_dev: Vec::new(),
+            },
+        );
+    }
+
+    fn user(id: u64, turn: Option<&str>) -> Value {
+        json!({"id": id, "at": 1_000 + id, "turn_id": turn, "kind": {"User": {"text": "go"}}})
+    }
+
+    fn end(id: u64, turn: Option<&str>, cost: Option<f64>) -> Value {
+        json!({"id": id, "at": 1_000 + id, "turn_id": turn,
+               "kind": {"TurnEnd": {"result": {"is_error": false, "subtype": "success"}, "turn_cost": cost}}})
+    }
+
+    #[test]
+    fn an_import_keeps_native_and_unknown_costs_and_prices_the_next_measured_turn() {
+        const PROVIDER: &str = "test.import-priced";
+        announce_price(PROVIDER, "m-1");
+        // Two imported turns (no turn records): one the provider reported a
+        // cost for, one with none. Then a measured turn run in the app.
+        let meta = json!({
+            "id": "imp", "provider": PROVIDER,
+            "tokens": {
+                "requests": [{"turn": "t3", "at_ms": 1_006_000u64, "model": "m-1", "in": 1_000_000, "out": 0}],
+                "turns": []
+            },
+            "turns": [{"id": "t3", "provider": PROVIDER, "user_item": 5, "end_item": 6, "status": "completed"}]
+        });
+        let items = [
+            user(1, None),
+            end(2, None, Some(0.5)),
+            user(3, None),
+            end(4, None, None),
+            user(5, Some("t3")),
+            end(6, Some("t3"), None),
+        ];
+        let input = reconcile_input("imp", &meta, &items);
+        let turns = crate::turn_usage::reconcile(&input).turns;
+        assert_eq!(turns.len(), 3, "{turns:?}");
+        // The reported cost stays as it was, not an estimate.
+        assert_eq!(turns[0].cost(), Some(0.5));
+        assert!(!turns[0].is_estimated_usd());
+        // Unknown and no usage: no cost, never a made-up one.
+        assert_eq!(turns[1].cost(), None);
+        // The measured turn is priced from its provider's announced rate.
+        assert_eq!(turns[2].turn_id, "t3");
+        assert!((turns[2].cost().unwrap() - 1.0).abs() < 1e-9, "{:?}", turns[2].cost());
+        assert!(turns[2].is_estimated_usd());
+    }
+
+    #[test]
+    fn a_summary_only_turn_is_priced_through_the_shared_helper() {
+        // Antigravity reports a turn summary and no per-request usage; its ids
+        // carry an effort level.
+        const PROVIDER: &str = "test.agy-summary";
+        announce_price(PROVIDER, "gemini-x-flash");
+        let meta = json!({
+            "id": "agy", "provider": PROVIDER,
+            "tokens": {
+                "requests": [],
+                "turns": [{"turn": "a1", "item": 2, "at_ms": 1_002_000u64,
+                           "models": [{"model": "gemini-x-flash-low", "in": 1_000_000, "out": 250_000}]}]
+            },
+            "turns": [{"id": "a1", "provider": PROVIDER, "user_item": 1, "end_item": 2, "status": "completed"}]
+        });
+        let items = [user(1, Some("a1")), end(2, Some("a1"), None)];
+        let input = reconcile_input("agy", &meta, &items);
+        assert_eq!(input.prices.len(), 1, "{:?}", input.prices);
+        assert_eq!(input.prices[0].turn_id.as_deref(), Some("a1"));
+        assert_eq!(input.prices[0].model, "gemini-x-flash-low");
+        let turns = crate::turn_usage::reconcile(&input).turns;
+        assert_eq!(turns.len(), 1, "{turns:?}");
+        // 1M in at $1 + 0.25M out at $4.
+        assert!((turns[0].cost().unwrap() - 2.0).abs() < 1e-9, "{:?}", turns[0].cost());
+        assert!(turns[0].is_estimated_usd());
+    }
+
     #[test]
     fn backfill_pricing_updates_missing_price_turns_and_skips_when_fingerprint_matches() {
+        // A provider id of its own: the price tables are process-wide.
+        crate::pricing::announce(
+            "test.codex-backfill",
+            crate::pricing::Table {
+                prices: vec![crate::agent::protocol::ModelPrice {
+                    model: "gpt-5.3-codex".into(),
+                    rate: crate::agent::protocol::Rate {
+                        input_per_m: 1.75,
+                        output_per_m: 14.0,
+                        cache_read_per_m: Some(0.175),
+                        ..Default::default()
+                    },
+                    variants: Vec::new(),
+                }],
+                models_dev: Vec::new(),
+            },
+        );
         block_on(async {
             let db = Builder::new_local(":memory:").build().await.unwrap();
             let c = db.connect().unwrap();
@@ -2010,10 +2113,10 @@ mod tests {
             )
             .await
             .unwrap();
-            // Seed a Codex turn using a model in the bundled catalog (gpt-5.3-codex),
+            // Seed a Codex turn using a model its provider prices (gpt-5.3-codex),
             // initially stored with missing_price in `turns` (as before pricing existed).
             let doc = json!({
-                "id": "tc", "cwd": "/p", "provider": "hal.codex", "mode": "Auto",
+                "id": "tc", "cwd": "/p", "provider": "test.codex-backfill", "mode": "Auto",
                 "total_cost": 0.0, "created_at": 1_780_000_000u64, "updated_at": 1_780_000_010u64,
                 "tokens": {
                     "requests": [{"at_ms": 1_780_000_005_000u64, "model": "gpt-5.3-codex", "in": 1_000_000, "out": 500_000, "read": 1_000_000}],
@@ -2026,14 +2129,14 @@ mod tests {
             c.execute("INSERT INTO items VALUES ('tc', 0, 2, ?)", [end.to_string()]).await.unwrap();
             c.execute(
                 "INSERT INTO turns(thread_id, turn_index, turn_id, provider, status, token_coverage, tokens_measured, usd_coverage, usd_measured, request_count, main_request_count, sub_request_count, tool_call_count) \
-                 VALUES ('tc', 0, 'legacy:tc:item:2', 'hal.codex', 'completed', 'derived', 1, 'missing_price', 0, 1, 1, 0, 0)",
+                 VALUES ('tc', 0, 'legacy:tc:item:2', 'test.codex-backfill', 'completed', 'derived', 1, 'missing_price', 0, 1, 1, 0, 0)",
                 (),
             )
             .await
             .unwrap();
             drop(c);
 
-            // First backfill re-reconciles `tc` using bundled pricing.json and bumps revision.
+            // First backfill re-reconciles `tc` using the announced price and bumps revision.
             let rev_before = turns_revision();
             let updated = backfill_pricing_in(&db, "fp-1").await.unwrap();
             assert_eq!(updated, 1);

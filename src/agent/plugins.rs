@@ -252,6 +252,10 @@ pub fn provide_from(plugin: &str, info: &str, builtin: bool) -> Result<Option<bo
     if !builtin {
         info.sign_in.clear();
     }
+    crate::pricing::announce(
+        plugin,
+        crate::pricing::Table { prices: info.prices.clone(), models_dev: info.models_dev.clone() },
+    );
     let mut providers = lock(&PROVIDERS);
     let previous = providers.get(plugin);
     if previous == Some(&info) {

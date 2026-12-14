@@ -345,7 +345,15 @@ pub fn session(info: &ThreadInfo) -> El {
                         "Cost",
                         mount(Ref::panel(panel.to_owned()), "session-cost", thread_props(&info.id)),
                     ),
-                    (None, None) => row("Cost", sel_text(format!("${:.4}", info.total_cost))),
+                    // Only reported costs add up here: none is no cost, not $0.
+                    (None, None) => row(
+                        "Cost",
+                        sel_text(if info.total_cost > 0. {
+                            format!("${:.4}", info.total_cost)
+                        } else {
+                            "—".to_owned()
+                        }),
+                    ),
                 },
             )
         })

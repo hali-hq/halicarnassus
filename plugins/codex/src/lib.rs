@@ -29,6 +29,7 @@
 mod children;
 mod drawer;
 mod import;
+mod prices;
 mod queries;
 mod quota;
 mod recorded;
@@ -619,6 +620,8 @@ fn provide(
         cost_panel: Some(THREAD_COST.into()),
         diagrams_skill: Some("diagrams".into()),
         sign_in: vec![login_command(false), login_command(true)],
+        prices: prices::all(),
+        models_dev: vec!["openai".into()],
         ..ProviderInfo::default()
     };
     if let Err(err) = agent::provide(&info) {

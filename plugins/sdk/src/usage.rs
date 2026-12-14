@@ -232,6 +232,23 @@ pub struct ModelRate {
 }
 
 impl ModelRate {
+    /// A rate from its parts, USD per million tokens.
+    pub const fn new(
+        input_per_m: f64,
+        output_per_m: f64,
+        cache_read_per_m: Option<f64>,
+        cache_write_5m_per_m: Option<f64>,
+        cache_write_1h_per_m: Option<f64>,
+    ) -> Self {
+        Self {
+            input_per_m,
+            output_per_m,
+            cache_read_per_m,
+            cache_write_5m_per_m,
+            cache_write_1h_per_m,
+        }
+    }
+
     /// Whether every present rate is finite and non-negative.
     pub fn is_valid(&self) -> bool {
         let ok = |v: f64| v.is_finite() && v >= 0.0;

@@ -312,6 +312,8 @@ impl Claude {
             icon: Some(super::ICON.into()),
             diagrams_skill: Some("halicarnassus:diagrams".into()),
             sign_in,
+            prices: prices::all(),
+            models_dev: vec!["anthropic".into()],
             ..ProviderInfo::default()
         };
         if let Err(err) = agent::provide(&info) {

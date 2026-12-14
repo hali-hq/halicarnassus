@@ -1848,8 +1848,8 @@ interface types {
         forked-from-item: option<u64>,
     }
 
-    /// Per-million-token USD pricing for a model (from the active pricing catalog
-    /// or snapshotted on a completed turn).
+    /// Per-million-token USD pricing for a model (announced by its provider,
+    /// from models.dev, or saved with a completed turn).
     record model-rate {
         input-per-m: f64,
         output-per-m: f64,
@@ -1860,11 +1860,11 @@ interface types {
 
     /// A pricing schedule entry for a model referenced in a thread.
     record thread-model-price {
-        /// When set, scopes a snapshotted rate to that turn ID; `none` applies
-        /// as a catalog fallback matched by `effective-from`.
+        /// When set, the rate applies to that turn only; `none` applies to
+        /// usage outside recorded turns.
         turn-id: option<string>,
         model: string,
-        /// Optional UTC midnight Unix seconds when this schedule took effect.
+        /// Always `none` now; kept for older readers.
         effective-from: option<u64>,
         rate: model-rate,
     }
@@ -2657,11 +2657,11 @@ interface host {
     /// Per-turn metadata and stable turn-id links aligned with `token-usage`.
     /// Call only when `token-usage-revision` or transcript items change.
     thread-turns: func(thread: string) -> thread-turn-log;
-    /// Monotonic pricing catalog revision; changes when remote catalogs or
-    /// local overrides update. Cheap to call.
+    /// Changes when a provider announces new prices or models.dev changes.
+    /// Cheap to call.
     pricing-revision: func() -> u64;
-    /// Effective per-million-token rates for every model referenced by `thread`
-    /// (snapshotted turn rates plus active catalog schedules).
+    /// Rates for every model `thread` used: saved turn rates first, then
+    /// today's rates from each turn's provider.
     thread-model-prices: func(thread: string) -> list<thread-model-price>;
     /// Cross-thread usage totals and breakdowns for `query`, aggregated from
     /// saved conversation turns off the main thread. Returns the cached result

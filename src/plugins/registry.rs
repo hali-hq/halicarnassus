@@ -3805,6 +3805,7 @@ fn apply_effects_for(plugin_id: &str, effects: Vec<Effect>, thread: Option<&str>
                 }
                 // Phones name threads' models by the catalog.
                 crate::remote::providers_changed(cx);
+                crate::pricing::settle(cx);
                 cx.defer(crate::app_state::providers_changed);
             }
             Effect::ImportsChanged => bump_epoch(cx),

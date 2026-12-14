@@ -27,9 +27,10 @@ use crate::{
     overview::{
         OTHER_COLOR, OverviewCtx, OverviewState, ProviderTotal, Range, SceneKey, bars_scene_name,
         build_donut_chart, build_time_slots, coverage_note, donut_scene_name, format_axis_val,
-        format_count, format_model_name, format_tokens_big, format_usd, local_day_start,
-        local_hour_start, nice_y_axis, plural, primary_secondary, progress_bar, project_label,
-        provider_colors, provider_label, provider_name_map, provider_totals,
+        format_count, format_model_name, format_tokens_big, format_total_usd, format_usd,
+        local_day_start, local_hour_start, nice_y_axis, plural, primary_secondary, progress_bar,
+        project_label, provider_colors, provider_label, provider_name_map, provider_totals,
+        total_saved,
     },
     pane::{
         ALLOWANCE, OVERVIEW, PART_COLORS, PART_NAMES, Source, Span, bar_tip, clock, note, parts,
@@ -1080,7 +1081,7 @@ fn phone_kpi_grid(t: &UsageTotals, show_tokens: bool, wide: bool) -> El {
     } else {
         format!("{} measured", format_count(t.usd_measured_turns))
     };
-    let saved_color = if t.saved_usd < 0. { "danger" } else { "success" };
+    let (saved, saved_color) = total_saved(t);
     let saved_sub = match hit_rate {
         Some(r) => format!("{:.0}% hit rate", r * 100.),
         None => "no prompt cache".into(),
@@ -1097,20 +1098,8 @@ fn phone_kpi_grid(t: &UsageTotals, show_tokens: bool, wide: bool) -> El {
         format_count(t.request_count),
     );
 
-    let c1 = phone_metric_card(
-        "Total cost",
-        format_usd(t.cost_usd, est),
-        cost_sub,
-        "text",
-        !show_tokens,
-    );
-    let c2 = phone_metric_card(
-        "Saved by cache",
-        format_usd(t.saved_usd, est),
-        saved_sub,
-        saved_color,
-        false,
-    );
+    let c1 = phone_metric_card("Total cost", format_total_usd(t), cost_sub, "text", !show_tokens);
+    let c2 = phone_metric_card("Saved by cache", saved, saved_sub, saved_color, false);
     let c3 = phone_metric_card(
         "Total tokens",
         format_tokens_big(t.total_tokens),

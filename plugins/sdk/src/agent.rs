@@ -142,6 +142,14 @@ pub struct ProviderInfo {
     /// sign-in, and any other interactive screen of your CLI. Only a
     /// built-in plugin's are kept.
     pub sign_in: Vec<Vec<String>>,
+    /// What you charge per model, for turns you report no cost for
+    /// (`cost_usd`): keyed by the model id your turns record, retired ones
+    /// included so old turns keep a price. Usage prices those turns with it.
+    /// Give only rates you know; leave the rest to `models_dev`.
+    pub prices: Vec<ModelPrice>,
+    /// The models.dev vendors (`openai`, `anthropic`, …) the app looks up
+    /// a model in when `prices` has none. Empty: none (no cost shown).
+    pub models_dev: Vec<String>,
 }
 persist!(ProviderInfo {
     name,
@@ -166,8 +174,45 @@ persist!(ProviderInfo {
     diagrams_skill,
     imports_in_place,
     recap_bytes,
-    sign_in
+    sign_in,
+    prices,
+    models_dev
 });
+
+/// Your price for one model (see [`ProviderInfo::prices`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ModelPrice {
+    /// The model id your turns record, e.g. `gpt-5.3-codex`.
+    pub model: String,
+    /// What it costs.
+    pub rate: crate::usage::ModelRate,
+    /// Other ids that cost the same, exactly as recorded (not prefixes). A
+    /// date (`-20260514`) or an effort level (`-high`) after `model` needs
+    /// no variant: the app strips those.
+    pub variants: Vec<String>,
+}
+persist!(ModelPrice { model, rate, variants });
+
+// A price's rate, as the host reads it (`ProviderInfo::prices`). Here, not
+// in `usage.rs`: the host compiles that file without this crate's `json`.
+persist!(crate::usage::ModelRate {
+    input_per_m,
+    output_per_m,
+    cache_read_per_m,
+    cache_write_5m_per_m,
+    cache_write_1h_per_m
+});
+
+impl ModelPrice {
+    /// `model` and its `variants` at `rate`.
+    pub fn new(model: &str, variants: &[&str], rate: crate::usage::ModelRate) -> Self {
+        Self {
+            model: model.to_owned(),
+            rate,
+            variants: variants.iter().map(|v| (*v).to_owned()).collect(),
+        }
+    }
+}
 
 /// A model you offer.
 #[derive(Clone, Debug, Default, PartialEq)]

@@ -729,6 +729,9 @@ impl UsagePlugin {
             }
         } else if est && let Some(c) = usage.cost() {
             cost = cost.child(sel_text(format!("~{} (est.)", format_cost(c))));
+        } else if usage.cost().is_none() && total <= 0. {
+            // Nothing reported or priced: no cost, not $0.
+            cost = cost.child(sel_text("—"));
         } else {
             cost = cost.child(sel_text(format_cost(total)));
         }
