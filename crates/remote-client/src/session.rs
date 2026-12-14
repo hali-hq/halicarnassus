@@ -20,8 +20,11 @@ use crate::{Error, Secret};
 
 /// Items asked for when a thread opens.
 pub const OPEN_ITEMS: u32 = 60;
-/// Items asked for per scroll back.
+/// Items asked for by the first scroll back; each next one asks for twice as
+/// many, up to [`MAX_EARLIER_ITEMS`].
 pub const EARLIER_ITEMS: u32 = 60;
+/// The most one scroll back asks for: under the Mac's cap of 500 a request.
+pub const MAX_EARLIER_ITEMS: u32 = 480;
 /// The most a reopen asks for, however far back the user had scrolled.
 const REOPEN_MAX: usize = 1000;
 /// How long the socket, handshake and hello may take before giving up on them.
@@ -1630,8 +1633,8 @@ impl<E: Extension> Session<E> {
             return;
         };
         t.set_loading_earlier();
-        let request =
-            Request::EarlierItems { thread: thread.to_owned(), before, count: EARLIER_ITEMS };
+        let count = t.earlier_count(EARLIER_ITEMS, MAX_EARLIER_ITEMS);
+        let request = Request::EarlierItems { thread: thread.to_owned(), before, count };
         self.send(request, Pending::Earlier { thread: thread.to_owned() });
         self.wake();
     }

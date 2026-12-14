@@ -3,6 +3,8 @@
 One line per closed day, newest first. Open the day file for detail. How these files are
 kept is described in `AGENTS.md`.
 
+- [2026-12-13](2026-12-13.md): Windows build_info deletion tests fixed, so the Windows workflow
+  passes again.
 - [2026-12-12](2026-12-12.md): Android thread and issue mentions (#678–#680); dependency round
   (GPUI `5a8fc770`, Gradle 9.9.4); Velopack 1.3.39 for Windows updates; agent previews wait for a click.
 - [2026-12-11](2026-12-11.md): Phone streaming and reconnect costs, provider accounts and Claude plugin migration, At a glance, window resizing and release runners.

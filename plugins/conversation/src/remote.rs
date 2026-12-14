@@ -1,6 +1,6 @@
 //! Remote conversation helpers: server lookup, header badge, draft greeting,
-//! offline/pending-sync/error states, lazy tool detail indicators,
-//! "Load earlier" row and scroll anchor.
+//! offline/pending-sync/error states, lazy tool detail indicators, and
+//! loading earlier items as the user scrolls back.
 
 use hal_sdk::host::{
     Existence, RemoteDetail, RemoteNewThread, RemoteServer, RemoteServerState,
@@ -553,96 +553,77 @@ pub fn detail_truncated_note(detail: &RemoteDetail) -> Option<El> {
     )
 }
 
-/// Whether `thread`'s transcript list currently includes a leading
-/// "Load earlier messages" row at index 0. Single source of truth shared by
-/// `transcript`, `restore_earlier_anchor`, and `reveal`.
-pub fn has_earlier_row(thread: &str, ts: Option<&RemoteTranscriptState>) -> bool {
-    hal_sdk::is_remote(thread)
-        && hal_sdk::remote::supports(thread, "load-earlier")
-        && ts.is_some_and(|t| t.earlier > 0 || t.loading_earlier)
+/// The transcript's top row while earlier items can't load (its computer is
+/// offline, or the thread isn't followed): how many there are. While they
+/// can load, there's no row: they load as the user nears the top
+/// ([`near_top`]), with [`loading_earlier`] over the list meanwhile, so
+/// rows only ever go in above the first one and the view stays put.
+const EARLIER: &str = "earlier:";
+
+/// Whether the transcript is followed and its computer is here, so earlier
+/// items can be asked for.
+fn connected(ts: &RemoteTranscriptState, presence: Existence) -> bool {
+    ts.live && presence == Existence::Present
 }
 
-/// Pending scroll anchor recorded when the user clicks "Load earlier messages".
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct EarlierAnchor {
-    pub item_id: u64,
-    pub saw_loading: bool,
+/// Whether a page of earlier items can be asked for now: connected, more to
+/// read, none on its way, and no error since it (re)opened (a failing
+/// request isn't asked again on every scroll).
+pub fn can_load_earlier(ts: &RemoteTranscriptState, presence: Existence) -> bool {
+    connected(ts, presence) && ts.earlier > 0 && !ts.loading_earlier && ts.error.is_none()
 }
 
-/// Outcome of advancing a pending [`EarlierAnchor`] on `ThreadItemsChanged`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AnchorStep {
-    /// Still waiting for earlier items (keep the updated anchor).
-    Keep(EarlierAnchor),
-    /// Earlier items arrived: scroll the list to this row and clear the anchor.
-    ScrollTo(usize),
-    /// Request finished without prepending, failed, or the thread is no longer
-    /// present/live: drop the anchor so nothing stays behind.
-    Clear,
+/// Whether the earlier row shows: there are earlier items, and they can't
+/// be asked for now.
+fn shows_earlier_row(ts: &RemoteTranscriptState, presence: Existence) -> bool {
+    ts.earlier > 0 && !connected(ts, presence)
 }
 
-/// Advance `anchor` against the latest transcript items and remote state.
-pub fn step_anchor(
-    mut anchor: EarlierAnchor,
-    items: &[ItemKey],
-    rows: &[Row],
+/// Whether `thread`'s transcript list starts with the earlier row: the
+/// single source of truth for `transcript` and `reveal`.
+pub fn has_earlier_row(
+    thread: &str,
     ts: Option<&RemoteTranscriptState>,
     presence: Existence,
-    has_earlier: bool,
-) -> AnchorStep {
-    if let Some(target_row) = anchor_row(items, rows, anchor.item_id, has_earlier) {
-        return AnchorStep::ScrollTo(target_row);
-    }
-    if presence != Existence::Present || !items.iter().any(|k| k.id == anchor.item_id) {
-        return AnchorStep::Clear;
-    }
-    let Some(ts) = ts else { return AnchorStep::Clear };
-    if !ts.live {
-        return AnchorStep::Clear;
-    }
-    if ts.loading_earlier {
-        anchor.saw_loading = true;
-        return AnchorStep::Keep(anchor);
-    }
-    if !anchor.saw_loading && ts.error.is_none() && ts.earlier > 0 {
-        // Asked, but a live stream update arrived before the loading patch.
-        return AnchorStep::Keep(anchor);
-    }
-    // Loading finished without prepending, errored, or no earlier items left.
-    AnchorStep::Clear
+) -> bool {
+    hal_sdk::is_remote(thread)
+        && hal_sdk::remote::supports(thread, "load-earlier")
+        && ts.is_some_and(|ts| shows_earlier_row(ts, presence))
 }
 
-/// Key for the virtual list's top "Load earlier messages" row when a remote
-/// transcript has earlier items or is currently loading them.
+/// Key for the earlier row, if the transcript shows one (see [`EARLIER`]).
 pub fn earlier_row_key(
     thread: &str,
-    ts: &RemoteTranscriptState,
+    ts: Option<&RemoteTranscriptState>,
     presence: Existence,
 ) -> Option<String> {
-    if ts.earlier == 0 && !ts.loading_earlier {
-        return None;
-    }
-    let can_load = ts.live && presence == Existence::Present && !ts.loading_earlier;
-    Some(format!(
-        "{thread}|earlier:{}:{}:{}",
-        ts.earlier,
-        u8::from(ts.loading_earlier),
-        u8::from(can_load)
-    ))
+    let ts = ts.filter(|_| has_earlier_row(thread, ts, presence))?;
+    Some(format!("{thread}|{EARLIER}{}", ts.earlier))
 }
 
-/// Parse the suffix after `<thread>|` produced by [`earlier_row_key`].
-pub fn parse_earlier_key(rest: &str) -> Option<(u64, bool, bool)> {
-    let mut parts = rest.strip_prefix("earlier:")?.split(':');
-    let earlier: u64 = parts.next()?.parse().ok()?;
-    let loading = parts.next()? == "1";
-    let can_load = parts.next()? == "1";
-    Some((earlier, loading, can_load))
+/// How many earlier items the row keyed `rest` (after `<thread>|`) says
+/// there are, if it's the earlier row.
+pub fn parse_earlier_key(rest: &str) -> Option<u64> {
+    rest.strip_prefix(EARLIER)?.parse().ok()
 }
 
-/// Render the top "Load earlier messages" row inside the transcript list.
-pub fn earlier_row(thread: &str, earlier: u64, loading: bool, can_load: bool) -> El {
-    let inner = if loading {
+/// The earlier row: how many earlier messages wait for the connection.
+pub fn earlier_row(earlier: u64) -> El {
+    let s = if earlier == 1 { "" } else { "s" };
+    div().w_full().flex_row().justify_center().px(24.).pt(12.).pb(8.).child(
+        div()
+            .px(12.)
+            .py(6.)
+            .text_xs()
+            .text_color("text-faint")
+            .child(format!("{earlier} earlier message{s} (available when connected)")),
+    )
+}
+
+/// Laid over the top of a remote transcript while earlier items load. It
+/// takes no events, so the wheel reaches the list under it.
+pub fn loading_earlier() -> El {
+    div().absolute().top(8.).left(0.).right(0.).flex_row().justify_center().child(
         div()
             .flex_row()
             .items_center()
@@ -656,56 +637,32 @@ pub fn earlier_row(thread: &str, earlier: u64, loading: bool, can_load: bool) ->
             .text_xs()
             .text_color("text-muted")
             .child(spinner())
-            .child("Loading earlier messages…")
-    } else if can_load {
-        div()
-            .id(format!("load-earlier-{thread}"))
-            .flex_row()
-            .items_center()
-            .gap(6.)
-            .px(12.)
-            .py(6.)
-            .rounded(8.)
-            .bg("surface")
-            .border_1()
-            .border_color("border")
-            .text_xs()
-            .medium()
-            .text_color("text-muted")
-            .hover(|s| s.bg("surface-hover").text_color("text").border_color("border-strong"))
-            .cursor_pointer()
-            .on_click(action("load-earlier", thread))
-            .child(icon("arrow-up").size(12.).text_color("text-faint"))
-            .child(format!("Load earlier messages ({earlier} more)"))
-    } else {
-        let s = if earlier == 1 { "" } else { "s" };
-        div()
-            .px(12.)
-            .py(6.)
-            .text_xs()
-            .text_color("text-faint")
-            .child(format!("{earlier} earlier message{s} (available when connected)"))
-    };
-    div().w_full().flex_row().justify_center().px(24.).pt(12.).pb(8.).child(inner)
+            .child("Loading earlier messages…"),
+    )
 }
 
-/// Find the row index to scroll to after `load_earlier` prepended items before
-/// `anchor_id`. Returns `None` if nothing was prepended before `anchor_id` yet.
-pub fn anchor_row(
-    items: &[ItemKey],
-    rows: &[Row],
-    anchor_id: u64,
-    has_earlier_row: bool,
-) -> Option<usize> {
-    if items.first().is_none_or(|first| first.id == anchor_id) {
-        return None;
+/// How near the first row held the lowest row on screen comes before
+/// earlier items load: about two screens of rows, so they're there before
+/// the user scrolls to them.
+pub const PRELOAD_ROWS: usize = 60;
+
+/// Whether the lowest row on screen, keyed `key` (after `<thread>|`), is
+/// within [`PRELOAD_ROWS`] of the first row: time to load earlier items.
+/// A row it can't place (the rows changed since) says no.
+pub fn near_top(key: &str, rows: &[Row], items: &[ItemKey]) -> bool {
+    if key.starts_with(EARLIER) {
+        return true;
     }
-    let at = items.iter().position(|k| k.id == anchor_id)?;
-    let row = rows.iter().position(|row| match row {
-        Row::Item(ix) => *ix == at,
-        Row::Header { group, .. } => group.items.contains(&at),
-    })?;
-    Some(row + usize::from(has_earlier_row))
+    let Some(through) = crate::unread::read_through(key, rows, items, None) else {
+        return false;
+    };
+    let Some(at) = items.iter().position(|k| k.id == through) else { return false };
+    rows.iter()
+        .position(|row| match row {
+            Row::Item(ix) => *ix == at,
+            Row::Header { group, .. } => group.items.contains(&at),
+        })
+        .is_some_and(|row| row < PRELOAD_ROWS)
 }
 
 #[cfg(test)]
@@ -794,106 +751,50 @@ mod tests {
     }
 
     #[test]
-    fn earlier_key_roundtrips_and_reflects_connectivity() {
-        let t = "remote:0123456789abcdef:t1";
-        let key = earlier_row_key(t, &ts(42, false, None), Existence::Present).unwrap();
-        let (_, rest) = key.split_once('|').unwrap();
-        assert_eq!(parse_earlier_key(rest), Some((42, false, true)));
-
-        let offline_key = earlier_row_key(t, &ts(42, false, None), Existence::Offline).unwrap();
-        let (_, rest) = offline_key.split_once('|').unwrap();
-        assert_eq!(parse_earlier_key(rest), Some((42, false, false)));
-
-        assert_eq!(earlier_row_key(t, &ts(0, false, None), Existence::Present), None);
+    fn earlier_items_load_only_while_connected_with_more_and_no_error() {
+        assert!(can_load_earlier(&ts(42, false, None), Existence::Present));
+        // Offline, or not followed: the earlier row says how many wait.
+        assert!(!can_load_earlier(&ts(42, false, None), Existence::Offline));
+        let not_live = RemoteTranscriptState { live: false, ..ts(42, false, None) };
+        assert!(!can_load_earlier(&not_live, Existence::Present));
+        // A page on its way, nothing more, or a failed request.
+        assert!(!can_load_earlier(&ts(42, true, None), Existence::Present));
+        assert!(!can_load_earlier(&ts(0, false, None), Existence::Present));
+        assert!(!can_load_earlier(&ts(42, false, Some("gap")), Existence::Present));
     }
 
     #[test]
-    fn anchor_row_tracks_prepended_items_with_and_without_earlier_row() {
-        let items: Vec<ItemKey> = (10..15).map(|id| ItemKey { id, rev: 1 }).collect();
-        let rows: Vec<Row> = (0..5).map(Row::Item).collect();
-        // Anchor is still first: nothing prepended yet.
-        assert_eq!(anchor_row(&items, &rows, 10, true), None);
-        // Anchor moved to index 3 (items 10, 11, 12 prepended before 13).
-        assert_eq!(anchor_row(&items, &rows, 13, true), Some(4));
-        assert_eq!(anchor_row(&items, &rows, 13, false), Some(3));
+    fn the_earlier_row_shows_only_while_earlier_items_cant_load() {
+        // Connected: no row, they load as the user scrolls.
+        assert!(!shows_earlier_row(&ts(42, false, None), Existence::Present));
+        assert!(!shows_earlier_row(&ts(42, true, None), Existence::Present));
+        // Offline, or not followed: the row says how many wait.
+        assert!(shows_earlier_row(&ts(42, false, None), Existence::Offline));
+        let not_live = RemoteTranscriptState { live: false, ..ts(7, false, None) };
+        assert!(shows_earlier_row(&not_live, Existence::Present));
+        // Nothing earlier: no row.
+        assert!(!shows_earlier_row(&ts(0, false, None), Existence::Offline));
+        // Its key says how many.
+        assert_eq!(parse_earlier_key(&format!("{EARLIER}42")), Some(42));
+        assert_eq!(parse_earlier_key("15@1"), None);
     }
 
     #[test]
-    fn step_anchor_handles_streaming_before_loading_and_clears_on_finish_or_failure() {
-        let initial: Vec<ItemKey> = (10..13).map(|id| ItemKey { id, rev: 1 }).collect();
-        let initial_rows: Vec<Row> = (0..3).map(Row::Item).collect();
-        let anchor = EarlierAnchor { item_id: 10, saw_loading: false };
-
-        // Live stream update arrives before loading starts: keep waiting.
-        let idle = ts(20, false, None);
-        assert_eq!(
-            step_anchor(anchor, &initial, &initial_rows, Some(&idle), Existence::Present, true),
-            AnchorStep::Keep(anchor)
-        );
-
-        // Loading starts: keep anchor and mark saw_loading.
-        let loading = ts(20, true, None);
-        let kept =
-            step_anchor(anchor, &initial, &initial_rows, Some(&loading), Existence::Present, true);
-        let loaded_anchor = EarlierAnchor { item_id: 10, saw_loading: true };
-        assert_eq!(kept, AnchorStep::Keep(loaded_anchor));
-
-        // Loading finished without prepending (saw_loading == true, loading_earlier == false): clears!
-        assert_eq!(
-            step_anchor(
-                loaded_anchor,
-                &initial,
-                &initial_rows,
-                Some(&idle),
-                Existence::Present,
-                true,
-            ),
-            AnchorStep::Clear
-        );
-
-        // Not live (unsubscribed) or errored or offline: clears!
-        let not_live = RemoteTranscriptState { live: false, ..idle };
-        assert_eq!(
-            step_anchor(anchor, &initial, &initial_rows, Some(&not_live), Existence::Present, true),
-            AnchorStep::Clear
-        );
-        assert_eq!(
-            step_anchor(
-                anchor,
-                &initial,
-                &initial_rows,
-                Some(&ts(20, false, Some("failed"))),
-                Existence::Present,
-                true,
-            ),
-            AnchorStep::Clear
-        );
-        assert_eq!(
-            step_anchor(
-                loaded_anchor,
-                &initial,
-                &initial_rows,
-                Some(&loading),
-                Existence::Offline,
-                true,
-            ),
-            AnchorStep::Clear
-        );
-
-        // Earlier items prepended: scrolls to anchor row.
-        let prepended: Vec<ItemKey> = (7..13).map(|id| ItemKey { id, rev: 1 }).collect();
-        let prepended_rows: Vec<Row> = (0..6).map(Row::Item).collect();
-        assert_eq!(
-            step_anchor(
-                loaded_anchor,
-                &prepended,
-                &prepended_rows,
-                Some(&ts(17, false, None)),
-                Existence::Present,
-                true,
-            ),
-            AnchorStep::ScrollTo(4)
-        );
+    fn earlier_items_load_once_the_lowest_row_on_screen_nears_the_top() {
+        let items: Vec<ItemKey> = (100..300).map(|id| ItemKey { id, rev: 1 }).collect();
+        let rows: Vec<Row> = (0..items.len()).map(Row::Item).collect();
+        // At the end of a long transcript: not yet.
+        assert!(!near_top(crate::unread::END, &rows, &items));
+        assert!(!near_top("200@1", &rows, &items));
+        // Within PRELOAD_ROWS of the first row: now.
+        assert!(near_top(&format!("{}@1", 100 + PRELOAD_ROWS - 1), &rows, &items));
+        assert!(!near_top(&format!("{}@1", 100 + PRELOAD_ROWS), &rows, &items));
+        // The earlier row itself on screen.
+        assert!(near_top("earlier:5", &rows, &items));
+        // A short transcript: its end is near the top already.
+        assert!(near_top(crate::unread::END, &rows[..20], &items[..20]));
+        // A row that's gone (the rows changed): no.
+        assert!(!near_top("999@1", &rows, &items));
     }
 
     #[test]

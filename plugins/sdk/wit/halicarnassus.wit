@@ -1051,7 +1051,9 @@ interface types {
         phone-views-changed,
         /// The lowest row the user sees in a `report-seen` list changed,
         /// or the user scrolled it. Only to the plugin of the view that
-        /// draws it, and only while the window is active.
+        /// draws it, and only while the window is active or the wheel turns
+        /// over the list (the user reads what they scroll, even in a window
+        /// behind another app).
         list-seen(list-seen-event),
         /// A thread's read cursor moved (`thread-info.unread-from`).
         thread-read(string),

@@ -150,9 +150,11 @@ struct Conversation {
     worktree_default: Option<bool>,
     /// Whether we have asked `hal.composer` for its worktree default once.
     worktree_synced: bool,
-    /// First item id before `load_earlier` was clicked on a remote thread, so
-    /// the scroll anchor stays on that item once earlier items are prepended.
-    earlier_anchor: HashMap<String, remote::EarlierAnchor>,
+    /// The lowest row on screen in each remote transcript (its key after
+    /// `<thread>|`), to look at again once a page of earlier items is in.
+    lowest_seen: HashMap<String, String>,
+    /// Remote threads with a page of earlier items asked for.
+    loading_earlier: HashSet<String>,
     /// Subthreads drawer section state (filter, archived toggle, keyboard nav).
     subthreads: subthreads::State,
     /// Each transcript view's visit: its "New messages" divider and hold.
@@ -514,8 +516,8 @@ impl Plugin for Conversation {
                 div().w_full().max_w(self.width.max_w()).min_w_0().py(4.).child(unread_divider()),
             );
         }
-        if let Some((earlier, loading, can_load)) = remote::parse_earlier_key(rest) {
-            return remote::earlier_row(thread, earlier, loading, can_load);
+        if let Some(earlier) = remote::parse_earlier_key(rest) {
+            return remote::earlier_row(earlier);
         }
         if let Some(header) = GroupHeader::parse(rest) {
             return div().w_full().flex_row().justify_center().px(24.).child(
@@ -759,7 +761,7 @@ impl Plugin for Conversation {
                 self.on_thread_deleted(&thread);
             }
             HostEvent::ThreadItemsChanged((thread, _)) => {
-                self.restore_earlier_anchor(&thread);
+                self.earlier_page_came(&thread);
             }
             HostEvent::ListSeen(seen) => self.list_seen(&seen),
             // The window went to the background: what arrives now goes
@@ -779,12 +781,6 @@ impl Plugin for Conversation {
                         self.visits.unseen(view.id, next);
                     }
                 }
-            }
-            HostEvent::ChannelChanged(ch) if ch == hal_sdk::remote::SERVERS_CHANNEL => {
-                // Drop pending load-earlier anchors for threads whose server
-                // went offline or disappeared before answering.
-                self.earlier_anchor
-                    .retain(|thread, _| host::thread_presence(thread) == host::Existence::Present);
             }
             HostEvent::KeybindingsChanged => {
                 self.keys = None;
@@ -1297,7 +1293,8 @@ impl Conversation {
         self.thread_ui.remove(thread);
         self.docked.retain(|k, _| k.rsplit_once('|').is_none_or(|(_, t)| t != thread));
         self.drafts.retain(|slot, _| slot_thread(slot) != Some(thread));
-        self.earlier_anchor.remove(thread);
+        self.lowest_seen.remove(thread);
+        self.loading_earlier.remove(thread);
         self.subthreads.on_thread_deleted(thread);
     }
 
@@ -1354,52 +1351,71 @@ impl Conversation {
         }
     }
 
-    fn start_load_earlier(&mut self, thread: &str) {
+    /// Ask for a page of earlier items of remote `thread` when the lowest
+    /// row on screen (`key`, after `<thread>|`) is near the top of what's
+    /// held, more can load, and no page is on its way.
+    fn load_earlier_if_near_top(&mut self, thread: &str, key: &str) {
         let ready = hal_sdk::remote::supports(thread, "load-earlier")
-            && host::thread_presence(thread) == host::Existence::Present
             && host::remote_transcript(thread)
-                .is_some_and(|ts| ts.live && ts.earlier > 0 && !ts.loading_earlier);
+                .is_some_and(|ts| remote::can_load_earlier(&ts, host::thread_presence(thread)));
         if !ready {
             return;
         }
-        if let Some(first) = host::thread_items(thread).first() {
-            self.earlier_anchor.insert(
-                thread.to_owned(),
-                remote::EarlierAnchor { item_id: first.id, saw_loading: false },
-            );
+        let items = host::thread_items(thread);
+        let rows = self.rows(thread, &items);
+        if remote::near_top(key, &rows, &items) {
+            self.loading_earlier.insert(thread.to_owned());
+            host::load_earlier(thread);
         }
-        host::load_earlier(thread);
     }
 
-    /// After `load_earlier` prepends items before the remembered first item,
-    /// scroll the list so that item stays at the top of the viewport. Clears
-    /// the anchor on any failure, offline transition, or dropped request.
-    fn restore_earlier_anchor(&mut self, thread: &str) {
-        let Some(&anchor) = self.earlier_anchor.get(thread) else { return };
-        let items = host::thread_items(thread);
-        let ts = host::remote_transcript(thread);
-        let presence = host::thread_presence(thread);
-        let has_earlier = remote::has_earlier_row(thread, ts.as_ref());
-        let rows = self.rows(thread, &items);
-        match remote::step_anchor(anchor, &items, &rows, ts.as_ref(), presence, has_earlier) {
-            remote::AnchorStep::Keep(updated) => {
-                self.earlier_anchor.insert(thread.to_owned(), updated);
-            }
-            remote::AnchorStep::ScrollTo(target_row) => {
-                self.earlier_anchor.remove(thread);
-                if let Ok(row) = u32::try_from(target_row) {
-                    host::scroll_to_child(&transcript_list(thread), row);
-                }
-            }
-            remote::AnchorStep::Clear => {
-                self.earlier_anchor.remove(thread);
-            }
+    /// A remote transcript changed. Once a page of earlier items asked for
+    /// is in, look again: pages keep coming while the lowest row on screen
+    /// is still near the top (a short transcript, or a quick scroll).
+    fn earlier_page_came(&mut self, thread: &str) {
+        let Some(asked) = self.loading_earlier.take(thread) else { return };
+        if host::remote_transcript(thread).is_some_and(|ts| ts.loading_earlier) {
+            self.loading_earlier.insert(asked);
+            return;
         }
+        if let Some(key) = self.lowest_seen.get(thread).cloned() {
+            self.load_earlier_if_near_top(thread, &key);
+        }
+    }
+
+    /// In a remote transcript, remember the lowest row on screen and load
+    /// earlier items if it's near the top. Whether it was one.
+    fn note_lowest_seen(&mut self, seen: &ListSeenEvent) -> bool {
+        let Some(thread) = self.visits.get_mut(seen.view).map(|v| v.thread.clone()) else {
+            return false;
+        };
+        if !hal_sdk::is_remote(&thread) {
+            return false;
+        }
+        if seen.list != transcript_list(&thread) {
+            return true;
+        }
+        let Some(key) = seen.key.strip_prefix(thread.as_str()).and_then(|s| s.strip_prefix('|'))
+        else {
+            return true;
+        };
+        self.lowest_seen.insert(thread.clone(), key.to_owned());
+        // Only once the user scrolls: opening a long thread to read its end
+        // doesn't fetch what's above.
+        if seen.scrolled {
+            self.load_earlier_if_near_top(&thread, key);
+        }
+        true
     }
 
     /// The host says which row is the lowest on screen in a transcript:
     /// mark what's above it read, unless the visit still holds.
     fn list_seen(&mut self, seen: &ListSeenEvent) {
+        // A paired computer's thread is read as it comes (see
+        // `transcript`): what's on screen only says when to load earlier.
+        if self.note_lowest_seen(seen) {
+            return;
+        }
         self.list_seen_with(
             seen,
             host::thread_items,
@@ -1513,15 +1529,11 @@ impl Conversation {
             let running = host::thread(thread).is_some_and(|t| t.status == ThreadStatus::Running);
             let (rows, infos) = self.rows_with_info(thread, &items);
             let mut keys: Vec<String> = Vec::with_capacity(rows.len() + 2);
-            let has_earlier = remote::has_earlier_row(thread, ts.as_ref());
-            if has_earlier
-                && let Some(ts) = ts.as_ref()
-                && let Some(earlier_key) = remote::earlier_row_key(thread, ts, presence)
-            {
-                keys.push(earlier_key);
-            }
-            // Turns count from the thread's start, which isn't here yet.
-            self.set_marks(view, thread, &items, &rows, keys.len(), !has_earlier, None);
+            keys.extend(remote::earlier_row_key(thread, ts.as_ref(), presence));
+            // Turns count from the thread's start, which may not be here yet.
+            let from_start = ts.as_ref().is_none_or(|ts| ts.earlier == 0);
+            let loading_earlier = ts.as_ref().is_some_and(|ts| ts.loading_earlier);
+            self.set_marks(view, thread, &items, &rows, keys.len(), from_start, None);
             keys.extend(self.row_keys_with_info(thread, &items, &rows, &infos, running));
             keys.push(format!("{thread}|end"));
             let max_w = self.width.max_w();
@@ -1531,7 +1543,15 @@ impl Conversation {
                 .when_some(banner, |d, kind| {
                     d.child(remote::status_banner(&server_name, &kind, max_w))
                 })
-                .child(div().flex_1().min_h_0().child(list(transcript_list(thread), keys, true)));
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .relative()
+                        // Says what's on screen, for loading earlier items.
+                        .child(list(transcript_list(thread), keys, true).report_seen())
+                        .when(loading_earlier, |d| d.child(remote::loading_earlier())),
+                );
         }
         if items.is_empty() {
             let info = host::thread(thread);
@@ -1847,10 +1867,6 @@ impl Conversation {
             // The host's password box takes it from here.
             "secret-open" => {
                 host::open(&format!("secret:{arg}"), host::Placement::Auto);
-                return;
-            }
-            "load-earlier" => {
-                self.start_load_earlier(arg);
                 return;
             }
             // The unread pill: to the end, everything read.
@@ -4543,7 +4559,11 @@ impl Conversation {
             host::request_render();
             return Ok(format!("Scrolled to item {item}."));
         }
-        let has_earlier = remote::has_earlier_row(thread, host::remote_transcript(thread).as_ref());
+        let has_earlier = remote::has_earlier_row(
+            thread,
+            host::remote_transcript(thread).as_ref(),
+            host::thread_presence(thread),
+        );
         let row = u32::try_from(row + usize::from(has_earlier))
             .map_err(|_| "The transcript is too long.".to_owned())?;
         host::scroll_to_child(&transcript_list(thread), row);
@@ -5592,15 +5612,16 @@ mod tests {
         // while leaving `drawers` untouched so archive + unarchive keeps the drawer open.
         conv.drafts.insert("t-49|1".into(), Draft::default());
         conv.drafts.insert("t-0|1".into(), Draft::default());
-        conv.earlier_anchor
-            .insert("t-49".into(), remote::EarlierAnchor { item_id: 1, saw_loading: false });
+        conv.lowest_seen.insert("t-49".into(), "end".into());
+        conv.loading_earlier.insert("t-49".into());
         conv.on_thread_deleted("t-49");
         assert!(!conv.thread_caches.contains_key("t-49"));
         assert!(!conv.thread_ui.contains_key("t-49"));
         assert!(conv.drawers.contains_key("t-49"));
         assert!(!conv.docked.contains_key("pane:p1|t-49"));
         assert!(!conv.drafts.contains_key("t-49|1"));
-        assert!(!conv.earlier_anchor.contains_key("t-49"));
+        assert!(!conv.lowest_seen.contains_key("t-49"));
+        assert!(!conv.loading_earlier.contains("t-49"));
         // Unrelated thread state stays intact.
         assert!(conv.thread_caches.contains_key("t-0"));
         assert!(conv.thread_ui.contains_key("t-0"));

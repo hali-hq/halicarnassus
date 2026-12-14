@@ -201,8 +201,10 @@ impl Seen {
 
     /// The list, whose rows are `keys`, measured `probe`: what to tell the
     /// plugin, if anything (the lowest row's key, and whether the user
-    /// scrolled since the last report). Only while the window is active,
-    /// and only when the key changes or the window became active again.
+    /// scrolled since the last report). Only while the window is active or
+    /// the wheel turns over the list (the user reads what they scroll, even
+    /// in a window behind another app), and only when the key changes or
+    /// the window became active again.
     fn measured(
         &mut self,
         keys: &[String],
@@ -210,13 +212,15 @@ impl Seen {
         following: bool,
     ) -> Option<(String, bool)> {
         let moved = self.top.is_some_and(|top| top != probe.top);
-        if self.wheeled.take() || (moved && !following && !self.requested) {
+        let wheeled = self.wheeled.take();
+        if wheeled || (moved && !following && !self.requested) {
             self.scrolled = true;
         }
         self.top = Some(probe.top);
         self.requested = false;
-        if !probe.active {
-            // Nothing read behind another app; when it's back, say again.
+        if !probe.active && !wheeled {
+            // Nothing read behind another app unless the user scrolls it;
+            // when it's back, say again.
             self.sent = None;
             return None;
         }
@@ -444,12 +448,18 @@ impl ListEntry {
 
     /// Reconcile `keys`, `state`, `cache`, and `sel` with the latest item keys.
     /// Returns where rows were spliced in or out, if any.
-    fn sync_keys(&mut self, new: &[String], sel: &mut SelectionState) -> Option<usize> {
+    /// `grows_up`: the list follows its tail (see [`list_changes`]).
+    fn sync_keys(
+        &mut self,
+        new: &[String],
+        grows_up: bool,
+        sel: &mut SelectionState,
+    ) -> Option<usize> {
         if self.keys == new {
             return None;
         }
         let old_len = self.keys.len();
-        let changes = list_changes(&self.keys, new);
+        let changes = list_changes(&self.keys, new, grows_up);
         let complete_replace = old_len > 0
             && changes.splice.as_ref().is_some_and(|(r, _)| r.start == 0 && r.end == old_len);
         // Rows changed in place keep their place and the scroll position.
@@ -3787,7 +3797,8 @@ impl PluginView {
             entry.fonts_at = fonts::generation();
             entry.state.remeasure();
         }
-        let spliced_from = entry.sync_keys(&spec.items, &mut self.selection.borrow_mut());
+        let spliced_from =
+            entry.sync_keys(&spec.items, spec.follow_tail, &mut self.selection.borrow_mut());
         if let Some(pending) = &entry.restore {
             let (row, offset) = &pending.at;
             if let Some(item_ix) = entry.keys.iter().position(|key| key == row) {
@@ -5494,10 +5505,14 @@ struct ListChanges {
 
 /// Compare keys by common prefix and suffix, then pair the rows in between
 /// by position: pairs whose key differs are re-measured, and the rows left
-/// over (inserted or removed) are spliced in after them. Lists that share
-/// no row at either end are new contents (a filter typed, another folder):
-/// all spliced, which puts the scroll back at the top.
-fn list_changes(old: &[String], new: &[String]) -> ListChanges {
+/// over (inserted or removed) are spliced in after them. In a list that
+/// follows its tail (`grows_up`: a transcript, a log), a change at the
+/// start pairs the rows next to the ones kept instead, and splices the rest
+/// in above them: rows loaded above keep the view on the row that was at
+/// the top, even when its key changed. Lists that share no row at either
+/// end are new contents (a filter typed, another folder): all spliced,
+/// which puts the scroll back at the top.
+fn list_changes(old: &[String], new: &[String], grows_up: bool) -> ListChanges {
     let prefix = old.iter().zip(new).take_while(|(a, b)| a == b).count();
     let max_suffix = old.len().min(new.len()) - prefix;
     let suffix =
@@ -5507,6 +5522,18 @@ fn list_changes(old: &[String], new: &[String]) -> ListChanges {
     }
     let (old_mid, new_mid) = (old.len() - prefix - suffix, new.len() - prefix - suffix);
     let paired = old_mid.min(new_mid);
+    if prefix == 0 && grows_up {
+        // Changed at the start (earlier rows loaded above, the oldest
+        // trimmed): pair the changed rows next to the ones kept and splice
+        // the rest in above them, so the row at the top keeps its place
+        // when its key changes (a tool group that grew). Remeasured rows
+        // are counted before the splice.
+        let (old_extra, new_extra) = (old_mid - paired, new_mid - paired);
+        let remeasure =
+            (old_extra..old_mid).filter(|&i| old[i] != new[i - old_extra + new_extra]).collect();
+        let splice = (old_mid != new_mid).then_some((0..old_extra, new_extra));
+        return ListChanges { remeasure, splice };
+    }
     let remeasure = (prefix..prefix + paired).filter(|&i| old[i] != new[i]).collect();
     let splice =
         (old_mid != new_mid).then(|| (prefix + paired..prefix + old_mid, new_mid - paired));
@@ -5592,7 +5619,7 @@ mod tests {
     }
 
     #[test]
-    fn a_seen_list_reports_only_new_keys_and_only_while_active() {
+    fn a_seen_list_reports_only_new_keys_and_only_while_active_or_scrolled() {
         let keys: Vec<String> = ["a", "b", "c"].map(String::from).to_vec();
         let mut seen = Seen::default();
         // First draw: reported, not scrolled.
@@ -5601,6 +5628,10 @@ mod tests {
         assert_eq!(seen.measured(&keys, probe(1, 0, true), true), None);
         // Behind another app: nothing, however it moves.
         assert_eq!(seen.measured(&keys, probe(2, 1, false), false), None);
+        // Unless the user turns the wheel over it there: said, as scrolled.
+        seen.wheeled.set(true);
+        assert_eq!(seen.measured(&keys, probe(0, 0, false), false), Some(("a".into(), true)));
+        assert_eq!(seen.measured(&keys, probe(0, 0, false), false), None);
         // Active again: the same key goes again, and the move counts.
         assert_eq!(seen.measured(&keys, probe(2, 1, true), false), Some(("c".into(), true)));
         // A row past the keys (they changed since): nothing.
@@ -6194,7 +6225,13 @@ mod tests {
     }
 
     fn changes(old: &str, new: &str) -> (Vec<usize>, Option<(std::ops::Range<usize>, usize)>) {
-        let c = list_changes(&keys(old), &keys(new));
+        let c = list_changes(&keys(old), &keys(new), false);
+        (c.remeasure, c.splice)
+    }
+
+    /// [`changes`] for a list that follows its tail.
+    fn changes_up(old: &str, new: &str) -> (Vec<usize>, Option<(std::ops::Range<usize>, usize)>) {
+        let c = list_changes(&keys(old), &keys(new), true);
         (c.remeasure, c.splice)
     }
 
@@ -6221,6 +6258,26 @@ mod tests {
         assert_eq!(changes("a end", "a b c end"), (vec![], Some((1..1, 2))));
         // Nothing changed.
         assert_eq!(changes("a b", "a b"), (vec![], None));
+    }
+
+    #[test]
+    fn in_a_list_that_grows_up_rows_changed_at_the_start_go_in_above_the_first_kept() {
+        // Earlier rows loaded above a tool group they extend: the group's
+        // row is remeasured where it is, the new rows go in above it, so a
+        // view at the top stays on it.
+        assert_eq!(changes_up("g1 a b end", "n1 n2 g1+ a b end"), (vec![0], Some((0..0, 2))));
+        // Plain earlier rows.
+        assert_eq!(changes_up("a b end", "n1 n2 a b end"), (vec![], Some((0..0, 2))));
+        // The oldest rows trimmed, the first one kept changed.
+        assert_eq!(changes_up("a b c d", "c+ d"), (vec![2], Some((0..2, 0))));
+        // As many rows, changed in place.
+        assert_eq!(changes_up("x y a", "X Y a"), (vec![0, 1], None));
+    }
+
+    #[test]
+    fn in_other_lists_rows_changed_at_the_start_go_in_after_the_changed_one() {
+        // A folder at the top of a tree expanded: its children go in below it.
+        assert_eq!(changes("a b c", "a+ a1 a2 b c"), (vec![0], Some((1..1, 2))));
     }
 
     /// Slots by id, each with its views' names and when each was shown.
@@ -6367,7 +6424,7 @@ mod tests {
         let mut sel_b = SelectionState::default();
         for t in 0..THREADS {
             let key = format!("thread-{t}-msg-0");
-            entry.sync_keys(std::slice::from_ref(&key), &mut sel_b);
+            entry.sync_keys(std::slice::from_ref(&key), false, &mut sel_b);
             let payload = "r".repeat(REPLY_BYTES);
             entry.cache.insert(key, markdown_tree(payload.clone()));
             sel_b.texts.insert((entry.base + 1, 0), SharedString::from(payload));
@@ -6395,7 +6452,7 @@ mod tests {
 
         // Shrink from 5 rows to 2 rows while keeping the prefix.
         let kept = vec!["row-0".to_owned(), "row-1".to_owned()];
-        entry.sync_keys(&kept, &mut sel);
+        entry.sync_keys(&kept, false, &mut sel);
 
         assert_eq!(entry.cache.len(), 2);
         assert_eq!(sel.texts.len(), 2);

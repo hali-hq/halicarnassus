@@ -51,6 +51,9 @@ pub(crate) struct Transcript {
     /// Not followed: opening it would mark it seen on this host, so it waits
     /// for the user to look ([`crate::Session::mark_seen`]).
     waiting_for_visit: bool,
+    /// Pages of earlier items read since it was (re)opened: each next one
+    /// asks for twice as many ([`Transcript::earlier_count`]).
+    pages: u32,
 }
 
 /// What changed in an open thread's transcript since the last patch.
@@ -102,6 +105,13 @@ impl Transcript {
             && self.items.len() < MAX_SCROLLED_BACK
     }
 
+    /// How many earlier items to ask for next: `first`, doubled for each
+    /// page read since it was (re)opened, and at most `max`. Someone who
+    /// keeps scrolling back gets there in fewer round trips.
+    pub(crate) fn earlier_count(&self, first: u32, max: u32) -> u32 {
+        first.saturating_mul(2u32.saturating_pow(self.pages)).min(max)
+    }
+
     /// The end of the transcript, as an open (or reopen) returned it:
     /// diffs against what's already held when the window overlaps on matching
     /// ids (including a forward shift when a turn ran while away), falling
@@ -134,6 +144,7 @@ impl Transcript {
         self.stale = false;
         self.scrolled_back = false;
         self.waiting_for_visit = false;
+        self.pages = 0;
         if let Some(offset) = overlap_offset {
             for (i, new) in incoming.into_iter().enumerate() {
                 let place = offset + i;
@@ -207,6 +218,7 @@ impl Transcript {
         }
         self.earlier = items[0].ix;
         self.scrolled_back = true;
+        self.pages = self.pages.saturating_add(1);
         items.append(&mut self.items);
         self.items = items;
         self.reset = true;
@@ -480,6 +492,34 @@ pub(crate) mod tests {
         assert_eq!(patch.earlier, 0);
         assert_eq!(texts(&t), ["a", "b", "c"]);
         assert!(!t.can_load_earlier());
+    }
+
+    #[test]
+    fn each_page_back_asks_for_twice_as_many_until_a_reopen() {
+        let mut t = opened(1000, vec![notice(1001, 1000, "x")]);
+        let mut asked = vec![t.earlier_count(60, 480)];
+        for _ in 0..5 {
+            let first = t.earlier - 1;
+            t.set_loading_earlier();
+            t.prepend(proto::Transcript {
+                thread: "t".into(),
+                items: vec![notice(first + 1, first, "old")],
+                earlier: first,
+            });
+            asked.push(t.earlier_count(60, 480));
+        }
+        assert_eq!(asked, [60, 120, 240, 480, 480, 480]);
+        // A page that brings nothing doesn't count.
+        t.set_loading_earlier();
+        t.prepend(proto::Transcript { thread: "t".into(), items: vec![], earlier: 0 });
+        assert_eq!(t.earlier_count(60, u32::MAX), 60 * 32);
+        // A reopen starts over.
+        t.replace(proto::Transcript {
+            thread: "t".into(),
+            items: vec![notice(1001, 1000, "x")],
+            earlier: 1000,
+        });
+        assert_eq!(t.earlier_count(60, 480), 60);
     }
 
     #[test]

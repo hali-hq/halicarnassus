@@ -12159,7 +12159,9 @@ pub mod hal {
                 PhoneViewsChanged,
                 /// The lowest row the user sees in a `report-seen` list changed,
                 /// or the user scrolled it. Only to the plugin of the view that
-                /// draws it, and only while the window is active.
+                /// draws it, and only while the window is active or the wheel turns
+                /// over the list (the user reads what they scroll, even in a window
+                /// behind another app).
                 ListSeen(ListSeenEvent),
                 /// A thread's read cursor moved (`thread-info.unread-from`).
                 ThreadRead(_rt::String),
