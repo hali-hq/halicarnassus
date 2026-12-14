@@ -29,6 +29,10 @@ Read this before you start or brief a worker or reviewer thread, and when you wo
 - **Coordinator to worker:** anything that changes what the worker does goes as a plain send
   too. Use `--queue` only for FYIs the receiver shouldn't act on mid-turn: it waits for the
   turn to end and can't be taken back, so it arrives even after plans change.
+- **Reports say what ran.** A builder lists the test commands it ran on the reported commit,
+  for every platform whose files it changed, and names a new test only after running it by
+  name. A coordinator passes on what a report shows, says "the builder reports" for what it
+  didn't see, and checks what the merge depends on itself.
 - **Name commits by id.** When a worker is told to merge another branch, the coordinator names
   the commit and the worker merges that commit. Report ids from `git rev-parse`, never from
   memory.
@@ -62,6 +66,9 @@ design would be; the findings go back into the design before the builder starts.
 - **Give each builder a brief in `/tmp` that stands on its own:** what's merged, what to read,
   the scope, the files it must not touch, the failure paths to test next to the happy path,
   how to test and how to report.
+- **No line caps in briefs.** Pass on the size the user approved, if any. A builder that goes
+  past it stops coding and tells the coordinator, which asks the user. Tests don't count, and
+  nobody trims tests or skips a fix to fit.
 - **Parallel stages own separate files.** Where they meet, one leaves a single hook (a view or
   function in its own file) for the other to fill. Each builder gets its own test resources:
   data dir, simulator or emulator device, and ports.

@@ -40,8 +40,9 @@ This rule comes first, before every other process in this file.
 - **Reviews judge correctness and simplicity.** They don't hunt rare edge cases.
 - **Cap review loops.** After two fix rounds, stop and tell the user what's left and what it
   costs. Don't send round three on your own.
-- **Watch the size.** If a change grows past a few hundred lines, stop and ask the user before
-  going on.
+- **Watch the size.** Past a few hundred lines of production code (tests and docs don't count),
+  stop coding and ask the user; a note in a report isn't asking. It's a point to ask, not a
+  budget: never cut tests or skip a fix to fit under it.
 
 ## Every provider reads this
 
@@ -196,6 +197,8 @@ smooth on a 5K display at 120 Hz, where a frame has 8 ms and input waits behind 
 
 ## Testing changes
 
+- **Claim only what you checked.** Cite file:line for a fact about the code, or call it a guess.
+  "Tested" names the commands you ran on the commit you report.
 - **Test the failure paths, not only the happy ones:** git refusing, a folder or process that's
   gone, a target missing by the time it's used. Check that the user sees why, that nothing is
   lost, and that they can recover. Briefs list these cases; reviews flag success-only tests.
