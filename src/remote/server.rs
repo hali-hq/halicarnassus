@@ -395,8 +395,8 @@ pub struct Server {
     listen: Listen,
     /// Which listener this is ([`Route::listener`]): never the same twice.
     generation: u64,
-    /// Closed to stop the accept loop.
-    wake: Option<std::io::PipeWriter>,
+    /// A byte down it stops the accept loop.
+    wake: Option<WakeTx>,
     /// The socket file this server made (device, inode): only that one is
     /// removed when it stops, never one a newer server made in its place.
     socket: Option<(u64, u64)>,
@@ -420,9 +420,6 @@ impl Server {
         shared: Arc<Shared>,
         tx: UnboundedSender<Inbound>,
     ) -> Result<Server, String> {
-        if cfg!(windows) {
-            return Err("Serving remote access isn't supported on Windows yet.".into());
-        }
         let mut socket = None;
         let via = if matches!(listen, Listen::Lan(_)) { Via::Lan } else { Via::Tailnet };
         let recheck = recheck.filter(|_| via == Via::Tailnet);
@@ -435,7 +432,7 @@ impl Server {
         let gate = Gate { recheck, via, listener: generation, loopback, prefix, shared };
         let mut listen = listen;
         let (wake_rx, wake_tx) =
-            std::io::pipe().map_err(|err| format!("Couldn't start listening: {err}"))?;
+            wake_pair().map_err(|err| format!("Couldn't start listening: {err}"))?;
         let thread = match &mut listen {
             Listen::Unix(path) => {
                 let listener = bind_unix(path)?;
@@ -453,8 +450,7 @@ impl Server {
                 spawn("remote-listen", move || accept_loop(&listener, &wake_rx, &gate, &tx))?
             }
             Listen::Lan(addr) => {
-                // `[::]` takes IPv4 too on macOS (IPV6_V6ONLY is off).
-                let listener = TcpListener::bind(*addr)
+                let listener = bind_lan(*addr)
                     .map_err(|err| format!("Couldn't listen on port {}: {err}", addr.port()))?;
                 spawn("remote-lan", move || accept_loop(&listener, &wake_rx, &gate, &tx))?
             }
@@ -478,8 +474,8 @@ impl Server {
         // A byte down the wake pipe ends the accept loop, which drops the
         // listener. Written, not only closed: a process spawned meanwhile may
         // hold the write end open (std sets close-on-exec in a second step).
-        if let Some(mut wake) = self.wake.take() {
-            let _ = io::Write::write_all(&mut wake, &[1]);
+        if let Some(wake) = self.wake.take() {
+            ring(wake);
         }
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
@@ -540,10 +536,75 @@ pub(super) fn ensure_private_dir(dir: &std::path::Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Never reached: [`Server::start`] refuses on Windows.
+/// Never asked for: [`Listen::Tcp`] stands in for the socket on Windows.
 #[cfg(windows)]
 fn bind_unix(_path: &std::path::Path) -> Result<TcpListener, String> {
-    Err("Serving remote access isn't supported on Windows yet.".into())
+    Err("Tailscale can't pass connections to a socket on Windows.".into())
+}
+
+/// The local network's listener. `[::]` takes IPv4 too on macOS and Linux
+/// (IPV6_V6ONLY is off there); std sets `SO_REUSEADDR`, so an off and on
+/// isn't held up by the last connections' `TIME_WAIT`.
+#[cfg(unix)]
+fn bind_lan(addr: std::net::SocketAddr) -> io::Result<TcpListener> {
+    TcpListener::bind(addr)
+}
+
+/// The local network's listener. Windows makes `[::]` IPv6-only unless
+/// told otherwise before `bind`, which std can't do. No `SO_REUSEADDR`:
+/// on Windows it would let this bind over another live listener.
+#[cfg(windows)]
+fn bind_lan(addr: std::net::SocketAddr) -> io::Result<TcpListener> {
+    use socket2::{Domain, Protocol, Type};
+    let socket =
+        socket2::Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
+    if addr.is_ipv6() {
+        socket.set_only_v6(false)?;
+    }
+    socket.bind(&addr.into())?;
+    socket.listen(128)?;
+    Ok(socket.into())
+}
+
+/// The accept loop's wake: a pipe (`poll` waits on it beside the listener).
+#[cfg(unix)]
+type WakeTx = std::io::PipeWriter;
+#[cfg(unix)]
+type WakeRx = std::io::PipeReader;
+
+#[cfg(unix)]
+fn wake_pair() -> io::Result<(WakeRx, WakeTx)> {
+    std::io::pipe()
+}
+
+#[cfg(unix)]
+fn ring(mut wake: WakeTx) {
+    let _ = io::Write::write_all(&mut wake, &[1]);
+}
+
+/// The accept loop's wake on Windows, whose `WSAPoll` waits on sockets
+/// only: two loopback UDP sockets connected to each other, so the kernel
+/// drops a datagram from anyone else.
+#[cfg(windows)]
+type WakeTx = std::net::UdpSocket;
+#[cfg(windows)]
+type WakeRx = std::net::UdpSocket;
+
+#[cfg(windows)]
+fn wake_pair() -> io::Result<(WakeRx, WakeTx)> {
+    let rx = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let tx = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+    rx.connect(tx.local_addr()?)?;
+    tx.connect(rx.local_addr()?)?;
+    Ok((rx, tx))
+}
+
+/// A failed send would leave `stop` waiting in `join`: worth a log line.
+#[cfg(windows)]
+fn ring(wake: WakeTx) {
+    if let Err(err) = wake.send(&[1]) {
+        log!("[remote] couldn't wake the accept loop: {err}");
+    }
 }
 
 /// Bind the socket at `path`, in a folder only this user can enter (made
@@ -604,15 +665,43 @@ impl Listener for UnixListener {
     }
 }
 
+/// Whether the listener has a connection (`true`) or the wake socket got
+/// its byte (`false`): waits, without a timeout, on both.
 #[cfg(windows)]
-fn wait_for(_listener: &impl Listener, _wake: &std::io::PipeReader) -> bool {
-    false
+fn wait_for(listener: &impl Listener, wake: &WakeRx) -> bool {
+    use std::os::windows::io::AsRawSocket as _;
+    use windows_sys::Win32::Networking::WinSock::{
+        POLLERR, POLLHUP, POLLNVAL, POLLRDNORM, SOCKET, WSAPOLLFD, WSAPoll,
+    };
+    let pollfd = |raw: u64| WSAPOLLFD {
+        fd: SOCKET::try_from(raw).unwrap_or(SOCKET::MAX),
+        events: POLLRDNORM,
+        revents: 0,
+    };
+    let mut fds = [pollfd(wake.as_raw_socket()), pollfd(listener.as_raw_socket())];
+    // SAFETY: two valid `WSAPOLLFD`s on sockets that outlive the call; no
+    // timeout: this waits, it doesn't poll.
+    let ready = unsafe { WSAPoll(fds.as_mut_ptr(), 2, -1) };
+    if ready < 0 {
+        log!("[remote] stopped accepting connections: {}", io::Error::last_os_error());
+        return false;
+    }
+    if fds[0].revents != 0 {
+        return false;
+    }
+    // An error alone, no connection: `accept` would fail at once, over and
+    // over.
+    if fds[1].revents & POLLRDNORM == 0 && fds[1].revents & (POLLERR | POLLHUP | POLLNVAL) != 0 {
+        log!("[remote] stopped accepting connections: the listener said {:#x}", fds[1].revents);
+        return false;
+    }
+    true
 }
 
 /// Whether the listener has a connection (`true`) or the wake pipe closed
 /// (`false`): waits, without a timeout, on both.
 #[cfg(unix)]
-fn wait_for(listener: &impl Listener, wake: &std::io::PipeReader) -> bool {
+fn wait_for(listener: &impl Listener, wake: &WakeRx) -> bool {
     use std::os::fd::AsRawFd as _;
     loop {
         let mut fds = [
@@ -641,7 +730,7 @@ fn wait_for(listener: &impl Listener, wake: &std::io::PipeReader) -> bool {
 
 fn accept_loop(
     listener: &impl Listener,
-    wake: &std::io::PipeReader,
+    wake: &WakeRx,
     gate: &Gate,
     tx: &UnboundedSender<Inbound>,
 ) {
@@ -750,6 +839,11 @@ pub trait Socket: Read + Write + Send + Sync + Sized + 'static {
     /// How long one write may block without progress before it fails.
     fn set_write_timeout(&self, timeout: Duration) -> io::Result<()>;
     fn hang_up(&self);
+    /// Whether something (data, the end, an error) is there to read within
+    /// `timeout`, without reading it: the pairing wait on Windows, where a
+    /// receive that timed out leaves the connection in doubt.
+    #[cfg(windows)]
+    fn wait_readable(&self, timeout: Duration) -> io::Result<bool>;
 }
 
 impl Socket for TcpStream {
@@ -767,6 +861,44 @@ impl Socket for TcpStream {
     }
     fn hang_up(&self) {
         let _ = self.shutdown(std::net::Shutdown::Both);
+        // Windows' `shutdown` doesn't wake a receive already waiting (a
+        // silent phone's reader would wait for the idle timeout): cancel it.
+        // Later ones fail at once.
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawSocket as _;
+            let handle = usize::try_from(self.as_raw_socket()).unwrap_or(usize::MAX);
+            // SAFETY: a socket `self` holds open. The handles `try_clone`
+            // makes share one socket object, so `CancelIoEx(handle, NULL)`
+            // cancels the requests pending on that object from every
+            // thread, the reader's `recv` included. A cancelled blocking
+            // `recv` returns only after the kernel has let go of its
+            // buffer, so no memory of ours is written after this.
+            unsafe {
+                windows_sys::Win32::System::IO::CancelIoEx(
+                    std::ptr::without_provenance_mut(handle),
+                    std::ptr::null(),
+                )
+            };
+        }
+    }
+    #[cfg(windows)]
+    fn wait_readable(&self, timeout: Duration) -> io::Result<bool> {
+        use std::os::windows::io::AsRawSocket as _;
+        use windows_sys::Win32::Networking::WinSock::{POLLRDNORM, SOCKET, WSAPOLLFD, WSAPoll};
+        let mut fd = WSAPOLLFD {
+            fd: SOCKET::try_from(self.as_raw_socket()).unwrap_or(SOCKET::MAX),
+            events: POLLRDNORM,
+            revents: 0,
+        };
+        let ms = i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX);
+        // SAFETY: one valid `WSAPOLLFD` on a socket that outlives the call.
+        let ready = unsafe { WSAPoll(&raw mut fd, 1, ms) };
+        if ready < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // An error or a hang-up counts: the read that follows reports it.
+        Ok(fd.revents != 0)
     }
 }
 
@@ -1126,21 +1258,40 @@ struct ReadHalf<S> {
     out: Outbox,
     deadline: Option<Instant>,
     budget: Option<usize>,
+    /// Waiting for a pairing's answer (see `waiting`).
+    #[cfg(windows)]
+    pairing: bool,
 }
 
 impl<S: Socket> ReadHalf<S> {
     /// Waiting for the user to allow a pairing: no deadline (the wait has
     /// its own), the budget still counting, and reads that come back every
     /// so often to look for the answer.
+    #[cfg(unix)]
     fn waiting(&mut self) -> io::Result<()> {
         self.deadline = None;
         self.stream.set_timeout(PAIR_POLL)
+    }
+
+    /// As on Unix, but without a receive timeout: Windows leaves a
+    /// connection whose receive timed out in an unknown state. Each read
+    /// waits up to [`PAIR_POLL`] for data instead, and says `WouldBlock`
+    /// if none came.
+    #[cfg(windows)]
+    fn waiting(&mut self) -> io::Result<()> {
+        self.deadline = None;
+        self.pairing = true;
+        Ok(())
     }
 
     /// The handshake is done: no deadline or budget, only the idle timeout.
     fn authenticated(&mut self, mode: Mode) {
         self.deadline = None;
         self.budget = None;
+        #[cfg(windows)]
+        {
+            self.pairing = false;
+        }
         if let Err(err) = self.stream.set_timeout(idle_timeout(mode)) {
             log!("[remote] couldn't set idle timeout: {err}");
         }
@@ -1155,6 +1306,10 @@ impl<S: Socket> Read for ReadHalf<S> {
                 return Err(io::ErrorKind::TimedOut.into());
             }
             self.stream.set_timeout(left)?;
+        }
+        #[cfg(windows)]
+        if self.pairing && !self.stream.wait_readable(PAIR_POLL)? {
+            return Err(io::ErrorKind::WouldBlock.into());
         }
         let read = self.stream.read(buf)?;
         if let Some(budget) = &mut self.budget {
@@ -1225,6 +1380,8 @@ fn serve<S: Socket>(
         out: outbox.clone(),
         deadline: Some(Instant::now() + HELLO_TIMEOUT),
         budget: Some(HELLO_BUDGET),
+        #[cfg(windows)]
+        pairing: false,
     };
     // Nothing bigger than an opening until the Hello is in.
     let config = WebSocketConfig::default()
@@ -1837,8 +1994,11 @@ fn pair<S: Socket>(
                 break Err("The device went.");
             }
             Ok(_) => break Err("Nothing comes before the Welcome."),
+            // Nothing yet. (A receive that timed out on Windows ends the
+            // connection: the wait there never lets one.)
             Err(tungstenite::Error::Io(err))
-                if matches!(err.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {}
+                if err.kind() == io::ErrorKind::WouldBlock
+                    || (cfg!(unix) && err.kind() == io::ErrorKind::TimedOut) => {}
             Err(_) => break Err("The device went."),
         }
     };
@@ -2070,29 +2230,57 @@ pub(super) fn host_name_if_known() -> Option<String> {
 /// The Mac's name as the user knows it ("Ada's MacBook Pro"), else its
 /// host name.
 pub(super) fn host_name() -> String {
-    HOST_NAME
-        .get_or_init(|| {
-            std::process::Command::new("/usr/sbin/scutil")
-                .args(["--get", "ComputerName"])
-                .output()
-                .ok()
-                .filter(|out| out.status.success())
-                .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
-                .filter(|name| !name.is_empty())
-                .or_else(|| {
-                    std::process::Command::new("/bin/hostname")
-                        .output()
-                        .ok()
-                        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
-                })
-                .unwrap_or_else(|| "Computer".to_owned())
-        })
-        .clone()
+    HOST_NAME.get_or_init(find_host_name).clone()
 }
 
-// Serving remote access from Windows isn't supported.
-// Two attributes, not `all(test, unix)`: clippy only exempts a plain
-// `cfg(test)` module from its unwrap and panic lints.
-#[cfg(test)]
+/// The PC's name (its DNS host name, as Settings > System shows it), else
+/// `COMPUTERNAME`.
+#[cfg(windows)]
+fn find_host_name() -> String {
+    use windows_sys::Win32::System::SystemInformation::{
+        ComputerNamePhysicalDnsHostname, GetComputerNameExW,
+    };
+    let mut len = 0u32;
+    // SAFETY: a null buffer with a size of 0 asks for the size needed
+    // (characters, the NUL included), written to `len`.
+    unsafe {
+        GetComputerNameExW(ComputerNamePhysicalDnsHostname, std::ptr::null_mut(), &raw mut len)
+    };
+    let mut buf = vec![0u16; usize::try_from(len).unwrap_or(0)];
+    // SAFETY: `buf` holds `len` UTF-16 units, as `len` says; on success
+    // `len` becomes the name's length without the NUL.
+    let ok = !buf.is_empty()
+        && unsafe {
+            GetComputerNameExW(ComputerNamePhysicalDnsHostname, buf.as_mut_ptr(), &raw mut len)
+        } != 0;
+    let name = ok
+        .then(|| {
+            String::from_utf16_lossy(
+                buf.get(..usize::try_from(len).unwrap_or(0)).unwrap_or_default(),
+            )
+        })
+        .filter(|name| !name.is_empty())
+        .or_else(|| std::env::var("COMPUTERNAME").ok().filter(|name| !name.is_empty()));
+    name.unwrap_or_else(|| "Computer".to_owned())
+}
+
 #[cfg(unix)]
+fn find_host_name() -> String {
+    std::process::Command::new("/usr/sbin/scutil")
+        .args(["--get", "ComputerName"])
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+        .filter(|name| !name.is_empty())
+        .or_else(|| {
+            std::process::Command::new("/bin/hostname")
+                .output()
+                .ok()
+                .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+        })
+        .unwrap_or_else(|| "Computer".to_owned())
+}
+
+#[cfg(test)]
 mod tests;

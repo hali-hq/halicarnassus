@@ -23,6 +23,7 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(20);
 /// Where the Tailscale CLI is: the Mac app's, else a Homebrew or other
 /// install on the usual paths or `PATH` (an app started from the Dock gets
 /// a short `PATH`, hence the fixed places first).
+#[cfg(unix)]
 pub fn cli() -> Option<PathBuf> {
     let fixed = [
         "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
@@ -31,10 +32,23 @@ pub fn cli() -> Option<PathBuf> {
     ]
     .into_iter()
     .map(PathBuf::from);
+    find(fixed, "tailscale")
+}
+
+/// Where the Tailscale CLI is on Windows: the installer's place, else
+/// `PATH`.
+#[cfg(windows)]
+pub fn cli() -> Option<PathBuf> {
+    let fixed = std::env::var_os("ProgramFiles")
+        .map(|dir| PathBuf::from(dir).join("Tailscale").join("tailscale.exe"));
+    find(fixed, "tailscale.exe")
+}
+
+fn find(fixed: impl IntoIterator<Item = PathBuf>, name: &str) -> Option<PathBuf> {
     let on_path: Vec<PathBuf> = std::env::var_os("PATH")
-        .map(|path| std::env::split_paths(&path).map(|dir| dir.join("tailscale")).collect())
+        .map(|path| std::env::split_paths(&path).map(|dir| dir.join(name)).collect())
         .unwrap_or_default();
-    fixed.chain(on_path).find(|path| path.is_file())
+    fixed.into_iter().chain(on_path).find(|path| path.is_file())
 }
 
 /// What `tailscale status --json` says about this Mac.
@@ -195,7 +209,15 @@ fn hidden(text: &str, hide: &[&str]) -> String {
 /// Run the CLI and return what it printed, or why it failed, with `hide`
 /// (secrets in the arguments) taken out of that.
 fn run(cli: &Path, args: &[&str], hide: &[&str]) -> Result<String, String> {
-    let mut child = Command::new(cli)
+    let mut command = Command::new(cli);
+    // The release build is a GUI app: without this, each call would flash
+    // a console window.
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(
+        &mut command,
+        windows_sys::Win32::System::Threading::CREATE_NO_WINDOW,
+    );
+    let mut child = command
         .args(args)
         // The Mac app's binary is the CLI only when it thinks a terminal
         // started it (it looks at `TERM`): an app opened from the Dock or

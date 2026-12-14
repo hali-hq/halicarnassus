@@ -3,7 +3,9 @@
 //! the limits before a connection proves itself, and what reaches the main
 //! thread.
 
-use std::{os::unix::net::UnixStream, path::PathBuf, time::Duration};
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
+use std::{path::PathBuf, time::Duration};
 
 use std::net::{SocketAddr, TcpStream};
 
@@ -16,9 +18,14 @@ use tungstenite::{Message, WebSocket, client::IntoClientRequest as _, http::Head
 
 use super::*;
 
+/// The Tailscale path's listener: its socket (Unix), or a localhost port
+/// without a prefix on Windows, where Tailscale can't use a socket.
 struct Fixture {
     dir: PathBuf,
+    #[cfg(unix)]
     socket: PathBuf,
+    #[cfg(windows)]
+    port: u16,
     shared: Arc<Shared>,
     server: Option<Server>,
     inbound: UnboundedReceiver<Inbound>,
@@ -35,7 +42,6 @@ impl Fixture {
         let dir =
             std::env::temp_dir().join(format!("hal-remote-{name}-{}", devices::random_hex(4)));
         std::fs::create_dir(&dir).unwrap();
-        let socket = dir.join("sock").join("r.sock");
         let shared = Arc::new(Shared {
             devices: devices::Store::new(dir.join("devices.json")),
             login: Mutex::new(Login {
@@ -55,10 +61,27 @@ impl Fixture {
         let (tx, inbound) = unbounded();
         let tailscale = Arc::new(Mutex::new((Ok("me@example.com".to_owned()), 0)));
         let recheck = check_login.then(|| recheck(&tailscale));
-        let server =
-            Server::start(Listen::Unix(socket.clone()), recheck, shared.clone(), tx.clone())
-                .unwrap();
-        Fixture { dir, socket, shared, server: Some(server), inbound, tx, tailscale }
+        #[cfg(unix)]
+        let socket = dir.join("sock").join("r.sock");
+        #[cfg(unix)]
+        let listen = Listen::Unix(socket.clone());
+        #[cfg(windows)]
+        let listen = Listen::Tcp { port: 0, prefix: None };
+        let server = Server::start(listen, recheck, shared.clone(), tx.clone()).unwrap();
+        #[cfg(windows)]
+        let Listen::Tcp { port, .. } = *server.listen() else { unreachable!() };
+        Fixture {
+            dir,
+            #[cfg(unix)]
+            socket,
+            #[cfg(windows)]
+            port,
+            shared,
+            server: Some(server),
+            inbound,
+            tx,
+            tailscale,
+        }
     }
 
     /// A connection on the Tailscale path, once the server has a place for
@@ -72,10 +95,14 @@ impl Fixture {
     /// A connection on the Tailscale path, now, whether there's a place for
     /// it or not.
     fn ws_now(&self, path: &str, headers: &[(&str, &str)]) -> tungstenite::Result<Socket> {
-        let stream = UnixStream::connect(&self.socket).map_err(tungstenite::Error::Io)?;
+        #[cfg(unix)]
+        let (stream, wrap) = (UnixStream::connect(&self.socket), Stream::Unix);
+        #[cfg(windows)]
+        let (stream, wrap) = (TcpStream::connect(("127.0.0.1", self.port)), Stream::Tcp);
+        let stream = stream.map_err(tungstenite::Error::Io)?;
         // Fails (EINVAL) if the server hung up already: a refusal too.
         stream.set_read_timeout(Some(Duration::from_secs(5))).map_err(tungstenite::Error::Io)?;
-        upgrade(Stream::Unix(stream), path, headers)
+        upgrade(wrap(stream), path, headers)
     }
 
     /// A local-network listener beside the Tailscale one, on loopback:
@@ -206,6 +233,7 @@ type Socket = WebSocket<Stream>;
 /// What a test client connects by: the Tailscale path's socket, or TCP.
 #[derive(Debug)]
 enum Stream {
+    #[cfg(unix)]
     Unix(UnixStream),
     Tcp(TcpStream),
 }
@@ -213,6 +241,7 @@ enum Stream {
 impl Read for Stream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match self {
+            #[cfg(unix)]
             Stream::Unix(s) => s.read(buf),
             Stream::Tcp(s) => s.read(buf),
         }
@@ -222,12 +251,14 @@ impl Read for Stream {
 impl Write for Stream {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         match self {
+            #[cfg(unix)]
             Stream::Unix(s) => s.write(buf),
             Stream::Tcp(s) => s.write(buf),
         }
     }
     fn flush(&mut self) -> io::Result<()> {
         match self {
+            #[cfg(unix)]
             Stream::Unix(s) => s.flush(),
             Stream::Tcp(s) => s.flush(),
         }
@@ -600,6 +631,7 @@ fn decodes_encoded_logins() {
     assert_eq!(decode_header_word("=?utf-8?q?J=C3=B6rg_B?="), "Jörg B");
 }
 
+#[cfg(unix)]
 #[test]
 fn the_socket_is_in_a_private_folder_and_goes_with_the_server() {
     use std::os::unix::fs::PermissionsExt as _;
@@ -712,6 +744,7 @@ fn nothing_but_pings_while_asking() {
     assert!(client.reply(1).is_err());
 }
 
+#[cfg(unix)]
 #[test]
 fn stopping_leaves_a_newer_servers_socket_alone() {
     let mut fixture = Fixture::new("inode", false);
@@ -828,7 +861,7 @@ fn a_stopped_local_network_listener_lets_go_of_its_port() {
     let again = loop {
         match Server::start(Listen::Lan(addr), None, fixture.shared.clone(), tx.clone()) {
             Ok(again) => break again,
-            Err(err) if err.contains("Address already in use") && Instant::now() < deadline => {
+            Err(err) if in_use(&err) && Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(10));
             }
             Err(err) => panic!("the port should be free after stop: {err}"),
@@ -838,6 +871,7 @@ fn a_stopped_local_network_listener_lets_go_of_its_port() {
     again.stop();
 }
 
+#[cfg(unix)]
 #[test]
 fn stopping_returns_even_with_the_wake_pipe_held_open_elsewhere() {
     use std::os::fd::AsRawFd as _;
@@ -1107,8 +1141,10 @@ fn a_phone_that_never_reads_is_dropped_and_frees_its_reader() {
     // its writes block once the Mac stops reading; kept open till the end.
     let (done, finish) = std::sync::mpsc::channel::<()>();
     // Its own writes give up too, once the Mac stops reading for good.
-    if let Stream::Unix(socket) = client.ws.get_ref() {
-        socket.set_write_timeout(Some(Duration::from_secs(1))).unwrap();
+    match client.ws.get_ref() {
+        #[cfg(unix)]
+        Stream::Unix(socket) => socket.set_write_timeout(Some(Duration::from_secs(1))).unwrap(),
+        Stream::Tcp(socket) => socket.set_write_timeout(Some(Duration::from_secs(1))).unwrap(),
     }
     let phone = std::thread::spawn(move || {
         for id in 0..256 {
@@ -1669,4 +1705,114 @@ fn notifications_welcome_omits_plugins_and_catalog() {
         }
     }
     assert_eq!(saw_revs, Some(WelcomeRevs { plugins: 3, catalog: 5, computer_catalog: 0 }));
+}
+
+/// A bind failed because the port is taken (macOS, Linux, Windows' words).
+fn in_use(err: &str) -> bool {
+    err.contains("Address already in use") || err.contains("os error 10048")
+}
+
+/// The user takes a while to answer while the phone says nothing: the wait
+/// (on Windows, without receive timeouts) keeps the connection usable.
+#[test]
+fn a_long_silent_pairing_wait_leaves_the_connection_usable() {
+    let mut fixture = Fixture::new("pair-pause", false);
+    let code = fixture.code();
+    let mut client = opened(open(fixture.ws(WS_PATH, &[]).unwrap(), Auth::Pair, &code));
+    client.hello(Some("Phone"));
+    let (_, _, answer) = fixture.pair_request();
+    std::thread::sleep(PAIR_POLL * 12);
+    answer.send(true).unwrap();
+    assert!(matches!(client.reply(1), Ok(Response::Welcome(_))));
+    let (conn, ..) = fixture.connected();
+    client.send(2, Request::Models { cwd: None });
+    loop {
+        match fixture.inbound() {
+            Inbound::Request { conn: c, id: 2, .. } if c == conn => break,
+            Inbound::Closed { .. } => panic!("closed after the wait"),
+            _ => {}
+        }
+    }
+}
+
+/// Hanging up on a phone that's open but silent ends its reader at once,
+/// not at the idle timeout.
+#[test]
+fn hanging_up_on_a_silent_phone_ends_its_reader_at_once() {
+    let mut fixture = Fixture::new("hang-up", false);
+    let (_client, _, _) = pair(&mut fixture, "Phone");
+    let (conn, _, _, out) = fixture.connected();
+    let started = Instant::now();
+    out.hang_up_now();
+    loop {
+        if let Inbound::Closed { conn: closed } = fixture.inbound()
+            && closed == conn
+        {
+            break;
+        }
+    }
+    let limit = IDLE_TIMEOUT / 2;
+    assert!(started.elapsed() < limit, "closed only after {:?}", started.elapsed());
+    wait_within("its place back", limit, || fixture.shared.open.load(Ordering::SeqCst) == 0);
+}
+
+/// The local network's port taken by something else: the error names the
+/// port, and the Tailscale path still serves.
+#[test]
+fn a_taken_local_network_port_says_so_and_tailscale_still_works() {
+    let fixture = Fixture::new("lan-taken", false);
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = taken.local_addr().unwrap();
+    let Err(err) =
+        Server::start(Listen::Lan(addr), None, fixture.shared.clone(), fixture.tx.clone())
+    else {
+        panic!("bound over a live listener");
+    };
+    assert!(err.contains(&addr.port().to_string()), "{err}");
+    assert!(fixture.ws(WS_PATH, &[]).is_ok());
+}
+
+/// Windows makes `[::]` IPv6-only unless told otherwise: a phone with an
+/// IPv4 address still reaches the dual-stack listener. (Accepted raw: the
+/// server would refuse a loopback peer on the wildcard address.)
+#[cfg(windows)]
+#[test]
+fn an_ipv4_client_reaches_the_wildcard_listener() {
+    let listener = bind_lan(SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 0))).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let _client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let (_, peer) = listener.accept().unwrap();
+    assert_eq!(peer.ip(), "::ffff:127.0.0.1".parse::<std::net::IpAddr>().unwrap());
+}
+
+/// Off and on with a phone still connected, on the wildcard address the
+/// app uses: the new listener binds.
+#[cfg(windows)]
+#[test]
+fn off_and_on_on_the_wildcard_address_with_a_phone_connected() {
+    let fixture = Fixture::new("lan-wildcard", false);
+    let wildcard = |port| SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, port));
+    let (lan, port) = (20_000..30_000)
+        .find_map(|port| {
+            Server::start(
+                Listen::Lan(wildcard(port)),
+                None,
+                fixture.shared.clone(),
+                fixture.tx.clone(),
+            )
+            .ok()
+            .map(|lan| (lan, port))
+        })
+        .expect("a free port below the ephemeral range");
+    // A connection by this PC's own network address is served (a private
+    // peer); one by loopback is dropped by the server, its end closing first.
+    let ip = crate::remote::lan::local_address().expect("a network address");
+    let kept = fixture.ws_lan(SocketAddr::new(ip, port), &[]).unwrap();
+    let _loopback = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    lan.stop();
+    let (tx, _rx) = unbounded();
+    let again = Server::start(Listen::Lan(wildcard(port)), None, fixture.shared.clone(), tx)
+        .expect("the port should be free after stop");
+    drop(kept);
+    again.stop();
 }

@@ -49,10 +49,206 @@ pub fn choose(addrs: &[(String, IpAddr)]) -> Option<IpAddr> {
         .map(|(_, ip)| *ip)
 }
 
-/// Windows serves no remote access yet (#502): no interfaces to offer.
+/// A network adapter on Windows, as `GetAdaptersAddresses` gives it.
+#[cfg(any(windows, test))]
+#[derive(Clone, Debug)]
+struct Adapter {
+    /// Its friendly name ("Wi-Fi", "Ethernet 2").
+    name: String,
+    up: bool,
+    kind: AdapterKind,
+    gateway: bool,
+    /// Its unicast addresses, each with whether it's preferred (not
+    /// tentative, duplicate or deprecated).
+    addresses: Vec<(IpAddr, bool)>,
+}
+
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AdapterKind {
+    Ethernet,
+    Wifi,
+    Other,
+}
+
+/// The `(adapter, address)` pairs [`choose`] picks from, in Windows' order
+/// (by route metric), those of adapters with a gateway first. Hyper-V, WSL
+/// and Docker adapters are up, Ethernet and private too, but have no
+/// gateway: Ethernet without one is left out. Wi-Fi without one stays, last
+/// (a network without a router).
+#[cfg(any(windows, test))]
+fn usable(adapters: &[Adapter]) -> Vec<(String, IpAddr)> {
+    let kept = |a: &&Adapter| a.up && a.kind != AdapterKind::Other;
+    let with_gateway = adapters.iter().filter(kept).filter(|a| a.gateway);
+    let wifi_without =
+        adapters.iter().filter(kept).filter(|a| !a.gateway && a.kind == AdapterKind::Wifi);
+    with_gateway
+        .chain(wifi_without)
+        .flat_map(|a| {
+            a.addresses
+                .iter()
+                .filter(|(_, preferred)| *preferred)
+                .map(|(ip, _)| (a.name.clone(), *ip))
+        })
+        .collect()
+}
+
 #[cfg(windows)]
 fn interfaces() -> Vec<(String, IpAddr)> {
-    Vec::new()
+    usable(&adapters::list())
+}
+
+#[cfg(windows)]
+mod adapters {
+    use std::net::IpAddr;
+
+    use windows_sys::Win32::{
+        Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_SUCCESS},
+        NetworkManagement::{
+            IpHelper::{
+                GAA_FLAG_INCLUDE_GATEWAYS, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
+                GAA_FLAG_SKIP_MULTICAST, GetAdaptersAddresses, IF_TYPE_ETHERNET_CSMACD,
+                IF_TYPE_IEEE80211, IP_ADAPTER_ADDRESSES_LH,
+            },
+            Ndis::IfOperStatusUp,
+        },
+        Networking::WinSock::{
+            AF_INET, AF_INET6, AF_UNSPEC, IpDadStatePreferred, SOCKADDR_IN, SOCKADDR_IN6,
+            SOCKET_ADDRESS,
+        },
+    };
+
+    use super::{Adapter, AdapterKind};
+
+    /// The adapters, in the order Windows gives them; empty if it can't.
+    pub(super) fn list() -> Vec<Adapter> {
+        let flags = GAA_FLAG_INCLUDE_GATEWAYS
+            | GAA_FLAG_SKIP_ANYCAST
+            | GAA_FLAG_SKIP_MULTICAST
+            | GAA_FLAG_SKIP_DNS_SERVER;
+        // 15 KB, as Microsoft suggests, in `u64`s for the structs'
+        // alignment; grown if Windows asks for more (adapters can come
+        // between two calls, hence a few tries).
+        let mut buf: Vec<u64> = vec![0; 15 * 1024 / 8];
+        for _ in 0..3 {
+            let mut size = u32::try_from(buf.len() * 8).unwrap_or(u32::MAX);
+            let first = buf.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
+            // SAFETY: `first` points at `size` writable bytes, aligned for
+            // the struct; Windows writes the list there (or the size it
+            // needs to `size`).
+            let result = unsafe {
+                GetAdaptersAddresses(
+                    u32::from(AF_UNSPEC),
+                    flags,
+                    std::ptr::null(),
+                    first,
+                    &raw mut size,
+                )
+            };
+            if result == ERROR_BUFFER_OVERFLOW {
+                buf = vec![0; usize::try_from(size).unwrap_or(0).div_ceil(8)];
+                continue;
+            }
+            if result != ERROR_SUCCESS {
+                log!("[remote] couldn't list the network adapters: error {result}");
+                return Vec::new();
+            }
+            // SAFETY: on success the buffer starts with the list's first
+            // node, all of it inside `buf`, which outlives this.
+            return unsafe { read(first) };
+        }
+        Vec::new()
+    }
+
+    /// The list `GetAdaptersAddresses` filled in, from `next`.
+    ///
+    /// # Safety
+    ///
+    /// `next` is null or the first node of a list it filled in, alive for
+    /// this call.
+    unsafe fn read(mut next: *const IP_ADAPTER_ADDRESSES_LH) -> Vec<Adapter> {
+        let mut out = Vec::new();
+        while !next.is_null() {
+            // SAFETY: a node of the list (the caller's promise).
+            let a = unsafe { &*next };
+            next = a.Next;
+            let kind = match a.IfType {
+                IF_TYPE_ETHERNET_CSMACD => AdapterKind::Ethernet,
+                IF_TYPE_IEEE80211 => AdapterKind::Wifi,
+                _ => AdapterKind::Other,
+            };
+            let mut addresses = Vec::new();
+            let mut unicast = a.FirstUnicastAddress.cast_const();
+            while !unicast.is_null() {
+                // SAFETY: a node of the adapter's unicast list, in the
+                // same buffer.
+                let u = unsafe { &*unicast };
+                unicast = u.Next;
+                // SAFETY: the address the node holds, in the same buffer.
+                if let Some(ip) = unsafe { ip_of(&u.Address) } {
+                    addresses.push((ip, u.DadState == IpDadStatePreferred));
+                }
+            }
+            out.push(Adapter {
+                // SAFETY: a NUL-terminated wide string in the same buffer.
+                name: unsafe { wide(a.FriendlyName) },
+                up: a.OperStatus == IfOperStatusUp,
+                kind,
+                gateway: !a.FirstGatewayAddress.is_null(),
+                addresses,
+            });
+        }
+        out
+    }
+
+    /// The IP address in `address`, if it's IPv4 or IPv6.
+    ///
+    /// # Safety
+    ///
+    /// `address` points at a `sockaddr` of `iSockaddrLength` bytes, or
+    /// null.
+    unsafe fn ip_of(address: &SOCKET_ADDRESS) -> Option<IpAddr> {
+        let sa = address.lpSockaddr;
+        let len = usize::try_from(address.iSockaddrLength).ok()?;
+        if sa.is_null() {
+            return None;
+        }
+        // SAFETY: a `sockaddr` (the caller's promise): its family first.
+        match unsafe { (*sa).sa_family } {
+            AF_INET if len >= size_of::<SOCKADDR_IN>() => {
+                // SAFETY: `AF_INET`, long enough: a `sockaddr_in`.
+                let sin = unsafe { &*sa.cast::<SOCKADDR_IN>() };
+                // SAFETY: every bit pattern is valid bytes.
+                let b = unsafe { sin.sin_addr.S_un.S_un_b };
+                Some(IpAddr::from([b.s_b1, b.s_b2, b.s_b3, b.s_b4]))
+            }
+            AF_INET6 if len >= size_of::<SOCKADDR_IN6>() => {
+                // SAFETY: `AF_INET6`, long enough: a `sockaddr_in6`.
+                let sin6 = unsafe { &*sa.cast::<SOCKADDR_IN6>() };
+                // SAFETY: every bit pattern is valid bytes.
+                Some(IpAddr::from(unsafe { sin6.sin6_addr.u.Byte }))
+            }
+            _ => None,
+        }
+    }
+
+    /// A NUL-terminated wide string, or "" for null.
+    ///
+    /// # Safety
+    ///
+    /// `text` is null or NUL-terminated and readable to its end.
+    unsafe fn wide(text: *const u16) -> String {
+        if text.is_null() {
+            return String::new();
+        }
+        let mut len = 0;
+        // SAFETY: NUL-terminated (the caller's promise): read up to it.
+        while unsafe { *text.add(len) } != 0 {
+            len += 1;
+        }
+        // SAFETY: `len` units, all read above.
+        String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(text, len) })
+    }
 }
 
 /// The up, non-loopback interfaces' addresses (`getifaddrs`).
@@ -909,14 +1105,14 @@ mod bonjour {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     pub use super::mdns::Advertisement;
 
     /// No Bonjour here: the link's address is the only way in.
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", windows)))]
     pub struct Advertisement;
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", windows)))]
     impl Advertisement {
         pub fn register(
             _: &str,
@@ -931,31 +1127,26 @@ mod bonjour {
 }
 
 /// mDNS advertising where there's no Bonjour daemon to ask (a Linux
-/// server), with `mdns-sd`: its own thread answers queries on port 5353
-/// and announces the service, with every interface's addresses. The Mac
-/// uses mDNSResponder instead (`bonjour`); this builds there for a test.
-#[cfg(any(target_os = "linux", test))]
+/// server, Windows), with `mdns-sd`: its own thread answers queries on
+/// port 5353 (sharing it, on Windows, with the DNS Client service) and
+/// announces the service, with every interface's addresses. The Mac uses
+/// mDNSResponder instead (`bonjour`); this builds there for a test.
+#[cfg(any(target_os = "linux", windows, test))]
 mod mdns {
-    // Advertising is the Linux daemon's, and a Mac test's that browses it;
-    // elsewhere only `host_label` is tested.
-    #[cfg(unix)]
     use mdns_sd::{ServiceDaemon, ServiceInfo};
 
     /// How often (seconds) the daemon looks at the interfaces' addresses,
     /// to announce new ones: its default is 5, which wakes a server that
     /// should be idle. A move to another address is rare on a server, and
     /// the link's address (or Tailscale) still works meanwhile.
-    #[cfg(unix)]
     const ADDRESS_CHECK_SECS: u32 = 60;
 
     /// The service, advertised until dropped.
-    #[cfg(unix)]
     pub struct Advertisement {
         daemon: ServiceDaemon,
         fullname: String,
     }
 
-    #[cfg(unix)]
     impl Advertisement {
         /// Advertise `name` as `regtype` (`_x._tcp`) on `port`, with `txt`
         /// (as [`super::txt_record`] makes it). `notify` is never called:
@@ -992,7 +1183,6 @@ mod mdns {
         }
     }
 
-    #[cfg(unix)]
     impl Drop for Advertisement {
         fn drop(&mut self) {
             // Says goodbye on the network, then stops the daemon's thread.
@@ -1018,7 +1208,7 @@ mod mdns {
 }
 
 /// A TXT record's `key=value` entries (as [`txt_record`] makes them).
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", windows, test))]
 fn txt_entries(txt: &[u8]) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let mut rest = txt;
@@ -1039,6 +1229,62 @@ mod tests {
 
     fn at(name: &str, ip: &str) -> (String, IpAddr) {
         (name.into(), ip.parse().unwrap())
+    }
+
+    fn adapter(name: &str, kind: AdapterKind, gateway: bool, ips: &[&str]) -> Adapter {
+        Adapter {
+            name: name.into(),
+            up: true,
+            kind,
+            gateway,
+            addresses: ips.iter().map(|ip| (ip.parse().unwrap(), true)).collect(),
+        }
+    }
+
+    fn pick(adapters: &[Adapter]) -> Option<IpAddr> {
+        choose(&usable(adapters))
+    }
+
+    #[test]
+    fn windows_offers_the_real_network_not_wsl_or_docker() {
+        use AdapterKind::{Ethernet, Other, Wifi};
+        let wsl = adapter("vEthernet (WSL)", Ethernet, false, &["172.24.80.1"]);
+        let docker = adapter("vEthernet (Default Switch)", Ethernet, false, &["172.30.0.1"]);
+        let tailscale = adapter("Tailscale", Other, false, &["100.101.102.103"]);
+        // WSL alone (offline): nothing to give a phone.
+        assert_eq!(pick(&[wsl.clone(), docker.clone(), tailscale.clone()]), None);
+        // Wi-Fi with a router, even after WSL in Windows' list.
+        let wifi = adapter("Wi-Fi", Wifi, true, &["fd12::5", "192.168.1.20"]);
+        let all = [wsl.clone(), wifi.clone(), docker, tailscale];
+        assert_eq!(pick(&all), Some("192.168.1.20".parse().unwrap()));
+        // Wi-Fi without a router (a phone's hotspot without internet): still
+        // offered, after any adapter with one.
+        let bare = adapter("Wi-Fi", Wifi, false, &["192.168.137.5"]);
+        assert_eq!(pick(&[wsl.clone(), bare.clone()]), Some("192.168.137.5".parse().unwrap()));
+        let wired = adapter("Ethernet", Ethernet, true, &["10.0.0.7"]);
+        assert_eq!(pick(&[bare, wired]), Some("10.0.0.7".parse().unwrap()));
+        // Down, or not Wi-Fi or Ethernet: left out.
+        let mut down = wifi;
+        down.up = false;
+        let vpn = adapter("VPN", Other, true, &["10.8.0.2"]);
+        assert_eq!(pick(&[down, vpn, wsl]), None);
+    }
+
+    #[test]
+    fn windows_keeps_its_own_order_and_preferred_addresses() {
+        use AdapterKind::{Ethernet, Wifi};
+        // Windows lists adapters by route metric: the first wins, whichever
+        // kind or name.
+        let wifi = adapter("Wi-Fi", Wifi, true, &["192.168.1.20"]);
+        let wired = adapter("Ethernet 2", Ethernet, true, &["10.0.0.7"]);
+        assert_eq!(pick(&[wifi.clone(), wired.clone()]), Some("192.168.1.20".parse().unwrap()));
+        assert_eq!(pick(&[wired, wifi.clone()]), Some("10.0.0.7".parse().unwrap()));
+        // A tentative or duplicate address isn't one yet.
+        let mut tentative = wifi;
+        tentative.addresses =
+            vec![("192.168.1.21".parse().unwrap(), false), ("fd12::5".parse().unwrap(), true)];
+        assert_eq!(pick(&[tentative.clone()]), Some("fd12::5".parse().unwrap()));
+        assert_eq!(usable(&[tentative]), [at("Wi-Fi", "fd12::5")]);
     }
 
     #[test]

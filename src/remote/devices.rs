@@ -218,7 +218,7 @@ impl Devices {
     }
 
     /// Device `id` as kept before kinds were (its kind unknown).
-    #[cfg(all(test, unix))]
+    #[cfg(test)]
     pub fn forget_kind(&mut self, id: &str) {
         if let Some(device) = self.list.iter_mut().find(|d| d.id == id) {
             device.computer = None;

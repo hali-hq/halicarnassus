@@ -211,10 +211,12 @@ enum Choice {
 }
 
 impl Choice {
-    /// The listener to start now; a new secret each time.
+    /// The listener to start now; a new secret each time. Windows always
+    /// gets the port: Tailscale can't pass connections to a socket there.
     fn listener(self, tcp_fallback: bool) -> Listen {
         let tcp = |port| Listen::Tcp { port, prefix: Some(PathSecret::new()) };
         match self {
+            Choice::Auto | Choice::Unix if cfg!(windows) => tcp(0),
             Choice::Auto if tcp_fallback => tcp(0),
             Choice::Auto | Choice::Unix => Listen::Unix(socket_path()),
             Choice::Tcp(port) => tcp(port),
@@ -5295,7 +5297,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(windows, ignore = "remote serving and POSIX picture paths on Windows (#530)")]
     fn a_connection_from_a_stopped_or_restarted_listener_is_hung_up_on_at_once() {
         let app = gpui::TestAppContext::single();
         let (tx, _rx) = mpsc::unbounded();
@@ -5829,8 +5830,17 @@ mod tests {
         let listen = Listen::Tcp { port: 5000, prefix: Some(a.clone()) };
         assert_eq!(target_of(&listen), format!("http://127.0.0.1:5000/{}", a.expose()));
         assert!(!format!("{listen:?}").contains(a.expose()));
-        assert!(matches!(Choice::Auto.listener(false), Listen::Unix(_)));
-        assert!(matches!(Choice::Unix.listener(true), Listen::Unix(_)));
+        if cfg!(windows) {
+            for choice in [Choice::Auto, Choice::Unix] {
+                let Listen::Tcp { port: 0, prefix: Some(c) } = choice.listener(false) else {
+                    panic!("Windows: any free localhost port, with a secret");
+                };
+                assert_ne!(c, a);
+            }
+        } else {
+            assert!(matches!(Choice::Auto.listener(false), Listen::Unix(_)));
+            assert!(matches!(Choice::Unix.listener(true), Listen::Unix(_)));
+        }
         assert!(matches!(Choice::Test(9).listener(true), Listen::Tcp { port: 9, prefix: None }));
     }
 

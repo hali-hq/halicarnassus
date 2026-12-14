@@ -9,16 +9,16 @@
 //! a message for every address added or removed, and on a pipe to be told
 //! to stop. Nothing polls: it wakes only when the network changes.
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", windows, test))]
 use std::time::{Duration, Instant};
 
 /// How long the addresses must stay put before telling: joining a network
 /// or connecting Tailscale adds several, one after another.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", windows, test))]
 const SETTLE: Duration = Duration::from_secs(2);
 /// Told again this long after, unless more changed meanwhile: Tailscale can
 /// give its tunnel an address a moment before it says it's connected.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", windows, test))]
 const FOLLOW_UP: Duration = Duration::from_secs(10);
 
 /// Whether an address change on interface `name` is one remote access
@@ -61,14 +61,14 @@ fn address_changes(buf: &[u8]) -> Vec<u16> {
 
 /// When to tell that the addresses changed: [`SETTLE`] after the last
 /// change, then once more [`FOLLOW_UP`] after that unless more changed.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", windows, test))]
 #[derive(Default)]
 struct Debounce {
     /// When to tell, and whether that's the follow-up.
     due: Option<(Instant, bool)>,
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", windows, test))]
 impl Debounce {
     /// An address changed at `now`.
     fn changed(&mut self, now: Instant) {
@@ -259,7 +259,140 @@ mod imp {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+/// Windows tells a callback of ours (on a thread of its pool) about every
+/// address added or removed (`NotifyUnicastIpAddressChange`); it passes
+/// each on to a thread that debounces them as the Mac's does.
+#[cfg(windows)]
+mod imp {
+    use std::{
+        ffi::c_void,
+        sync::mpsc::{self, RecvTimeoutError, Sender},
+        thread::JoinHandle,
+        time::Instant,
+    };
+
+    use windows_sys::Win32::{
+        Foundation::{HANDLE, NO_ERROR},
+        NetworkManagement::IpHelper::{
+            CancelMibChangeNotify2, MIB_NOTIFICATION_TYPE, MIB_UNICASTIPADDRESS_ROW,
+            NotifyUnicastIpAddressChange,
+        },
+        Networking::WinSock::AF_UNSPEC,
+    };
+
+    use super::Debounce;
+
+    /// The registration and the debouncing thread, until dropped (which
+    /// stops both).
+    pub struct Watch {
+        handle: HANDLE,
+        /// What the callback is given: freed once the registration is gone.
+        context: *mut Sender<()>,
+        thread: Option<JoinHandle<()>>,
+    }
+
+    // SAFETY: `handle` is only passed to `CancelMibChangeNotify2`, which
+    // any thread may call; `context` is only freed, once, after that.
+    unsafe impl Send for Watch {}
+
+    impl Watch {
+        /// Call `changed` (on the watching thread) a moment after the PC's
+        /// addresses change, and once more a little later.
+        pub fn start(changed: impl Fn() + Send + 'static) -> Result<Self, String> {
+            let (tx, rx) = mpsc::channel();
+            let thread = std::thread::Builder::new()
+                .name("remote-netwatch".into())
+                .spawn(move || run(&rx, &changed))
+                .map_err(|err| format!("Couldn't watch the network: {err}"))?;
+            let context = Box::into_raw(Box::new(tx));
+            let mut handle: HANDLE = std::ptr::null_mut();
+            // SAFETY: `callback` matches the type Windows calls; `context`
+            // stays valid until `CancelMibChangeNotify2` has returned (in
+            // `drop`, or below on failure). No initial notification.
+            let result = unsafe {
+                NotifyUnicastIpAddressChange(
+                    AF_UNSPEC,
+                    Some(callback),
+                    context.cast_const().cast::<c_void>(),
+                    false,
+                    &raw mut handle,
+                )
+            };
+            let mut watch = Watch { handle, context, thread: Some(thread) };
+            if result != NO_ERROR {
+                // Dropping it frees the context (nothing to cancel) and
+                // ends the thread.
+                watch.handle = std::ptr::null_mut();
+                drop(watch);
+                return Err(format!("Couldn't watch the network: error {result}"));
+            }
+            Ok(watch)
+        }
+    }
+
+    impl Drop for Watch {
+        /// Joins the thread, which returns at once: not on the main thread
+        /// all the same.
+        fn drop(&mut self) {
+            if !self.handle.is_null() {
+                // SAFETY: the registration made in `start`, cancelled once;
+                // it returns once no callback runs or will.
+                let result = unsafe { CancelMibChangeNotify2(self.handle) };
+                if result != NO_ERROR {
+                    // A callback may still come: leak the context rather
+                    // than free what it would read. The sender stays, so the
+                    // thread stays too: don't wait for it.
+                    log!("[remote] couldn't stop watching the network: error {result}");
+                    self.thread = None;
+                    return;
+                }
+            }
+            // SAFETY: made by `Box::into_raw` in `start`, freed once, after
+            // the last callback that could use it. Dropping the sender ends
+            // the thread.
+            drop(unsafe { Box::from_raw(self.context) });
+            if let Some(thread) = self.thread.take()
+                && thread.join().is_err()
+            {
+                log!("[remote] the network watch panicked");
+            }
+        }
+    }
+
+    /// Windows' call: an address was added, removed or changed.
+    unsafe extern "system" fn callback(
+        context: *const c_void,
+        _row: *const MIB_UNICASTIPADDRESS_ROW,
+        _kind: MIB_NOTIFICATION_TYPE,
+    ) {
+        // SAFETY: the `Sender` `start` registered, alive until the
+        // registration is cancelled, which waits for this call. `Sender` is
+        // `Sync`: calls on several threads at once are fine.
+        let tx = unsafe { &*context.cast::<Sender<()>>() };
+        let _ = tx.send(());
+    }
+
+    fn run(rx: &mpsc::Receiver<()>, changed: &dyn Fn()) {
+        let mut debounce = Debounce::default();
+        loop {
+            let got = match debounce.timeout(Instant::now()) {
+                Some(timeout) => rx.recv_timeout(timeout),
+                None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            };
+            match got {
+                Ok(()) => debounce.changed(Instant::now()),
+                Err(RecvTimeoutError::Timeout) => {
+                    if debounce.fire(Instant::now()) {
+                        changed();
+                    }
+                }
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
 mod imp {
     /// Off the Mac nothing watches: Settings looking, a phone's
     /// connection and the next start still look at Tailscale.

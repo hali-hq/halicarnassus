@@ -199,13 +199,22 @@ fn lan_lines(info: &RemoteInfo) -> Vec<(String, &'static str)> {
         }
         _ => lines.push(("Starting…".into(), "text-muted")),
     }
-    lines.push((
+    lines.push((lan_note(hal_sdk::util::host_os()).into(), "text-faint"));
+    lines
+}
+
+/// Who can reach the local network's path, and what the system's firewall
+/// asks (on Windows, Cancel blocks it without a word).
+fn lan_note(os: &str) -> &'static str {
+    if os == "windows" {
+        "Anyone on this network can reach the pairing handshake, but can't get in without \
+         pairing. Windows asks whether Halicarnassus may use this network: choose Allow. If \
+         you chose Cancel, or no phone connects, an administrator can allow Halicarnassus in \
+         Windows Firewall, or use Tailscale."
+    } else {
         "Anyone on this network can reach the pairing handshake, but can't get in without \
          pairing. If a system prompt asks about incoming connections, allow them."
-            .into(),
-        "text-faint",
-    ));
-    lines
+    }
 }
 
 fn status_dot(color: &str) -> El {
@@ -693,6 +702,14 @@ fn render_device_row(device: &RemoteDevice, computer: bool, picked: bool, now: u
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn windows_explains_its_firewall() {
+        let windows = super::lan_note("windows");
+        assert!(windows.contains("may use this network: choose Allow."));
+        assert!(windows.contains("If you chose Cancel") && windows.contains("Windows Firewall"));
+        assert!(super::lan_note("macos").contains("allow them"));
+    }
+
     use super::*;
 
     fn info() -> RemoteInfo {

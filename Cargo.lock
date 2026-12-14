@@ -4088,6 +4088,7 @@ dependencies = [
  "serde",
  "serde_json",
  "signal-hook",
+ "socket2",
  "syntect",
  "tokio",
  "tungstenite 0.30.0",
