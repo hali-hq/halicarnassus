@@ -284,6 +284,21 @@ fn levels(l: &[&str]) -> Vec<String> {
 }
 
 #[test]
+fn the_status_line_and_turn_start_come_through() {
+    let running = ThreadInfo::from(proto::ThreadSummary {
+        status: proto::ThreadStatus::Running,
+        status_line: Some("Bash: cargo test".into()),
+        turn_started_at: Some(1_700_000_000_000),
+        ..wire_summary()
+    });
+    assert_eq!(running.status_line.as_deref(), Some("Bash: cargo test"));
+    assert_eq!(running.turn_started_at, Some(1_700_000_000_000));
+    // An older Mac sends neither.
+    let old = ThreadInfo::from(wire_summary());
+    assert_eq!((old.status_line, old.turn_started_at), (None, None));
+}
+
+#[test]
 fn a_question_comes_through_as_a_finished_alert_marked_asked() {
     let note = |kind| proto::Notification {
         thread: "t".into(),

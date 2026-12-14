@@ -110,6 +110,10 @@ data object HomeKey : NavKey
 @Serializable
 data object SettingsKey : NavKey
 
+/** At a glance over every paired computer. */
+@Serializable
+data object GlanceKey : NavKey
+
 @Serializable
 private data class LinkedThread(val hostId: String, val threadId: String) : NavKey
 
@@ -706,6 +710,7 @@ private fun PairedNav(
                                             onOpenThread = showThread,
                                             onAddMac = { backStack.add(AddMacKey) },
                                             onOpenSettings = { backStack.add(SettingsKey) },
+                                            onOpenGlance = { backStack.add(GlanceKey) },
                                             showNotices = projectsShowing && appPanel == null,
                                         )
                                     },
@@ -794,6 +799,13 @@ private fun PairedNav(
                             )
                         }
                     }
+                }
+                entry<GlanceKey> {
+                    GlanceScreen(
+                        machines = machines,
+                        onBack = back,
+                        onOpenThread = { open, project -> showThread(open, project) },
+                    )
                 }
                 entry<SettingsKey> {
                     SettingsScreen(

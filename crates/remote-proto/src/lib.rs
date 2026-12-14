@@ -552,10 +552,11 @@ pub enum Request {
     OpenThread { thread: String, last: u32 },
     /// Stop sending its [`Event::Items`].
     CloseThread { thread: String },
-    /// The user looked at the thread: clear its unseen mark. Only on a
-    /// connection granted [`Feature::SeenApart`] (on others
-    /// [`Request::OpenThread`] marks it seen). Answered with
-    /// [`Response::Done`].
+    /// The user looked at the thread: clear its unseen mark. A connection
+    /// granted [`Feature::SeenApart`] sends it after an open; any client
+    /// may send it to mark a thread seen without opening it (a phone's At a
+    /// glance). An older host refuses it from a connection without
+    /// [`Feature::SeenApart`]. Answered with [`Response::Done`].
     MarkSeen { thread: String },
     /// A chunk of an item's detail, which [`ItemMeta`] items leave out or
     /// cut short. Only on a connection granted [`Feature::ItemDetail`].

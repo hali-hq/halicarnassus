@@ -170,6 +170,16 @@ pub struct ThreadInfo {
     /// from an older Mac; defaults to empty in Kotlin and Swift.
     #[uniffi(default = [])]
     pub secret_requests: Vec<SecretRequestInfo>,
+    /// One line on what it does or waits on ("Bash: cargo test", the
+    /// question it asked): At a glance shows it. `None` from an older Mac.
+    /// Defaults to `None` in Kotlin and Swift.
+    #[uniffi(default = None)]
+    pub status_line: Option<String>,
+    /// When its running turn started, in Unix milliseconds on the Mac's
+    /// clock. `None` while idle and from an older Mac. Defaults to `None`
+    /// in Kotlin and Swift.
+    #[uniffi(default = None)]
+    pub turn_started_at: Option<i64>,
 }
 
 /// A secret an agent asked the user for: its name and why. Never the value.
@@ -299,6 +309,8 @@ impl From<proto::ThreadSummary> for ThreadInfo {
                 .into_iter()
                 .map(|r| SecretRequestInfo { id: r.id, name: r.name, why: r.why })
                 .collect(),
+            status_line: t.status_line,
+            turn_started_at: t.turn_started_at.map(to_i64),
         }
     }
 }
@@ -495,6 +507,9 @@ impl From<proto::Account> for AccountInfo {
     }
 }
 
+/// Each provider's accounts, with the models each offers (empty: all).
+type AccountsByProvider = Vec<(String, Vec<(Vec<String>, AccountInfo)>)>;
+
 /// The models to offer: each provider's once per account of it that offers
 /// them (the default first, which alone keeps the default mark), a provider
 /// with no accounts listed as it is. `accounts` is by provider
@@ -505,7 +520,7 @@ pub(crate) fn models_by_account(
 ) -> Vec<ModelInfo> {
     // Each with the models it offers: all of its provider's when the Mac
     // didn't say.
-    let accounts: Vec<(String, Vec<(Vec<String>, AccountInfo)>)> = accounts
+    let accounts: AccountsByProvider = accounts
         .into_iter()
         .map(|p| {
             let list = p.accounts.into_iter();

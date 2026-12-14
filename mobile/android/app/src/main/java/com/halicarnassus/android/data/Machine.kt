@@ -972,6 +972,21 @@ class Machine internal constructor(
     }
 
     /**
+     * Clear [thread]'s unseen mark without opening it (At a glance). Done
+     * here, so closing the screen mid-call doesn't drop it. A refusal (an
+     * older Mac) is a notice.
+     */
+    fun markSeen(thread: String) {
+        scope.launch {
+            try {
+                live { client.markSeen(thread) }
+            } catch (e: ClientException) {
+                _notices.tryEmit(e.message.orEmpty())
+            }
+        }
+    }
+
+    /**
      * Undo archiving: restore it here, not on the screen that offered it, so
      * leaving that screen mid-call doesn't drop it. A refusal is a notice.
      */

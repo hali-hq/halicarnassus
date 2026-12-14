@@ -699,6 +699,23 @@ impl World {
         let docs = self.thread_mut("t-w-docs");
         docs.started = true;
         docs.unseen = true;
+        // At a glance's lines, worded as the Mac's `status_line` words them.
+        for (id, line) in [
+            ("t-hal", "Agent: Port the parser module to the new streaming tokenizer"),
+            ("t-w-parser", "Edit: src/parser/tokenizer.rs"),
+            ("t-w-tests", "Bash: cargo test -p parser"),
+            ("t-w-docs", reply),
+            ("t-dark", "Bash wants to run: npm run build"),
+            ("t-auth", "Which auth method should the app use?"),
+            ("t-headline", "Which one should go on the page?"),
+            ("t-flaky", "Should I fix the test or the watcher?"),
+            ("t-backoff", "Done: the backoff tops out at 5 minutes now."),
+        ] {
+            self.thread_mut(id).status_line = Some(line.to_owned());
+        }
+        for id in ["t-w-parser", "t-w-tests"] {
+            self.thread_mut(id).turn_started_at = Some((now() - 4 * 60) * 1000);
+        }
         let site = self.thread_mut("t-site");
         set_model(site, &models()[1], None);
         self.thread_mut("t-dark").mode = Some(PermissionMode::AcceptEdits);
@@ -1258,6 +1275,14 @@ impl World {
         let Some(c) = self.conns.get(&conn) else { return };
         for frame in frames {
             let _ = c.tx.send(frame);
+        }
+    }
+
+    /// The user looked at `id`: clear its unseen mark, and say so.
+    fn see(&mut self, id: &str) {
+        if self.threads.get(id).is_some_and(|t| t.unseen) {
+            self.thread_mut(id).unseen = false;
+            self.tell_thread(id);
         }
     }
 
@@ -1920,10 +1945,7 @@ fn request_ready(world: &Shared, conn: u64, request: Request) -> (ReplyResult, b
                 c.open.insert(thread.clone());
             }
             // Looking at it marks it seen.
-            if w.threads.get(&thread).is_some_and(|t| t.unseen) {
-                w.thread_mut(&thread).unseen = false;
-                w.tell_thread(&thread);
-            }
+            w.see(&thread);
             ok(Response::Transcript(transcript))
         }
         Request::CloseThread { thread } => {
@@ -2411,9 +2433,16 @@ fn request_ready(world: &Shared, conn: u64, request: Request) -> (ReplyResult, b
             eprintln!("conn {conn}: opened terminal {id}");
             ok(Response::TerminalCreated { reference: format!("terminal:{id}") })
         }
+        // At a glance's Mark seen, as a current Mac takes it from any client.
+        Request::MarkSeen { thread } => {
+            if !w.threads.contains_key(&thread) {
+                return err("No such thread");
+            }
+            w.see(&thread);
+            ok(Response::Done)
+        }
         // It grants no features (a Mac from before them), so nobody asks.
-        Request::MarkSeen { .. }
-        | Request::ViewKey { .. }
+        Request::ViewKey { .. }
         | Request::FocusView { .. }
         | Request::ViewKeybindings { .. }
         | Request::TerminalCreate { .. }

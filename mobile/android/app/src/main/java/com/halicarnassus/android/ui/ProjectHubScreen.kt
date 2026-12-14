@@ -227,7 +227,7 @@ fun ProjectHubScreen(
         tabPrefs.expandedThreadsFlow(machine.hostId)
     }.collectAsStateWhileVisible(initialValue = initialExpanded)
     val showWorkers by remember(tabPrefs) { tabPrefs.showWorkersFlow() }
-        .collectAsStateWhileVisible(initialValue = tabPrefs.showWorkers(tabPrefs.values.value))
+        .collectAsStateWhileVisible(initialValue = remember(tabPrefs) { tabPrefs.showWorkers(tabPrefs.values.value) })
     val initialView = remember(tabPrefs, machine.hostId, project) {
         tabPrefs.view(tabPrefs.values.value, machine.hostId, project)
     }
@@ -1755,7 +1755,7 @@ private fun LazyListScope.nowItems(
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun NowWorkerRow(thread: ThreadInfo, selected: Boolean, onLongPress: (() -> Unit)?, onClick: () -> Unit) {
+internal fun NowWorkerRow(thread: ThreadInfo, selected: Boolean, onLongPress: (() -> Unit)?, onClick: () -> Unit) {
     val colors = HalTheme.colors
     val view = LocalView.current
     val actionsLabel = stringResource(R.string.action_open_thread_actions)
@@ -1807,7 +1807,7 @@ private fun NowWorkerRow(thread: ThreadInfo, selected: Boolean, onLongPress: (()
 }
 
 @Composable
-private fun NowHeading(group: NowGroup, count: Int) {
+internal fun NowHeading(group: NowGroup, count: Int) {
     val colors = HalTheme.colors
     val (label, color) = when (group) {
         NowGroup.NEEDS_YOU -> R.string.hub_now_needs_you to colors.warning

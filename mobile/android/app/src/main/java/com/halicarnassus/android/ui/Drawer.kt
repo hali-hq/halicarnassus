@@ -35,6 +35,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.outlined.Check
+import androidx.compose.material.icons.outlined.Dashboard
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.GridView
@@ -136,6 +137,8 @@ fun MachinesDrawer(
     onOpenThread: (OpenThread, project: String) -> Unit,
     onAddMac: () -> Unit,
     onOpenSettings: () -> Unit,
+    /** At a glance over every computer, full screen. */
+    onOpenGlance: () -> Unit,
     /** This screen is what shows: say here what the Mac reports and handle Back. */
     showNotices: Boolean,
 ) {
@@ -278,6 +281,7 @@ fun MachinesDrawer(
                     showCustomize = true
                 },
                 onOpenSettings = onOpenSettings,
+                onOpenGlance = onOpenGlance,
             )
             HorizontalDivider(color = colors.border)
             Box(Modifier.weight(1f).fillMaxWidth()) {
@@ -439,6 +443,7 @@ private fun MacSwitcherHeader(
     onOpenPanelCommands: () -> Unit,
     onCustomize: () -> Unit,
     onOpenSettings: () -> Unit,
+    onOpenGlance: () -> Unit,
 ) {
     val colors = HalTheme.colors
     val view = LocalView.current
@@ -580,6 +585,20 @@ private fun MacSwitcherHeader(
                         modifier = Modifier.size(21.dp),
                     )
                 }
+            }
+            IconButton(
+                onClick = {
+                    HalHaptics.click(view)
+                    onOpenGlance()
+                },
+                modifier = Modifier.size(44.dp),
+            ) {
+                Icon(
+                    Icons.Outlined.Dashboard,
+                    contentDescription = stringResource(R.string.glance_title),
+                    tint = colors.textMuted,
+                    modifier = Modifier.size(21.dp),
+                )
             }
             IconButton(
                 onClick = {
@@ -819,7 +838,9 @@ private fun MachineProjectsBody(
     val pending by machine.pending.collectAsStateWithLifecycle()
     val heldOps by machine.heldOps.collectAsStateWithLifecycle()
     val rows = remember(projects, threads) { threadRowsByProject(projects, threads) }
-    val waiting = remember(projects, rows) { needsInputFromRows(projects, rows) }
+    val glance = rememberGlanceList(remember(machine) { listOf(machine) })
+    val nowMs = rememberMinuteClock(glance.groups.isNotEmpty())
+    var glanceActions by remember { mutableStateOf<Pair<GlanceItem, NowGroup>?>(null) }
     val isDismissed = rememberIsDismissed(machine.hostId)
     val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
     // While the banner shows, it lists what waits to send under its own
@@ -876,18 +897,16 @@ private fun MachineProjectsBody(
                     Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(bottom = navBottom + bottomRoom),
                 ) {
-                    // Gone entirely (no heading, divider or padding) once nothing waits.
-                    if (waiting.isNotEmpty()) {
-                        item(key = "waiting-heading", contentType = "heading") {
-                            DrawerHeading(
-                                "${stringResource(R.string.drawer_needs_input).uppercase()} · ${waiting.size}",
-                                color = colors.warning,
-                            )
-                        }
-                        items(waiting, key = { "w:${it.first.id}" }, contentType = { "waiting" }) { (thread, project) ->
-                            NeedsInputRow(thread, project) { onOpenThread(thread.id, project.path) }
-                        }
-                        item(key = "waiting-divider", contentType = "divider") { DrawerDivider() }
+                    // At a glance: gone entirely (no heading or divider) once nothing is active.
+                    if (glance.groups.isNotEmpty()) {
+                        glanceItems(
+                            glance,
+                            nowMs,
+                            onOpen = { onOpenThread(it.thread.id, it.projectPath) },
+                            onLongPress = { item, group -> glanceActions = item to group },
+                            onOpenWorker = { item, w -> onOpenThread(w.id, item.projectPath) },
+                        )
+                        item(key = "glance-divider", contentType = "divider") { Spacer(Modifier.height(12.dp)) }
                     }
                     item(key = "heading", contentType = "heading") {
                         DrawerHeading(stringResource(R.string.drawer_projects).uppercase())
@@ -920,6 +939,9 @@ private fun MachineProjectsBody(
             },
         )
     }
+    glanceActions?.let { (item, group) ->
+        GlanceActionsSheet(item, group, machine) { glanceActions = null }
+    }
 }
 
 @Composable
@@ -939,58 +961,6 @@ private fun DrawerDivider() {
         Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
         color = HalTheme.colors.border,
     )
-}
-
-/** A thread waiting on the user, warm-tinted: its title, and its project and how long ago. */
-@Composable
-private fun NeedsInputRow(thread: ThreadInfo, project: ProjectInfo, onClick: () -> Unit) {
-    val colors = HalTheme.colors
-    val view = LocalView.current
-    val shape = HalTheme.shapes.control
-    Row(
-        Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 8.dp, vertical = 3.dp)
-            .clip(shape)
-            .background(colors.warningSoft)
-            .border(1.dp, colors.warning.copy(alpha = 0.30f), shape)
-            .clickable(role = Role.Button) {
-                HalHaptics.click(view)
-                onClick()
-            }
-            .heightIn(min = 52.dp)
-            .padding(horizontal = 12.dp, vertical = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
-        ThreadStatusIcon(thread, size = 16.dp)
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
-            ) {
-                Text(
-                    thread.title ?: stringResource(R.string.untitled_thread),
-                    style = MaterialTheme.typography.bodyMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    color = colors.text,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f, fill = false),
-                )
-                if (thread.background) {
-                    BackgroundThreadIcon(size = 13.dp)
-                }
-            }
-            Text(
-                "${project.name} · ${shortRelativeTime(thread.updatedAt)}",
-                style = MaterialTheme.typography.labelSmall,
-                color = colors.textMuted,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
-    }
 }
 
 /**

@@ -25,8 +25,8 @@ pub(super) struct Granted {
     pub rich: bool,
     /// [`proto::Request::ItemDetail`].
     pub detail: bool,
-    /// [`proto::Request::OpenThread`] doesn't mark seen;
-    /// [`proto::Request::MarkSeen`] does.
+    /// [`proto::Request::OpenThread`] doesn't mark seen: the client sends
+    /// [`proto::Request::MarkSeen`].
     pub seen_apart: bool,
     /// Every [`proto::Event::Notify`], whether or not this Mac's user is at
     /// it ([`Feature::AllAlerts`]): the client has its own audience policy.

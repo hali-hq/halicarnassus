@@ -4039,12 +4039,10 @@ fn earlier_items(
     result
 }
 
-/// [`Request::MarkSeen`]: only for a connection that opens apart from
-/// seeing; others mark seen by opening.
+/// [`Request::MarkSeen`]: the user looked at the thread without opening it
+/// (a phone's At a glance), or a connection that opens apart from seeing
+/// says it was seen.
 fn mark_seen(conn: u64, thread: &str, cx: &mut App) -> Result<Response, String> {
-    if !granted(conn, cx).seen_apart {
-        return Err("This connection didn't ask to mark threads seen itself.".into());
-    }
     find(conn, thread, cx)?;
     app_state::get(cx).update(cx, |s, cx| s.mark_seen(thread, cx));
     Ok(Response::Done)
@@ -5211,9 +5209,8 @@ mod tests {
         let detail = app.update(|cx| item_detail(2, &request, &thread, cx)).unwrap();
         let rich::DetailStep::Chunk(chunk) = detail else { panic!() };
         assert!(chunk.done() && chunk.text == output);
-        // The phone asked for neither details nor marking seen itself.
+        // The phone didn't ask for details.
         assert!(app.update(|cx| item_detail(1, &request, &thread, cx)).is_err());
-        assert!(app.update(|cx| mark_seen(1, &id, cx)).is_err());
 
         // A live delta: each connection gets it as it asked.
         app.update(|cx| {
@@ -5266,6 +5263,10 @@ mod tests {
             cx.global_mut::<Remote>().conns.insert(4, conn("phone", rich::Granted::default(), out));
         });
         open(&app, 4);
+        assert!(!unseen(&app));
+        // The phone marks it seen without opening it (At a glance).
+        app.update(|cx| thread.update(cx, |t, cx| t.set_finished_unseen(true, cx)));
+        app.update(|cx| mark_seen(4, &id, cx)).unwrap();
         assert!(!unseen(&app));
         drop(state);
         let _ = std::fs::remove_dir_all(&dir);

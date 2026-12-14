@@ -400,7 +400,6 @@
     <string name="add_mac_title">Pair another computer</string>
     <string name="add_mac_body">On the other computer, open Settings → Remote, click Pair a device and scan the code here. Your existing pairings stay connected.</string>
     <string name="drawer_projects">Projects</string>
-    <string name="drawer_needs_input">Needs input</string>
     <string name="project_no_threads">No threads yet</string>
     <plurals name="project_thread_count">
         <item quantity="one">%d thread</item>
@@ -461,6 +460,30 @@
     <string name="cd_asked">Asked you a question</string>
     <string name="action_dismiss_question">Dismiss question</string>
     <string name="action_mark_asked">Mark as asked</string>
+    <string name="action_mark_seen">Mark seen</string>
+    <string name="glance_title">At a glance</string>
+    <string name="glance_empty">Nothing needs you, and nothing is working.</string>
+    <string name="glance_line_question">Asks you a question</string>
+    <string name="glance_line_permission">Needs permission</string>
+    <string name="glance_line_asked">Asked a question</string>
+    <string name="glance_line_working">Working</string>
+    <string name="glance_line_finished">Finished</string>
+    <plurals name="glance_count_needs_you">
+        <item quantity="one">%1$d needs you</item>
+        <item quantity="other">%1$d need you</item>
+    </plurals>
+    <plurals name="glance_count_asked">
+        <item quantity="one">%1$d asked</item>
+        <item quantity="other">%1$d asked</item>
+    </plurals>
+    <plurals name="glance_count_working">
+        <item quantity="one">%1$d working</item>
+        <item quantity="other">%1$d working</item>
+    </plurals>
+    <plurals name="glance_count_finished">
+        <item quantity="one">%1$d finished</item>
+        <item quantity="other">%1$d finished</item>
+    </plurals>
     <string name="hub_subthread_waiting">Subthread waiting</string>
     <plurals name="hub_subthreads_working">
         <item quantity="one">%1$d subthread working</item>

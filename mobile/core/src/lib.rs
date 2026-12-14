@@ -495,6 +495,12 @@ impl HalClient {
         }
     }
 
+    /// Clear a thread's unseen mark without opening it: the user looked at
+    /// it in At a glance. An older Mac refuses it.
+    pub async fn mark_seen(&self, thread: String) -> Result<(), ClientError> {
+        self.done(Request::MarkSeen { thread }).await
+    }
+
     /// Restore archived thread `thread` at `archive_gen` to its project,
     /// leaving the Mac's window on the thread it shows. It comes back in
     /// [`Changes::threads`], maybe before this returns.
