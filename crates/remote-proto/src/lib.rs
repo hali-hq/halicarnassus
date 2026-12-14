@@ -1479,6 +1479,14 @@ pub struct Model {
     pub effort_levels: Vec<String>,
     /// What a new thread gets when it doesn't say.
     pub default: bool,
+    /// Its provider's icon name. `None` (from an older computer too): the
+    /// neutral `bot`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    /// A sub-heading under its provider in a picker, for providers that
+    /// route to several back ends. `None`: none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
 }
 
 /// One provider's accounts ([`Response::Models::provider_accounts`]).

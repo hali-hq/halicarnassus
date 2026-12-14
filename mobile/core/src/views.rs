@@ -476,6 +476,11 @@ pub struct ModelInfo {
     /// Swift.
     #[uniffi(default = None)]
     pub account: Option<AccountInfo>,
+    /// A sub-heading under its provider (and account) in a picker, for
+    /// providers that route to several back ends. `None` from an older Mac.
+    /// Defaults to `None` in Kotlin and Swift.
+    #[uniffi(default = None)]
+    pub group: Option<String>,
 }
 
 impl From<proto::Model> for ModelInfo {
@@ -487,6 +492,7 @@ impl From<proto::Model> for ModelInfo {
             effort_levels: m.effort_levels,
             default: m.default,
             account: None,
+            group: m.group,
         }
     }
 }

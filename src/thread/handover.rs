@@ -46,11 +46,18 @@ pub struct PastSession {
 
 /// How much of the transcript a recap holds, in bytes of UTF-8 (about four
 /// to a token in English; fewer tokens for other scripts, so it errs
-/// small). The new model's window isn't known until its session starts,
-/// so this leaves most of the smaller windows free: about 75k tokens of a
-/// 200k-token window, and 15k of a local model's 32k.
+/// small), when the provider doesn't say. The new model's window isn't
+/// known until its session starts, so this leaves most of a 200k-token
+/// window free (about 75k tokens). Providers with smaller windows announce
+/// less (`recap_bytes`: Local's 60000 is about 15k of a 32k window).
+pub const DEFAULT_BUDGET: usize = 300_000;
+
+/// How much of the transcript a recap to `provider` holds: what it
+/// announced, else [`DEFAULT_BUDGET`].
 pub fn budget(provider: &str) -> usize {
-    if provider == "hal.local" { 60_000 } else { 300_000 }
+    crate::agent::plugins::announced(provider)
+        .and_then(|info| info.recap_bytes)
+        .unwrap_or(DEFAULT_BUDGET)
 }
 
 /// The most of one tool call's input or result a recap keeps, in bytes.
@@ -278,6 +285,20 @@ mod tests {
         let last = recap(&items, 60, |_| None).unwrap();
         assert!(last.contains("[1 earlier turn left out to fit.]"), "{last}");
         assert!(!last.contains("imported note"), "{last}");
+    }
+
+    /// Local announces a small recap; a provider that says nothing, or
+    /// isn't known, gets the default.
+    #[test]
+    fn the_budget_is_what_the_provider_announces() {
+        let (small, quiet) = ("hal.test-recap-small", "hal.test-recap-quiet");
+        crate::agent::plugins::provide(small, r#"{"name":"Small","recap_bytes":60000}"#).unwrap();
+        crate::agent::plugins::provide(quiet, r#"{"name":"Quiet"}"#).unwrap();
+        assert_eq!(budget(small), 60_000);
+        assert_eq!(budget(quiet), 300_000);
+        assert_eq!(budget("hal.test-recap-gone"), 300_000);
+        crate::agent::plugins::forget(small);
+        crate::agent::plugins::forget(quiet);
     }
 
     #[test]

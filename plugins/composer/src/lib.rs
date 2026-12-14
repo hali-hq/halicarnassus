@@ -3126,13 +3126,11 @@ impl Composer {
         let model_glyph = if is_remote {
             // The server's model, by the provider its id names; nothing of
             // this computer's providers.
-            remote::model_glyph(selected_model.as_deref())
+            remote::model_glyph(&remote_facts(&info.id), selected_model.as_deref())
         } else {
             selected_model
                 .as_deref()
-                .and_then(|id| {
-                    PROVIDERS.with(|p| p.borrow().provider_id(id).map(models::provider_icon))
-                })
+                .and_then(|id| PROVIDERS.with(|p| p.borrow().provider_id(id).map(provider_icon)))
                 .unwrap_or_else(|| model_icon(info))
         };
         let (_, mode_label, _) =
@@ -5482,6 +5480,13 @@ mod tests {
 thread_local! {
     /// The provider ids and display names at the last catalog refresh.
     static PROVIDERS: std::cell::RefCell<models::Providers> = std::cell::RefCell::new(models::Providers::default());
+    /// What the providers announced at the last catalog refresh (icons, groups).
+    static FACTS: std::cell::RefCell<models::Facts> = std::cell::RefCell::new(models::Facts::default());
+    /// What other computers announce for their models, by remote thread: read
+    /// once, and again after the next catalog refresh (a remote catalog that
+    /// arrives wakes `Topic::Models`, as a local one does).
+    static REMOTE_FACTS: std::cell::RefCell<HashMap<String, models::Facts>> =
+        std::cell::RefCell::new(HashMap::new());
     /// [`KNOWN_MODELS_KEY`], read on first use.
     static KNOWN: std::cell::RefCell<Option<Known>> = const { std::cell::RefCell::new(None) };
 }
@@ -5496,6 +5501,8 @@ fn starting(send: &hal_sdk::host::RemoteSend) -> bool {
 /// Models seen for the first time are announced.
 fn load_all_models() -> Vec<ModelInfo> {
     PROVIDERS.with(|p| *p.borrow_mut() = models::Providers::load());
+    FACTS.with(|f| *f.borrow_mut() = models::Facts::load());
+    REMOTE_FACTS.with(|f| f.borrow_mut().clear());
     let models = host::models();
     announce_new_models(&models);
     models
@@ -5774,13 +5781,34 @@ fn models_section(models: &[ModelInfo], provider: &str, highlighted: bool) -> El
 }
 
 /// A newly created thread can have a qualified model before its provider is set.
-fn model_icon(info: &ThreadInfo) -> &'static str {
-    if let Some(icon) = PROVIDERS
-        .with(|p| p.borrow().provider_id(info.model.as_deref()?).map(models::provider_icon))
+fn model_icon(info: &ThreadInfo) -> String {
+    if let Some(icon) =
+        PROVIDERS.with(|p| p.borrow().provider_id(info.model.as_deref()?).map(provider_icon))
     {
         return icon;
     }
-    models::provider_icon(host::thread_provider(&info.id).as_deref().unwrap_or_default())
+    provider_icon(host::thread_provider(&info.id).as_deref().unwrap_or_default())
+}
+
+/// What remote thread `thread`'s computer announces for its models
+/// (`models::Facts::remote`), cached until the next catalog refresh.
+fn remote_facts(thread: &str) -> models::Facts {
+    REMOTE_FACTS.with(|f| {
+        f.borrow_mut()
+            .entry(thread.to_owned())
+            .or_insert_with(|| models::Facts::remote(thread))
+            .clone()
+    })
+}
+
+/// The icon provider `id` announces (see [`models::Facts::icon`]).
+fn provider_icon(id: &str) -> String {
+    FACTS.with(|f| f.borrow().icon(id).to_owned())
+}
+
+/// The sub-heading qualified model `value` is listed under, if any.
+fn model_group(value: &str) -> Option<String> {
+    FACTS.with(|f| f.borrow().group(value).map(str::to_owned))
 }
 
 /// The model a thread runs (see [`models::model_name`]).

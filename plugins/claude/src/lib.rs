@@ -36,6 +36,8 @@ use protocol::{CONTEXT_USAGE_REQUEST, object};
 use setup::{Op, Owner, SKILLS_DIR};
 
 const ID: &str = "hal.claude";
+/// Claude Code's icon: in the manifest, Settings and what it announces.
+const ICON: &str = "claude";
 
 /// Session storage key for [`Claude::sessions`].
 const SESSIONS: &str = "sessions";
@@ -56,7 +58,7 @@ const GET_USAGE_REQUEST: &str = "get_usage_1";
 const SOURCE: &str = "claude";
 /// The CLI's auto-compact window, in tokens (`settings::AUTO_COMPACT`).
 const AUTO_COMPACT_WINDOW_ENV: &str = "CLAUDE_CODE_AUTO_COMPACT_WINDOW";
-/// The terminal tab `/limit-reset` opens in (`hal.terminal` allows only it).
+/// The title of the terminal tab `/limit-reset` opens in.
 const LIMIT_RESET_TITLE: &str = "Claude limit reset";
 
 /// A usage check under way.
@@ -1161,7 +1163,7 @@ impl Plugin for Claude {
             SETTINGS_PROVIDERS,
             "settings",
             "Claude Code",
-            models::provider_icon(ID),
+            ICON,
             0,
         )]);
         host::sliders(&[self.settings.compact.slider()]);

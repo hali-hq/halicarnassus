@@ -504,6 +504,7 @@ fn render_defaults(
         false,
         action("proj-provider", ""),
     )];
+    let facts = models::Facts::load();
     let mut listed_ids: Vec<&str> = Vec::with_capacity(providers_list.len());
     for p in providers_list {
         listed_ids.push(p.id.as_str());
@@ -517,7 +518,7 @@ fn render_defaults(
         };
         provider_chips.push(chip(
             &label,
-            Some(models::provider_icon(&p.id)),
+            Some(facts.icon(&p.id)),
             selected_provider == Some(p.id.as_str()),
             !usable,
             action("proj-provider", &p.id),
@@ -528,7 +529,7 @@ fn render_defaults(
     {
         provider_chips.push(chip(
             &format!("{pid} (unavailable)"),
-            Some(models::provider_icon(pid)),
+            Some(facts.icon(pid)),
             true,
             true,
             action("proj-provider", pid),

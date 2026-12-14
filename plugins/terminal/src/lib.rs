@@ -303,51 +303,25 @@ persist!(Terminal {
     pending_opening
 });
 
-/// `command` without a leading `/usr/bin/env`: the providers start their
-/// CLIs by name (Windows has no `env`), and older builds went through it.
-fn without_env(command: &[String]) -> &[String] {
-    match command.split_first() {
-        Some((env, rest)) if env == "/usr/bin/env" => rest,
-        _ => command,
-    }
+/// Whether `run` may start `args` (a title, then the command) for `plugin`:
+/// only a command it declared (its sign-in, Claude's limit reset). The host
+/// keeps declarations from built-in providers only, so a user's or a
+/// project's plugin, or one that isn't a provider, declares none.
+fn declared(facts: &models::Facts, plugin: Option<&str>, args: &[String]) -> bool {
+    let (Some(plugin), Some((_, command))) = (plugin, args.split_first()) else { return false };
+    facts.provider(plugin).sign_in.iter().any(|declared| declared.as_slice() == command)
 }
 
-fn codex_login_args(args: &[String]) -> bool {
-    let Some((title, command)) = args.split_first() else { return false };
-    title == "Codex login"
-        && match without_env(command) {
-            [codex, login] => codex == "codex" && login == "login",
-            [codex, login, device] => {
-                codex == "codex" && login == "login" && device == "--device-auth"
-            }
-            _ => false,
-        }
-}
-
-/// `hal.claude`'s Reset: Claude Code's own `/limit-reset` screen, which asks
-/// before it spends a grant, in the default config folder or an absolute one
-/// (set through `/usr/bin/env`).
-fn claude_limit_reset_args(args: &[String]) -> bool {
-    let Some((title, command)) = args.split_first() else { return false };
-    let folder = |assign: &str| {
-        assign
-            .strip_prefix("CLAUDE_CONFIG_DIR=")
-            .is_some_and(|dir| dir.starts_with('/') && !dir.chars().any(char::is_control))
-    };
-    let reset = |claude: &str, reset: &str| claude == "claude" && reset == "/limit-reset";
-    title == "Claude limit reset"
-        && match command {
-            [claude, r] => reset(claude, r),
-            [env, rest @ ..] if env == "/usr/bin/env" => match rest {
-                [claude, r] => reset(claude, r),
-                [unset, var, claude, r] => {
-                    unset == "-u" && var == "CLAUDE_CONFIG_DIR" && reset(claude, r)
-                }
-                [assign, claude, r] => folder(assign) && reset(claude, r),
-                _ => false,
-            },
-            _ => false,
-        }
+/// Whether `run` may start `args` for `caller`: never for a thread's call,
+/// never for `hal`-driven UI (`driven`, asked last: it logs a refusal), and
+/// only a command its plugin declared ([`declared`]).
+fn may_run(
+    caller: &Caller,
+    args: &[String],
+    facts: impl FnOnce() -> models::Facts,
+    driven: impl FnOnce() -> bool,
+) -> bool {
+    caller.thread.is_none() && declared(&facts(), caller.plugin.as_deref(), args) && !driven()
 }
 
 impl Plugin for Terminal {
@@ -484,20 +458,11 @@ impl Plugin for Terminal {
         if method != "run" {
             return Err(format!("Unknown method {method}"));
         }
-        // Only built-in login flows may launch a specific command; threads and
+        // Only the commands built-in providers declared may run; threads and
         // `hal`-driven UI actions cannot bypass Bash permission rules via Terminal.
-        if caller.thread.is_some()
-            || !(caller.plugin.as_deref() == Some("hal.antigravity")
-                || (caller.plugin.as_deref() == Some("hal.codex") && codex_login_args(&args))
-                || (caller.plugin.as_deref() == Some("hal.claude")
-                    && claude_limit_reset_args(&args)))
-            || host::refuse_hal_input("run a command in a terminal")
-        {
-            return Err(
-                "Only interactive provider sign-in and Claude's limit reset may run commands in \
-                 Terminal."
-                    .into(),
-            );
+        let driven = || host::refuse_hal_input("run a command in a terminal");
+        if !may_run(caller, &args, models::Facts::load, driven) {
+            return Err("Only the sign-in commands providers declare may run in Terminal.".into());
         }
         let Some((title, cmd)) = args.split_first() else {
             return Err("Expected title and command.".into());
@@ -2414,44 +2379,64 @@ export_plugin!(Terminal);
 
 #[cfg(test)]
 mod login_tests {
-    use super::{claude_limit_reset_args, codex_login_args};
-    #[test]
-    fn codex_may_launch_only_the_login_commands() {
-        let mut args = ["Codex login", "codex", "login"].map(str::to_string).to_vec();
-        assert!(codex_login_args(&args));
-        args.push("--device-auth".into());
-        assert!(codex_login_args(&args));
-        args.insert(1, "/usr/bin/env".into());
-        assert!(codex_login_args(&args));
-        args[2] = "sh".into();
-        assert!(!codex_login_args(&args));
+    use hal_sdk::models::Facts;
+
+    use super::{declared, may_run};
+    use hal_sdk::Caller;
+
+    fn args(command: &[&str]) -> Vec<String> {
+        std::iter::once("Sign in").chain(command.iter().copied()).map(str::to_owned).collect()
+    }
+
+    /// What the host gives: Codex declared its two logins while it's
+    /// unavailable (signed out); a provider that declared nothing.
+    fn facts() -> Facts {
+        Facts::parse(
+            r#"{"providers": {
+                "hal.codex": {"sign_in": [["codex", "login"], ["codex", "login", "--device-auth"]]},
+                "hal.quiet": {}
+            }}"#,
+        )
     }
 
     #[test]
-    fn claude_may_launch_only_its_limit_reset() {
-        let ok = |cmd: &[&str]| {
-            let mut args = vec!["Claude limit reset".to_owned()];
-            args.extend(cmd.iter().map(|a| (*a).to_owned()));
-            claude_limit_reset_args(&args)
+    fn a_provider_runs_only_the_commands_it_declared() {
+        let facts = facts();
+        let codex = Some("hal.codex");
+        assert!(declared(&facts, codex, &args(&["codex", "login"])));
+        assert!(declared(&facts, codex, &args(&["codex", "login", "--device-auth"])));
+        assert!(!declared(&facts, codex, &args(&["codex", "login", "--x"])));
+        assert!(!declared(&facts, codex, &args(&["/bin/sh", "-c", "codex login"])));
+        assert!(!declared(&facts, codex, &args(&[])));
+        assert!(!declared(&facts, codex, &[]));
+    }
+
+    /// A provider that declared nothing (a user's: the host keeps no
+    /// declarations from those), a plugin that isn't a provider, and a call
+    /// with no plugin (a thread's, the CLI's) can't run anything.
+    #[test]
+    fn others_run_nothing() {
+        let facts = facts();
+        let login = args(&["codex", "login"]);
+        assert!(!declared(&facts, Some("hal.quiet"), &login));
+        assert!(!declared(&facts, Some("me.not-a-provider"), &login));
+        assert!(!declared(&facts, None, &login));
+        assert!(!declared(&Facts::default(), Some("hal.codex"), &login));
+    }
+
+    /// A declared command is still refused from a thread's call (its agent
+    /// would get around its Bash rules) and from `hal`-driven UI.
+    #[test]
+    fn threads_and_driven_ui_run_nothing() {
+        let login = args(&["codex", "login"]);
+        let caller = |thread: Option<&str>| Caller {
+            plugin: Some("hal.codex".into()),
+            thread: thread.map(str::to_owned),
+            cwd: String::new(),
         };
-        assert!(ok(&["claude", "/limit-reset"]));
-        assert!(ok(&["/usr/bin/env", "claude", "/limit-reset"]));
-        assert!(!ok(&["claude", "/limit-reset", "--dangerously-skip-permissions"]));
-        assert!(ok(&["/usr/bin/env", "-u", "CLAUDE_CONFIG_DIR", "claude", "/limit-reset"]));
-        assert!(ok(&[
-            "/usr/bin/env",
-            "CLAUDE_CONFIG_DIR=/Users/me/.claude work",
-            "claude",
-            "/limit-reset"
-        ]));
-        assert!(!ok(&["/usr/bin/env", "CLAUDE_CONFIG_DIR=relative", "claude", "/limit-reset"]));
-        assert!(!ok(&["/usr/bin/env", "PATH=/tmp", "claude", "/limit-reset"]));
-        assert!(!ok(&["/usr/bin/env", "claude", "/limit-reset", "--dangerously-skip-permissions"]));
-        assert!(!ok(&["/usr/bin/env", "claude", "-p", "/limit-reset"]));
-        assert!(!ok(&["/bin/sh", "-c", "claude /limit-reset"]));
-        let mut retitled = vec!["Codex login".to_owned()];
-        retitled.extend(["/usr/bin/env", "claude", "/limit-reset"].map(str::to_owned));
-        assert!(!claude_limit_reset_args(&retitled));
+        assert!(may_run(&caller(None), &login, facts, || false));
+        assert!(!may_run(&caller(Some("t1")), &login, facts, || false));
+        assert!(!may_run(&caller(None), &login, facts, || true));
     }
 }
 

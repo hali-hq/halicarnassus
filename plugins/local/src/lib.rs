@@ -60,6 +60,11 @@ use crate::{
 
 const ID: &str = "hal.local";
 const NAME: &str = "Local models";
+/// The icon for local models: in the manifest, Settings and what it announces.
+const ICON: &str = "cpu";
+/// A handover recap's most bytes: about 15k tokens of a small model's 32k
+/// window (others get the app's 300000).
+const RECAP_BYTES: usize = 60_000;
 const SESSIONS: &str = "sessions";
 /// Our Settings section, a tab in Settings › Providers.
 const SETTINGS: &str = "settings";
@@ -892,6 +897,7 @@ fn model(id: &str, default: bool) -> agent::Model {
         description: if default { "On this machine · default" } else { "On this machine" }
             .to_owned(),
         effort_levels: vec![chat::THINKING.to_owned(), chat::QUICK.to_owned()],
+        group: None,
     }
 }
 
@@ -1155,7 +1161,7 @@ impl Plugin for Local {
             .capability("local-network")
             .capability("process")
             .capability("threads")
-            .settings(SETTINGS, NAME, models::provider_icon(ID))
+            .settings(SETTINGS, NAME, ICON)
             .setting(
                 "enabled",
                 "Use local models",
@@ -1214,13 +1220,7 @@ impl Plugin for Local {
         // it lists, and its model calls come as its own actions.
         Self::subscribe(false);
         self.sessions = session::load(SESSIONS).unwrap_or_default();
-        host::extend(&[settings_subsection(
-            SETTINGS_PROVIDERS,
-            SETTINGS,
-            NAME,
-            models::provider_icon(ID),
-            2,
-        )]);
+        host::extend(&[settings_subsection(SETTINGS_PROVIDERS, SETTINGS, NAME, ICON, 2)]);
         if Self::off() {
             self.report_off();
         } else {
@@ -1791,6 +1791,11 @@ fn provider_info(
         installed,
         imports_skills: false,
         cant_move: None,
+        blurb: "Small models served on this device (Ollama, LM Studio…).".into(),
+        install_url: Some("https://ollama.com".into()),
+        icon: Some(ICON.into()),
+        recap_bytes: Some(RECAP_BYTES),
+        ..ProviderInfo::default()
     }
 }
 

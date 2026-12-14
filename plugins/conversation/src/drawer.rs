@@ -271,6 +271,8 @@ pub const SESSION_POINT: &str = "hal.conversation/session";
 pub fn session(info: &ThreadInfo) -> El {
     let is_remote = hal_sdk::is_remote(&info.id);
     let provider = host::thread_provider(&info.id);
+    // Only this computer's providers: the parts that use them are local.
+    let facts = if is_remote { models::Facts::default() } else { models::Facts::load() };
     let (id, model) = if is_remote {
         let choice = hal_sdk::remote::resolve_model(info, host::remote_models(&info.id).as_deref());
         (choice.id, choice.name)
@@ -320,29 +322,32 @@ pub fn session(info: &ThreadInfo) -> El {
                         .flex_col()
                         .gap(2.)
                         .child(faint_mono(session).text_color("text"))
-                        .when_some(resume_hint(provider.as_deref()), |d, hint| {
-                            d.child(div().text_color("text-faint").child(hint))
+                        .when_some(resume_hint(&facts, provider.as_deref()), |d, hint| {
+                            d.child(div().text_color("text-faint").child(hint.to_owned()))
                         }),
                     None => div().text_color("text-faint").child("Not started yet"),
                 },
             ))
             // Cost, what the cache saved and the subagents' share: a plugin's
             // to work out and draw if one extends the point, else the plain cost.
-            .child(match host::extensions(SESSION_POINT).first() {
-                Some(cost) => {
-                    mount(Ref::panel(cost.panel.clone()), "session-cost", thread_props(&info.id))
-                        .h_auto()
-                }
-                None if provider.as_deref() == Some("hal.codex") => row(
-                    "Cost",
-                    mount(
-                        Ref::panel("hal.codex/thread-cost"),
+            .child(
+                match (
+                    host::extensions(SESSION_POINT).first(),
+                    cost_panel(&facts, provider.as_deref()),
+                ) {
+                    (Some(cost), _) => mount(
+                        Ref::panel(cost.panel.clone()),
                         "session-cost",
                         thread_props(&info.id),
+                    )
+                    .h_auto(),
+                    (None, Some(panel)) => row(
+                        "Cost",
+                        mount(Ref::panel(panel.to_owned()), "session-cost", thread_props(&info.id)),
                     ),
-                ),
-                None => row("Cost", sel_text(format!("${:.4}", info.total_cost))),
-            })
+                    (None, None) => row("Cost", sel_text(format!("${:.4}", info.total_cost))),
+                },
+            )
         })
         // A thread on another computer: what that computer's plugins add
         // here (its Token usage's cost, which has the thread's usage; this
@@ -359,25 +364,37 @@ fn remote_cost(thread: &str) -> Option<El> {
     Some(mount(section_ref(&cost.panel), "session-cost", thread_props(thread)).h_auto())
 }
 
-fn resume_hint(provider: Option<&str>) -> Option<&'static str> {
-    match provider? {
-        "hal.claude" => Some("Resumes with claude --resume"),
-        "hal.codex" => Some("Resumes with codex resume"),
-        "hal.antigravity" => Some("Resumes with agy --conversation"),
-        _ => None,
-    }
+/// How provider `provider` says its sessions resume outside the app.
+fn resume_hint<'a>(facts: &'a models::Facts, provider: Option<&str>) -> Option<&'a str> {
+    facts.provider(provider?).resume_hint.as_deref()
+}
+
+/// Provider `provider`'s own panel for a thread's cost, if it has one.
+fn cost_panel<'a>(facts: &'a models::Facts, provider: Option<&str>) -> Option<&'a str> {
+    facts.provider(provider?).cost_panel.as_deref()
 }
 
 #[cfg(test)]
 mod tests {
-    use super::resume_hint;
+    use hal_sdk::models::Facts;
+
+    use super::{cost_panel, resume_hint};
 
     #[test]
-    fn resume_uses_the_session_provider() {
-        assert_eq!(resume_hint(Some("hal.codex")), Some("Resumes with codex resume"));
-        assert_eq!(resume_hint(Some("hal.claude")), Some("Resumes with claude --resume"));
-        assert_eq!(resume_hint(Some("hal.antigravity")), Some("Resumes with agy --conversation"));
-        assert_eq!(resume_hint(Some("hal.local")), None);
-        assert_eq!(resume_hint(None), None);
+    fn the_session_shows_what_its_provider_announces() {
+        let facts = Facts::parse(
+            r#"{"providers": {
+                "hal.codex": {"resume_hint": "Resumes with codex resume", "cost_panel": "thread-cost"},
+                "hal.local": {}
+            }}"#,
+        );
+        let codex = Some("hal.codex");
+        assert_eq!(resume_hint(&facts, codex), Some("Resumes with codex resume"));
+        assert_eq!(cost_panel(&facts, codex), Some("hal.codex/thread-cost"));
+        // One that announces none, one that isn't loaded, and none: nothing.
+        for provider in [Some("hal.local"), Some("hal.gone"), None] {
+            assert_eq!(resume_hint(&facts, provider), None);
+            assert_eq!(cost_panel(&facts, provider), None);
+        }
     }
 }

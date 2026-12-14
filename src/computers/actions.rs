@@ -1277,6 +1277,27 @@ pub fn models(thread: &str, cx: &App) -> Option<Vec<h::RemoteModel>> {
     )
 }
 
+/// The icons and groups of the models remote thread (or draft) `thread`
+/// can use, as `provider-facts` gives them: `{"providers": {}, "models":
+/// {value: {"icon": …, "group": …}}}`. Empty until they came, or from an
+/// older computer, which sends neither.
+pub fn model_facts(thread: &str, cx: &App) -> serde_json::Value {
+    let mut models = serde_json::Map::new();
+    for m in catalog(thread, cx).map(|(models, _)| models).into_iter().flatten() {
+        let mut facts = serde_json::Map::new();
+        if let Some(icon) = &m.icon {
+            facts.insert("icon".into(), icon.clone().into());
+        }
+        if let Some(group) = &m.group {
+            facts.insert("group".into(), group.clone().into());
+        }
+        if !facts.is_empty() {
+            models.insert(m.value.clone(), facts.into());
+        }
+    }
+    serde_json::json!({ "providers": {}, "models": models })
+}
+
 /// A view started showing remote thread `thread` of `server`.
 pub fn shown(server: &str, thread: &str, cx: &mut App) {
     let cwd = super::mirror(cx)

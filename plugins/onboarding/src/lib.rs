@@ -43,8 +43,6 @@ const DONE_KEY: &str = "done";
 const HIDDEN_KEY: &str = "hidden-models";
 /// `host::pick_folder` token.
 const FOLDER: &str = "folder";
-/// Claude Code's provider id.
-const CLAUDE: &str = models::CLAUDE;
 /// The plugin that keeps which models the picker shows.
 const COMPOSER: &str = "hal.composer";
 
@@ -121,6 +119,8 @@ struct Snapshot {
     providers: Vec<ProviderInfo>,
     /// By provider, in `providers`' order.
     models: Vec<Vec<Entry>>,
+    /// What they announce (blurbs, install links).
+    facts: models::Facts,
 }
 
 impl Snapshot {
@@ -141,7 +141,7 @@ impl Snapshot {
                     .collect()
             })
             .collect();
-        Snapshot { providers, models }
+        Snapshot { providers, models, facts: models::Facts::load() }
     }
 }
 
@@ -179,27 +179,6 @@ enum DraftOutcome {
     DeferredRemote,
     NotReady,
     Failed(String),
-}
-
-/// Where to get each provider, for those that aren't installed.
-fn install_url(id: &str) -> Option<&'static str> {
-    match id {
-        CLAUDE => Some("https://claude.com/claude-code"),
-        "hal.codex" => Some("https://developers.openai.com/codex"),
-        "hal.antigravity" => Some("https://antigravity.google"),
-        "hal.local" => Some("https://ollama.com"),
-        _ => None,
-    }
-}
-
-/// A provider's one-line description on the welcome.
-fn blurb(id: &str) -> &'static str {
-    match id {
-        CLAUDE => "Anthropic's coding agent.",
-        "hal.codex" => "OpenAI's coding agent.",
-        "hal.local" => "Small models served on this device (Ollama, LM Studio…).",
-        _ => "",
-    }
 }
 
 /// What's known about whether it's there, in words.
@@ -420,8 +399,11 @@ impl Onboarding {
                     if p.installed == Some(false) && self.pending.contains_key(&id) {
                         self.remember(&id, None);
                     } else if p.installed == Some(false) {
-                        let hint =
-                            install_url(&id).unwrap_or("the provider's install instructions");
+                        let facts = snap.facts.provider(&id);
+                        let hint = facts
+                            .install_url
+                            .as_deref()
+                            .unwrap_or("the provider's install instructions");
                         self.remember(&id, Some(format!("Install and configure {} ({hint}), then detect it again with hal call {id} provider.detect, and ask the user to turn it on (Settings › Providers, or hal call {id} provider.set-enabled on in a terminal).", p.name)));
                         self.error =
                             Some(format!("{} needs setup. Added it to the setup draft.", p.name));
@@ -688,6 +670,7 @@ impl Onboarding {
             let Some(row_ix) = at(&Row::Provider(ix)) else { continue };
             let mut card = div().flex_col().gap(2.).child(provider_row(
                 p,
+                snap.facts.provider(&p.id),
                 self.selected == row_ix,
                 default.as_deref() == Some(p.id.as_str()),
                 row_ix,
@@ -821,6 +804,7 @@ fn heading(title: &str, body: &str) -> El {
 /// `models` is (shown, all, open). `row` is its place in [`rows`].
 fn provider_row(
     p: &ProviderInfo,
+    facts: &models::ProviderFacts,
     selected: bool,
     is_default: bool,
     row: usize,
@@ -886,7 +870,7 @@ fn provider_row(
                 .min_w_0()
                 .gap(2.)
                 .child(text(p.name.clone()).text_sm().medium())
-                .child(text(blurb(&p.id)).text_xs().text_color("text-muted"))
+                .child(text(facts.blurb.clone()).text_xs().text_color("text-muted"))
                 .child(
                     div()
                         .flex_row()
@@ -894,7 +878,7 @@ fn provider_row(
                         .gap(6.)
                         .child(icon(glyph).size(12.).text_color(color))
                         .child(text(said).text_xs().text_color("text-muted").truncate().min_w_0())
-                        .when_some(install_url(&p.id).filter(|_| missing), |d, url| {
+                        .when_some(facts.install_url.as_ref().filter(|_| missing), |d, url| {
                             d.child(
                                 text("Install…")
                                     .text_xs()
@@ -1169,6 +1153,8 @@ export_plugin!(Onboarding);
 mod tests {
     use super::*;
 
+    const CLAUDE: &str = models::CLAUDE;
+
     fn provider(id: &str, enabled: bool, installed: Option<bool>) -> ProviderInfo {
         ProviderInfo {
             id: id.into(),
@@ -1243,6 +1229,7 @@ mod tests {
         let snap = Snapshot {
             providers: vec![provider(CLAUDE, true, Some(true)), provider("hal.codex", false, None)],
             models: vec![vec![entry("a"), entry("b")], vec![entry("hal.codex:x")]],
+            facts: models::Facts::default(),
         };
         assert_eq!(rows(&snap, &set(&[])), vec![Row::Provider(0), Row::Provider(1)]);
         assert_eq!(

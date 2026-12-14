@@ -88,8 +88,9 @@ pub const HELP: &str = "\
                                     It must be idle (no turn, background task, queued message,
                                     question or scheduled wakeup). Its next message resumes the
                                     conversation there, and its agent is told it moved. Subthreads
-                                    it started in its folder go with it. Started Antigravity
-                                    threads can't move: Antigravity keeps the folder a session began in
+                                    it started in its folder go with it. A started thread can't
+                                    move when its provider keeps the folder a session began in
+                                    (the refusal says which)
   hal thread show <id> [--last N]   status, context window used and compactions, and the last N
                                     transcript entries (default 10)
   hal thread wait <id> [--timeout S]  until its turn ends or it needs the user; prints its reply.

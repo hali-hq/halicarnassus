@@ -2675,6 +2675,14 @@ interface host {
     models: func() -> list<model-info>;
     /// Providers that have published a catalog, including those switched off.
     providers: func() -> list<provider-info>;
+    /// What providers announce beyond `provider-info` and `model-info`, as
+    /// JSON (`hal_sdk::models::Facts` reads it): `{"providers": {<id>:
+    /// {"blurb", "install_url", "resume_hint", "icon", "cost_panel",
+    /// "diagrams_skill", "imports_in_place", "recap_bytes", "sign_in"}},
+    /// "models": {<qualified value>: {"group", "icon"}}}`, each key left out
+    /// when it's empty. With `thread`, a remote thread (or draft): the
+    /// icons and groups of the models its computer offers, once they came.
+    provider-facts: func(thread: option<string>) -> string;
     /// Qualified model for quick questions and background work, when offered.
     provider-fast-model: func(provider: string) -> option<string>;
     /// The app started with no saved state: this is its first run on this

@@ -42,6 +42,10 @@ pub struct ModelInfo {
     /// Effort levels the model accepts, e.g. `["low", "medium", "high"]`.
     /// Empty when the model doesn't support effort.
     pub effort_levels: Vec<String>,
+    /// A sub-heading in the picker, for providers that route to several
+    /// back ends. `None`: listed under the provider alone.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
 }
 
 /// A slash command or skill the agent accepts.
@@ -524,6 +528,30 @@ pub struct ProviderInfo {
     /// It answers `agent.prepare` ([`PrepareRequest`]): the host asks it
     /// before resuming a session, and before moving one to another account.
     pub prepares: bool,
+    /// A line about it on the welcome screen.
+    pub blurb: String,
+    /// Where to get it, for the welcome screen and the setup draft.
+    pub install_url: Option<String>,
+    /// How to resume one of its sessions outside the app, for the
+    /// conversation drawer ("Resumes with codex resume").
+    pub resume_hint: Option<String>,
+    /// Its icon's name. `None`: the neutral `bot`.
+    pub icon: Option<String>,
+    /// Its own panel (unqualified) that draws a thread's cost in the
+    /// drawer's Session section, instead of Usage's estimate.
+    pub cost_panel: Option<String>,
+    /// The exact name under which its agents see the built-in diagrams
+    /// skill. `None`: it has no skills, so no hint.
+    pub diagrams_skill: Option<String>,
+    /// Imported sessions resume in place: it can't fork them.
+    pub imports_in_place: bool,
+    /// The most bytes of transcript a handover recap to it holds. `None`:
+    /// [`crate::thread::handover::DEFAULT_BUDGET`].
+    pub recap_bytes: Option<usize>,
+    /// The commands (program and arguments) Terminal may run for it: its
+    /// sign-in and any other interactive screen of its CLI. Kept only from
+    /// built-in plugins.
+    pub sign_in: Vec<Vec<String>>,
 }
 
 /// How a provider plugin is asked to make a session resumable on an account
@@ -724,6 +752,7 @@ mod tests {
                     display_name: "Opus".into(),
                     description: String::new(),
                     effort_levels: vec!["low".into()],
+                    group: None,
                 }],
                 commands: vec![CommandInfo {
                     name: "compact".into(),
@@ -933,6 +962,7 @@ mod tests {
                     display_name: "M".into(),
                     description: "d".into(),
                     effort_levels: vec!["low".into()],
+                    group: None,
                 }],
                 commands: vec![CommandInfo {
                     name: "c".into(),

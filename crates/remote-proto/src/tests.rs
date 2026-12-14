@@ -110,6 +110,47 @@ fn a_secret_answer_keeps_its_value_out_of_debug() {
     assert!(!format!("{answer:?}").contains("s3ntinel"));
 }
 
+/// A model's icon and group are optional both ways: a new computer's reach
+/// an older app (which reads past them), and an older computer's model,
+/// which has neither, reads as no icon (`bot`) and no group.
+#[test]
+fn model_icons_and_groups_are_optional_both_ways() {
+    let new = Model {
+        value: "hal.pi:openrouter/m".into(),
+        display_name: "M".into(),
+        description: String::new(),
+        provider: "Pi".into(),
+        effort_levels: Vec::new(),
+        default: false,
+        icon: Some("bot".into()),
+        group: Some("OpenRouter".into()),
+    };
+    let json = round_trip(&new);
+    assert_eq!((json["icon"].as_str(), json["group"].as_str()), (Some("bot"), Some("OpenRouter")));
+
+    /// `Model` as an older app has it.
+    #[derive(Deserialize)]
+    #[expect(dead_code, reason = "only that it parses matters")]
+    struct OldModel {
+        value: String,
+        display_name: String,
+        description: String,
+        provider: String,
+        effort_levels: Vec<String>,
+        default: bool,
+    }
+    let old: OldModel = serde_json::from_value(json).expect("an older app reads it");
+    assert_eq!(old.value, "hal.pi:openrouter/m");
+
+    let from_old = json!({"value": "hal.codex:gpt-6", "display_name": "GPT-6", "description": "",
+        "provider": "Codex", "effort_levels": [], "default": true});
+    let model: Model = serde_json::from_value(from_old).expect("an older computer's reads");
+    assert_eq!((model.icon, model.group), (None, None));
+    let plain = Model { icon: None, group: None, ..new };
+    let json = serde_json::to_value(&plain).unwrap();
+    assert!(json.get("icon").is_none() && json.get("group").is_none(), "{json}");
+}
+
 #[test]
 fn replies_are_ok_or_error() {
     let ok = ServerMessage::Reply {

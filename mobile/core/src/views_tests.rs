@@ -734,6 +734,8 @@ fn model(value: &str, provider: &str, default: bool) -> proto::Model {
         provider: provider.into(),
         effort_levels: Vec::new(),
         default,
+        icon: None,
+        group: None,
     }
 }
 
@@ -744,6 +746,20 @@ fn account(id: &str, name: &str) -> proto::Account {
         initials: name[..1].into(),
         models: Vec::new(),
     }
+}
+
+/// A model's group reaches the phone, on each account's copy too; an older
+/// Mac's has none.
+#[test]
+fn a_models_group_reaches_the_phone() {
+    let routed = proto::Model { group: Some("OpenRouter".into()), ..model("hal.pi:or/m", "Pi", false) };
+    let accounts = vec![proto::ProviderAccounts {
+        provider: "hal.pi".into(),
+        accounts: vec![account("work", "Work"), account("home", "Home")],
+    }];
+    let listed = models_by_account(vec![routed, model("hal.codex:gpt", "Codex", false)], accounts);
+    let groups: Vec<_> = listed.iter().map(|m| m.group.as_deref()).collect();
+    assert_eq!(groups, [Some("OpenRouter"), Some("OpenRouter"), None]);
 }
 
 #[test]

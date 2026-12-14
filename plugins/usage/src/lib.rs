@@ -688,7 +688,11 @@ impl UsagePlugin {
 
     /// The summary in the drawer's Session section.
     fn summary(&mut self, thread: &str) -> El {
-        let codex = host::thread_provider(thread).as_deref() == Some("hal.codex");
+        // The provider's own cost panel (Codex's), if it has one, from the
+        // cached provider list.
+        let names = self.allowance.provider_names();
+        let cost_panel =
+            host::thread_provider(thread).and_then(|p| names.cost_panel(&p).map(str::to_owned));
         let total = host::thread(thread).map_or(0., |t| t.total_cost);
         let key = self.open_key.get_or_insert_with(|| command_key("open-pane")).clone();
         let data = self.data(thread);
@@ -706,12 +710,9 @@ impl UsagePlugin {
         };
         let est = usage.has_estimated_usd();
         let mut cost = div().flex_col().gap(2.);
-        if codex && !fake {
-            cost = cost.child(mount(
-                Ref::panel("hal.codex/thread-cost"),
-                "provider-cost",
-                props(&[("thread", thread)]),
-            ));
+        if let Some(panel) = cost_panel.filter(|_| !fake) {
+            cost =
+                cost.child(mount(Ref::panel(panel), "provider-cost", props(&[("thread", thread)])));
             if let Some(c) = usage.cost()
                 && est
             {

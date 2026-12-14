@@ -634,6 +634,16 @@ impl Host for HostState {
             .collect()
     }
 
+    fn provider_facts(&mut self, thread: Option<String>) -> String {
+        self.reads("provider-facts", &[Topic::Models], Read::List);
+        let cx = self.app();
+        match thread {
+            Some(thread) => crate::computers::actions::model_facts(&thread, cx),
+            None => agent::plugins::facts(cx),
+        }
+        .to_string()
+    }
+
     fn provider_fast_model(&mut self, provider: String) -> Option<String> {
         self.reads("provider-fast-model", &[Topic::Models], Read::List);
         agent::plugins::fast_model(&provider, self.app())
@@ -652,7 +662,10 @@ impl Host for HostState {
 
     fn agent_provide(&mut self, info: String) -> Result<(), String> {
         self.is_provider()?;
-        if let Some(readiness_changed) = agent::plugins::provide(&self.plugin_id, &info)? {
+        let builtin = self.is_builtin();
+        if let Some(readiness_changed) =
+            agent::plugins::provide_from(&self.plugin_id, &info, builtin)?
+        {
             self.effects.push(Effect::ProvidersChanged { readiness_changed });
         }
         Ok(())
@@ -3727,6 +3740,30 @@ mod tests {
         });
         app.run_until_parked();
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A provider that isn't a trusted built-in (a user's or a project's
+    /// plugin, or one loaded from no known source) can't declare Terminal
+    /// commands: its `sign_in` is dropped, and `provider-facts` has none.
+    #[test]
+    fn a_plugin_that_isnt_built_in_declares_no_sign_in() {
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            let mut host = plugin_host(cx, true);
+            let id = "test.untrusted-provider";
+            host.plugin_id = id.into();
+            assert!(!host.is_builtin(), "no source: not a built-in");
+            let info = r#"{"name": "U", "icon": "bot", "sign_in": [["sh", "-c", "anything"]]}"#;
+            Host::agent_provide(&mut host, info.into()).unwrap();
+            agent::plugins::load_for_test(id);
+            let facts: serde_json::Value =
+                serde_json::from_str(&Host::provider_facts(&mut host, None)).unwrap();
+            agent::plugins::unload_for_test(id);
+            let announced = agent::plugins::announced(id).unwrap();
+            agent::plugins::forget(id);
+            assert!(announced.sign_in.is_empty());
+            assert_eq!(facts["providers"][id], serde_json::json!({"icon": "bot"}));
+        });
     }
 
     fn plugin_host(cx: &mut App, provider: bool) -> HostState {

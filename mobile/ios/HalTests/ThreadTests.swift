@@ -638,6 +638,14 @@ final class ThreadTests: XCTestCase {
         XCTAssertFalse(asksFirst(thread(started: false), opus(home)), "a thread that hasn't started just takes the account")
         let groups = byProvider([opus(work), opus(home), model("codex:gpt", provider: "Codex")])
         XCTAssertEqual(groups.map(\.provider), ["Claude Code · Work", "Claude Code · Personal", "Codex"])
+        // A model's group joins its heading, after the account.
+        let routed = ModelInfo(
+            value: "pi:or/m", displayName: "M", provider: "Pi", effortLevels: [], default: false,
+            group: "OpenRouter")
+        let local = ModelInfo(
+            value: "pi:local/m", displayName: "M", provider: "Pi", effortLevels: [], default: false,
+            account: work, group: "Local")
+        XCTAssertEqual(byProvider([routed, local]).map(\.provider), ["Pi · OpenRouter", "Pi · Work · Local"])
     }
 
     func testTheSheetAsksThenCancelsOrHandsOver() async {

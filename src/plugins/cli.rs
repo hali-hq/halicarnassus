@@ -288,7 +288,7 @@ hal: drive the running Halicarnassus app.
                                     (`<provider>:<model>`), with each one's effort levels and the
                                     default marked; providers that are off or logged out say so.
                                     --on: a paired computer's (its id or a 4+ character
-                                    prefix, as `hal computers` lists them), with its Claude accounts
+                                    prefix, as `hal computers` lists them), with its providers' accounts
   hal quota [--json] [--cached]     how much of each provider's allowance is left, per account:
                                     each window's share used and left and when it resets, and
                                     whether the account can take requests now (cooling down,

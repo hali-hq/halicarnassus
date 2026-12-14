@@ -4388,6 +4388,7 @@ fn models(dir: Option<&std::path::Path>, hidden: &[String], cx: &mut App) -> Res
         .filter(|(_, info)| !info.off && info.available)
         .flat_map(|(id, info)| {
             let provider = info.name.clone();
+            let icon = info.icon.clone();
             info.models.into_iter().map(move |m| {
                 let raw = format!("{id}:{}", m.value);
                 let value = convert::model_id(&raw, &m.display_name, &m.description);
@@ -4400,6 +4401,8 @@ fn models(dir: Option<&std::path::Path>, hidden: &[String], cx: &mut App) -> Res
                         description: m.description,
                         provider: provider.clone(),
                         effort_levels: m.effort_levels,
+                        icon: icon.clone(),
+                        group: m.group,
                     },
                 }
             })
@@ -5854,6 +5857,7 @@ mod tests {
                     display_name: name.to_owned(),
                     description: description.to_owned(),
                     effort_levels: levels.iter().map(|l| (*l).to_owned()).collect(),
+                    group: None,
                 },
             )
         };

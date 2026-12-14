@@ -98,12 +98,15 @@ struct HandoverQuestion {
     let onCancel: () -> Void
 }
 
-/// The models by provider (and Claude's by account: "Claude Code · Work"),
-/// in the Mac's order.
+/// The models by provider, then account and group where they have them,
+/// under one heading each ("Claude Code · Work", "Pi · OpenRouter"), in the
+/// Mac's order.
 func byProvider(_ models: [ModelInfo]) -> [(provider: String, models: [ModelInfo])] {
     var out: [(provider: String, models: [ModelInfo])] = []
     for model in models {
-        let key = model.account.map { "\(model.provider) · \($0.name)" } ?? model.provider
+        let key = [model.provider, model.account?.name, model.group]
+            .compactMap { $0 }
+            .joined(separator: " · ")
         if let at = out.firstIndex(where: { $0.provider == key }) {
             out[at].models.append(model)
         } else {

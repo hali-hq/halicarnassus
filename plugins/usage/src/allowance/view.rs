@@ -252,7 +252,7 @@ pub(crate) fn summary_strip(pills: &[SummaryPill]) -> El {
             .hover(|s| s.bg("surface-hover"))
             .cursor_pointer()
             .on_click(jump)
-            .child(icon(pill.icon).size(13.).text_color(if pill.urgent {
+            .child(icon(&pill.icon).size(13.).text_color(if pill.urgent {
                 pill.color
             } else {
                 "text-muted"
@@ -294,7 +294,7 @@ pub(crate) fn provider_card(group: &ProviderGroup, ctx: &RenderCtx<'_>) -> El {
         .flex_row()
         .items_center()
         .gap(8.)
-        .child(icon(group.icon).size(15.).text_color("accent"))
+        .child(icon(&group.icon).size(15.).text_color("accent"))
         .child(text(group.title.clone()).text_sm().semibold().text_color("text"))
         .when(group.live.len() > 1, |d| {
             d.child(ui::badge(format!("{} accounts", group.live.len())).into_el())

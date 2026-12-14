@@ -66,7 +66,7 @@ impl Default for Settings {
 
 pub(super) fn manifest(builder: ManifestBuilder) -> ManifestBuilder {
     builder
-        .settings("settings", "Claude Code", models::provider_icon(super::ID))
+        .settings("settings", "Claude Code", super::ICON)
         .setting("enabled", "Use Claude Code", "claude provider enable disable turn on off")
         .setting(
             "usage",

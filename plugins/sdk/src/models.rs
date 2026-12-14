@@ -7,19 +7,169 @@
 //! let (id, name) = models::model_name(&info, &host::models(), &providers);
 //! ```
 
-use crate::{ModelInfo, ThreadInfo, host};
+use std::collections::BTreeMap;
+
+use crate::{
+    ModelInfo, ThreadInfo, host,
+    json::{Persist, Value},
+};
 
 /// Claude Code's provider id.
 pub const CLAUDE: &str = "hal.claude";
 
-/// The theme-tinted icon for a provider in Settings and the composer.
-pub fn provider_icon(id: &str) -> &'static str {
-    match id {
-        CLAUDE => "claude",
-        "hal.codex" => "codex",
-        "hal.antigravity" => "antigravity",
-        "hal.local" => "cpu",
-        _ => "bot",
+/// The icon of a provider that announces none, or isn't loaded.
+pub const DEFAULT_ICON: &str = "bot";
+
+/// What a provider announces beyond `host::providers()`
+/// (`hal_sdk::agent::ProviderInfo`'s later fields). Each is empty when it
+/// doesn't say, or announced with an older SDK.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ProviderFacts {
+    /// A line about it on the welcome screen.
+    pub blurb: String,
+    /// Where to get it.
+    pub install_url: Option<String>,
+    /// How to resume one of its sessions outside the app.
+    pub resume_hint: Option<String>,
+    /// Its icon's name ([`Facts::icon`] falls back to [`DEFAULT_ICON`]).
+    pub icon: Option<String>,
+    /// Its panel (qualified with its id) that draws a thread's cost.
+    pub cost_panel: Option<String>,
+    /// The name its agents see the `diagrams` skill under.
+    pub diagrams_skill: Option<String>,
+    /// Imported sessions resume in place.
+    pub imports_in_place: bool,
+    /// The most bytes of transcript a handover recap to it holds (`None`:
+    /// the app's default, 300000).
+    pub recap_bytes: Option<usize>,
+    /// The commands Terminal may run for it (program and arguments).
+    pub sign_in: Vec<Vec<String>>,
+}
+
+/// What a model announces beyond `host::models()`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ModelFacts {
+    /// Its sub-heading under its provider in a picker.
+    pub group: Option<String>,
+    /// Its provider's icon, for another computer's models.
+    pub icon: Option<String>,
+}
+
+/// The facts providers announce (`host::provider_facts`), by provider id and
+/// by qualified model value.
+///
+/// ```ignore
+/// let facts = models::Facts::load();
+/// let icon = facts.icon("hal.codex");
+/// ```
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Facts {
+    /// By provider id.
+    pub providers: BTreeMap<String, ProviderFacts>,
+    /// By qualified model value (`<provider>:<model>`).
+    pub models: BTreeMap<String, ModelFacts>,
+}
+
+impl Facts {
+    /// The loaded providers' facts.
+    pub fn load() -> Self {
+        Self::parse(&host::provider_facts(None))
+    }
+
+    /// The facts of the models remote thread (or draft) `thread` can use.
+    pub fn remote(thread: &str) -> Self {
+        Self::parse(&host::provider_facts(Some(thread)))
+    }
+
+    /// From `provider-facts`' JSON. Anything it can't read is left out:
+    /// empty from a host that sends none.
+    pub fn parse(json: &str) -> Self {
+        let Some(root) = Value::parse(json) else { return Self::default() };
+        let entries = |key: &str| {
+            root.get(key).and_then(Value::as_object).cloned().unwrap_or_default().into_iter()
+        };
+        let text = |v: &Value, key: &str| v.get(key).and_then(Value::as_str).map(str::to_owned);
+        let providers = entries("providers")
+            .map(|(id, v)| {
+                let facts = ProviderFacts {
+                    blurb: text(&v, "blurb").unwrap_or_default(),
+                    install_url: text(&v, "install_url"),
+                    resume_hint: text(&v, "resume_hint"),
+                    icon: text(&v, "icon"),
+                    cost_panel: text(&v, "cost_panel").map(|panel| format!("{id}/{panel}")),
+                    diagrams_skill: text(&v, "diagrams_skill"),
+                    imports_in_place: v.get("imports_in_place").and_then(Value::as_bool)
+                        == Some(true),
+                    recap_bytes: v.get("recap_bytes").and_then(<usize as Persist>::from_json),
+                    sign_in: v
+                        .get("sign_in")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|c| {
+                            c.as_array()?
+                                .iter()
+                                .map(|a| a.as_str().map(str::to_owned))
+                                .collect::<Option<Vec<_>>>()
+                        })
+                        .collect(),
+                };
+                (id, facts)
+            })
+            .collect();
+        let models = entries("models")
+            .map(|(value, v)| {
+                (value, ModelFacts { group: text(&v, "group"), icon: text(&v, "icon") })
+            })
+            .collect();
+        Facts { providers, models }
+    }
+
+    /// What provider `id` announces (all empty when it says nothing).
+    pub fn provider(&self, id: &str) -> &ProviderFacts {
+        static NONE: ProviderFacts = ProviderFacts {
+            blurb: String::new(),
+            install_url: None,
+            resume_hint: None,
+            icon: None,
+            cost_panel: None,
+            diagrams_skill: None,
+            imports_in_place: false,
+            recap_bytes: None,
+            sign_in: Vec::new(),
+        };
+        self.providers.get(id).unwrap_or(&NONE)
+    }
+
+    /// Provider `id`'s icon, else [`DEFAULT_ICON`].
+    pub fn icon(&self, id: &str) -> &str {
+        self.provider(id).icon.as_deref().unwrap_or(DEFAULT_ICON)
+    }
+
+    /// Model `value`'s icon: its own (another computer's), else its
+    /// provider's, else another of its provider's models', else
+    /// [`DEFAULT_ICON`]. An unqualified value is an older Claude id.
+    pub fn model_icon(&self, value: &str) -> &str {
+        if let Some(icon) = self.models.get(value).and_then(|m| m.icon.as_deref()) {
+            return icon;
+        }
+        let provider = qualified_provider(value).unwrap_or(CLAUDE);
+        if let Some(icon) = self.provider(provider).icon.as_deref() {
+            return icon;
+        }
+        self.models
+            .iter()
+            .filter(|(v, _)| qualified_provider(v) == Some(provider))
+            .find_map(|(_, m)| m.icon.as_deref())
+            .unwrap_or(DEFAULT_ICON)
+    }
+
+    /// Qualified model `value`'s sub-heading, if it has one.
+    pub fn group(&self, value: &str) -> Option<&str> {
+        self.models.get(value)?.group.as_deref()
     }
 }
 
@@ -276,6 +426,46 @@ pub fn pretty_model_id(id: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A host with nothing to say (an older one), or a provider that
+    /// announces none of the facts: no text, no link, the neutral icon, no
+    /// group, the default recap.
+    #[test]
+    fn facts_nobody_announced_fall_back() {
+        for json in ["", "{}", r#"{"providers": {"hal.x": {}}, "models": {}}"#] {
+            let facts = Facts::parse(json);
+            let x = facts.provider("hal.x");
+            assert_eq!(x, &ProviderFacts::default(), "{json}");
+            assert_eq!(facts.icon("hal.x"), DEFAULT_ICON);
+            assert_eq!(facts.model_icon("hal.x:m"), DEFAULT_ICON);
+            assert_eq!(facts.group("hal.x:m"), None);
+        }
+    }
+
+    #[test]
+    fn facts_read_what_providers_announce() {
+        let facts = Facts::parse(
+            r#"{"providers": {"hal.codex": {"blurb": "b", "install_url": "u",
+                "resume_hint": "r", "icon": "codex", "cost_panel": "thread-cost",
+                "diagrams_skill": "diagrams", "imports_in_place": true, "recap_bytes": 60000,
+                "sign_in": [["codex", "login"], ["bad", 1]]}},
+              "models": {"hal.codex:a": {"group": "G"}, "hal.pi:m": {"icon": "pi"}}}"#,
+        );
+        let codex = facts.provider("hal.codex");
+        assert_eq!(codex.blurb, "b");
+        assert_eq!(codex.install_url.as_deref(), Some("u"));
+        assert_eq!(codex.resume_hint.as_deref(), Some("r"));
+        assert_eq!(codex.cost_panel.as_deref(), Some("hal.codex/thread-cost"), "qualified");
+        assert_eq!(codex.diagrams_skill.as_deref(), Some("diagrams"));
+        assert!(codex.imports_in_place);
+        assert_eq!(codex.recap_bytes, Some(60_000));
+        assert_eq!(codex.sign_in, [["codex", "login"]], "a command that isn't all text is dropped");
+        assert_eq!(facts.icon("hal.codex"), "codex");
+        assert_eq!(facts.model_icon("hal.codex:a"), "codex", "its provider's");
+        assert_eq!(facts.group("hal.codex:a"), Some("G"));
+        // Another computer's: icons on the models only.
+        assert_eq!(facts.model_icon("hal.pi:other"), "pi", "another of its provider's");
+    }
 
     fn m(value: &str, name: &str, desc: &str) -> ModelInfo {
         ModelInfo {

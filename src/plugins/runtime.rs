@@ -1025,10 +1025,12 @@ mod tests {
     /// (rebuilt 2026-12-02 when `surface-info` gained `computers`, T-tekg,
     /// and again when `style` gained `line-clamp`, T-xob0, and on 2026-12-04
     /// when `surface-info` gained `listed`, and on 2026-12-08 when
-    /// `thread-info` gained `unread-from`)
+    /// `thread-info` gained `unread-from`; on 2026-12-14 before
+    /// `provider-facts`, with a `providers` method)
     /// (`fixtures/compat_probe/`, kept compiled): the host must still link
-    /// it, hand it events and take its calls. Additions to the WIT that
-    /// change an existing record, variant or function break this.
+    /// it, hand it events and take its calls, and it still reads providers
+    /// and models that announce facts it doesn't know. Additions to the WIT
+    /// that change an existing record, variant or function break this.
     #[test]
     fn loads_a_plugin_built_against_an_older_wit() {
         let app = gpui::TestAppContext::single();
@@ -1047,6 +1049,20 @@ mod tests {
             let events =
                 instance.call(cx, |p, s| p.call_call(s, "events", &[], &caller)).expect("a call");
             assert_eq!(events, Ok("1".to_owned()));
+            // A provider announcing every new fact, read through the old records.
+            let id = "test.compat-provider";
+            crate::agent::plugins::provide(
+                id,
+                r#"{"name": "P", "available": true, "icon": "bot", "blurb": "b",
+                    "recap_bytes": 1, "sign_in": [["p", "login"]],
+                    "models": [{"value": "m", "display_name": "M", "group": "G"}]}"#,
+            )
+            .unwrap();
+            crate::agent::plugins::load_for_test(id);
+            let read = instance.call(cx, |p, s| p.call_call(s, "providers", &[], &caller));
+            crate::agent::plugins::unload_for_test(id);
+            crate::agent::plugins::forget(id);
+            assert_eq!(read.expect("a call"), Ok("1 1".to_owned()));
         });
     }
 

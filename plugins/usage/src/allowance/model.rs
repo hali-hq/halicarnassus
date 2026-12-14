@@ -1,7 +1,7 @@
 //! Pure data model, grouping, urgency ranking, session meter, and refresh
 //! planning for `hal.allowance/v1` readers.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 use hal_sdk::{
     allowance::{self, AttemptState, Balance, Bucket, Emitted, OfferKind, Source, State},
@@ -9,14 +9,17 @@ use hal_sdk::{
 };
 
 use super::{SESSION_STALE_SECS, STALE_REFRESH_SECS, SourceKey};
-use crate::overview;
+use crate::overview::ProviderNames;
+use hal_sdk::models::DEFAULT_ICON;
 
 /// Sources grouped under one provider (`claude`, `codex`, `antigravity`, …).
 #[derive(Clone, Debug)]
 pub(crate) struct ProviderGroup {
     pub provider: String,
+    /// Its place in the catalog (`usize::MAX`: not loaded).
+    pub rank: usize,
     pub title: String,
-    pub icon: &'static str,
+    pub icon: String,
     pub live: Vec<Emitted>,
     pub not_applicable: Vec<Emitted>,
 }
@@ -26,7 +29,7 @@ pub(crate) struct ProviderGroup {
 pub(crate) struct SummaryPill {
     pub provider: String,
     pub title: String,
-    pub icon: &'static str,
+    pub icon: String,
     pub target: SourceKey,
     pub account: Option<String>,
     pub headline: String,
@@ -36,7 +39,7 @@ pub(crate) struct SummaryPill {
     pub urgent: bool,
     pub has_unknown_attempt: bool,
     pub has_usable_reset: bool,
-    pub urgency: (u8, u64, u64, u8, String),
+    pub urgency: (u8, u64, u64, usize, String),
 }
 
 /// Compact one-line summary for the conversation drawer's Session section.
@@ -69,45 +72,25 @@ pub(crate) fn normalize_provider(raw: &str) -> String {
     trimmed.strip_prefix("hal.").unwrap_or(trimmed).to_ascii_lowercase()
 }
 
-/// Canonical display rank for known providers (`Claude`, `Codex`, `Antigravity`, others).
-fn provider_rank(provider: &str) -> u8 {
-    match provider {
-        "claude" => 0,
-        "codex" => 1,
-        "antigravity" => 2,
-        _ => 3,
+/// The icon of a normalized provider id: the one it announces, else the
+/// neutral one.
+pub(crate) fn provider_icon(provider: &str, names: &ProviderNames) -> String {
+    names.find(provider).map_or(DEFAULT_ICON, |(_, p)| p.icon.as_str()).to_owned()
+}
+
+/// Display title for a normalized provider id: its name, else the id
+/// capitalized (a provider that isn't loaded).
+pub(crate) fn provider_title(provider: &str, names: &ProviderNames) -> String {
+    match names.find(provider) {
+        Some((_, p)) if !p.name.is_empty() => p.name.clone(),
+        _ => capitalize(provider),
     }
 }
 
-/// Built-in icon name for a normalized provider id.
-pub(crate) fn provider_icon(provider: &str) -> &'static str {
-    match provider {
-        "claude" => "claude",
-        "codex" => "codex",
-        "antigravity" => "antigravity",
-        _ => "cpu",
-    }
-}
-
-/// Human-friendly display title for a normalized provider id, reusing
-/// `overview::provider_label`.
-pub(crate) fn provider_title(provider: &str, names: &HashMap<String, String>) -> String {
-    if let Some(name) = names.get(provider)
-        && !name.is_empty()
-    {
-        return name.clone();
-    }
-    let qualified = format!("hal.{provider}");
-    let label = overview::provider_label(&qualified, names);
-    if label == provider { capitalize(provider) } else { label }
-}
-
-/// Group emitted sources by provider in canonical provider order, with
+/// Group emitted sources by provider in catalog order (then by id, for
+/// providers that aren't loaded), with
 /// `active_route` accounts first and `NotApplicable` sources separated out.
-pub(crate) fn group_by_provider(
-    emitted: &[Emitted],
-    names: &HashMap<String, String>,
-) -> Vec<ProviderGroup> {
+pub(crate) fn group_by_provider(emitted: &[Emitted], names: &ProviderNames) -> Vec<ProviderGroup> {
     let mut by_provider: BTreeMap<String, Vec<Emitted>> = BTreeMap::new();
     for item in emitted {
         let key = normalize_provider(&item.source.provider);
@@ -129,19 +112,16 @@ pub(crate) fn group_by_provider(
             // deterministic `(plugin, key)` order within each partition.
             live.sort_by_key(|e| !e.source.active_route);
             ProviderGroup {
+                rank: names.find(&provider).map_or(usize::MAX, |(ix, _)| ix),
                 title: provider_title(&provider, names),
-                icon: provider_icon(&provider),
+                icon: provider_icon(&provider, names),
                 provider,
                 live,
                 not_applicable,
             }
         })
         .collect();
-    groups.sort_by(|a, b| {
-        provider_rank(&a.provider)
-            .cmp(&provider_rank(&b.provider))
-            .then_with(|| a.provider.cmp(&b.provider))
-    });
+    groups.sort_by(|a, b| a.rank.cmp(&b.rank).then_with(|| a.provider.cmp(&b.provider)));
     groups
 }
 
@@ -268,7 +248,7 @@ fn build_provider_pill(group: &ProviderGroup, now: u64) -> Option<SummaryPill> {
     Some(SummaryPill {
         provider: group.provider.clone(),
         title: group.title.clone(),
-        icon: group.icon,
+        icon: group.icon.clone(),
         target: source_key(rep),
         account,
         headline,
@@ -278,7 +258,7 @@ fn build_provider_pill(group: &ProviderGroup, now: u64) -> Option<SummaryPill> {
         urgent: tier <= 2,
         has_unknown_attempt,
         has_usable_reset,
-        urgency: (tier, rem_key, reset_key, provider_rank(&group.provider), group.provider.clone()),
+        urgency: (tier, rem_key, reset_key, group.rank, group.provider.clone()),
     })
 }
 
@@ -369,7 +349,7 @@ pub(crate) fn session_meter_info(
     emitted: &[Emitted],
     thread_provider: &str,
     now: u64,
-    names: &HashMap<String, String>,
+    names: &ProviderNames,
 ) -> Option<SessionMeter> {
     let provider = normalize_provider(thread_provider);
     let mut live: Vec<Emitted> = emitted

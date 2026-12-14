@@ -202,7 +202,7 @@ fn render_summary_tile(pill: &SummaryPill, selected: bool, interactive: bool) ->
         .flex_row()
         .items_center()
         .gap(8.)
-        .child(icon(pill.icon).size(15.).text_color(icon_color).flex_none())
+        .child(icon(&pill.icon).size(15.).text_color(icon_color).flex_none())
         .child(text(pill.title.clone()).text_size(14.).semibold().text_color("text").nowrap());
 
     if let Some(acct) = &pill.account {
@@ -370,7 +370,7 @@ fn render_provider_section(
             .flex_row()
             .items_center()
             .gap(8.)
-            .child(icon(group.icon).size(16.).text_color("accent").flex_none())
+            .child(icon(&group.icon).size(16.).text_color("accent").flex_none())
             .child(text(group.title.clone()).text_size(16.).semibold().text_color("text"))
             .when(multi_live, |d| {
                 d.child(ui::badge(format!("{} accounts", group.live.len())).into_el())
@@ -1257,7 +1257,7 @@ fn render_expanded_not_applicable(emitted: &Emitted, can_fold: bool) -> El {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashSet;
 
     use hal_sdk::{
         EventKind, FormFactor, Length, Node, NodeKind, PanelScope, Plugin, Style, ViewInfo,
@@ -1453,7 +1453,7 @@ mod tests {
     fn phone_body_is_touch_safe_and_readonly_for_resets() {
         let now = 1_800_000_000;
         let emitted = sample_emitted(now);
-        let groups = group_by_provider(&emitted, &HashMap::new());
+        let groups = group_by_provider(&emitted, &crate::overview::ProviderNames::default());
         let unfolded = HashSet::new();
 
         let header = phone_allowance_header(&groups, now, false).into_nodes();
@@ -1579,7 +1579,7 @@ mod tests {
     fn tablet_body_renders_two_columns_cleanly() {
         let now = 1_800_000_000;
         let emitted = sample_emitted(now);
-        let groups = group_by_provider(&emitted, &HashMap::new());
+        let groups = group_by_provider(&emitted, &crate::overview::ProviderNames::default());
         let body = phone_allowance_body(&groups, &HashSet::new(), None, now, true).into_nodes();
         assert_touch_safe(&body);
         let texts = collect_texts(&body);
@@ -1592,7 +1592,7 @@ mod tests {
     fn provider_filter_narrows_sections_and_shows_clear_button() {
         let now = 1_800_000_000;
         let emitted = sample_emitted(now);
-        let groups = group_by_provider(&emitted, &HashMap::new());
+        let groups = group_by_provider(&emitted, &crate::overview::ProviderNames::default());
         let body =
             phone_allowance_body(&groups, &HashSet::new(), Some("claude"), now, false).into_nodes();
         assert_touch_safe(&body);

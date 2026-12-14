@@ -68,6 +68,8 @@ const SOURCE: &str = "antigravity";
 /// Timer: Settings opened; read the allowance if it's old (outside `render`).
 const QUOTA_CHECK: &str = "quota-check";
 const NAME: &str = "Antigravity";
+/// Antigravity's icon: in the manifest, Settings and what it announces.
+const ICON: &str = "antigravity";
 /// Why a started Antigravity thread can't move to another folder
 /// ([`ProviderInfo::cant_move`]).
 const CANT_MOVE: &str = "Antigravity threads can't move once they've started: Antigravity keeps \
@@ -2329,6 +2331,14 @@ impl Antigravity {
             // workspace: the new folder only joins it, and commands still run
             // in the old one.
             cant_move: Some(CANT_MOVE.into()),
+            install_url: Some("https://antigravity.google".into()),
+            resume_hint: Some("Resumes with agy --conversation".into()),
+            icon: Some(ICON.into()),
+            diagrams_skill: Some("diagrams".into()),
+            // ACP has no `session/fork`: an imported session resumes in place.
+            imports_in_place: true,
+            sign_in: self.terminal_login_command().into_iter().collect(),
+            ..ProviderInfo::default()
         };
         if let Err(err) = agent::provide(&info) {
             host::log(&format!("[antigravity] {err}"));
@@ -3091,15 +3101,23 @@ impl Antigravity {
         self.auth_methods.is_empty().then(|| vec!["--login".to_owned()])
     }
 
+    /// `agy acp <args>` for a terminal login, if advertised: what Terminal
+    /// runs for us (announced as `sign_in`).
+    fn terminal_login_command(&self) -> Option<Vec<String>> {
+        let mut command: Vec<String> = ["agy", "acp"].map(str::to_owned).into();
+        command.extend(self.terminal_login_args()?);
+        Some(command)
+    }
+
     fn open_terminal_login(&mut self) {
         if host::refuse_hal_input("open an Antigravity login terminal") {
             return;
         }
-        let Some(login_args) = self.terminal_login_args() else {
+        let Some(command) = self.terminal_login_command() else {
             return;
         };
-        let mut args: Vec<String> = ["Antigravity login", "agy", "acp"].map(str::to_owned).into();
-        args.extend(login_args);
+        let mut args = vec!["Antigravity login".to_owned()];
+        args.extend(command);
         host::close_modal();
         host::call_plugin(TERMINAL, "run", &args);
     }
@@ -3215,7 +3233,7 @@ impl Plugin for Antigravity {
             .capability("importer")
             .capability("process")
             // Its section is a tab in Settings › Providers (see `init`).
-            .settings(SETTINGS, NAME, models::provider_icon(ID))
+            .settings(SETTINGS, NAME, ICON)
             .setting(
                 "enabled",
                 "Use Antigravity",
@@ -3253,13 +3271,7 @@ impl Plugin for Antigravity {
         self.restore_open(previous.as_deref());
         self.package_prefix =
             timer_token("p").rsplit(':').next().unwrap_or_default().chars().take(8).collect();
-        host::extend(&[settings_subsection(
-            SETTINGS_PROVIDERS,
-            SETTINGS,
-            NAME,
-            models::provider_icon(ID),
-            3,
-        )]);
+        host::extend(&[settings_subsection(SETTINGS_PROVIDERS, SETTINGS, NAME, ICON, 3)]);
         self.stop_quota();
         self.allowance = Emitter::load();
         self.stop_project_probes();

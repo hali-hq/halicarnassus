@@ -114,6 +114,34 @@ pub struct ProviderInfo {
     /// to make a session resumable on an account before it resumes it or
     /// moves it there. Without it, the app does nothing first.
     pub prepares: bool,
+    /// A line about you on the welcome screen ("OpenAI's coding agent.").
+    pub blurb: String,
+    /// Where to get your CLI, for the welcome screen and its setup draft.
+    pub install_url: Option<String>,
+    /// How to resume one of your sessions outside the app, under its id in
+    /// the conversation drawer ("Resumes with codex resume").
+    pub resume_hint: Option<String>,
+    /// Your icon's name, the same one your manifest and Settings use.
+    /// `None`: the neutral `bot`.
+    pub icon: Option<String>,
+    /// Your own panel (unqualified) that draws a thread's cost in the
+    /// drawer's Session section, inside Usage's summary. `None`: Usage's
+    /// own estimate.
+    pub cost_panel: Option<String>,
+    /// The exact name under which your agents see the app's `diagrams`
+    /// skill. `None`: they get no skill hint.
+    pub diagrams_skill: Option<String>,
+    /// An imported session resumes in place: you can't fork it. Explicit
+    /// forks are never turned into in-place resumes.
+    pub imports_in_place: bool,
+    /// The most bytes of transcript a handover recap to you holds. `None`:
+    /// the app's default (300000).
+    pub recap_bytes: Option<usize>,
+    /// The commands (program and arguments, each exactly as you pass it to
+    /// Terminal's `run` after the title) Terminal may run for you: your
+    /// sign-in, and any other interactive screen of your CLI. Only a
+    /// built-in plugin's are kept.
+    pub sign_in: Vec<Vec<String>>,
 }
 persist!(ProviderInfo {
     name,
@@ -129,7 +157,16 @@ persist!(ProviderInfo {
     installed,
     imports_skills,
     cant_move,
-    prepares
+    prepares,
+    blurb,
+    install_url,
+    resume_hint,
+    icon,
+    cost_panel,
+    diagrams_skill,
+    imports_in_place,
+    recap_bytes,
+    sign_in
 });
 
 /// A model you offer.
@@ -143,8 +180,40 @@ pub struct Model {
     pub description: String,
     /// Effort levels it accepts, e.g. `["low", "medium", "high"]`; empty if none.
     pub effort_levels: Vec<String>,
+    /// A sub-heading under your name in the picker, if you route to several
+    /// back ends ("OpenRouter"). Give a model listed under several back ends
+    /// a distinct value per back end.
+    pub group: Option<String>,
 }
-persist!(Model { value, display_name, description, effort_levels });
+/// Like `persist!`, but leaves `group` out when there's none. `persist!`
+/// would write `"group": null`, and a model's JSON is a contract with the
+/// host: `tests/agent-events.json` must match what the host writes, which
+/// skips a missing group (`events_match_the_hosts_json`).
+impl Persist for Model {
+    fn to_json(&self) -> Value {
+        let mut map = BTreeMap::new();
+        map.insert("value".to_owned(), self.value.to_json());
+        map.insert("display_name".to_owned(), self.display_name.to_json());
+        map.insert("description".to_owned(), self.description.to_json());
+        map.insert("effort_levels".to_owned(), self.effort_levels.to_json());
+        if let Some(group) = &self.group {
+            map.insert("group".to_owned(), group.to_json());
+        }
+        Value::Object(map)
+    }
+    fn from_json(value: &Value) -> Option<Self> {
+        let field = |name: &str| value.get(name);
+        let text = |name: &str| field(name).and_then(Value::as_str).unwrap_or_default().to_owned();
+        value.as_object()?;
+        Some(Model {
+            value: text("value"),
+            display_name: text("display_name"),
+            description: text("description"),
+            effort_levels: field("effort_levels").and_then(Vec::from_json).unwrap_or_default(),
+            group: field("group").and_then(Value::as_str).map(str::to_owned),
+        })
+    }
+}
 
 /// Say what you offer. Call it in `init` and whenever it changes.
 pub fn provide(info: &ProviderInfo) -> Result<(), String> {
@@ -1300,6 +1369,28 @@ persist!(PeerMessage { pid, from, name, body, handback });
 mod tests {
     use super::*;
 
+    /// What an older SDK's provider sends reads with every new field empty;
+    /// a model without a group writes none, so its JSON is as it was.
+    #[test]
+    fn older_announcements_read_with_defaults() {
+        let old = Value::parse(
+            r#"{"name": "Old", "available": true, "models": [{"value": "m", "display_name": "M",
+                "description": "", "effort_levels": []}]}"#,
+        )
+        .unwrap();
+        let info = ProviderInfo::from_json(&old).unwrap();
+        assert_eq!(info.name, "Old");
+        assert_eq!(info.models[0].group, None);
+        let defaults = ProviderInfo::default();
+        assert_eq!(
+            (&info.blurb, &info.install_url, &info.icon, &info.sign_in, info.imports_in_place),
+            (&defaults.blurb, &defaults.install_url, &defaults.icon, &defaults.sign_in, false)
+        );
+        assert!(info.models[0].to_json().get("group").is_none());
+        let grouped = Model { group: Some("G".into()), ..info.models[0].clone() };
+        assert_eq!(Model::from_json(&grouped.to_json()), Some(grouped));
+    }
+
     #[test]
     fn ask_rules_that_cover_hal() {
         let asks = |rules: &[&str]| {
@@ -1337,6 +1428,7 @@ mod tests {
                     display_name: "M".into(),
                     description: "d".into(),
                     effort_levels: vec!["low".into()],
+                    group: None,
                 }],
                 commands: vec![CommandInfo {
                     name: "c".into(),

@@ -236,12 +236,22 @@ pub fn commands_pending() -> bool {
 
 // ---- Host functions ---------------------------------------------------------------
 
-/// `agent-provide`: what `plugin` offers.
+/// [`provide_from`] a built-in plugin, as tests do.
+#[cfg(test)]
+pub fn provide(plugin: &str, info: &str) -> Result<Option<bool>, String> {
+    provide_from(plugin, info, true)
+}
+
+/// `agent-provide`: what `plugin` offers. Only a `builtin` plugin's
+/// `sign_in` commands are kept: Terminal runs them for it.
 /// Identical publications have no UI effect. A change of readiness also
 /// invalidates any project probes that the old provider state was serving.
-pub fn provide(plugin: &str, info: &str) -> Result<Option<bool>, String> {
-    let info: ProviderInfo =
+pub fn provide_from(plugin: &str, info: &str, builtin: bool) -> Result<Option<bool>, String> {
+    let mut info: ProviderInfo =
         serde_json::from_str(info).map_err(|err| format!("Not a provider description: {err}"))?;
+    if !builtin {
+        info.sign_in.clear();
+    }
     let mut providers = lock(&PROVIDERS);
     let previous = providers.get(plugin);
     if previous == Some(&info) {
@@ -569,6 +579,56 @@ pub fn providers(cx: &App) -> Vec<(String, ProviderInfo)> {
         .filter(|(id, _)| running(id))
         .map(|(id, info)| (id.clone(), info.clone()))
         .collect()
+}
+
+/// What provider `id` last said about itself, loaded now or not.
+pub fn announced(id: &str) -> Option<ProviderInfo> {
+    lock(&PROVIDERS).get(id).cloned()
+}
+
+/// The facts the loaded providers announce beyond the `provider-info` and
+/// `model-info` records, for `provider-facts`: `{"providers": {id: {…}},
+/// "models": {qualified value: {"group": …}}}`, with the empty ones left out.
+pub fn facts(cx: &App) -> Value {
+    let mut providers = serde_json::Map::new();
+    let mut models = serde_json::Map::new();
+    for (id, info) in self::providers(cx) {
+        for m in &info.models {
+            if let Some(group) = &m.group {
+                models.insert(format!("{id}:{}", m.value), serde_json::json!({ "group": group }));
+            }
+        }
+        let mut facts = serde_json::Map::new();
+        let mut put = |key: &str, value: Value| {
+            facts.insert(key.to_owned(), value);
+        };
+        if !info.blurb.is_empty() {
+            put("blurb", info.blurb.into());
+        }
+        let strings = [
+            ("install_url", info.install_url),
+            ("resume_hint", info.resume_hint),
+            ("icon", info.icon),
+            ("cost_panel", info.cost_panel),
+            ("diagrams_skill", info.diagrams_skill),
+        ];
+        for (key, value) in strings {
+            if let Some(value) = value {
+                put(key, value.into());
+            }
+        }
+        if info.imports_in_place {
+            put("imports_in_place", true.into());
+        }
+        if let Some(bytes) = info.recap_bytes {
+            put("recap_bytes", bytes.into());
+        }
+        if !info.sign_in.is_empty() {
+            put("sign_in", info.sign_in.into());
+        }
+        providers.insert(id, facts.into());
+    }
+    serde_json::json!({ "providers": providers, "models": models })
 }
 
 /// Every model the providers list now, by qualified value
@@ -1040,6 +1100,38 @@ pub fn unload_for_test(plugin: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `provider-facts`: what each loaded provider announces, unavailable
+    /// ones too, with the empty facts left out. Only a built-in keeps its
+    /// sign-in commands; one that announces nothing is listed with none.
+    #[test]
+    fn facts_are_what_loaded_providers_announce() {
+        let (ours, users, quiet) = ("test.facts-ours", "test.facts-users", "test.facts-quiet");
+        let ours_info = r#"{"name": "Ours", "available": false, "resume_hint": "Resumes",
+            "cost_panel": "thread-cost", "recap_bytes": 60000, "sign_in": [["ours", "login"]],
+            "models": [{"value": "a", "display_name": "A", "group": "G"},
+                       {"value": "b", "display_name": "B"}]}"#;
+        provide_from(ours, ours_info, true).unwrap();
+        provide_from(users, r#"{"name": "Users", "sign_in": [["sh", "-c", "x"]]}"#, false).unwrap();
+        provide_from(quiet, r#"{"name": "Quiet"}"#, true).unwrap();
+        for id in [ours, users, quiet] {
+            load_for_test(id);
+        }
+        let app = gpui::TestAppContext::single();
+        let facts = app.update(|cx| facts(cx));
+        for id in [ours, users, quiet] {
+            unload_for_test(id);
+            forget(id);
+        }
+        assert_eq!(
+            facts["providers"][ours],
+            serde_json::json!({"resume_hint": "Resumes", "cost_panel": "thread-cost",
+                "recap_bytes": 60000, "sign_in": [["ours", "login"]]})
+        );
+        assert_eq!(facts["providers"][users], serde_json::json!({}), "no sign-in from a user's");
+        assert_eq!(facts["providers"][quiet], serde_json::json!({}));
+        assert_eq!(facts["models"], serde_json::json!({"test.facts-ours:a": {"group": "G"}}));
+    }
 
     #[test]
     fn a_prepare_answer_is_the_new_state_or_why_not() {

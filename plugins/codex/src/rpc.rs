@@ -146,6 +146,7 @@ pub fn models(result: &Value) -> Vec<Model> {
                         efforts.iter().filter_map(|e| str_field(e, "reasoningEffort")).collect()
                     })
                     .unwrap_or_default(),
+                group: None,
             })
         })
         .collect()

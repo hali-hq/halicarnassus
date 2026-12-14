@@ -151,9 +151,12 @@ fun needsHandover(thread: ThreadInfo, model: ModelInfo): Boolean {
     return thread.started && model.provider != from
 }
 
-/** The models by provider (and Claude's by account: "Claude Code · Work"), keeping the Mac's order. */
+/**
+ * The models by provider, then account and group where they have them, under one heading each
+ * ("Claude Code · Work", "Pi · OpenRouter"), keeping the Mac's order.
+ */
 fun byProvider(models: List<ModelInfo>): List<Pair<String, List<ModelInfo>>> =
-    models.groupBy { m -> m.account?.let { "${m.provider} · ${it.name}" } ?: m.provider }.toList()
+    models.groupBy { m -> listOfNotNull(m.provider, m.account?.name, m.group).joinToString(" · ") }.toList()
 
 // ---- Colors -----------------------------------------------------------------------
 

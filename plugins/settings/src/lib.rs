@@ -188,7 +188,7 @@ impl Plugin for Settings {
             .setting(
                 "project-defaults",
                 "Project default provider, model and effort",
-                "project default provider model effort reasoning claude codex antigravity local",
+                "project default provider agent harness model effort reasoning",
             )
             .setting(
                 "project-secrets",

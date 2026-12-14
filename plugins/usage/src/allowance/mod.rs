@@ -30,14 +30,14 @@ use hal_sdk::{
     *,
 };
 
-pub(crate) use model::{group_by_provider, groups_status};
+pub(crate) use model::{group_by_provider, groups_status, normalize_provider};
 pub(crate) use phone::{is_wide_touch, phone_allowance_body, phone_allowance_header};
 
 use model::{
     Scope, build_summary_pills, confirm_node_id, decode_args_2, decode_args_3,
     dispatch_refresh_calls, manual_refresh_calls, navigable_keys, needs_countdown_timer,
-    normalize_provider, provider_title, read_published, refresh_source, session_meter_info,
-    source_node_id, stale_refresh_calls,
+    provider_title, read_published, refresh_source, session_meter_info, source_node_id,
+    stale_refresh_calls,
 };
 use resets::prune_confirm;
 use view::{
@@ -47,7 +47,7 @@ use view::{
 
 use crate::{
     CARD, ID, PANE, UsagePlugin,
-    overview::provider_name_map,
+    overview::{ProviderNames, provider_name_map},
     pane::{Labels, Source as PaneSource},
 };
 
@@ -93,7 +93,7 @@ pub(crate) struct AllowanceState {
     pub(super) published: Option<Rc<[Emitted]>>,
     /// Cached `host::providers()` display names, cleared on `PluginsChanged`
     /// and `ChannelChanged`.
-    provider_names: Option<Rc<HashMap<String, String>>>,
+    provider_names: Option<Rc<ProviderNames>>,
     /// Focused account `(plugin, source_id)` per desktop Usage pane `view_id`.
     pub focused: HashMap<u64, SourceKey>,
     /// Source to focus & scroll to the next time a desktop Allowance tab draws
@@ -120,7 +120,7 @@ impl AllowanceState {
     }
 
     /// Cached provider display names; fills lazily from `host::providers`.
-    pub(crate) fn provider_names(&mut self) -> Rc<HashMap<String, String>> {
+    pub(crate) fn provider_names(&mut self) -> Rc<ProviderNames> {
         Rc::clone(self.provider_names.get_or_insert_with(|| Rc::new(provider_name_map())))
     }
 
@@ -381,8 +381,8 @@ impl UsagePlugin {
             ui::empty_state("No allowance sources")
                 .icon("sliders")
                 .description(
-                    "Enable a provider plugin (Claude, Codex, Antigravity) or a proxy plugin \
-                     to see rate-limit windows and reset credits here.",
+                    "Turn on a provider or a proxy plugin that reports its allowance to see \
+                     rate-limit windows and reset credits here.",
                 )
                 .into_el()
         } else {
@@ -489,7 +489,7 @@ impl UsagePlugin {
                             .items_center()
                             .gap(6.)
                             .pt(4.)
-                            .child(icon(group.icon).size(13.).text_color("accent"))
+                            .child(icon(&group.icon).size(13.).text_color("accent"))
                             .child(
                                 text(group.title.clone()).text_xs().semibold().text_color("text"),
                             ),
@@ -1075,7 +1075,7 @@ mod tests {
     }
 
     #[test]
-    fn groups_by_provider_orders_active_route_and_folds_not_applicable() {
+    fn groups_by_provider_in_catalog_order_active_route_first_and_folds_not_applicable() {
         let mut acct_cool = Source::new("claude:acct-1", "claude", "cliproxyapi");
         acct_cool.account = Some("acct-1".into());
         acct_cool.state = State::Ok;
@@ -1102,11 +1102,19 @@ mod tests {
                 emitted("hal.cliproxyapi", acct_active),
                 emitted("hal.codex", codex),
             ],
-            &HashMap::new(),
+            // The catalog's order, which isn't the ids' (Antigravity isn't loaded).
+            &ProviderNames::new([
+                ("hal.claude", "Claude Code", "claude"),
+                ("hal.codex", "Codex", "codex"),
+            ]),
         );
 
         let providers: Vec<&str> = groups.iter().map(|g| g.provider.as_str()).collect();
         assert_eq!(providers, ["claude", "codex", "antigravity"]);
+        // Icons as announced; one that isn't loaded gets the neutral one.
+        let icons: Vec<&str> = groups.iter().map(|g| g.icon.as_str()).collect();
+        assert_eq!(icons, ["claude", "codex", "bot"]);
+        assert_eq!(groups[2].title, "Antigravity", "a readable id when it isn't loaded");
         assert_eq!(groups[0].live.len(), 2);
         assert_eq!(groups[0].live[0].source.id, "claude:acct-2");
         assert_eq!(groups[0].live[1].source.id, "claude:acct-1");
@@ -1152,7 +1160,7 @@ mod tests {
                 emitted("hal.codex", codex),
                 emitted("hal.antigravity", agy),
             ],
-            &HashMap::new(),
+            &ProviderNames::default(),
         );
         let pills = build_summary_pills(&groups, now);
         let order: Vec<&str> = pills.iter().map(|p| p.urgency.4.as_str()).collect();
@@ -1197,7 +1205,7 @@ mod tests {
 
         let groups = group_by_provider(
             &[emitted("hal.codex", codex), emitted("hal.claude", claude)],
-            &HashMap::new(),
+            &ProviderNames::default(),
         );
         let pills = build_summary_pills(&groups, now);
         // Live Claude (tier 4) ranks ahead of passed-only Codex (tier 5).
@@ -1243,7 +1251,7 @@ mod tests {
 
         let groups = group_by_provider(
             &[emitted("hal.claude", claude), emitted("hal.codex", codex)],
-            &HashMap::new(),
+            &ProviderNames::default(),
         );
         let pills = build_summary_pills(&groups, now);
         assert_eq!(pills[0].urgency.4, "codex");
@@ -1373,7 +1381,7 @@ mod tests {
             &[emitted("hal.cliproxyapi", s)],
             "hal.claude",
             now,
-            &HashMap::new(),
+            &ProviderNames::default(),
         )
         .expect("meter");
         assert_eq!(meter.headline, "18% left");
@@ -1382,7 +1390,7 @@ mod tests {
         assert!(meter.stale);
         assert_eq!(meter.color, "warning");
         assert!(
-            session_meter_info(&[], "hal.local", now, &HashMap::new()).is_none(),
+            session_meter_info(&[], "hal.local", now, &ProviderNames::default()).is_none(),
             "no emitter -> omit row"
         );
     }
@@ -1476,7 +1484,7 @@ mod tests {
             }),
             ..Resets::default()
         });
-        let groups = group_by_provider(&[emitted("hal.codex", codex)], &HashMap::new());
+        let groups = group_by_provider(&[emitted("hal.codex", codex)], &ProviderNames::default());
         let unfolded = HashSet::new();
         let nodes = phone::phone_allowance_body(&groups, &unfolded, None, now, false).into_nodes();
         let actions: Vec<&str> =
@@ -1520,7 +1528,7 @@ mod tests {
             }],
             attempt: None,
         });
-        let groups = group_by_provider(&[emitted("hal.claude", src)], &HashMap::new());
+        let groups = group_by_provider(&[emitted("hal.claude", src)], &ProviderNames::default());
         let unfolded = HashSet::new();
         let keys = default_keys();
         let ctx = RenderCtx {
@@ -1567,7 +1575,7 @@ mod tests {
             attempt: None,
             ..Resets::default()
         });
-        let groups = group_by_provider(&[emitted("hal.claude", src)], &HashMap::new());
+        let groups = group_by_provider(&[emitted("hal.claude", src)], &ProviderNames::default());
         let unfolded = HashSet::new();
         let keys = default_keys();
 
@@ -1714,7 +1722,7 @@ mod tests {
 
         // Phone renders one grouped read-only row per group instead of 6 duplicate lines.
         src.resets = Some(Resets { offers, attempt: None, ..Resets::default() });
-        let pgroups = group_by_provider(&[emitted("hal.codex", src)], &HashMap::new());
+        let pgroups = group_by_provider(&[emitted("hal.codex", src)], &ProviderNames::default());
         let unfolded = HashSet::new();
         let texts: Vec<String> = phone::phone_allowance_body(&pgroups, &unfolded, None, now, false)
             .into_nodes()

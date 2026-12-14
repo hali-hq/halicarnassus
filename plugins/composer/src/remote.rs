@@ -365,14 +365,13 @@ pub(crate) fn sends_view(
     }))
 }
 
-/// The icon of a remote thread's model (`resolve_model`'s id): its
-/// provider's, as the id names it (`hal.local:…`). An id without a provider
-/// is Claude's, as `resolve_model` matches it (a Claude thread's own model,
-/// `claude-opus-5-5`); none, the neutral one while the server's catalog
-/// hasn't come.
-pub(crate) fn model_glyph(id: Option<&str>) -> &'static str {
-    let provider = id.map(|id| id.split_once(':').map_or(hal_sdk::models::CLAUDE, |(p, _)| p));
-    provider.map_or("bot", hal_sdk::models::provider_icon)
+/// The icon of a remote thread's model (`resolve_model`'s id), as its
+/// computer announces it (`facts`: `Facts::remote`). An id without a
+/// provider is Claude's, as `resolve_model` matches it (a Claude thread's
+/// own model, `claude-opus-5-5`); none, or an older computer that sends no
+/// icons, the neutral one.
+pub(crate) fn model_glyph(facts: &hal_sdk::models::Facts, id: Option<&str>) -> String {
+    id.map_or(hal_sdk::models::DEFAULT_ICON, |id| facts.model_icon(id)).to_owned()
 }
 
 #[cfg(test)]
@@ -511,7 +510,13 @@ pub(crate) mod tests {
         let draft = info(None, None, &[]);
         let choice = hal_sdk::remote::resolve_model(&draft, None);
         assert_eq!((choice.id.as_deref(), choice.name.as_str()), (None, "Default"));
-        assert_eq!(model_glyph(choice.id.as_deref()), "bot");
+        let facts = hal_sdk::models::Facts::parse(
+            r#"{"providers": {}, "models": {
+                "hal.local:qwen3-coder-32b": {"icon": "cpu"},
+                "hal.claude:default": {"icon": "claude"}
+            }}"#,
+        );
+        assert_eq!(model_glyph(&facts, choice.id.as_deref()), "bot");
         // A server without Claude: its default, drawn as its provider.
         let local_only = vec![hal_sdk::host::RemoteModel {
             value: "hal.local:qwen3-coder-32b".into(),
@@ -523,11 +528,14 @@ pub(crate) mod tests {
         }];
         let choice = hal_sdk::remote::resolve_model(&draft, Some(&local_only));
         assert_eq!(choice.name, "Qwen3-coder-32b");
-        assert_eq!(model_glyph(choice.id.as_deref()), "cpu");
+        assert_eq!(model_glyph(&facts, choice.id.as_deref()), "cpu");
         // Claude only where the server's default is Claude's.
-        assert_eq!(model_glyph(Some("hal.claude:default")), "claude");
+        assert_eq!(model_glyph(&facts, Some("hal.claude:default")), "claude");
         // A Claude thread's own model, before the catalog: bare.
-        assert_eq!(model_glyph(Some("claude-opus-5-5")), "claude");
+        assert_eq!(model_glyph(&facts, Some("claude-opus-5-5")), "claude");
+        // An older computer sends no icons: the neutral one.
+        let old = hal_sdk::models::Facts::default();
+        assert_eq!(model_glyph(&old, Some("hal.local:qwen3-coder-32b")), "bot");
     }
 
     #[test]

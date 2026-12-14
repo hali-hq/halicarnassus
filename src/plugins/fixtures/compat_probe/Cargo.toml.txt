@@ -9,7 +9,7 @@ publish = false
 crate-type = ["cdylib"]
 
 [dependencies]
-hal-sdk = { path = "<checkout with thread-info unread-from>/plugins/sdk" }
+hal-sdk = { path = "<checkout before provider-facts>/plugins/sdk" }
 
 [profile.release]
 opt-level = "s"

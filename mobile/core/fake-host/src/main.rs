@@ -771,6 +771,9 @@ impl World {
                 archived_at: None,
                 archive_gen: None,
                 secret_requests: Vec::new(),
+                cache_expires_at: None,
+                cache_ttl: None,
+                env: std::collections::BTreeMap::new(),
             },
         );
         set_model(self.thread_mut(id), &models()[0], Some("medium"));
@@ -2484,6 +2487,8 @@ fn models() -> Vec<Model> {
         provider: provider.into(),
         effort_levels: efforts.iter().map(|e| (*e).to_owned()).collect(),
         default,
+        icon: None,
+        group: None,
     };
     vec![
         model(

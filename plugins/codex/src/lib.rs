@@ -55,6 +55,14 @@ use hal_sdk::{
 use rpc::{object, str_field, string};
 
 const ID: &str = "hal.codex";
+/// Codex's icon: in the manifest, Settings and what it announces.
+const ICON: &str = "codex";
+/// The panel that draws a Codex thread's cost.
+const THREAD_COST: &str = "thread-cost";
+/// `codex login`, the command Terminal runs for us; `DEVICE_AUTH` added for
+/// a sign-in on another device.
+const LOGIN: [&str; 2] = ["codex", "login"];
+const DEVICE_AUTH: &str = "--device-auth";
 const SESSIONS: &str = "sessions";
 /// Per-session stream byte offset key prefix (`offset:<id>`).
 const OFFSET_PREFIX: &str = "offset:";
@@ -604,10 +612,27 @@ fn provide(
         installed,
         imports_skills: true,
         cant_move: None,
+        blurb: "OpenAI's coding agent.".into(),
+        install_url: Some("https://developers.openai.com/codex".into()),
+        resume_hint: Some("Resumes with codex resume".into()),
+        icon: Some(ICON.into()),
+        cost_panel: Some(THREAD_COST.into()),
+        diagrams_skill: Some("diagrams".into()),
+        sign_in: vec![login_command(false), login_command(true)],
+        ..ProviderInfo::default()
     };
     if let Err(err) = agent::provide(&info) {
         host::log(&format!("[codex] {err}"));
     }
+}
+
+/// `codex login`, with `--device-auth` for a sign-in on another device.
+fn login_command(device: bool) -> Vec<String> {
+    let mut command: Vec<String> = LOGIN.map(str::to_owned).into();
+    if device {
+        command.push(DEVICE_AUTH.to_owned());
+    }
+    command
 }
 
 /// `codex app-server`, with the thread's environment and auto-compact window
@@ -2238,11 +2263,11 @@ impl Plugin for Codex {
             .capability("read-files")
             .capability("process")
             // Its section is a tab in Settings › Providers (see `init`).
-            .panel("thread-cost", "Codex thread cost")
+            .panel(THREAD_COST, "Codex thread cost")
             // Embedded in the conversation's drawer and Usage, not a pane.
-            .not_on_computers("thread-cost")
-            .embedded("thread-cost")
-            .settings(SETTINGS, "Codex", models::provider_icon(ID))
+            .not_on_computers(THREAD_COST)
+            .embedded(THREAD_COST)
+            .settings(SETTINGS, "Codex", ICON)
             .setting(
                 "enabled",
                 "Use Codex",
@@ -2283,13 +2308,7 @@ impl Plugin for Codex {
         self.cli = CliUpdate::new("Codex", "codex", "command -v codex");
         self.cli.init();
         Queries::recover_imports();
-        host::extend(&[settings_subsection(
-            SETTINGS_PROVIDERS,
-            SETTINGS,
-            "Codex",
-            models::provider_icon(ID),
-            1,
-        )]);
+        host::extend(&[settings_subsection(SETTINGS_PROVIDERS, SETTINGS, "Codex", ICON, 1)]);
         self.stop_quota();
         self.allowance = Emitter::load();
         self.enabled = host::kv_get(ENABLED_KEY).is_some_and(|v| v == "on");
@@ -2367,7 +2386,7 @@ impl Plugin for Codex {
 
     fn render(&mut self, view: &ViewInfo) -> El {
         match view.surface.as_str() {
-            "thread-cost" => self.drawer.render(view, self.enabled),
+            THREAD_COST => self.drawer.render(view, self.enabled),
             SETTINGS => {
                 self.compact.0.seen(view.id);
                 if self.settings_view != Some(view.id) {
@@ -2431,11 +2450,8 @@ impl Plugin for Codex {
                         && self.queries.login
                         && !host::refuse_hal_input("open a Codex login terminal") =>
                 {
-                    let mut args: Vec<String> =
-                        vec!["Codex login".into(), "codex".into(), "login".into()];
-                    if a == "device-login" {
-                        args.push("--device-auth".into());
-                    }
+                    let mut args = vec!["Codex login".to_owned()];
+                    args.extend(login_command(a == "device-login"));
                     host::close_modal();
                     host::call_plugin("hal.terminal", "run", &args);
                 }

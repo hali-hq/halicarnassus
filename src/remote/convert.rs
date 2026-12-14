@@ -1377,6 +1377,8 @@ mod tests {
                 provider: "p".into(),
                 effort_levels: Vec::new(),
                 default: false,
+                icon: None,
+                group: None,
             },
         }
     }
@@ -1858,6 +1860,7 @@ mod tests {
                 display_name: name.to_owned(),
                 description: description.to_owned(),
                 effort_levels: levels.iter().map(|l| (*l).to_owned()).collect(),
+                group: None,
             },
         )
     }

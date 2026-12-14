@@ -462,17 +462,8 @@ pub fn drawing_note(provider: &str, cx: &gpui::App) -> Option<String> {
     // The built-in's kinds and skill; a plugin of the user's may draw others.
     let ours = mermaid.starts_with("hal.diagrams/");
     let charts = registry.fence_for("vega-lite", config).is_some();
-    Some(format_drawing_note(ours, charts, diagrams_skill_for(provider)))
-}
-
-/// The name under which `provider` sees the built-in `diagrams` skill, or
-/// `None` for providers without skills (such as `hal.local`).
-fn diagrams_skill_for(provider: &str) -> Option<&'static str> {
-    match provider {
-        crate::agent::CLAUDE => Some("halicarnassus:diagrams"),
-        "hal.codex" | "hal.antigravity" => Some("diagrams"),
-        _ => None,
-    }
+    let skill = crate::agent::plugins::announced(provider).and_then(|p| p.diagrams_skill);
+    Some(format_drawing_note(ours, charts, skill.as_deref()))
 }
 
 fn format_drawing_note(ours: bool, charts: bool, skill: Option<&str>) -> String {
@@ -507,9 +498,7 @@ mod tests {
     use std::path::Path;
     use std::process::Command;
 
-    use super::{
-        HOST_PATHS, changed_host_files_since, diagrams_skill_for, format_drawing_note, host_summary,
-    };
+    use super::{HOST_PATHS, changed_host_files_since, format_drawing_note, host_summary};
 
     fn git(dir: &Path, args: &[&str]) -> String {
         let out = Command::new("git")
@@ -672,22 +661,21 @@ mod tests {
     }
 
     #[test]
-    fn drawing_note_matches_provider_skill_support() {
-        let claude = format_drawing_note(true, true, diagrams_skill_for(crate::agent::CLAUDE));
+    fn drawing_note_names_the_skill_the_provider_announces() {
+        let claude = format_drawing_note(true, true, Some("halicarnassus:diagrams"));
         assert!(claude.contains("`halicarnassus:diagrams` skill first"));
         assert!(claude.contains("```vega-lite"));
 
-        for provider in ["hal.codex", "hal.antigravity"] {
-            let note = format_drawing_note(true, true, diagrams_skill_for(provider));
-            assert!(note.contains("`diagrams` skill first"), "{provider}: {note}");
-            assert!(!note.contains("Claude"), "{provider}: {note}");
-        }
+        let other = format_drawing_note(true, true, Some("diagrams"));
+        assert!(other.contains("`diagrams` skill first"), "{other}");
+        assert!(!other.contains("Claude"), "{other}");
 
-        let local = format_drawing_note(true, true, diagrams_skill_for("hal.local"));
+        // A provider that announces no skill (Local) gets no hint.
+        let local = format_drawing_note(true, true, None);
         assert!(!local.contains("skill"), "{local}");
         assert!(local.contains("```vega-lite"), "{local}");
 
-        let custom = format_drawing_note(false, false, diagrams_skill_for(crate::agent::CLAUDE));
+        let custom = format_drawing_note(false, false, Some("halicarnassus:diagrams"));
         assert!(!custom.contains("skill"));
         assert!(!custom.contains("vega-lite"));
     }

@@ -64,11 +64,21 @@ struct MenuModel {
     model: String,
     account: Option<String>,
     display_name: String,
-    provider_id: String,
     provider_name: String,
-    /// The heading it's listed under: the provider, and the account if
-    /// it names one ("Claude Code · Work").
+    /// Its provider's icon.
+    icon: String,
+    /// The heading it's listed under: the provider, the account if it
+    /// names one, and the model's group if it has one ("Claude Code · Work",
+    /// "Pi · Work · OpenRouter"), as one heading.
     section: String,
+}
+
+/// A row's heading: its provider, then its account and its group, those it has.
+fn section(provider: &str, account: Option<&accounts::Account>, group: Option<&str>) -> String {
+    let mut parts = vec![provider];
+    parts.extend(account.map(|a| a.name.as_str()));
+    parts.extend(group);
+    parts.join(" · ")
 }
 
 /// Models offered in `info`'s model menu, whether local or remote, plus
@@ -86,7 +96,8 @@ fn menu_models(
         let current = choice.id;
         let levels = choice.effort_levels;
         let effort = hal_sdk::remote::effort(info, &levels);
-        let rows = remote_rows(info, fetched.unwrap_or_default(), accounts);
+        let facts = remote_facts(&info.id);
+        let rows = remote_rows(info, fetched.unwrap_or_default(), accounts, &facts);
         return (current, rows, levels, effort, loading);
     }
     let (current, _) = model_name(info, local_models);
@@ -100,17 +111,15 @@ fn menu_models(
             let provider_name = plugin_provider(&m.value)
                 .map(|(_, name)| name)
                 .unwrap_or_else(|| provider_id.clone());
+            let (icon, group) = (provider_icon(&provider_id), model_group(&m.value));
             let row = |account: Option<&accounts::Account>| MenuModel {
                 id: account.map_or_else(|| id.clone(), |a| accounts::row_id(&id, &a.id)),
                 model: id.clone(),
                 account: account.map(|a| a.id.clone()),
                 display_name: m.display_name.clone(),
-                provider_id: provider_id.clone(),
                 provider_name: provider_name.clone(),
-                section: match account {
-                    Some(a) => format!("{provider_name} · {}", a.name),
-                    None => provider_name.clone(),
-                },
+                icon: icon.clone(),
+                section: section(&provider_name, account, group.as_deref()),
             };
             per_account(accounts, &provider_id, &m.value, row)
         })
@@ -140,6 +149,7 @@ fn remote_rows(
     info: &ThreadInfo,
     models: Vec<host::RemoteModel>,
     accounts: &[Accounts],
+    facts: &models::Facts,
 ) -> Vec<MenuModel> {
     models
         .into_iter()
@@ -147,17 +157,15 @@ fn remote_rows(
             let provider_id = provider_in(info, &m.value);
             let provider_name =
                 if m.provider.is_empty() { provider_id.clone() } else { m.provider.clone() };
+            let (icon, group) = (facts.model_icon(&m.value), facts.group(&m.value));
             let row = |account: Option<&accounts::Account>| MenuModel {
                 id: account.map_or_else(|| m.value.clone(), |a| accounts::row_id(&m.value, &a.id)),
                 model: m.value.clone(),
                 account: account.map(|a| a.id.clone()),
                 display_name: m.display_name.clone(),
-                provider_id: provider_id.clone(),
                 provider_name: provider_name.clone(),
-                section: match account {
-                    Some(a) => format!("{provider_name} · {}", a.name),
-                    None => provider_name.clone(),
-                },
+                icon: icon.to_owned(),
+                section: section(&provider_name, account, group),
             };
             per_account(accounts, &provider_id, &m.value, row)
         })
@@ -513,7 +521,7 @@ impl Composer {
                 let selected = is_current(m, current.as_deref(), account.as_deref());
                 items.push(
                     ui::menu_item(m.display_name.clone())
-                        .icon(models::provider_icon(&m.provider_id))
+                        .icon(m.icon.clone())
                         .selected(selected)
                         .highlighted(ix == picked)
                         .on_click(action("model", &m.id))
@@ -627,9 +635,7 @@ impl Composer {
         let to_provider = to.map_or_else(|| provider_in(info, bare), |m| m.provider_name.clone());
         let to_model = to.map_or_else(|| bare.to_owned(), |m| m.display_name.clone());
         let picked = self.model_menu.picked();
-        let glyph = models::provider_icon(
-            &to.map_or_else(|| provider_in(info, bare), |m| m.provider_id.clone()),
-        );
+        let glyph = to.map_or_else(|| provider_icon(&provider_in(info, bare)), |m| m.icon.clone());
         self.model_menu
             .view_ref(OverlayAnchor::AboveLeft, "close-menu", "Hand over?")
             .width(320.)
@@ -794,8 +800,8 @@ mod tests {
             model: model.into(),
             account: None,
             display_name: name.into(),
-            provider_id: String::new(),
             provider_name: String::new(),
+            icon: String::new(),
             section: section.into(),
         }
     }
@@ -896,7 +902,8 @@ mod tests {
             remote_model("hal.claude:claude-sonnet-5-5", "Sonnet 5.5", "Claude Code"),
             remote_model("hal.codex:gpt-6", "GPT-6", "Codex"),
         ];
-        let rows = remote_rows(&info, models.clone(), &two_accounts());
+        let none = models::Facts::default();
+        let rows = remote_rows(&info, models.clone(), &two_accounts(), &none);
         let got: Vec<(&str, &str)> =
             rows.iter().map(|m| (m.id.as_str(), m.section.as_str())).collect();
         assert_eq!(
@@ -910,10 +917,42 @@ mod tests {
             ]
         );
         // One account (or an older computer): no accounts on the rows.
-        let rows = remote_rows(&info, models, &[]);
+        let rows = remote_rows(&info, models, &[], &none);
         assert!(rows.iter().all(|m| m.account.is_none() && !m.id.contains('\t')));
         // Codex is Codex there, whatever is installed here.
-        assert_eq!(rows[2].provider_id, "hal.codex");
+        assert_eq!(rows[2].provider_name, "Codex");
+        // An older computer sends no icons.
+        assert!(rows.iter().all(|m| m.icon == "bot"));
+    }
+
+    /// A computer that announces icons and groups: each row has its
+    /// provider's icon, and a model's group joins its heading, after the
+    /// account, as one heading.
+    #[test]
+    fn a_models_group_joins_its_heading() {
+        let info = remote_info("hal.claude:claude-opus-5-5", false);
+        let models = vec![
+            remote_model("hal.claude:claude-opus-5-5", "Opus 5.5", "Claude Code"),
+            remote_model("hal.pi:openrouter/m", "M", "Pi"),
+            remote_model("hal.pi:local/m", "M", "Pi"),
+        ];
+        let facts = models::Facts::parse(
+            r#"{"providers": {}, "models": {
+                "hal.claude:claude-opus-5-5": {"icon": "claude"},
+                "hal.pi:openrouter/m": {"icon": "bot", "group": "OpenRouter"},
+                "hal.pi:local/m": {"group": "Local"}
+            }}"#,
+        );
+        let rows = remote_rows(&info, models, &two_accounts(), &facts);
+        let got: Vec<(&str, &str)> =
+            rows.iter().map(|m| (m.section.as_str(), m.icon.as_str())).collect();
+        assert_eq!(
+            got,
+            [("Claude Code · Work", "claude"), ("Pi · OpenRouter", "bot"), ("Pi · Local", "bot"),]
+        );
+        let work = accounts::Account::new("work", "Work");
+        assert_eq!(section("Pi", Some(&work), Some("OpenRouter")), "Pi · Work · OpenRouter");
+        assert_eq!(section("Codex", None, None), "Codex");
     }
 
     /// Each provider's models are listed once per account of its own, and

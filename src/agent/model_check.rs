@@ -355,6 +355,7 @@ mod tests {
             display_name: value.into(),
             description: String::new(),
             effort_levels: levels.iter().map(|l| (*l).to_owned()).collect(),
+            group: None,
         }
     }
 

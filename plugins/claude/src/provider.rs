@@ -267,11 +267,14 @@ impl Claude {
 
     fn publish(&self) {
         let available = self.enabled && self.discovery.installed == Some(true);
-        let models = if available {
-            all_models(&self.discovery.catalogs, &accounts::Accounts::load())
-        } else {
-            Vec::new()
-        };
+        let accounts = accounts::Accounts::load();
+        let models =
+            if available { all_models(&self.discovery.catalogs, &accounts) } else { Vec::new() };
+        // Each account's `/limit-reset` screen, the one command Terminal
+        // runs for us.
+        let home = host::home_dir();
+        let sign_in =
+            accounts.list.iter().map(|a| super::limit_reset_args(&a.dir, &home)).collect();
         let fast_model = models
             .iter()
             .find(|m| m.value == "haiku" || m.display_name.to_ascii_lowercase().contains("haiku"))
@@ -303,6 +306,13 @@ impl Claude {
             models,
             note: self.discovery.version.clone().unwrap_or_default(),
             imports_skills: true,
+            blurb: "Anthropic's coding agent.".into(),
+            install_url: Some("https://claude.com/claude-code".into()),
+            resume_hint: Some("Resumes with claude --resume".into()),
+            icon: Some(super::ICON.into()),
+            diagrams_skill: Some("halicarnassus:diagrams".into()),
+            sign_in,
+            ..ProviderInfo::default()
         };
         if let Err(err) = agent::provide(&info) {
             host::log(&format!("[claude] {err}"));

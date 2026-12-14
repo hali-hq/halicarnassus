@@ -1003,6 +1003,8 @@ fn catalog(accounts: &[(&str, &str)], cx: &mut App) {
         provider: String::new(),
         effort_levels: vec!["low".into(), "high".into()],
         default,
+        icon: None,
+        group: None,
     };
     let accounts = accounts.iter().map(|(id, name)| account(id, name)).collect();
     let models = vec![model(OPUS, true), model("hal.codex:gpt-6", false)];
@@ -1130,6 +1132,8 @@ fn the_same_account_id_on_two_providers_is_two_accounts() {
             provider: String::new(),
             effort_levels: Vec::new(),
             default,
+            icon: None,
+            group: None,
         };
         let models = vec![model(OPUS, true), model("hal.codex:gpt-6", false)];
         let accounts = vec![

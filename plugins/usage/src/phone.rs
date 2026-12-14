@@ -2649,7 +2649,7 @@ mod tests {
 
         // Empty All-time chart still draws valid axes and zero hotspots.
         let empty = sample_overview(Vec::new(), Vec::new());
-        let names = HashMap::new();
+        let names = crate::overview::ProviderNames::default();
         let colors = HashMap::new();
         let empty_ctx = OverviewCtx {
             range: Range::All,

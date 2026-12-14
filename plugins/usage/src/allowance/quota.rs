@@ -4,13 +4,14 @@
 //! readings the Allowance tab draws, and never guesses: a source that can't
 //! be read says so, with its last reading (and how old it is) when it has one.
 
-use std::collections::HashMap;
 use std::fmt::Write as _;
 
 use hal_sdk::{
     allowance::{self, Bucket, Emitted, Offer, OfferKind, Resets, Source, State},
     json::{Persist, Value},
 };
+
+use crate::overview::ProviderNames;
 
 use super::{
     model::{OfferCopy, group_by_provider, live_tightest, normalize_provider, offer_default_name},
@@ -112,7 +113,7 @@ pub(crate) fn status(source: &Source, now: u64) -> Status {
 }
 
 /// The whole report, for `now` (Unix seconds).
-pub(crate) fn report(emitted: &[Emitted], names: &HashMap<String, String>, now: u64) -> Value {
+pub(crate) fn report(emitted: &[Emitted], names: &ProviderNames, now: u64) -> Value {
     let groups = group_by_provider(emitted, names);
     let mut providers: Vec<Value> = groups
         .iter()
@@ -307,25 +308,24 @@ fn verdict(live: &[Emitted], now: u64) -> (usize, bool) {
     (usable, known)
 }
 
-/// Providers that publish no allowance at all: `(provider, name)`, sorted.
+/// Providers that publish no allowance at all: `(provider, name)`, in
+/// catalog order.
 fn silent<'a>(
-    names: &'a HashMap<String, String>,
+    names: &'a ProviderNames,
     groups: &[super::model::ProviderGroup],
 ) -> Vec<(String, &'a str)> {
-    let mut out: Vec<(String, &str)> = names
+    names
         .iter()
-        .map(|(id, name)| (normalize_provider(id), name.as_str()))
+        .map(|p| (normalize_provider(&p.id), p.name.as_str()))
         .filter(|(provider, _)| !groups.iter().any(|g| &g.provider == provider))
-        .collect();
-    out.sort();
-    out
+        .collect()
 }
 
 // ---- Text ----------------------------------------------------------------------------
 
 /// The report for people: the same facts as [`report`].
 #[expect(clippy::let_underscore_must_use, reason = "writing to a String can't fail")]
-pub(crate) fn text(emitted: &[Emitted], names: &HashMap<String, String>, now: u64) -> String {
+pub(crate) fn text(emitted: &[Emitted], names: &ProviderNames, now: u64) -> String {
     let groups = group_by_provider(emitted, names);
     let silent = silent(names, &groups);
     if groups.is_empty() && silent.is_empty() {
@@ -539,7 +539,7 @@ mod tests {
     /// Two proxy accounts (one signed out at its limit), a Codex account
     /// running low, Claude's own login not applicable, a failed read with
     /// no reading, and a provider that publishes nothing.
-    fn fixture() -> (Vec<Emitted>, HashMap<String, String>) {
+    fn fixture() -> (Vec<Emitted>, ProviderNames) {
         let mut work = source(
             "cliproxyapi:work",
             "claude",
@@ -592,15 +592,12 @@ mod tests {
             emitted("hal.codex", codex),
             emitted("hal.antigravity", failed),
         ];
-        let names = [
-            ("hal.claude", "Claude Code"),
-            ("hal.codex", "Codex"),
-            ("hal.antigravity", "Antigravity"),
-            ("hal.local", "Local models"),
-        ]
-        .into_iter()
-        .map(|(a, b)| (a.to_owned(), b.to_owned()))
-        .collect();
+        let names = ProviderNames::new([
+            ("hal.claude", "Claude Code", "claude"),
+            ("hal.codex", "Codex", "codex"),
+            ("hal.antigravity", "Antigravity", "antigravity"),
+            ("hal.local", "Local models", "cpu"),
+        ]);
         (emitted, names)
     }
 

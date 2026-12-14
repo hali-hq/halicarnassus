@@ -436,6 +436,7 @@ fn parse_control_response(response: &Value) -> Option<Event> {
                     } else {
                         names(m.get("supportedEffortLevels"))
                     },
+                    group: None,
                 })
             })
             .collect(),

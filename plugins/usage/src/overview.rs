@@ -115,7 +115,7 @@ pub(crate) struct OverviewCtx<'a> {
     pub(crate) show_tokens: bool,
     pub(crate) providers: &'a [ProviderTotal],
     pub(crate) colors: &'a HashMap<String, &'static str>,
-    pub(crate) provider_names: &'a HashMap<String, String>,
+    pub(crate) provider_names: &'a ProviderNames,
     pub(crate) project_filter: Option<&'a str>,
     pub(crate) provider_filter: Option<&'a str>,
 }
@@ -1752,22 +1752,86 @@ pub(crate) fn project_label(path: &str) -> String {
     path.rsplit('/').find(|s| !s.is_empty()).unwrap_or(path).to_owned()
 }
 
-pub(crate) fn provider_name_map() -> HashMap<String, String> {
-    host::providers().into_iter().map(|p| (p.id, p.name)).collect()
+/// The loaded providers in catalog order (`host::providers()`'s), each
+/// with its name and the icon it announces.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ProviderNames(Vec<ProviderName>);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ProviderName {
+    pub id: String,
+    pub name: String,
+    pub icon: String,
+    /// Its own panel for a thread's cost (qualified), if it has one.
+    pub cost_panel: Option<String>,
 }
 
-pub(crate) fn provider_label(id: &str, names: &HashMap<String, String>) -> String {
-    if let Some(name) = names.get(id)
-        && !name.is_empty()
-    {
-        return name.clone();
+impl ProviderNames {
+    /// From (id, name, icon), in catalog order.
+    #[cfg(test)]
+    pub(crate) fn new<'a>(list: impl IntoIterator<Item = (&'a str, &'a str, &'a str)>) -> Self {
+        Self(
+            list.into_iter()
+                .map(|(id, name, icon)| ProviderName {
+                    id: id.to_owned(),
+                    name: name.to_owned(),
+                    icon: icon.to_owned(),
+                    cost_panel: None,
+                })
+                .collect(),
+        )
     }
-    match id {
-        "hal.claude" => "Claude".into(),
-        "hal.antigravity" => "Antigravity".into(),
-        "hal.codex" => "Codex".into(),
-        "hal.local" => "Local".into(),
-        other => other.strip_prefix("hal.").unwrap_or(other).to_owned(),
+
+    /// The providers loaded now.
+    pub(crate) fn load() -> Self {
+        let facts = hal_sdk::models::Facts::load();
+        Self(
+            host::providers()
+                .into_iter()
+                .map(|p| ProviderName {
+                    icon: facts.icon(&p.id).to_owned(),
+                    cost_panel: facts.provider(&p.id).cost_panel.clone(),
+                    id: p.id,
+                    name: p.name,
+                })
+                .collect(),
+        )
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &ProviderName> {
+        self.0.iter()
+    }
+
+    /// Provider `id`'s name, if it's loaded and has one.
+    pub(crate) fn get(&self, id: &str) -> Option<&str> {
+        self.0.iter().find(|p| p.id == id && !p.name.is_empty()).map(|p| p.name.as_str())
+    }
+
+    /// Provider `id`'s own panel for a thread's cost, if it announces one.
+    pub(crate) fn cost_panel(&self, id: &str) -> Option<&str> {
+        self.0.iter().find(|p| p.id == id)?.cost_panel.as_deref()
+    }
+
+    /// The provider an allowance source names (`claude`, as
+    /// [`crate::allowance::model::normalize_provider`] makes it), and its
+    /// place in the catalog.
+    pub(crate) fn find(&self, provider: &str) -> Option<(usize, &ProviderName)> {
+        self.0
+            .iter()
+            .enumerate()
+            .find(|(_, p)| crate::allowance::normalize_provider(&p.id) == provider)
+    }
+}
+
+pub(crate) fn provider_name_map() -> ProviderNames {
+    ProviderNames::load()
+}
+
+/// Provider `id`'s name, else its id without `hal.` (one no longer loaded).
+pub(crate) fn provider_label(id: &str, names: &ProviderNames) -> String {
+    match names.get(id) {
+        Some(name) => name.to_owned(),
+        None => id.strip_prefix("hal.").unwrap_or(id).to_owned(),
     }
 }
 

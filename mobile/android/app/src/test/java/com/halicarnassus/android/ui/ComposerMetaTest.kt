@@ -128,4 +128,12 @@ class ComposerMetaTest {
         val groups = byProvider(listOf(opusWork, opusHome, model("x", "Codex")))
         assertEquals(listOf("Claude Code · Work", "Claude Code · Personal", "Codex"), groups.map { it.first })
     }
+
+    @Test
+    fun aModelsGroupJoinsItsHeadingAfterTheAccount() {
+        val routed = model("hal.pi:openrouter/m", "Pi").copy(group = "OpenRouter")
+        val onWork = model("hal.pi:local/m", "Pi").copy(account = work, group = "Local")
+        val groups = byProvider(listOf(routed, onWork, model("x", "Codex")))
+        assertEquals(listOf("Pi · OpenRouter", "Pi · Work · Local", "Codex"), groups.map { it.first })
+    }
 }

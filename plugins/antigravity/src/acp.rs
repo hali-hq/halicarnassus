@@ -350,6 +350,7 @@ pub fn models(result: &Value) -> Vec<Model> {
                             display_name: str_field(m, "name")?,
                             description: str_field(m, "description").unwrap_or_default(),
                             effort_levels: Vec::new(),
+                            group: None,
                         })
                     })
                     .collect()
@@ -370,6 +371,7 @@ pub fn models(result: &Value) -> Vec<Model> {
                 description: str_field(o, "description").unwrap_or_default(),
                 value,
                 effort_levels,
+                group: None,
             })
         })
         .collect()

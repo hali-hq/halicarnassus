@@ -5,7 +5,9 @@
 //! again that day when `style` gained `line-clamp` (T-xob0), likewise, and
 //! on 2026-12-04 when `surface-info` gained `listed` (`.embedded` panels),
 //! and on 2026-12-08 when `thread-info` gained `unread-from` and `list-spec`
-//! `report-seen` (the unread divider, #559).
+//! `report-seen` (the unread divider, #559). Rebuilt 2026-12-14 against the
+//! WIT before `provider-facts` (#683) with a `providers` method, so a reader
+//! of `providers` and `models` built before the new facts is checked too.
 use hal_sdk::*;
 
 #[derive(Default)]
@@ -36,6 +38,7 @@ impl Plugin for Probe {
                 host::threads().len(),
                 host::active_thread()
             )),
+            "providers" => Ok(format!("{} {}", host::providers().len(), host::models().len())),
             "thread" => {
                 let id = args.first().cloned().unwrap_or_default();
                 let info = host::thread(&id).map(|t| t.cwd);

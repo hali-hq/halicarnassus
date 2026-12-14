@@ -1322,9 +1322,14 @@ impl Thread {
         let mut thread =
             Self::with_provider(setup.cwd, setup.model, setup.effort, setup.mode, provider);
         thread.title = setup.title.map(Into::into);
-        // Antigravity ACP has no session/fork: imported sessions resume in place.
-        thread.fork_pending =
-            setup.session.is_some() && thread.provider.as_deref() != Some("hal.antigravity");
+        // A provider that can't fork (Antigravity's ACP has no session/fork)
+        // resumes imported sessions in place.
+        let in_place = thread
+            .provider
+            .as_deref()
+            .and_then(agent::plugins::announced)
+            .is_some_and(|p| p.imports_in_place);
+        thread.fork_pending = setup.session.is_some() && !in_place;
         thread.session_id = setup.session;
         thread.session_state = setup.session_state;
         thread.created_at = setup.created_at;
@@ -5014,6 +5019,11 @@ impl Thread {
         handover::recap(&self.items, budget, agent)
     }
 
+    /// Its next start forks its session rather than resuming it in place.
+    fn forks_on_start(&self) -> bool {
+        self.fork_pending && self.session_id.is_some()
+    }
+
     /// It has had an agent, so its provider is settled until it's handed
     /// over (see [`Thread::hand_over`]).
     pub fn has_started(&self) -> bool {
@@ -5073,7 +5083,7 @@ impl Thread {
             effort: self.effort.clone(),
             permission_mode: self.mode,
             resume: self.session_id.clone(),
-            fork_session: self.fork_pending && self.session_id.is_some(),
+            fork_session: self.forks_on_start(),
             resume_at: self.resume_at.clone().filter(|_| self.fork_pending),
             worktree: self.worktree.clone(),
             account: self.account.clone(),
@@ -9597,6 +9607,51 @@ mod tests {
             });
         });
         std::fs::remove_dir_all(&repo).unwrap();
+    }
+
+    /// An imported session resumes in place on a provider that announces
+    /// `imports_in_place` (Antigravity can't fork), through a save and a
+    /// reload to its first start; elsewhere it forks. A saved fork stays one.
+    #[test]
+    fn an_import_resumes_in_place_only_where_its_provider_says() {
+        let (in_place, forks) = ("hal.test-imports-in-place", "hal.test-imports-fork");
+        agent::plugins::provide(in_place, r#"{"name":"In place","imports_in_place":true}"#)
+            .unwrap();
+        agent::plugins::provide(forks, r#"{"name":"Forks"}"#).unwrap();
+        let import = |provider: &str| {
+            Thread::imported(ImportedThread {
+                cwd: "/repo".into(),
+                title: None,
+                model: None,
+                effort: None,
+                mode: PermissionMode::Auto,
+                provider: Some(provider.into()),
+                session: Some("s1".into()),
+                session_state: None,
+                created_at: 1,
+                updated_at: 1,
+                origin: crate::import::ImportOrigin {
+                    plugin: "hal.import".into(),
+                    id: "x".into(),
+                    session: None,
+                },
+                items: Vec::new(),
+            })
+        };
+        // Its first start, after a save and a reload: (resumes, forks).
+        let first_start = |t: &Thread| {
+            let t = Thread::from_snapshot(reload(t));
+            (t.session_id.clone(), t.forks_on_start())
+        };
+        assert_eq!(first_start(&import(in_place)), (Some("s1".into()), false), "in place");
+        assert_eq!(first_start(&import(forks)), (Some("s1".into()), true), "says nothing: forks");
+
+        // A fork saved as pending is kept, whatever the provider says now.
+        let mut saved = reload(&import(forks));
+        saved.provider = Some(in_place.into());
+        assert!(Thread::from_snapshot(saved).forks_on_start());
+        agent::plugins::forget(in_place);
+        agent::plugins::forget(forks);
     }
 
     #[test]
