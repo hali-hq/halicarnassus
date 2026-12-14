@@ -4195,6 +4195,20 @@ interface host {
     /// Pick the app icon (see `app-icon`). Built-ins only.
     set-app-icon: func(name: string) -> result<_, string>;
 
+    /// Give an icon of your own the name `name` (1 to 64 of a-z, 0-9 and
+    /// `-`). Returns its full name, "<your id>/<name>": pass that wherever
+    /// an icon name goes (`icon(..)`, `.settings(..)`, menus, the
+    /// composer, `provider-info.icon`), in any plugin. It's tinted like
+    /// the built-in icons, which draw in black on a 24×24 `viewBox` with
+    /// round 2-wide strokes; colors in it don't show. `svg` is a whole SVG
+    /// document (`<svg …>…</svg>`) of at most 32 KB that draws something,
+    /// with no `<image>` or `<feImage>`. Call it in `init` only: each build
+    /// starts with no icons, so a new build shows the ones its `init` gave.
+    /// A name that isn't drawn this way (unknown, refused, its plugin not
+    /// running) shows the generic `tool` icon; Markdown's `icon:` takes
+    /// built-in names only.
+    register-icon: func(name: string, svg: string) -> result<string, string>;
+
     /// Which data folder this copy uses (see `set-data-folder`).
     record data-folder-info {
         /// "own", "other" (the other copy's), or "custom" (`HAL_DATA_DIR`

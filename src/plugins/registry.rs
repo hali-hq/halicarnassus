@@ -2338,6 +2338,17 @@ pub fn instance(plugin_id: &str, cx: &App) -> Option<Rc<RefCell<Instance>>> {
     registry.active(plugin_id, cx.global::<UiConfig>())?.instance.clone()
 }
 
+/// The SVG of the plugin icon `qualified` ("<plugin id>/<name>",
+/// `register-icon`), from the instance serving that plugin: none while it's
+/// disabled, not loaded or didn't register that name.
+pub fn icon(qualified: &str, cx: &App) -> Option<std::sync::Arc<[u8]>> {
+    let (plugin, name) = split_qualified(qualified)?;
+    let instance = instance(plugin, cx)?;
+    // Busy only while the plugin itself runs, which never draws.
+    let instance = instance.try_borrow().ok()?;
+    instance.icon(name)
+}
+
 /// The generation of the instance serving `plugin_id` (changes on reload).
 pub fn generation(plugin_id: &str, cx: &App) -> u64 {
     cx.try_global::<PluginRegistry>()

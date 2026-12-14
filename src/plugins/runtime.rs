@@ -442,6 +442,10 @@ pub struct AppPtr(*mut App);
 // Wasmtime merely requires store data to be `Send`.
 unsafe impl Send for AppPtr {}
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent flags of one instance (storage, rendering, init), not one state"
+)]
 pub struct HostState {
     pub plugin_id: String,
     /// This instance, unlike any other made since launch: what it publishes
@@ -501,6 +505,11 @@ pub struct HostState {
     pub warned_reads: std::collections::HashSet<&'static str>,
     /// Its vector scenes (`set-vector-scene`), drawn by `image("vector:…")`.
     pub vector_scenes: super::vector::Scenes,
+    /// Its own icons (`register-icon`), by their short name: SVG documents
+    /// checked when they came, drawn as `<plugin id>/<name>`.
+    pub icons: std::collections::HashMap<String, std::sync::Arc<[u8]>>,
+    /// `init` is running: the only time `register-icon` is taken.
+    pub in_init: bool,
     /// What it was instantiated from, to start its workers from.
     pub component: Option<Component>,
     /// Its workers (`worker-post`); dropping them stops them.
@@ -600,6 +609,8 @@ impl HostState {
             render_own: false,
             warned_reads: Default::default(),
             vector_scenes: Default::default(),
+            icons: Default::default(),
+            in_init: false,
             component,
             workers: Default::default(),
             worker: None,
@@ -842,6 +853,11 @@ impl Instance {
         self.store.data_mut()
     }
 
+    /// Its icon `name` (the short name it registered), if it has one.
+    pub fn icon(&self, name: &str) -> Option<std::sync::Arc<[u8]>> {
+        self.store.data().icons.get(name).cloned()
+    }
+
     /// Its vector scene `name`, if it set one.
     pub fn vector_scene(&self, name: &str) -> Option<std::sync::Arc<super::vector::Stored>> {
         self.store.data().vector_scenes.get(name)
@@ -880,7 +896,14 @@ impl Instance {
         cx: &mut App,
         previous: Option<String>,
     ) -> std::result::Result<(), String> {
-        self.call_with_budget(cx, INIT_BUDGET_TICKS, |p, s| p.call_init(s, previous.as_deref()))
+        // Its icons are the ones this `init` registers.
+        let state = self.store.data_mut();
+        state.icons.clear();
+        state.in_init = true;
+        let result = self
+            .call_with_budget(cx, INIT_BUDGET_TICKS, |p, s| p.call_init(s, previous.as_deref()));
+        self.store.data_mut().in_init = false;
+        result
     }
 
     fn call_with_budget<R>(

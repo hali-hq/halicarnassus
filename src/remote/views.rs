@@ -2887,6 +2887,9 @@ const DRAWER_POINT: &str = "hal.conversation/drawer";
 /// fills in the text color (`current`). Parses the SVG the first time a name
 /// is asked for: not on the main thread.
 pub fn icon(name: &str) -> Option<wire::VectorScene> {
+    // A plugin's own icon ("<plugin id>/<name>") doesn't go to phones yet
+    // (#687): they get the generic one, as for a built-in name they lack.
+    let name = if name.contains('/') { "tool" } else { name };
     static ICONS: Mutex<Option<HashMap<String, wire::VectorScene>>> = Mutex::new(None);
     let cached = |icons: &mut Option<HashMap<String, wire::VectorScene>>| {
         icons.get_or_insert_with(HashMap::new).get(name).cloned()

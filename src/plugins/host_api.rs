@@ -2359,6 +2359,24 @@ impl Host for HostState {
         self.effects.push(Effect::SetAppIcon(icon));
         Ok(())
     }
+    fn register_icon(&mut self, name: String, svg: String) -> Result<String, String> {
+        let full = format!("{}/{name}", self.plugin_id);
+        let checked = if self.in_init {
+            crate::ui::icons::check_plugin_icon(&name, &svg)
+        } else {
+            Err("register-icon works only in init.".to_owned())
+        };
+        match checked {
+            Ok(()) => {
+                self.icons.insert(name, svg.into_bytes().into());
+                Ok(full)
+            }
+            Err(why) => {
+                plugin_log!(self.plugin_id, "[icons] {full} refused: {why}");
+                Err(why)
+            }
+        }
+    }
     fn app_info(&mut self) -> h::AppDetails {
         self.reads("app-info", &[Topic::Settings], Read::List);
         let cx = self.app();
@@ -3763,6 +3781,26 @@ mod tests {
             agent::plugins::forget(id);
             assert!(announced.sign_in.is_empty());
             assert_eq!(facts["providers"][id], serde_json::json!({"icon": "bot"}));
+        });
+    }
+
+    /// `register-icon` is taken in `init` only, checks what it's given and
+    /// files the icon under the caller's own id.
+    #[test]
+    fn a_plugin_registers_its_icons_in_init() {
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" stroke="black"/></svg>"#;
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            let mut host = plugin_host(cx, false);
+            let outside = Host::register_icon(&mut host, "ring".into(), svg.into());
+            assert_eq!(outside, Err("register-icon works only in init.".to_owned()));
+            host.in_init = true;
+            let full = Host::register_icon(&mut host, "ring".into(), svg.into());
+            assert_eq!(full, Ok("hal.agents/ring".to_owned()));
+            assert!(Host::register_icon(&mut host, "bad".into(), "<svg".into()).is_err());
+            assert!(Host::register_icon(&mut host, "Bad".into(), svg.into()).is_err());
+            assert_eq!(host.icons.keys().collect::<Vec<_>>(), ["ring"], "refused ones aren't kept");
+            assert_eq!(&*host.icons["ring"], svg.as_bytes());
         });
     }
 

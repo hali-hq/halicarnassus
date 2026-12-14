@@ -2699,7 +2699,7 @@ impl PluginView {
             )
             .into_any_element()
         } else {
-            let mut svg = Icon::from_name(name).unwrap_or(Icon::Tool).svg().size_4();
+            let mut svg = Icon::named(name, cx).size_4();
             if let Some(color) = inherited.color {
                 svg = svg.text_color(color);
             }
@@ -5192,7 +5192,7 @@ enum Ghost {
 struct DragGhost(Option<(Ghost, Point<Pixels>)>);
 
 impl Render for DragGhost {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         match &self.0 {
             None => div(),
             Some((Ghost::Label(label), grab)) => {
@@ -5212,7 +5212,7 @@ impl Render for DragGhost {
             }
             Some((Ghost::Card(card), grab)) => {
                 let (w, h) = card_size(card.width, card.height);
-                let icon = card.icon.as_deref().and_then(Icon::from_name);
+                let icon = card.icon.as_deref().map(|name| Icon::named(name, cx));
                 div().relative().child(
                     div()
                         .absolute()
@@ -5246,10 +5246,7 @@ impl Render for DragGhost {
                                 .text_color(theme::text())
                                 .when_some(icon, |d, icon| {
                                     d.child(
-                                        icon.svg()
-                                            .size_3()
-                                            .flex_none()
-                                            .text_color(theme::text_muted()),
+                                        icon.size_3().flex_none().text_color(theme::text_muted()),
                                     )
                                 })
                                 .child(div().min_w_0().truncate().child(card.title.clone())),

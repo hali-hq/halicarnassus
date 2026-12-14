@@ -502,7 +502,16 @@ fn icons_are_scenes_in_the_text_color() {
         assert_eq!(path.paint.stroke_width, 2.);
     }
     assert!(icon("no-such-icon").is_none());
-    assert!(icon("../../etc/passwd").is_none());
+}
+
+#[test]
+fn a_plugin_icon_is_the_generic_one_on_phones() {
+    // Plugin icons don't go over the wire yet (#687), and a path never
+    // reaches the asset loader.
+    let tool = icon("tool").expect("a built-in icon");
+    for name in ["hal.pi/pi", "test.unknown/x", "../../etc/passwd"] {
+        assert_eq!(icon(name), Some(tool.clone()), "{name}");
+    }
 }
 
 #[test]

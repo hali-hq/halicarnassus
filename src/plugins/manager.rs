@@ -3112,6 +3112,52 @@ mod tests {
         });
     }
 
+    /// A plugin icon is drawn from the instance serving its plugin: a new
+    /// build shows only what its `init` registered, and a disabled plugin's
+    /// icons hide until it's enabled again.
+    #[test]
+    fn plugin_icons_follow_the_instance_serving_the_plugin() {
+        use crate::plugins::registry::tests::{entry, registry};
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            cx.set_global(UiConfig::default());
+            let id = "test.icons";
+            let old = catalog_instance(cx);
+            old.borrow_mut().state().icons.insert("ring".into(), b"<svg/>".as_slice().into());
+            let mut serving = entry("icons", Origin::Builtin, id);
+            serving.instance = Some(old);
+            cx.set_global(registry(vec![serving]));
+            assert_eq!(
+                registry::icon("test.icons/ring", cx).as_deref(),
+                Some(b"<svg/>".as_slice())
+            );
+            assert_eq!(registry::icon("test.icons/other", cx), None);
+            assert_eq!(registry::icon("test.other/ring", cx), None, "another plugin's name");
+            assert_eq!(registry::icon("ring", cx), None, "not qualified");
+
+            let mut config = UiConfig::default();
+            config.disabled.insert(id.into());
+            cx.set_global(config);
+            assert_eq!(registry::icon("test.icons/ring", cx), None, "disabled: hidden");
+            cx.set_global(UiConfig::default());
+            assert!(registry::icon("test.icons/ring", cx).is_some(), "enabled: back");
+
+            // Its deferred `init` failed: blocked, so not serving.
+            cx.global_mut::<PluginRegistry>().entries[0].setup.set_blocked(true);
+            assert_eq!(registry::icon("test.icons/ring", cx), None, "blocked: hidden");
+            cx.global_mut::<PluginRegistry>().entries[0].setup.set_blocked(false);
+
+            // A new build: its `init` starts with none and registers none here.
+            let new = catalog_instance(cx);
+            new.borrow_mut().state().icons.insert("ring".into(), b"stale".as_slice().into());
+            new.borrow_mut().call_init(cx, None).unwrap();
+            assert!(new.borrow_mut().state().icons.is_empty(), "init starts over");
+            assert!(!new.borrow_mut().state().in_init);
+            cx.global_mut::<PluginRegistry>().entries[0].instance = Some(new);
+            assert_eq!(registry::icon("test.icons/ring", cx), None, "dropped by the new build");
+        });
+    }
+
     #[test]
     fn a_new_plugin_is_named_for_its_folder() {
         assert_eq!(plugin_name("  "), "My plugin");

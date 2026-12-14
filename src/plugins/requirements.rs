@@ -30,6 +30,12 @@ impl Setup {
         Self { blocked, needs_init: blocked, ..Self::default() }
     }
 
+    /// Tests: as if its requirements check (or its deferred `init`) failed.
+    #[cfg(test)]
+    pub fn set_blocked(&mut self, blocked: bool) {
+        self.blocked = blocked;
+    }
+
     pub fn ready(&self) -> bool {
         !self.blocked
     }

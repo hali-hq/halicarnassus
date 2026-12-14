@@ -24,7 +24,8 @@
 //! screen: this device, `remote::this_device_mark`), key (a stored secret). `glow` is a
 //! soft round light that fades out to its edge, for behind things: tint it
 //! with `text_color` (e.g. `faded("accent", 0.3)`). And `halicarnassus`, the
-//! app icon, drawn in its own colors (`text_color` doesn't tint it).
+//! app icon, drawn in its own colors (`text_color` doesn't tint it). Plugins add
+//! their own as `"<plugin id>/<name>"` with [`register_icon`].
 
 use crate::{
     Align, Axis, Color, CursorStyle, EventKind, FileViewSpec, Halo, Handler, InputSpec, Justify,
@@ -344,10 +345,21 @@ pub fn web_markdown(source: impl Into<String>) -> El {
     El::new(NodeKind::WebMarkdown(source.into()))
 }
 
-/// A built-in icon (see the module docs). Size it with `size(..)`, color it
-/// with `text_color(..)`; defaults to 16px in the current text color.
+/// A built-in icon (see the module docs), or one a plugin registered
+/// ([`register_icon`]). Size it with `size(..)`, color it with
+/// `text_color(..)`; defaults to 16px in the current text color.
 pub fn icon(name: &str) -> El {
     El::new(NodeKind::Icon(name.into()))
+}
+
+/// Give an icon of your own the name `name` (a-z, 0-9 and `-`), in `init`
+/// only. `svg` is a whole SVG document of at most 32 KB, drawn like the
+/// built-in icons: black on a 24×24 `viewBox`, tinted by the theme. Returns
+/// its full name, `"<your id>/<name>"`, for [`icon`], `.settings(..)`,
+/// menus or `ProviderInfo.icon`; an `Err` says why it was refused (that
+/// name then draws the generic icon). Each build starts with none.
+pub fn register_icon(name: &str, svg: &str) -> Result<String, String> {
+    crate::host::register_icon(name, svg)
 }
 
 /// An image file on disk, or `"vector:<name>"` for a vector scene you set

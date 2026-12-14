@@ -600,6 +600,83 @@ impl Icon {
         Icon::ALL.iter().copied().find(|i| i.name() == name)
     }
 
+    /// The icon a plugin names: a built-in one, else a plugin's own
+    /// ("<plugin id>/<name>", `register-icon`), else [`Icon::Tool`], saying
+    /// why in the log the first time. Tinted by `text_color` either way.
+    pub fn named(name: &str, cx: &App) -> Svg {
+        if let Some(icon) = Icon::from_name(name) {
+            return icon.svg();
+        }
+        if let Some(bytes) = crate::plugins::registry::icon(name, cx) {
+            return svg().data(&bytes).flex_none();
+        }
+        log_missing(name);
+        Icon::Tool.svg()
+    }
+}
+
+/// Log once per name that an icon name draws the generic icon.
+fn log_missing(name: &str) {
+    thread_local! {
+        static MISSING: std::cell::RefCell<std::collections::HashSet<String>> =
+            Default::default();
+    }
+    let first = MISSING.with_borrow_mut(|missing| {
+        // Names come from plugins: keep the set small whatever they send.
+        // Checked first: this runs in render, so no String unless it's new.
+        !missing.contains(name) && missing.len() < 256 && missing.insert(name.to_owned())
+    });
+    if first {
+        let plugin = crate::plugins::registry::split_qualified(name).map(|(plugin, _)| plugin);
+        let why = if plugin.is_some() {
+            "its plugin isn't running or didn't register it"
+        } else {
+            "no built-in icon has that name"
+        };
+        crate::log::host(plugin, format!("[icons] {name:?} draws the generic icon: {why}"));
+    }
+}
+
+/// The most bytes a plugin's icon (`register-icon`) may have.
+pub const MAX_PLUGIN_ICON_BYTES: usize = 32 * 1024;
+
+/// Whether a plugin may register `svg` as its icon `name`: a short name,
+/// and a small, whole SVG document that links to nothing and draws something.
+pub fn check_plugin_icon(name: &str, svg: &str) -> Result<(), String> {
+    use resvg::usvg;
+    let name_ok = (1..=64).contains(&name.len())
+        && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    if !name_ok {
+        return Err(format!("{name:?} isn't an icon name: use 1 to 64 of a-z, 0-9 and '-'."));
+    }
+    if svg.len() > MAX_PLUGIN_ICON_BYTES {
+        return Err(format!(
+            "The SVG has {} bytes; an icon may have {MAX_PLUGIN_ICON_BYTES}.",
+            svg.len()
+        ));
+    }
+    let doc = usvg::roxmltree::Document::parse(svg).map_err(|e| format!("Not valid XML: {e}."))?;
+    if doc.root_element().tag_name().name() != "svg" {
+        return Err("Not a whole SVG document: its root must be <svg>.".to_owned());
+    }
+    // usvg reads the files these link to, when it converts and again when
+    // it draws.
+    if let Some(linked) = doc
+        .descendants()
+        .map(|node| node.tag_name().name())
+        .find(|tag| matches!(*tag, "image" | "feImage"))
+    {
+        return Err(format!("Icons can't have <{linked}>."));
+    }
+    let tree = usvg::Tree::from_str(svg, &usvg::Options::default())
+        .map_err(|e| format!("Not a valid SVG: {e}."))?;
+    if !tree.root().has_children() {
+        return Err("The SVG draws nothing.".to_owned());
+    }
+    Ok(())
+}
+
+impl Icon {
     const ALL: [Icon; 65] = [
         Icon::Plus,
         Icon::ArrowUp,
@@ -771,6 +848,37 @@ impl AssetSource for Assets {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const CHECK: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M5 12l5 5L20 7" stroke="black"/></svg>"#;
+
+    #[test]
+    fn a_plugin_icon_is_a_small_whole_svg_that_draws() {
+        assert_eq!(check_plugin_icon("pi", CHECK), Ok(()));
+        assert_eq!(check_plugin_icon("a-1", CHECK), Ok(()));
+        for name in ["", "Pi", "a/b", "a b", "é", &"a".repeat(65)] {
+            assert!(check_plugin_icon(name, CHECK).is_err(), "name {name:?}");
+        }
+        let refused = |svg: &str| check_plugin_icon("x", svg).unwrap_err();
+        assert!(refused("not xml <").starts_with("Not valid XML"));
+        assert!(refused(r#"<path d="M0 0h24"/>"#).contains("root must be <svg>"), "a fragment");
+        let big = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><!--{}--></svg>"#,
+            "x".repeat(40_000)
+        );
+        assert!(refused(&big).contains("32768"), "too large");
+        let image = r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:x="http://www.w3.org/1999/xlink"><path d="M0 0h9" stroke="black"/><x:image href="/etc/hosts"/></svg>"#;
+        assert_eq!(refused(image), "Icons can't have <image>.");
+        let fe = r#"<svg xmlns="http://www.w3.org/2000/svg"><filter id="f"><feImage href="a.png"/></filter><path d="M0 0h9" stroke="black" filter="url(#f)"/></svg>"#;
+        assert_eq!(refused(fe), "Icons can't have <feImage>.");
+        assert_eq!(
+            refused(r#"<svg xmlns="http://www.w3.org/2000/svg"></svg>"#),
+            "The SVG draws nothing."
+        );
+        // A path usvg can't read parses, and draws nothing.
+        let bad_path =
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><path d="oops" stroke="black"/></svg>"#;
+        assert_eq!(refused(bad_path), "The SVG draws nothing.");
+    }
 
     #[test]
     fn app_icons_parse_and_decode() {

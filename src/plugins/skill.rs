@@ -469,7 +469,10 @@ Read these before writing code:
   `icon()`, `image()`, `spinner()`, `text_input()`, `slider()` (register its prefix with
   `host::sliders` in `init`), `list()` (virtualized rows), `mount()` (another panel;
   `.h_auto()` makes it as tall as its content), `overlay()` (menus, popovers), buttons, and
-  Tailwind-like styles. Theme tokens and icon names are listed at the top.
+  Tailwind-like styles. Theme tokens and icon names are listed at the top. For an icon of your
+  own, call `register_icon(name, svg)` in `init` (a whole SVG document, black on a 24×24
+  `viewBox`, at most 32 KB) and pass the `"<your id>/<name>"` it returns wherever an icon name
+  goes (`icon()`, `.settings(..)`, menus, `ProviderInfo.icon`); not in Markdown's `icon:`.
 - `{sdk}/src/ui.rs` (`hal_sdk::ui`): shared UI components for menus and common controls — prefer
   these over hand-rolling overlays so styling, scrolling and keyboard handling stay consistent:
   - **Filterable dropdowns (`ui::FilterMenu`):** owns `query`, `picked`, `moved`, focus-on-open,
