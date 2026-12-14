@@ -2706,13 +2706,19 @@ pub(super) fn phone_view_wait(
 }
 
 /// Whether `now` differs from the summary `sent` before, as worth sending:
-/// a running thread's status line moves with every tool call, so while it
-/// runs a change to that alone waits for the next summary sent for another
-/// reason (the context poll's, every few seconds at most).
+/// a running thread's status line moves with every tool call, and its
+/// prompt cache with every request, so while it runs a change to those
+/// alone waits for the next summary sent for another reason (the context
+/// poll's, every few seconds at most).
 fn summary_changed(sent: Option<&proto::ThreadSummary>, now: &proto::ThreadSummary) -> bool {
     let Some(sent) = sent else { return true };
-    if now.status == proto::ThreadStatus::Running && sent.status_line != now.status_line {
-        let masked = proto::ThreadSummary { status_line: sent.status_line.clone(), ..now.clone() };
+    if now.status == proto::ThreadStatus::Running {
+        let masked = proto::ThreadSummary {
+            status_line: sent.status_line.clone(),
+            cache_expires_at: sent.cache_expires_at,
+            cache_ttl: sent.cache_ttl,
+            ..now.clone()
+        };
         return *sent != masked;
     }
     sent != now
@@ -4770,6 +4776,25 @@ mod tests {
         assert!(summary_changed(Some(&running), &done), "the turn's end goes");
         let asked = proto::ThreadSummary { status_line: Some("Go on?".into()), ..idle.clone() };
         assert!(summary_changed(Some(&idle), &asked), "an idle thread's line goes");
+    }
+
+    #[test]
+    fn a_running_threads_cache_alone_isnt_sent() {
+        let idle = crate::computers::mirror::tests::summary("t", "/p");
+        let running = proto::ThreadSummary { status: proto::ThreadStatus::Running, ..idle.clone() };
+        let refreshed = proto::ThreadSummary {
+            cache_expires_at: Some(2_000),
+            cache_ttl: Some(300),
+            ..running.clone()
+        };
+        assert!(!summary_changed(Some(&running), &refreshed), "each request's refresh waits");
+        let polled = proto::ThreadSummary { updated_at: 9, ..refreshed.clone() };
+        assert!(summary_changed(Some(&running), &polled), "and rides on the next change");
+        let done = proto::ThreadSummary { status: proto::ThreadStatus::Idle, ..refreshed };
+        assert!(summary_changed(Some(&running), &done), "the turn's end goes, cache and all");
+        let env =
+            proto::ThreadSummary { env: [("A".to_owned(), "1".to_owned())].into(), ..idle.clone() };
+        assert!(summary_changed(Some(&idle), &env), "a new environment goes");
     }
 
     #[test]

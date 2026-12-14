@@ -273,6 +273,9 @@ fn wire_summary() -> proto::ThreadSummary {
         secret_requests: Vec::new(),
         archived_at: None,
         archive_gen: None,
+        cache_expires_at: None,
+        cache_ttl: None,
+        env: Default::default(),
     }
 }
 

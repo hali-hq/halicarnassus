@@ -414,7 +414,7 @@ pub(crate) fn our_thread<'a>(address: &'a str, ours: Option<&str>) -> Option<&'a
 
 /// What `thread-info` says of remote thread `thread`: what its summary
 /// has. What only this computer's own sessions know (cost, the session,
-/// the prompt cache, rules) is empty.
+/// rules) is empty.
 pub fn info(thread: Remote, cx: &App) -> Option<t::ThreadInfo> {
     if super::sends::is_draft(thread.id) {
         return super::actions::draft_info(&thread.qualified(), cx);
@@ -492,8 +492,8 @@ pub fn info(thread: Remote, cx: &App) -> Option<t::ThreadInfo> {
                 },
             })
             .collect(),
-        cache_expires_at: None,
-        cache_ttl: None,
+        cache_expires_at: s.cache_expires_at,
+        cache_ttl: s.cache_ttl,
         parent: parent(server, ours, s),
         instructions: None,
         rules: t::PermissionRules { allow: Vec::new(), deny: Vec::new(), ask: Vec::new() },
@@ -523,6 +523,13 @@ pub fn status_line(thread: Remote, cx: &App) -> Option<String> {
     (mirror.presence(thread) == Presence::Present)
         .then(|| mirror.summary(thread)?.status_line.clone())
         .flatten()
+}
+
+/// The extra environment remote thread `thread` runs with, as its summary
+/// says: empty while that's unknown, and from an older host.
+pub fn env(thread: Remote, cx: &App) -> Vec<(String, String)> {
+    let summary = mirror(cx).and_then(|m| m.summary(thread));
+    summary.map(|s| s.env.iter().map(|(k, v)| (k.clone(), v.clone())).collect()).unwrap_or_default()
 }
 
 /// The items held of remote thread `thread`, with their revisions. Kinds

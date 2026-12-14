@@ -548,6 +548,9 @@ fn plain_summary() -> ThreadSummary {
         secret_requests: vec![],
         archived_at: None,
         archive_gen: None,
+        cache_expires_at: None,
+        cache_ttl: None,
+        env: Default::default(),
     }
 }
 
@@ -626,6 +629,22 @@ fn summaries_from_an_older_mac_have_no_model_details_or_context() {
     assert_eq!(summary, plain_summary());
     // And a summary with none of them reads as the old one did.
     assert_eq!(round_trip(&plain_summary()), old);
+}
+
+#[test]
+fn summaries_carry_the_prompt_cache_and_extra_environment() {
+    let summary = ThreadSummary {
+        cache_expires_at: Some(1_800_000_300),
+        cache_ttl: Some(300),
+        env: [("API_BASE".to_owned(), "https://api.example.com".to_owned())].into(),
+        ..plain_summary()
+    };
+    let wire = round_trip(&summary);
+    assert_eq!(wire["cache_expires_at"], 1_800_000_300_u64);
+    assert_eq!(wire["cache_ttl"], 300);
+    assert_eq!(wire["env"]["API_BASE"], "https://api.example.com");
+    let back: ThreadSummary = serde_json::from_value(wire).unwrap();
+    assert_eq!(back, summary);
 }
 
 #[test]

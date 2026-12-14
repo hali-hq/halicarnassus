@@ -399,6 +399,9 @@ fn summary(
             .collect(),
         archived_at: None,
         archive_gen: None,
+        cache_expires_at: t.cache.map(|c| c.expires_at()),
+        cache_ttl: t.cache.map(|c| c.ttl_secs),
+        env: t.env.clone(),
     }
 }
 
@@ -625,6 +628,9 @@ pub fn archived(entry: &ArchivedEntry) -> proto::ThreadSummary {
         secret_requests: Vec::new(),
         archived_at: Some(entry.archived_at),
         archive_gen: Some(entry.archive_gen),
+        cache_expires_at: None,
+        cache_ttl: None,
+        env: Default::default(),
     }
 }
 

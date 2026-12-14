@@ -59,6 +59,9 @@ pub(crate) fn summary(id: &str, project: &str) -> proto::ThreadSummary {
         secret_requests: Vec::new(),
         archived_at: None,
         archive_gen: None,
+        cache_expires_at: None,
+        cache_ttl: None,
+        env: Default::default(),
         background: false,
     }
 }

@@ -1113,6 +1113,9 @@ impl Host for HostState {
     fn thread_env(&mut self, thread: String) -> Vec<(String, String)> {
         self.reads("thread-env", &[Topic::Threads], Read::Thread(&thread));
         let cx = self.app();
+        if ids::is_remote(&thread) {
+            return ids::remote(&thread).map(|id| routing::env(id, cx)).unwrap_or_default();
+        }
         let Some(thread) = app_state::get(cx).read(cx).thread(&thread, cx) else {
             return Vec::new();
         };

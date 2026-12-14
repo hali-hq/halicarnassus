@@ -4138,8 +4138,7 @@ impl Conversation {
             count_background_tasks(&host::thread_tasks(&info.id))
         };
         // Extra environment it runs with (`hal thread env`).
-        let env =
-            if hal_sdk::is_remote(&info.id) { Vec::new() } else { host::thread_env(&info.id) };
+        let env = host::thread_env(&info.id);
         let (parent_btn, live_parent) = self.subthreads.parent_button(&info);
         if let Some(pid) = live_parent {
             header_threads.insert(pid);

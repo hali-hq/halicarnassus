@@ -1967,6 +1967,20 @@ pub struct ThreadSummary {
     /// [`Feature::ThreadArchive`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archive_gen: Option<u64>,
+    /// When the agent's prompt cache for it expires (Unix seconds, on the
+    /// host's clock), once a request has used one. While it runs, a change
+    /// to this alone waits for the next summary sent for another reason.
+    /// None from an older host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_expires_at: Option<u64>,
+    /// That cache's lifetime in seconds (300 or 3600), with
+    /// [`Self::cache_expires_at`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_ttl: Option<u32>,
+    /// The extra environment every process it starts gets (`hal thread
+    /// env`), names and values. Empty from an older host.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub env: std::collections::BTreeMap<String, String>,
 }
 
 /// A message waiting in a thread's outbox (not yet in the transcript).
