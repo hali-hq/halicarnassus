@@ -89,7 +89,10 @@ jobs:
         run: |
           if ! xcrun -sdk macosx metal --version >/dev/null 2>&1; then
             xcodebuild -downloadComponent MetalToolchain
+            xcrun --kill-cache
           fi
+          xcrun -sdk macosx metal --version
+          xcrun -sdk macosx --find metallib >/dev/null
 
       # Compiles everything: dependencies' build scripts and proc macros run
       # here, in a job with no secrets and a read-only token. The signing key
