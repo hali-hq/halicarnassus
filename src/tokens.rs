@@ -83,6 +83,18 @@ impl From<TokenCounts> for Tokens {
     }
 }
 
+impl From<Tokens> for crate::turn_usage::Tokens {
+    fn from(t: Tokens) -> Self {
+        Self {
+            input: t.input,
+            output: t.output,
+            read: t.cache_read,
+            w5m: t.written_5m,
+            w1h: t.written_1h,
+        }
+    }
+}
+
 /// One API request.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]

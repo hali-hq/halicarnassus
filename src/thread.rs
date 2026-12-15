@@ -2458,8 +2458,15 @@ impl Thread {
             turn.status = status;
             let provider = turn.provider.as_deref().unwrap_or(&default_provider);
             for model in unpriced_models {
+                let requests: Vec<crate::turn_usage::Tokens> = self
+                    .tokens
+                    .requests
+                    .iter()
+                    .filter(|r| r.turn_id.as_deref() == Some(&turn_id) && r.model == model)
+                    .map(|r| r.tokens.into())
+                    .collect();
                 if !turn.model_prices.contains_key(&model)
-                    && let Some(rate) = crate::pricing::rate_for(provider, &model)
+                    && let Some(rate) = crate::pricing::rate_for(provider, &model, &requests)
                 {
                     turn.model_prices.insert(model, rate.into());
                 }
@@ -2484,12 +2491,14 @@ impl Thread {
                     .collect(),
             })
             .collect();
-        let used =
-            self.tokens.requests.iter().map(|r| (r.turn_id.as_deref(), r.model.as_str())).chain(
-                self.tokens.turns.iter().flat_map(|summary| {
-                    summary.models.iter().map(|m| (summary.turn_id.as_deref(), m.model.as_str()))
-                }),
-            );
+        let used = self
+            .tokens
+            .requests
+            .iter()
+            .map(|r| (r.turn_id.as_deref(), r.model.as_str(), Some(r.tokens.into())))
+            .chain(self.tokens.turns.iter().flat_map(|summary| {
+                summary.models.iter().map(|m| (summary.turn_id.as_deref(), m.model.as_str(), None))
+            }));
         let provider = self.provider.as_deref().unwrap_or("hal.claude");
         crate::pricing::thread_prices(provider, &turns, used)
     }
@@ -9705,6 +9714,91 @@ mod tests {
                 let items = doc["items"].as_array().cloned().unwrap_or_default();
                 let sql = store::database::reconcile_input("t", &doc, &items).prices;
                 assert_eq!(host, sql);
+            });
+        });
+    }
+
+    #[test]
+    fn a_long_context_turn_saves_the_rate_it_was_priced_at_and_sql_agrees() {
+        use protocol::{RequestUsage, TokenCounts};
+        const PROVIDER: &str = "test.long-context";
+        crate::pricing::add_models_dev(
+            r#"{"test-long-vendor": {"models": {"long-1": {"cost": {
+                "input": 2, "output": 10, "cache_read": 0.2,
+                "tiers": [{"input": 4, "output": 15, "cache_read": 0.4,
+                           "tier": {"type": "context", "size": 1000}}]}}}}}"#,
+        );
+        crate::pricing::announce(
+            PROVIDER,
+            crate::pricing::Table {
+                prices: Vec::new(),
+                models_dev: vec!["test-long-vendor".into()],
+            },
+        );
+        // One request under the tier, one over it (its prompt is 1,500).
+        let requests = [
+            TokenCounts { input: 600, output: 10, ..Default::default() },
+            TokenCounts { input: 500, cache_read: 1_000, output: 20, ..Default::default() },
+        ];
+        let exact = (600. * 2. + 10. * 10. + 500. * 4. + 1_000. * 0.4 + 20. * 15.) / 1e6;
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            let thread = cx.new(|_| {
+                Thread::with_provider(
+                    "/repo".into(),
+                    Some("long-1".into()),
+                    None,
+                    PermissionMode::Auto,
+                    Some(PROVIDER.into()),
+                )
+            });
+            thread.update(cx, |t, cx| {
+                t.begin_turn(Some(10_000), Some(10_100), None);
+                for (i, tokens) in requests.into_iter().enumerate() {
+                    t.handle_event(
+                        0,
+                        AgentEvent::Usage(RequestUsage {
+                            message_id: format!("m{i}"),
+                            parent_tool_use_id: None,
+                            model: Some("long-1".into()),
+                            tokens,
+                            writes_unsplit: false,
+                        }),
+                        cx,
+                    );
+                }
+                t.handle_event(
+                    0,
+                    AgentEvent::Result(TurnResult {
+                        subtype: "success".into(),
+                        ..Default::default()
+                    }),
+                    cx,
+                );
+                let saved: crate::turn_usage::ModelRate =
+                    t.turns[0].model_prices.get("long-1").copied().expect("rate saved").into();
+                let mut total = crate::turn_usage::Tokens::default();
+                for r in &t.tokens.requests {
+                    total.add(&r.tokens.into());
+                }
+                assert!((saved.cost(&total) - exact).abs() < 1e-12, "{}", saved.cost(&total));
+
+                let doc: serde_json::Value =
+                    serde_json::from_slice(&store::encode_thread(&t.snapshot().unwrap()).unwrap())
+                        .unwrap();
+                let items = doc["items"].as_array().cloned().unwrap_or_default();
+                let sql = store::database::reconcile_input("t", &doc, &items).prices;
+                assert_eq!(t.model_prices(), sql);
+                assert_eq!(sql[0].rate, saved);
+                // Without the saved rate, both price it today the same way.
+                t.turns[0].model_prices.clear();
+                let host = t.model_prices();
+                let doc: serde_json::Value =
+                    serde_json::from_slice(&store::encode_thread(&t.snapshot().unwrap()).unwrap())
+                        .unwrap();
+                let sql = store::database::reconcile_input("t", &doc, &items).prices;
+                assert_eq!(host, sql);
+                assert!((host[0].rate.cost(&total) - exact).abs() < 1e-12);
             });
         });
     }

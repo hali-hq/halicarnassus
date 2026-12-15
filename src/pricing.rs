@@ -12,6 +12,11 @@
 //! or gone. `https://models.dev/api.json` is fetched daily and cached in
 //! `<data_dir>/pricing-cache/` with ETag revalidation.
 //!
+//! A model can have a long-context rate (models.dev's `tiers`, or its
+//! `context_over_200k`): a request whose prompt is above the tier's size is
+//! priced at it in whole. Rates reach the reconciler per turn and model, so
+//! [`Priced::for_requests`] folds a turn's requests into one rate.
+//!
 //! Both `turn_usage` SQL reconciliation (`src/store/database.rs`) and the
 //! `hal.usage` plugin (`src/plugins/host_api.rs`) price through
 //! [`thread_prices`], so SQL totals and the Usage panel agree.
@@ -45,7 +50,7 @@ use crate::{
         runtime::wit::hal::plugin::host::Topic,
     },
     store,
-    turn_usage::{ModelPriceEntry, ModelRate},
+    turn_usage::{ModelPriceEntry, ModelRate, Tokens},
 };
 
 const DEFAULT_BASE_URL: &str = "https://models.dev/api.json";
@@ -70,12 +75,85 @@ pub struct Table {
     pub models_dev: Vec<String>,
 }
 
+/// A model's rates: the base one, and maybe a long-context one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Priced {
+    base: ModelRate,
+    long: Option<LongContext>,
+}
+
+/// The rate of a whole request whose prompt (uncached input, cache reads
+/// and cache writes) is above `above` tokens. A prompt of exactly `above`
+/// tokens gets the base rate.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct LongContext {
+    above: u64,
+    rate: ModelRate,
+}
+
+impl Priced {
+    /// The rate for a turn's `requests` of this model: the base rate when
+    /// none is above the tier (or there's no tier), the long rate when all
+    /// are, and otherwise each kind of token's rate weighted by its tokens
+    /// in each tier, so the turn's total cost is exact. A kind no request
+    /// used keeps the base rate.
+    fn for_requests(&self, requests: &[Tokens]) -> ModelRate {
+        let Some(long) = self.long else {
+            return self.base;
+        };
+        let (mut short, mut over) = (Tokens::default(), Tokens::default());
+        for t in requests {
+            let prompt = t.input.saturating_add(t.read).saturating_add(t.w5m).saturating_add(t.w1h);
+            if prompt > long.above {
+                over.add(t);
+            } else {
+                short.add(t);
+            }
+        }
+        if over.is_empty() {
+            return self.base;
+        }
+        if short.is_empty() {
+            return long.rate;
+        }
+        let (base, high) = (effective(self.base), effective(long.rate));
+        let mix = |kind: usize, short: u64, over: u64| {
+            let (short, over) = (short as f64, over as f64);
+            if short + over > 0. {
+                (base[kind] * short + high[kind] * over) / (short + over)
+            } else {
+                base[kind]
+            }
+        };
+        ModelRate {
+            input_per_m: mix(0, short.input, over.input),
+            output_per_m: mix(1, short.output, over.output),
+            cache_read_per_m: Some(mix(2, short.read, over.read)),
+            cache_write_5m_per_m: Some(mix(3, short.w5m, over.w5m)),
+            cache_write_1h_per_m: Some(mix(4, short.w1h, over.w1h)),
+        }
+    }
+}
+
+/// `rate`'s input, output, cache read, 5-minute and 1-hour cache write
+/// rates, with `ModelRate`'s fallbacks for missing cache rates applied.
+fn effective(rate: ModelRate) -> [f64; 5] {
+    let w5m = rate.cache_write_5m_per_m.unwrap_or(rate.input_per_m);
+    [
+        rate.input_per_m,
+        rate.output_per_m,
+        rate.cache_read_per_m.unwrap_or(rate.input_per_m),
+        w5m,
+        rate.cache_write_1h_per_m.unwrap_or(w5m),
+    ]
+}
+
 /// Every price source: announced tables by provider id, and models.dev's
 /// rates by vendor, then by lowercase model id.
 #[derive(Clone, Debug, Default)]
 struct Catalog {
     tables: BTreeMap<String, Table>,
-    models_dev: HashMap<String, HashMap<String, ModelRate>>,
+    models_dev: HashMap<String, HashMap<String, Priced>>,
     /// Fingerprint of the models.dev text the rates came from.
     models_dev_hash: String,
 }
@@ -83,14 +161,14 @@ struct Catalog {
 impl Catalog {
     /// `model`'s rate on `provider`: its table (exact id or variant, then
     /// without a date or effort suffix), then models.dev under its vendors.
-    fn rate(&self, provider: &str, model: &str) -> Option<ModelRate> {
+    fn rate(&self, provider: &str, model: &str) -> Option<Priced> {
         let table = self.tables.get(provider)?;
         let candidates = candidates(model);
         let announced = candidates.iter().find_map(|cand| {
             table.prices.iter().find_map(|p| {
                 let hit = p.model.eq_ignore_ascii_case(cand)
                     || p.variants.iter().any(|v| v.eq_ignore_ascii_case(cand));
-                hit.then(|| ModelRate::from(p.rate))
+                hit.then(|| Priced { base: ModelRate::from(p.rate), long: None })
             })
         });
         announced
@@ -100,7 +178,7 @@ impl Catalog {
                     candidates.iter().find_map(|cand| rates.get(cand).copied())
                 })
             })
-            .filter(ModelRate::is_valid)
+            .filter(|p| p.base.is_valid())
     }
 
     fn fingerprint(&self) -> String {
@@ -335,9 +413,29 @@ pub fn fingerprint() -> String {
     state().catalog.read().map(|c| c.fingerprint()).unwrap_or_default()
 }
 
-/// `model`'s rate on `provider` now, if anything prices it.
-pub fn rate_for(provider: &str, model: &str) -> Option<ModelRate> {
-    state().catalog.read().ok().and_then(|c| c.rate(provider, model))
+/// `model`'s rate on `provider` now for a turn whose requests of it used
+/// `requests` (see [`Priced::for_requests`]), if anything prices it.
+pub fn rate_for(provider: &str, model: &str, requests: &[Tokens]) -> Option<ModelRate> {
+    state()
+        .catalog
+        .read()
+        .ok()
+        .and_then(|c| c.rate(provider, model))
+        .map(|p| p.for_requests(requests))
+}
+
+/// A model a thread used: its turn, the model, and the tokens of one
+/// request (`None` for a turn summary, whose request sizes aren't known).
+pub type Used<'a> = (Option<&'a str>, &'a str, Option<Tokens>);
+
+/// Add models.dev's rates in `text` to the process-wide catalog, for
+/// tests: vendors it names replace earlier ones.
+#[cfg(test)]
+pub fn add_models_dev(text: &str) {
+    let rates = parse_models_dev(text).expect("valid models.dev JSON");
+    if let Ok(mut guard) = state().catalog.write() {
+        guard.models_dev.extend(rates);
+    }
 }
 
 /// A recorded turn, for [`thread_prices`].
@@ -358,7 +456,7 @@ pub struct TurnPrices<'a> {
 pub fn thread_prices<'a>(
     default_provider: &str,
     turns: &[TurnPrices<'a>],
-    used: impl IntoIterator<Item = (Option<&'a str>, &'a str)>,
+    used: impl IntoIterator<Item = Used<'a>>,
 ) -> Vec<ModelPriceEntry> {
     let Ok(catalog) = state().catalog.read() else {
         return Vec::new();
@@ -370,7 +468,7 @@ fn prices_in<'a>(
     catalog: &Catalog,
     default_provider: &str,
     turns: &[TurnPrices<'a>],
-    used: impl IntoIterator<Item = (Option<&'a str>, &'a str)>,
+    used: impl IntoIterator<Item = Used<'a>>,
 ) -> Vec<ModelPriceEntry> {
     let scoped = |turn: &str, model: &str, rate: ModelRate| ModelPriceEntry {
         turn_id: Some(turn.to_owned()),
@@ -387,45 +485,61 @@ fn prices_in<'a>(
         }
     }
     let by_id: HashMap<&str, &TurnPrices<'_>> = turns.iter().map(|t| (t.id, t)).collect();
-    let mut seen: HashSet<(Option<&str>, String)> = HashSet::new();
-    let mut unpriced: HashSet<String> = HashSet::new();
-    let mut legacy: Vec<&str> = Vec::new();
-    for (turn_id, model) in used {
-        if model.is_empty() || !seen.insert((turn_id, model.to_ascii_lowercase())) {
+    // Each model's requests per recorded turn, and outside recorded turns,
+    // in the order first used.
+    type Group<'a> = (Option<&'a str>, &'a str, Vec<Tokens>);
+    let mut groups: Vec<Group<'a>> = Vec::new();
+    let mut index: HashMap<(Option<&str>, String), usize> = HashMap::new();
+    for (turn_id, model, tokens) in used {
+        if model.is_empty() {
             continue;
         }
-        match turn_id.and_then(|id| by_id.get(id)) {
-            Some(turn) => {
-                if turn.saved.iter().any(|(m, r)| m.eq_ignore_ascii_case(model) && r.is_valid()) {
-                    continue;
-                }
-                match catalog.rate(turn.provider.unwrap_or(default_provider), model) {
-                    Some(rate) => out.push(scoped(turn.id, model, rate)),
-                    None => {
-                        unpriced.insert(model.to_ascii_lowercase());
-                    }
-                }
-            }
-            None => legacy.push(model),
+        let turn_id = turn_id.filter(|id| by_id.contains_key(id));
+        let ix = *index.entry((turn_id, model.to_ascii_lowercase())).or_insert_with(|| {
+            groups.push((turn_id, model, Vec::new()));
+            groups.len() - 1
+        });
+        if let Some(tokens) = tokens
+            && let Some(group) = groups.get_mut(ix)
+        {
+            group.2.push(tokens);
         }
     }
-    for model in legacy {
+    let mut unpriced: HashSet<String> = HashSet::new();
+    let mut legacy: Vec<&Group<'a>> = Vec::new();
+    for group in &groups {
+        let (turn_id, model, requests) = group;
+        let Some(turn) = turn_id.and_then(|id| by_id.get(id)) else {
+            legacy.push(group);
+            continue;
+        };
+        if turn.saved.iter().any(|(m, r)| m.eq_ignore_ascii_case(model) && r.is_valid()) {
+            continue;
+        }
+        match catalog.rate(turn.provider.unwrap_or(default_provider), model) {
+            Some(priced) => out.push(scoped(turn.id, model, priced.for_requests(requests))),
+            None => {
+                unpriced.insert(model.to_ascii_lowercase());
+            }
+        }
+    }
+    for (_, model, requests) in legacy {
         if unpriced.contains(&model.to_ascii_lowercase()) {
             continue;
         }
-        if let Some(rate) = catalog.rate(default_provider, model) {
+        if let Some(priced) = catalog.rate(default_provider, model) {
             out.push(ModelPriceEntry {
                 turn_id: None,
-                model: model.to_owned(),
+                model: (*model).to_owned(),
                 effective_from: None,
-                rate,
+                rate: priced.for_requests(requests),
             });
         }
     }
     out
 }
 
-type ModelsDev = HashMap<String, HashMap<String, ModelRate>>;
+type ModelsDev = HashMap<String, HashMap<String, Priced>>;
 
 fn load_models_dev(dir: &Path) -> (ModelsDev, String) {
     let Some(text) = read_opt_file(&dir.join(CACHE_DIR).join(BASE_CACHE), MAX_BASE_BYTES) else {
@@ -590,11 +704,48 @@ fn parse_models_dev(text: &str) -> Result<ModelsDev> {
                 cache_write_1h_per_m: cost.get("cache_write_1h").and_then(Value::as_f64),
             };
             if rate.is_valid() && !model.is_empty() {
-                rates.insert(model.to_ascii_lowercase(), rate);
+                let long = long_context(cost, &rate);
+                rates.insert(model.to_ascii_lowercase(), Priced { base: rate, long });
             }
         }
     }
     Ok(out)
+}
+
+/// A models.dev `cost`'s long-context rate: the smallest valid `context`
+/// entry in `tiers`, else `context_over_200k` (above 200K tokens). An entry
+/// without input and output rates, or with a bad size, is skipped. A cache
+/// rate the tier doesn't name is the base rate's.
+fn long_context(cost: &serde_json::Map<String, Value>, base: &ModelRate) -> Option<LongContext> {
+    let tier_rate = |tier: &Value| {
+        let rate = |key: &str| tier.get(key).and_then(Value::as_f64);
+        let rate = ModelRate {
+            input_per_m: rate("input")?,
+            output_per_m: rate("output")?,
+            cache_read_per_m: rate("cache_read").or(base.cache_read_per_m),
+            cache_write_5m_per_m: rate("cache_write").or(base.cache_write_5m_per_m),
+            cache_write_1h_per_m: rate("cache_write_1h").or(base.cache_write_1h_per_m),
+        };
+        rate.is_valid().then_some(rate)
+    };
+    let tiered = cost
+        .get("tiers")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            let tier = entry.get("tier")?;
+            if tier.get("type").and_then(Value::as_str) != Some("context") {
+                return None;
+            }
+            let above = tier.get("size").and_then(Value::as_u64).filter(|s| *s > 0)?;
+            Some(LongContext { above, rate: tier_rate(entry)? })
+        })
+        .min_by_key(|tier| tier.above);
+    tiered.or_else(|| {
+        let rate = tier_rate(cost.get("context_over_200k")?)?;
+        Some(LongContext { above: 200_000, rate })
+    })
 }
 
 fn compute_fingerprint(parts: &[&str]) -> String {
@@ -602,7 +753,7 @@ fn compute_fingerprint(parts: &[&str]) -> String {
     const PRIME: u64 = 0x0000_0100_0000_01b3;
     let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
     let mut h2: u64 = 0x8422_2325_cbf2_9ce4;
-    for part in std::iter::once("pricing-v2").chain(parts.iter().copied()) {
+    for part in std::iter::once("pricing-v3").chain(parts.iter().copied()) {
         for &byte in part.as_bytes() {
             h1 ^= u64::from(byte);
             h1 = h1.wrapping_mul(PRIME);
@@ -653,7 +804,7 @@ mod tests {
     }"#;
 
     fn input(c: &Catalog, provider: &str, model: &str) -> Option<f64> {
-        c.rate(provider, model).map(|r| r.input_per_m)
+        c.rate(provider, model).map(|r| r.base.input_per_m)
     }
 
     #[test]
@@ -708,9 +859,9 @@ mod tests {
             TurnPrices { id: "t3", provider: Some("hal.other"), saved: Vec::new() },
         ];
         let used = [
-            (Some("t1"), "gpt-5.3-codex"),
-            (Some("t2"), "gpt-5.3-codex"),
-            (Some("t3"), "gpt-5.3-codex"),
+            (Some("t1"), "gpt-5.3-codex", None),
+            (Some("t2"), "gpt-5.3-codex", None),
+            (Some("t3"), "gpt-5.3-codex", None),
         ];
         let out = prices_in(&c, "hal.other", &turns, used);
         let of = |turn: &str| {
@@ -726,8 +877,12 @@ mod tests {
     fn usage_outside_recorded_turns_is_priced_unscoped_without_leaking() {
         let c = catalog(&[("hal.codex", codex()), ("hal.other", Table::default())], None);
         // Legacy usage (no recorded turn) on the thread's provider.
-        let out =
-            prices_in(&c, "hal.codex", &[], [(None, "gpt-5.3-codex"), (None, "gpt-4.1-mini")]);
+        let out = prices_in(
+            &c,
+            "hal.codex",
+            &[],
+            [(None, "gpt-5.3-codex", None), (None, "gpt-4.1-mini", None)],
+        );
         assert_eq!(out.len(), 1, "{out:?}");
         assert_eq!(out[0].turn_id, None);
         assert_eq!(out[0].model, "gpt-5.3-codex");
@@ -738,12 +893,13 @@ mod tests {
             &c,
             "hal.codex",
             &turns,
-            [(Some("t1"), "gpt-5.3-codex"), (None, "gpt-5.3-codex")],
+            [(Some("t1"), "gpt-5.3-codex", None), (None, "gpt-5.3-codex", None)],
         );
         assert!(out.is_empty(), "{out:?}");
         // Nothing priced at all: nothing, so no cost rather than a wrong one.
         assert!(
-            prices_in(&Catalog::default(), "hal.codex", &[], [(None, "gpt-5.3-codex")]).is_empty()
+            prices_in(&Catalog::default(), "hal.codex", &[], [(None, "gpt-5.3-codex", None)])
+                .is_empty()
         );
     }
 
@@ -791,5 +947,130 @@ mod tests {
         let mut c = a.clone();
         c.models_dev_hash = "x".into();
         assert_ne!(a.fingerprint(), c.fingerprint());
+    }
+
+    const TIERED: &str = r#"{"openai": {"models": {
+        "gpt-long": {"cost": {"input": 2, "output": 10, "cache_read": 0.2, "cache_write": 2.5,
+            "tiers": [{"input": 4, "output": 15, "cache_read": 0.4, "cache_write": 5,
+                       "tier": {"type": "context", "size": 1000}}],
+            "context_over_200k": {"input": 9, "output": 99}}},
+        "gpt-over200k": {"cost": {"input": 1, "output": 2,
+            "context_over_200k": {"input": 3, "output": 4}}},
+        "gpt-no-cache-tier": {"cost": {"input": 2, "output": 10, "cache_read": 0.2,
+            "tiers": [{"input": 4, "output": 15, "tier": {"type": "context", "size": 1000}}]}},
+        "gpt-bad-tiers": {"cost": {"input": 2, "output": 10, "tiers": [
+            {"output": 15, "tier": {"type": "context", "size": 1000}},
+            {"input": 4, "output": 15, "tier": {"type": "context", "size": "big"}},
+            {"input": 4, "output": 15, "tier": {"type": "batch", "size": 10}},
+            {"input": -4, "output": 15, "tier": {"type": "context", "size": 10}},
+            "junk",
+            {"input": 6, "output": 18, "tier": {"type": "context", "size": 5000}}]}},
+        "gpt-tiers-not-a-list": {"cost": {"input": 2, "output": 10, "tiers": {"size": 3}}},
+        "gpt-flat": {"cost": {"input": 2, "output": 10}}
+    }}}"#;
+
+    fn tiered() -> Catalog {
+        let table = Table { prices: Vec::new(), models_dev: vec!["openai".into()] };
+        catalog(&[("hal.codex", table)], Some(TIERED))
+    }
+
+    /// One request whose prompt is `prompt` tokens (`read` of them cached).
+    fn req(prompt: u64, read: u64, output: u64) -> Tokens {
+        Tokens { input: prompt - read, read, output, ..Default::default() }
+    }
+
+    fn cost(rate: ModelRate, requests: &[Tokens]) -> f64 {
+        requests.iter().map(|t| rate.cost(t)).sum()
+    }
+
+    #[test]
+    fn a_request_above_the_tier_is_priced_at_the_long_rate_in_whole() {
+        let c = tiered();
+        let p = c.rate("hal.codex", "gpt-long").unwrap();
+        let long = p.long.expect("the tiers entry, not context_over_200k");
+        assert_eq!(long.above, 1000);
+        assert_eq!((long.rate.input_per_m, long.rate.cache_read_per_m), (4., Some(0.4)));
+        // Just below and at the size: the base rate, unchanged.
+        assert_eq!(p.for_requests(&[req(999, 500, 10)]), p.base);
+        assert_eq!(p.for_requests(&[req(1000, 500, 10)]), p.base);
+        // Just above: every token of the request at the long rate.
+        assert_eq!(p.for_requests(&[req(1001, 500, 10)]), long.rate);
+        // Cache writes count toward the prompt.
+        let writes = Tokens { input: 600, w5m: 401, ..Default::default() };
+        assert_eq!(p.for_requests(&[writes]), long.rate);
+        // No requests (a summary-only turn): the base rate.
+        assert_eq!(p.for_requests(&[]), p.base);
+    }
+
+    #[test]
+    fn a_turn_with_requests_on_both_sides_costs_their_exact_sum() {
+        let p = tiered().rate("hal.codex", "gpt-long").unwrap();
+        let long = p.long.unwrap().rate;
+        let requests = [req(600, 0, 10), req(1500, 1000, 20), req(900, 800, 5)];
+        let rate = p.for_requests(&requests);
+        let exact = p.base.cost(&requests[0]) + long.cost(&requests[1]) + p.base.cost(&requests[2]);
+        let mut total = Tokens::default();
+        requests.iter().for_each(|t| total.add(t));
+        assert!((rate.cost(&total) - exact).abs() < 1e-12, "{} vs {exact}", rate.cost(&total));
+        assert!((cost(rate, &requests) - exact).abs() < 1e-12);
+        assert!(rate.is_valid());
+    }
+
+    #[test]
+    fn a_model_without_tiers_prices_as_before() {
+        let c = tiered();
+        let flat = c.rate("hal.codex", "gpt-flat").unwrap();
+        assert_eq!(flat.long, None);
+        assert_eq!(flat.for_requests(&[req(5_000_000, 0, 1)]), flat.base);
+        // An announced price has no tier.
+        let c = catalog(&[("hal.codex", codex())], None);
+        let p = c.rate("hal.codex", "gpt-5.3-codex").unwrap();
+        assert_eq!(p.for_requests(&[req(5_000_000, 0, 1)]), p.base);
+    }
+
+    #[test]
+    fn tier_gaps_and_malformed_tiers_fall_back() {
+        let c = tiered();
+        // Only context_over_200k: above 200K.
+        let p = c.rate("hal.codex", "gpt-over200k").unwrap().long.unwrap();
+        assert_eq!((p.above, p.rate.input_per_m, p.rate.output_per_m), (200_000, 3., 4.));
+        // A cache rate the tier doesn't name is the base's.
+        let p = c.rate("hal.codex", "gpt-no-cache-tier").unwrap().long.unwrap();
+        assert_eq!(p.rate.cache_read_per_m, Some(0.2));
+        // Broken entries are skipped; the one valid tier is used.
+        let p = c.rate("hal.codex", "gpt-bad-tiers").unwrap().long.unwrap();
+        assert_eq!((p.above, p.rate.input_per_m), (5000, 6.));
+        // Tiers that aren't a list: the model still prices, without a tier.
+        let p = c.rate("hal.codex", "gpt-tiers-not-a-list").unwrap();
+        assert_eq!((p.base.input_per_m, p.long), (2., None));
+    }
+
+    #[test]
+    fn turns_get_their_own_requests_tier_and_summaries_the_base() {
+        let c = tiered();
+        let turns = [
+            TurnPrices { id: "short", provider: Some("hal.codex"), saved: Vec::new() },
+            TurnPrices { id: "long", provider: Some("hal.codex"), saved: Vec::new() },
+            TurnPrices { id: "summary", provider: Some("hal.codex"), saved: Vec::new() },
+        ];
+        let used = [
+            (Some("short"), "gpt-long", Some(req(800, 0, 1))),
+            (Some("long"), "gpt-long", Some(req(800, 0, 1))),
+            (Some("long"), "GPT-Long", Some(req(2000, 0, 1))),
+            (Some("summary"), "gpt-long", None),
+            // Outside recorded turns: one unscoped rate over all of them.
+            (None, "gpt-long", Some(req(2000, 0, 1))),
+            (Some("gone"), "gpt-long", Some(req(2000, 0, 1))),
+        ];
+        let out = prices_in(&c, "hal.codex", &turns, used);
+        let of = |turn: Option<&str>| {
+            out.iter().find(|e| e.turn_id.as_deref() == turn).map(|e| e.rate.input_per_m)
+        };
+        assert_eq!(of(Some("short")), Some(2.));
+        let blended = of(Some("long")).unwrap();
+        assert!((blended - (800. * 2. + 2000. * 4.) / 2800.).abs() < 1e-12, "{blended}");
+        assert_eq!(of(Some("summary")), Some(2.));
+        assert_eq!(of(None), Some(4.));
+        assert_eq!(out.len(), 4, "{out:?}");
     }
 }

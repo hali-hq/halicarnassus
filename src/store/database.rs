@@ -1104,11 +1104,12 @@ fn parse_and_resolve_prices(
             })
         })
         .collect();
-    let used = requests.iter().map(|r| (r.turn_id.as_deref(), r.model.as_str())).chain(
-        summaries
-            .iter()
-            .flat_map(|s| s.models.iter().map(|m| (s.turn_id.as_deref(), m.model.as_str()))),
-    );
+    let used =
+        requests.iter().map(|r| (r.turn_id.as_deref(), r.model.as_str(), Some(r.tokens))).chain(
+            summaries.iter().flat_map(|s| {
+                s.models.iter().map(|m| (s.turn_id.as_deref(), m.model.as_str(), None))
+            }),
+        );
     crate::pricing::thread_prices(default_provider, &turns, used)
 }
 
