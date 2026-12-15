@@ -489,6 +489,12 @@ pub fn update(change: impl FnOnce(&mut Settings)) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    /// `p`, a POSIX absolute path, made absolute on this platform too
+    /// (`C:/q` on Windows, where `/q` has no drive).
+    fn abs(p: &str) -> String {
+        if cfg!(windows) { format!("C:{p}") } else { p.to_owned() }
+    }
+
     #[test]
     fn old_files_get_the_1h_cache() {
         let s: Settings = serde_json::from_str(r#"{"claude_config_dir":"/x"}"#).unwrap();
@@ -553,15 +559,16 @@ mod tests {
     #[test]
     fn saving_other_settings_keeps_the_extra_folders() {
         let path = std::env::temp_dir().join(format!("hal-proj-{}", uuid::Uuid::new_v4()));
-        set_project_folders(&path, vec!["/q/one".into()]).unwrap();
+        let one = PathBuf::from(abs("/q/one"));
+        set_project_folders(&path, vec![one.clone()]).unwrap();
         let renamed = ProjectSettings { name: Some("App".into()), ..ProjectSettings::default() };
         set_project_settings(&path, renamed).unwrap();
         let got = project_settings(&path);
         assert_eq!(got.name.as_deref(), Some("App"));
-        assert_eq!(got.extra_folders, [PathBuf::from("/q/one")]);
+        assert_eq!(got.extra_folders, [one.clone()]);
         // Clearing the rest keeps them too; clearing them is its own call.
         set_project_settings(&path, ProjectSettings::default()).unwrap();
-        assert_eq!(project_folders(&path), [PathBuf::from("/q/one")]);
+        assert_eq!(project_folders(&path), [one]);
         set_project_folders(&path, Vec::new()).unwrap();
         assert_eq!(project_settings(&path), ProjectSettings::default());
     }
@@ -569,9 +576,10 @@ mod tests {
     #[test]
     fn extra_folders_are_cleaned_and_kept_on_their_own() {
         let mut map = BTreeMap::new();
-        let path = PathBuf::from("/nonexistent/hal-proj-folders");
-        let folders =
-            ["/q/one", " /q/two ", "/q/one", "relative", "", "/nonexistent/hal-proj-folders"];
+        let own = abs("/nonexistent/hal-proj-folders");
+        let path = PathBuf::from(&own);
+        let (one, two) = (abs("/q/one"), abs("/q/two"));
+        let folders = [&*one, &format!(" {two} "), &one, "relative", "", &own];
         set_project_settings_in(
             &mut map,
             &path,
@@ -582,10 +590,10 @@ mod tests {
         );
         // No other setting, yet it's kept.
         let got = project_settings_in(&map, &path);
-        assert_eq!(got.extra_folders, [PathBuf::from("/q/one"), PathBuf::from("/q/two")]);
+        assert_eq!(got.extra_folders, [PathBuf::from(&one), PathBuf::from(&two)]);
         // Saved and read back; an older file without them reads as none.
         let json = serde_json::to_value(&got).unwrap();
-        assert_eq!(json, serde_json::json!({"extra_folders": ["/q/one", "/q/two"]}));
+        assert_eq!(json, serde_json::json!({"extra_folders": [one, two]}));
         let older: ProjectSettings = serde_json::from_str(r#"{"name": "App"}"#).unwrap();
         assert!(older.extra_folders.is_empty());
         // Clearing them leaves nothing saved.
