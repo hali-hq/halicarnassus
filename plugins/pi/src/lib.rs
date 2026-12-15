@@ -16,12 +16,15 @@
 //!   thread's `hal` MCP server from `HAL_PI_MCP`; the user's `mcp.json`
 //!   isn't touched.
 //! - **Sessions** resume in their own folder with `--session <file>`, and
-//!   only if Pi opens the same session id. They can't move to another folder.
+//!   only if Pi opens the same session id. Pi resumes a session in the folder
+//!   it began in, so a thread that moved to another folder forks its session
+//!   there (`--fork`, a copy with a new id; the original stays).
 //!
 //! What we know about each session is in session storage, with the offset
 //! of its next unread line, so a fresh instance (after a crash, a reload or
 //! a restart in place) carries on.
 
+mod import;
 mod probe;
 mod session;
 mod settings;
@@ -49,11 +52,17 @@ const SETTINGS: &str = "settings";
 const ENABLED_KEY: &str = "enabled";
 /// `host::kv`: the ticked model values, a JSON list.
 const TICKED_KEY: &str = "ticked";
+/// `host::kv`: every Pi session id our threads used, a JSON list: the
+/// import list leaves them out (the host hides only a thread's current one).
+const USED_KEY: &str = "used-sessions";
 const TOGGLE: &str = "toggle";
 /// Processes outside threads.
 const DETECT: &str = "detect";
 const MODELS: &str = "models";
 const AUTH: &str = "auth";
+/// Imports: listing Pi's sessions, and reading one (`import-load:<n>`).
+const IMPORT_LIST: &str = "import-list";
+const IMPORT_LOAD: &str = "import-load:";
 /// Timers: a start that hasn't answered; a stopped process to kill.
 const START_TIMER: &str = "start:";
 const KILL_TIMER: &str = "kill:";
@@ -61,8 +70,6 @@ const START_TIMEOUT_MS: u32 = 30_000;
 const KILL_AFTER_MS: u32 = 5_000;
 const TERMINAL: &str = "hal.terminal";
 pub(crate) const INSTALL: &str = "npm install -g @earendil-works/pi-coding-agent";
-const CANT_MOVE: &str = "Pi threads can't move to another folder: Pi keeps a conversation in \
-the folder it began in.";
 /// The extension every Pi process loads, written next to the app's data.
 const EXTENSION: &str = include_str!("../extension/hal.ts");
 
@@ -81,7 +88,7 @@ if [ -n "${HAL_PI_SESSION:-}" ]; then
   unset HAL_PI_SESSION
 fi
 if [ -n "${HAL_PI_FORK:-}" ]; then
-  [ -s "$HAL_PI_FORK" ] && [ -r "$HAL_PI_FORK" ] || { echo "Pi's session file $HAL_PI_FORK is missing, empty or unreadable, so this conversation can't be forked." >&2; exit 3; }
+  [ -s "$HAL_PI_FORK" ] && [ -r "$HAL_PI_FORK" ] || { echo "Pi's session file $HAL_PI_FORK is missing, empty or unreadable, so this conversation can't be forked or moved to another folder." >&2; exit 3; }
   set -- "$@" --fork "$HAL_PI_FORK"
   unset HAL_PI_FORK
 fi
@@ -127,6 +134,14 @@ pub(crate) struct Pi {
     probe: Option<Lines>,
     detect: Option<Output>,
     auth_out: Option<Output>,
+    /// What the import list has printed so far, while it runs.
+    import_list: Option<(Output, String)>,
+    /// Sessions being read for import, by process: the offer (its file),
+    /// and what was read so far.
+    import_loads: BTreeMap<String, (String, Output, String)>,
+    import_next: u64,
+    /// Every Pi session our threads used (see [`USED_KEY`]).
+    used: BTreeSet<String>,
     pub(crate) ui: settings::Ui,
 }
 
@@ -152,8 +167,9 @@ fn launch(dir: &str, args: &[String]) -> Spawn {
 }
 
 /// The thread's agent: its folder, environment, system prompt, `hal` MCP
-/// server and (resumed, or forked into a new one) session file.
-fn command(dir: &str, config: &StartRequest, session_file: Option<&str>) -> Spawn {
+/// server and (resumed, or forked into a new one) session file. `moved`:
+/// the session forks into the thread's new folder (see [`moved`]).
+fn command(dir: &str, config: &StartRequest, session_file: Option<&str>, moved: bool) -> Spawn {
     let mut args = Vec::new();
     if let Some(prompt) = config.append_system_prompt.as_deref().filter(|p| !p.is_empty()) {
         args.extend(["--append-system-prompt".to_owned(), prompt.to_owned()]);
@@ -171,7 +187,11 @@ fn command(dir: &str, config: &StartRequest, session_file: Option<&str>) -> Spaw
         spawn = spawn.env("HAL_PI_MCP", &json.to_string());
     }
     if let Some(file) = session_file {
-        let key = if config.fork_session { "HAL_PI_FORK" } else { "HAL_PI_SESSION" };
+        // A fork from a point opens the original; `/hal-fork` forks it.
+        // A moved one is copied into the new folder first (and `/hal-fork`
+        // forks the copy, for a fork from a point).
+        let fork = moved || (config.fork_session && config.resume_at.is_none());
+        let key = if fork { "HAL_PI_FORK" } else { "HAL_PI_SESSION" };
         spawn = spawn.env(key, file);
     }
     spawn
@@ -205,6 +225,26 @@ fn unprice(catalog: &[PiModel], events: &mut [Event]) {
 /// The session file a resumed thread's state names.
 fn session_file(config: &StartRequest) -> Option<String> {
     config.session_state.as_ref()?.get("session_file")?.as_str().map(str::to_owned)
+}
+
+/// Whether a resumed thread moved away from the folder its session `file`
+/// works in: its state's `cwd`, or (a state from before it said) Pi's
+/// folder for the file. Pi resumes a session in its own folder, so a moved
+/// one is forked into the new folder instead.
+fn moved(config: &StartRequest, file: &str) -> bool {
+    // A whole fork (`--fork`) starts in the thread's folder already.
+    if config.resume.is_none() || (config.fork_session && config.resume_at.is_none()) {
+        return false;
+    }
+    let cwd = config.session_state.as_ref().and_then(|s| s.get("cwd")).and_then(Value::as_str);
+    if let Some(cwd) = cwd {
+        return cwd != config.cwd;
+    }
+    let group = config.cwd.trim_start_matches('/').replace(['/', '\\', ':'], "-");
+    file.rsplit('/')
+        .nth(1)
+        .filter(|dir| dir.len() > 4 && dir.starts_with("--") && dir.ends_with("--"))
+        .is_some_and(|dir| dir != format!("--{group}--"))
 }
 
 impl Pi {
@@ -249,7 +289,6 @@ impl Pi {
             echoes: true,
             off: !self.enabled,
             installed: self.installed,
-            cant_move: Some(CANT_MOVE.into()),
             blurb: "A small coding agent that runs on many model back ends.".into(),
             install_url: Some(
                 "https://www.npmjs.com/package/@earendil-works/pi-coding-agent".into(),
@@ -445,6 +484,95 @@ impl Pi {
         host::call_plugin(TERMINAL, "run", &args);
     }
 
+    // ---- Importing -------------------------------------------------------------------
+
+    fn import_request(&mut self, request: hal_sdk::import::Request) -> Result<(), String> {
+        use hal_sdk::import::{self as importer, Request as Import};
+        match request {
+            Import::List if !self.enabled => importer::offer(&[], true),
+            Import::List if self.import_list.is_some() => Ok(()),
+            Import::List => {
+                let dir = format!("{}/.pi/agent/sessions", host::home_dir().trim_end_matches('/'));
+                let cmd = ["/bin/sh", "-c", import::LIST_SCRIPT, "sh", dir.as_str()];
+                process::forget(IMPORT_LIST);
+                Spawn::new(cmd).cwd(&process::temp_dir()).start(IMPORT_LIST)?;
+                self.import_list = Some((Output::new(IMPORT_LIST), String::new()));
+                Ok(())
+            }
+            Import::Load { .. } if !self.enabled => Err(format!("{NAME} is off.")),
+            Import::Load { id } => {
+                self.import_next += 1;
+                let proc = format!("{IMPORT_LOAD}{}", self.import_next);
+                Spawn::new(["/bin/cat", id.as_str()]).cwd(&process::temp_dir()).start(&proc)?;
+                self.import_loads.insert(proc.clone(), (id, Output::new(&proc), String::new()));
+                Ok(())
+            }
+        }
+    }
+
+    /// Note sessions our threads use, for the import list to leave out.
+    fn use_sessions(&mut self, ids: impl IntoIterator<Item = Option<String>>) {
+        let before = self.used.len();
+        self.used.extend(ids.into_iter().flatten());
+        if self.used.len() != before {
+            let list: Vec<String> = self.used.iter().cloned().collect();
+            host::kv_set(USED_KEY, Some(&list.to_json().to_string()));
+        }
+    }
+
+    /// An import process printed more, or ended (`exited`, with `code`).
+    fn import_output(&mut self, proc: &str, exited: bool, code: Option<i32>) {
+        use hal_sdk::import as importer;
+        if proc == IMPORT_LIST {
+            let Some((out, text)) = &mut self.import_list else {
+                // From before a reload: nobody waits for it.
+                if exited {
+                    process::forget(proc);
+                }
+                return;
+            };
+            text.push_str(&out.read_string());
+            let missed = out.missed > 0;
+            if exited && let Some((_, text)) = self.import_list.take() {
+                process::forget(IMPORT_LIST);
+                // Part of the list was lost: offer none rather than some.
+                let offers = if missed {
+                    host::log("[pi] the import list was too long to read whole");
+                    Vec::new()
+                } else {
+                    import::offers(&text, &self.used)
+                };
+                if let Err(err) = importer::offer(&offers, true) {
+                    host::log(&format!("[pi] import offers: {err}"));
+                }
+            }
+            return;
+        }
+        let Some((_, out, text)) = self.import_loads.get_mut(proc) else {
+            if exited {
+                process::forget(proc);
+            }
+            return;
+        };
+        text.push_str(&out.read_string());
+        let missed = out.missed > 0;
+        if !exited {
+            return;
+        }
+        let Some((file, _, text)) = self.import_loads.remove(proc) else { return };
+        process::forget(proc);
+        let conversation = if missed {
+            Err(format!("{file} is too big to import."))
+        } else if code != Some(0) {
+            Err(format!("Couldn't read {file}: {}", text.trim()))
+        } else {
+            import::conversation(&file, &text)
+        };
+        if let Err(err) = importer::deliver(&file, conversation.as_ref().map_err(Clone::clone)) {
+            host::log(&format!("[pi] import of {file}: {err}"));
+        }
+    }
+
     // ---- Threads ---------------------------------------------------------------------
 
     fn save(&self) {
@@ -452,11 +580,6 @@ impl Pi {
     }
 
     fn start(&mut self, id: &str, config: &StartRequest) -> Result<(), String> {
-        if config.resume_at.is_some() {
-            return Err("Pi can't fork from a point in a conversation yet: fork the whole \
-                        conversation, or start a new thread."
-                .into());
-        }
         if config.permission_mode != PermissionMode::FullAccess {
             return Err(session::FULL_ACCESS_ONLY.into());
         }
@@ -480,10 +603,15 @@ impl Pi {
             process::kill(id);
             process::forget(id);
         }
-        command(&extension_dir(), config, file.as_deref()).start(id)?;
+        let moved = file.as_deref().is_some_and(|f| moved(config, f));
+        command(&extension_dir(), config, file.as_deref(), moved).start(id)?;
         self.lines.remove(id);
         session::clear_offset(id);
         let mut sess = Sess::new(config);
+        if moved {
+            // A copy in the new folder, under a new id Pi chooses.
+            sess.resume = None;
+        }
         let out = sess.open();
         self.sessions.insert(id.to_owned(), sess);
         if let Err(err) = Self::apply(id, &out) {
@@ -595,6 +723,9 @@ impl Pi {
         }
         sess.offset = start;
         session::save_offset(id, start);
+        let seen = sess.ours();
+        self.use_sessions(seen);
+        let Some(sess) = self.sessions.get_mut(id) else { return };
         unprice(&self.catalog, &mut out.events);
         if let Err(err) = Self::apply(id, &out) {
             // A message that waited for the start never reached Pi.
@@ -630,6 +761,7 @@ impl Plugin for Pi {
             .description("Runs threads on Pi, a coding agent for many model back ends")
             .capability("agent-provider")
             .capability("process")
+            .capability(hal_sdk::import::CAPABILITY)
             .settings(SETTINGS, NAME, ICON)
             .setting("enabled", "Use Pi", "pi coding agent provider enable disable turn on off")
             .setting(
@@ -663,6 +795,11 @@ impl Plugin for Pi {
             .map(|v| v.into_iter().collect())
             .unwrap_or_default();
         self.enabled = host::kv_get(ENABLED_KEY).is_some_and(|v| v == "on");
+        self.used = host::kv_get(USED_KEY)
+            .and_then(|t| Value::parse(&t))
+            .and_then(|v| Vec::<String>::from_json(&v))
+            .map(|v| v.into_iter().collect())
+            .unwrap_or_default();
         if self.enabled {
             // Sign-in state waits for Settings.
             self.stop_probes();
@@ -734,6 +871,12 @@ impl Plugin for Pi {
             HostEvent::ProcessExited((id, _)) if id == MODELS => self.probe_exited(),
             HostEvent::ProcessOutput((id, _)) if id == AUTH => {}
             HostEvent::ProcessExited((id, _)) if id == AUTH => self.auth_exited(),
+            HostEvent::ProcessOutput((id, _)) if id.starts_with("import-") => {
+                self.import_output(&id, false, None);
+            }
+            HostEvent::ProcessExited((id, code)) if id.starts_with("import-") => {
+                self.import_output(&id, true, code);
+            }
             HostEvent::ProcessOutput((id, _)) if self.sessions.contains_key(&id) => self.read(&id),
             HostEvent::ProcessExited((id, code)) if self.sessions.contains_key(&id) => {
                 // Its last records first, then the exit.
@@ -756,6 +899,10 @@ impl Plugin for Pi {
         args: Vec<String>,
         _caller: &Caller,
     ) -> Result<String, String> {
+        if let Some(request) = hal_sdk::import::Request::parse(method, &args) {
+            self.import_request(request?)?;
+            return Ok(String::new());
+        }
         match Request::parse(method, &args) {
             Some(Ok(Request::Start { session, config })) => self.start(&session, &config)?,
             Some(Ok(Request::Command { session, command })) => self.command(&session, command)?,
@@ -791,6 +938,15 @@ mod tests {
         spawn.options().env.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
     }
 
+    fn at_moved() -> StartRequest {
+        StartRequest {
+            fork_session: true,
+            resume: Some("s-1".into()),
+            resume_at: Some("e-1".into()),
+            ..StartRequest::default()
+        }
+    }
+
     #[test]
     fn a_thread_gets_its_folder_prompt_mcp_server_and_session_file() {
         let mut config = StartRequest {
@@ -805,7 +961,7 @@ mod tests {
             args: vec!["mcp".into()],
             env: BTreeMap::new(),
         };
-        let spawn = command("/data/pi", &config, Some("/sessions/s-1.jsonl"));
+        let spawn = command("/data/pi", &config, Some("/sessions/s-1.jsonl"), false);
         let options = spawn.options();
         assert_eq!(options.cwd, "/work/example-app");
         assert_eq!(&options.command[..5], ["/bin/sh", "-c", LAUNCH, "pi", "/data/pi"]);
@@ -821,11 +977,23 @@ mod tests {
         );
         // A fork names the file to fork, not to resume.
         let fork = StartRequest { fork_session: true, ..config.clone() };
-        let spawn = command("/data/pi", &fork, Some("/sessions/s-1.jsonl"));
+        let spawn = command("/data/pi", &fork, Some("/sessions/s-1.jsonl"), false);
         assert_eq!(env(&spawn, "HAL_PI_FORK"), Some("/sessions/s-1.jsonl"));
         assert_eq!(env(&spawn, "HAL_PI_SESSION"), None);
+        // A fork from a point opens the original: `/hal-fork` forks it.
+        let at = StartRequest { resume_at: Some("e-1".into()), ..fork };
+        let spawn = command("/data/pi", &at, Some("/sessions/s-1.jsonl"), false);
+        assert_eq!(env(&spawn, "HAL_PI_SESSION"), Some("/sessions/s-1.jsonl"));
+        assert_eq!(env(&spawn, "HAL_PI_FORK"), None);
+        // A move forks the session into the new folder.
+        let spawn = command("/data/pi", &config, Some("/sessions/s-1.jsonl"), true);
+        assert_eq!(env(&spawn, "HAL_PI_FORK"), Some("/sessions/s-1.jsonl"));
+        assert_eq!(env(&spawn, "HAL_PI_SESSION"), None);
+        // A fork from a point that moved: the copy in the new folder is forked.
+        let spawn = command("/data/pi", &at_moved(), Some("/sessions/s-1.jsonl"), true);
+        assert_eq!(env(&spawn, "HAL_PI_FORK"), Some("/sessions/s-1.jsonl"));
         // No server, no file: neither is set.
-        let plain = command("/data/pi", &StartRequest::default(), None);
+        let plain = command("/data/pi", &StartRequest::default(), None, false);
         assert_eq!((env(&plain, "HAL_PI_MCP"), env(&plain, "HAL_PI_SESSION")), (None, None));
     }
 
@@ -924,6 +1092,39 @@ echo \"pi $*\"
         Run::new("chmod").arg("600").arg(&file).status().unwrap();
         assert_eq!(code, Some(3), "{out}");
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A thread resumed in another folder than its session's moved: by its
+    /// state's `cwd`, or (an older state) by Pi's folder for the file.
+    #[test]
+    fn a_session_moved_when_the_thread_resumes_in_another_folder() {
+        let state = |cwd: Option<&str>| {
+            let mut fields = vec![("session_file", Value::String("/s/x.jsonl".into()))];
+            fields.extend(cwd.map(|c| ("cwd", Value::String(c.into()))));
+            Value::Object(fields.into_iter().map(|(k, v)| (k.to_owned(), v)).collect())
+        };
+        let resume = |cwd: &str, state: Value| StartRequest {
+            cwd: cwd.into(),
+            resume: Some("s-1".into()),
+            session_state: Some(state),
+            ..Default::default()
+        };
+        let file = "/home/me/.pi/agent/sessions/--work-app--/t_s-1.jsonl";
+        assert!(!moved(&resume("/work/app", state(Some("/work/app"))), file));
+        assert!(moved(&resume("/work/other", state(Some("/work/app"))), file));
+        // An older state: Pi's folder for the file decides.
+        assert!(!moved(&resume("/work/app", state(None)), file));
+        assert!(moved(&resume("/work/other", state(None)), file));
+        // Sessions kept elsewhere (a custom session folder) aren't grouped.
+        assert!(!moved(&resume("/work/other", state(None)), "/sessions/t_s-1.jsonl"));
+        // Whole forks start in the new folder anyway; new threads never move.
+        let fork = StartRequest { fork_session: true, ..resume("/work/other", state(Some("/w"))) };
+        assert!(!moved(&fork, file));
+        // A fork from a point opens the original: in another folder, it moved.
+        let at = StartRequest { resume_at: Some("e-1".into()), ..fork };
+        assert!(moved(&at, file));
+        assert!(!moved(&StartRequest { cwd: "/w".into(), ..at }, file));
+        assert!(!moved(&StartRequest { cwd: "/work/other".into(), ..Default::default() }, file));
     }
 
     fn model(backend: &str, id: &str, name: &str) -> PiModel {

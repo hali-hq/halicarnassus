@@ -2,6 +2,11 @@
 // `pi --mode rpc`. It gives the agent the thread's `hal` MCP server, whose config
 // the plugin passes in `HAL_PI_MCP` (JSON: name, command, args, env). Nothing
 // about a thread is written here, and the user's mcp.json is never edited.
+//
+// It also gives the plugin the session entry ids it forks from: after each turn,
+// run and compaction, the active branch's leaf as the `hal.checkpoint` status
+// (Pi's RPC events carry no entry ids), and `/hal-fork <entry id>`, which forks
+// a new session through that entry (the original stays as it is).
 
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -34,6 +39,7 @@ function overriddenBy(name: string, cwd: string): string[] {
 }
 
 export default function (pi: any) {
+  checkpoints(pi);
   const raw = store[KEY];
   if (typeof raw !== "string") return;
   let mcp: Mcp;
@@ -49,7 +55,9 @@ export default function (pi: any) {
     exposure: "direct",
     description: "Halicarnassus, the app this thread runs in: threads, panes, plugins and more.",
   });
-  pi.on("session_start", async (_event: unknown, ctx: any) => {
+  pi.on("session_start", async (event: any, ctx: any) => {
+    // A fork (`/hal-fork`) starts the session again: it was said already.
+    if (event?.reason === "fork") return;
     const files = overriddenBy(mcp.name, ctx.cwd ?? process.cwd());
     if (files.length > 0) {
       ctx.ui.notify(
@@ -57,5 +65,26 @@ export default function (pi: any) {
         "error",
       );
     }
+  });
+}
+
+/** Where a later fork can start: the leaf after each run and compaction, and `/hal-fork`. */
+function checkpoints(pi: any) {
+  const report = async (_event: unknown, ctx: any) => {
+    const leaf = ctx.sessionManager.getLeafId();
+    if (leaf) ctx.ui.setStatus("hal.checkpoint", leaf);
+  };
+  // Each turn's end too: Pi takes steered messages in there, so a fork from
+  // before one keeps what the run said until then.
+  pi.on("turn_end", report);
+  pi.on("agent_end", report);
+  pi.on("session_compact", report);
+  pi.registerCommand("hal-fork", {
+    description: "Fork a new session through a session entry (for Halicarnassus).",
+    handler: async (args: string, ctx: any) => {
+      // The ctx is stale after the fork: nothing uses it then.
+      const result = await ctx.fork(args.trim(), { position: "at" });
+      if (result?.cancelled) throw new Error("an extension cancelled the fork");
+    },
   });
 }

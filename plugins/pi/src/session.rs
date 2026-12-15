@@ -42,6 +42,10 @@ const MODEL_FAILED: &str = "Pi couldn't use";
 const EXITED: &str = "Pi exited.";
 /// Request purposes that hold sends back until they answer.
 const SWITCHING: [&str; 3] = ["model", "effort", "confirm"];
+/// Our extension's command that forks a new session through an entry.
+const FORK_COMMAND: &str = "hal-fork";
+/// The status our extension sets to the leaf entry after a run or compaction.
+const CHECKPOINT_STATUS: &str = "hal.checkpoint";
 
 /// One assistant message streaming now.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -117,6 +121,11 @@ pub struct Sess {
     pub compact_queued: Option<String>,
     /// The context's size after the last compaction, until Pi knows better.
     pub post_compact: Option<u64>,
+    /// A fork from a point: the entry it goes through, until Pi forked.
+    pub fork_at: Option<String>,
+    /// The session Pi opened before forking from a point (a moved thread's
+    /// copy, say): ours, so the import list leaves it out.
+    pub fork_origin: Option<String>,
 }
 persist!(Sess {
     offset,
@@ -147,7 +156,9 @@ persist!(Sess {
     last_model,
     turn_usage,
     compact_queued,
-    post_compact
+    post_compact,
+    fork_at,
+    fork_origin
 });
 
 /// Session storage: every session, and each one's next unread byte
@@ -278,7 +289,7 @@ pub fn prompt_parts(content: &[Value]) -> (String, Vec<Value>) {
 }
 
 /// The text of a message's `content` (a string, or text blocks).
-fn content_text(content: Option<&Value>) -> String {
+pub fn content_text(content: Option<&Value>) -> String {
     match content {
         Some(Value::String(s)) => s.clone(),
         Some(Value::Array(blocks)) => blocks
@@ -380,7 +391,11 @@ impl Sess {
             effort: config.effort.clone(),
             mode: Some(config.permission_mode),
             // A fork opens a new session: its id is Pi's to choose.
-            resume: config.resume.clone().filter(|_| !config.fork_session),
+            resume: config
+                .resume
+                .clone()
+                .filter(|_| !config.fork_session && config.resume_at.is_none()),
+            fork_at: config.resume_at.clone().filter(|_| config.resume.is_some()),
             ..Sess::default()
         }
     }
@@ -396,9 +411,23 @@ impl Sess {
         fields
     }
 
-    /// Ask for the session's state, then set its model and effort.
+    /// The Pi sessions this agent has used: the one it runs, and the one it
+    /// forked from a point (a moved thread's copy, say). Not the session it
+    /// resumes or forks before Pi opens it: an imported one stays importable.
+    pub fn ours(&self) -> [Option<String>; 2] {
+        [self.session_id.clone(), self.fork_origin.clone()]
+    }
+
+    /// Ask for the session's state, then set its model and effort. A fork
+    /// from a point forks first, before anything can write to the original.
     pub fn open(&mut self) -> Out {
         let mut out = Out::default();
+        if self.fork_at.is_some() {
+            // `/hal-fork` must be there: Pi gives an unknown command to the
+            // model, which would answer it in the original session.
+            out.writes.push(self.request("commands", object([("type", string("get_commands"))])));
+            return out;
+        }
         out.writes.push(self.request("state", object([("type", string("get_state"))])));
         out.writes.extend(self.switch());
         out
@@ -654,6 +683,13 @@ impl Sess {
             "extension_error" => {
                 let path = text_of(&record, "extensionPath").unwrap_or("an extension");
                 let error = text_of(&record, "error").unwrap_or_default();
+                if self.fork_at.is_some() && path == format!("command:{FORK_COMMAND}") {
+                    let why = format!(
+                        "Pi couldn't fork the conversation from that point: {error}. Fork from \
+                         another message, or start a new thread."
+                    );
+                    return Out { events: self.fail(&why), writes: Vec::new(), kill: true };
+                }
                 Out::default().event(Event::CommandFailed {
                     command: "extension".into(),
                     error: format!("{path}: {error}"),
@@ -722,6 +758,12 @@ impl Sess {
                 Out { events: events.into_iter().collect(), writes: Vec::new(), kill: false }
             }
             "compact" => self.compact_answer(ok, &error),
+            "commands" => self.fork_command(data),
+            "fork" => self.forked(ok, &error),
+            "origin" => {
+                self.fork_origin = text_of(data, "sessionId").map(str::to_owned);
+                Out::default()
+            }
             "prompt" => self.prompt_answer(id, ok, &error, data),
             "clear" => self.dropped(data),
             // Pi hadn't started the run: nothing will settle it.
@@ -734,6 +776,37 @@ impl Sess {
             }
             _ => Out::default(),
         }
+    }
+
+    /// Pi's commands came: fork through the entry, if `/hal-fork` is there.
+    fn fork_command(&mut self, data: &Value) -> Out {
+        let commands = data.get("commands").and_then(Value::as_array).into_iter().flatten();
+        let listed = commands.into_iter().any(|c| text_of(c, "name") == Some(FORK_COMMAND));
+        let Some(entry) = self.fork_at.clone().filter(|_| listed) else {
+            let why = "Pi's hal extension didn't load, so the conversation can't be forked from \
+                       that point. Fork the whole conversation, or start a new thread.";
+            return Out { events: self.fail(why), writes: Vec::new(), kill: true };
+        };
+        let fields = object([
+            ("type", string("prompt")),
+            ("message", string(&format!("/{FORK_COMMAND} {entry}"))),
+        ]);
+        let origin = self.request("origin", object([("type", string("get_state"))]));
+        Out { events: Vec::new(), writes: vec![origin, self.request("fork", fields)], kill: false }
+    }
+
+    /// `/hal-fork` ran: Pi runs the new session now (unless it failed, as
+    /// its `extension_error` said already).
+    fn forked(&mut self, ok: bool, error: &str) -> Out {
+        if self.failed.is_some() {
+            return Out::default();
+        }
+        if !ok {
+            let why = format!("Pi couldn't fork the conversation from that point: {error}");
+            return Out { events: self.fail(&why), writes: Vec::new(), kill: true };
+        }
+        self.fork_at = None;
+        self.open()
     }
 
     fn got_state(&mut self, data: &Value) -> Out {
@@ -927,7 +1000,11 @@ impl Sess {
                 skills: Vec::new(),
             },
             Event::SessionState {
-                state: object([("session_file", string(&file)), ("session_id", string(&id))]),
+                state: object([
+                    ("cwd", string(&self.cwd)),
+                    ("session_file", string(&file)),
+                    ("session_id", string(&id)),
+                ]),
             },
         ]
     }
@@ -988,6 +1065,17 @@ impl Sess {
     fn dialog(record: &Value) -> Out {
         let id = text_of(record, "id").unwrap_or_default();
         match text_of(record, "method").unwrap_or_default() {
+            // The leaf after a run or a compaction: a fork from the turn's end
+            // (or before the next message) goes through it. It names no
+            // message: it's never right after an echo.
+            "setStatus" if text_of(record, "statusKey") == Some(CHECKPOINT_STATUS) => {
+                match text_of(record, "statusText").filter(|t| !t.is_empty()) {
+                    Some(leaf) => {
+                        Out::default().event(Event::Checkpoint { id: leaf.to_owned(), user: true })
+                    }
+                    None => Out::default(),
+                }
+            }
             "select" | "confirm" | "input" | "editor" => Out {
                 events: Vec::new(),
                 writes: vec![object([
@@ -1392,7 +1480,7 @@ mod tests {
         let Event::SessionState { state } = &out.events[3] else { panic!() };
         assert_eq!(
             state.to_string(),
-            r#"{"session_file":"/sessions/s-1.jsonl","session_id":"s-1"}"#
+            r#"{"cwd":"/work/example-app","session_file":"/sessions/s-1.jsonl","session_id":"s-1"}"#
         );
         let done = results(&out.events);
         assert_eq!(done.len(), 1);
@@ -2046,5 +2134,143 @@ mod tests {
         assert_eq!(back["t1"].session_id.as_deref(), Some("s-1"));
         clear_offset("t1");
         assert_eq!(load_all()["t1"].offset, 0);
+    }
+
+    fn fork_config(at: &str) -> agent::StartRequest {
+        agent::StartRequest {
+            resume: Some("s-1".into()),
+            fork_session: true,
+            resume_at: Some(at.into()),
+            ..config(PermissionMode::FullAccess)
+        }
+    }
+
+    const COMMANDS: &str = r#"{"id":"1","type":"response","command":"get_commands","success":true,"data":{"commands":[{"name":"fix-tests","source":"prompt"},{"name":"hal-fork","source":"extension"}]}}"#;
+
+    /// A fork from a point forks first (so nothing goes to the original),
+    /// then starts as usual on the new session, whatever its id.
+    #[test]
+    fn a_fork_from_a_point_forks_through_the_entry_before_anything_else() {
+        let mut sess = Sess::new(&fork_config("e-2"));
+        assert_eq!((sess.resume.as_deref(), sess.fork_at.as_deref()), (None, Some("e-2")));
+        let out = sess.open();
+        assert_eq!(out.writes.len(), 1, "nothing but the check");
+        assert_eq!(out.writes[0].to_string(), r#"{"id":"1","type":"get_commands"}"#);
+        assert_eq!(sess.send(vec![text_block("go on")]), Out::default(), "waits");
+        let out = sess.line(COMMANDS);
+        // The session it forks from is noted: the import list leaves it out.
+        assert_eq!(out.writes[0].to_string(), r#"{"id":"2","type":"get_state"}"#);
+        assert_eq!(
+            out.writes[1].to_string(),
+            r#"{"id":"3","message":"/hal-fork e-2","type":"prompt"}"#
+        );
+        sess.line(r#"{"id":"2","type":"response","command":"get_state","success":true,"data":{"sessionId":"s-copy"}}"#);
+        assert_eq!(sess.fork_origin.as_deref(), Some("s-copy"));
+        let out = sess.line(
+            r#"{"id":"3","type":"response","command":"prompt","success":true,"data":{"disposition":"handled"}}"#,
+        );
+        assert_eq!(sess.fork_at, None);
+        assert_eq!(out.writes[0].to_string(), r#"{"id":"4","type":"get_state"}"#);
+        assert_eq!(out.writes[1].get("type").and_then(Value::as_str), Some("set_model"));
+        sess.line(r#"{"id":"4","type":"response","command":"get_state","success":true,"data":{"sessionId":"s-2","sessionFile":"/sessions/s-2.jsonl"}}"#);
+        sess.line(r#"{"id":"5","type":"response","command":"set_model","success":true}"#);
+        let out = sess.line(&state(6, "openrouter/org/model:free", "medium"));
+        assert!(sess.ready && sess.failed.is_none());
+        assert_eq!(sess.session_id.as_deref(), Some("s-2"));
+        assert_eq!(out.writes[0].get("message").and_then(Value::as_str), Some("go on"));
+    }
+
+    /// Without our command, `/hal-fork` would go to the model in the
+    /// original session: the fork fails instead, visibly.
+    #[test]
+    fn a_fork_from_a_point_without_the_extension_fails_and_ends_pi() {
+        let mut sess = Sess::new(&fork_config("e-2"));
+        sess.open();
+        sess.send(vec![text_block("go on")]);
+        let out = sess.line(
+            r#"{"id":"1","type":"response","command":"get_commands","success":true,"data":{"commands":[]}}"#,
+        );
+        assert!(out.kill && out.writes.is_empty());
+        assert!(errors(&out.events)[0].contains("hal extension didn't load"), "{:?}", out.events);
+    }
+
+    /// An entry Pi doesn't have (stale, or from another session): Pi's error
+    /// ends the start, and the message that waited says why.
+    #[test]
+    fn a_fork_from_an_unknown_entry_fails_visibly() {
+        let mut sess = Sess::new(&fork_config("gone"));
+        sess.open();
+        sess.send(vec![text_block("go on")]);
+        sess.line(COMMANDS);
+        let out = sess.line(
+            r#"{"type":"extension_error","extensionPath":"command:hal-fork","event":"command","error":"Invalid entry ID for forking"}"#,
+        );
+        assert!(out.kill);
+        let said = errors(&out.events);
+        assert!(
+            said[0].contains("couldn't fork") && said[0].contains("Invalid entry ID"),
+            "{said:?}"
+        );
+        // Pi's answer that follows changes nothing.
+        let late = sess.line(
+            r#"{"id":"3","type":"response","command":"prompt","success":true,"data":{"disposition":"handled"}}"#,
+        );
+        assert_eq!(late, Out::default());
+        // Another extension's error is only said.
+        let mut other = Sess::new(&fork_config("e-2"));
+        other.open();
+        let out =
+            other.line(r#"{"type":"extension_error","extensionPath":"/x.ts","error":"boom"}"#);
+        assert!(!out.kill && other.failed.is_none());
+    }
+
+    /// An imported thread's start (a fork of Pi's session) doesn't count that
+    /// session as ours: the import list keeps showing it, as imported. The
+    /// new session Pi makes is ours once Pi names it.
+    #[test]
+    fn an_imported_session_stays_out_of_ours() {
+        let config = agent::StartRequest {
+            resume: Some("s-imported".into()),
+            fork_session: true,
+            ..config(PermissionMode::FullAccess)
+        };
+        let mut sess = Sess::new(&config);
+        sess.open();
+        assert_eq!(sess.ours(), [None, None]);
+        sess.line(r#"{"id":"1","type":"response","command":"get_state","success":true,"data":{"sessionId":"s-new","sessionFile":"/s/new.jsonl"}}"#);
+        assert_eq!(sess.ours(), [Some("s-new".to_owned()), None]);
+    }
+
+    /// Pi refusing the `/hal-fork` prompt itself ends the start too.
+    #[test]
+    fn a_fork_pi_refuses_fails_visibly() {
+        let mut sess = Sess::new(&fork_config("e-2"));
+        sess.open();
+        sess.send(vec![text_block("go on")]);
+        sess.line(COMMANDS);
+        let out = sess.line(
+            r#"{"id":"3","type":"response","command":"prompt","success":false,"error":"Cannot submit a prompt now"}"#,
+        );
+        assert!(out.kill && out.writes.is_empty());
+        let said = errors(&out.events);
+        assert!(said[0].contains("couldn't fork") && said[0].contains("Cannot submit"), "{said:?}");
+        assert!(sess.failed.is_some() && !sess.ready);
+    }
+
+    /// The extension's leaf after each run (or compaction) is a checkpoint
+    /// that names no message; other statuses mean nothing.
+    #[test]
+    fn the_leaf_after_a_run_is_a_checkpoint() {
+        let mut sess = ready();
+        let status = |key: &str, text: &str| {
+            format!(
+                r#"{{"type":"extension_ui_request","id":"u","method":"setStatus","statusKey":"{key}","statusText":"{text}"}}"#
+            )
+        };
+        let out = sess.line(&status("hal.checkpoint", "8cde78cd"));
+        assert_eq!(out.events, [Event::Checkpoint { id: "8cde78cd".into(), user: true }]);
+        assert!(out.writes.is_empty(), "fire and forget");
+        assert_eq!(sess.line(&status("hal.checkpoint", "")), Out::default());
+        assert_eq!(sess.line(&status("other", "x")), Out::default());
     }
 }
