@@ -394,9 +394,8 @@ fn commit_frame(window: &mut Window, cx: &mut App) {
     if opened_folder_picker {
         crate::claude::config_dir::refresh_found(cx);
     }
-    // Remote threads are followed while a view shows them.
-    let shown = view_references(cx);
-    crate::computers::views_shown(shown.iter().map(String::as_str), cx);
+    // The layout and the views now describe the same frame.
+    crate::computers::sync_subscriptions(cx);
     registry::broadcast(t::HostEvent::ViewsChanged, cx);
 }
 

@@ -497,3 +497,42 @@ fn incremental_apply_matches_full_recompute_and_shares_arcs() {
     assert_consistent(&held);
     assert!(!held.expanded.contains(&1));
 }
+
+#[gpui::test]
+fn an_offscreen_tab_keeps_its_subscription_until_closed(app: &mut gpui::TestAppContext) {
+    use crate::computers::{Remotes, views_shown};
+
+    app.update(|cx| {
+        let mirror = &mut cx.default_global::<Remotes>().mirror;
+        mirror.set_servers(vec![info(A, ServerState::Connected)]);
+        let tab = [format!("thread:{}", qualify(A, "t1"))];
+        let other = [String::from("thread:local"), format!("thread:{}", qualify(B, "t2"))];
+
+        views_shown(&tab, &[], cx);
+        let first = patch("t1", true, vec![notice(1, 0, "before")], 1);
+        cx.global_mut::<Remotes>()
+            .mirror
+            .apply(A, Changes { transcripts: vec![first], ..Changes::default() });
+
+        views_shown(&other, &tab, cx);
+        let mirror = &mut cx.global_mut::<Remotes>().mirror;
+        mirror.relinked(A);
+        assert_eq!(mirror.live(A), ["t1"], "reconnect must include hidden tabs");
+        assert!(mirror.live(B).is_empty(), "not paired");
+        let next = patch("t1", false, vec![notice(2, 1, "while away")], 2);
+        let mut unseen = summary("t1", "/p");
+        unseen.unseen = true;
+        mirror.apply(
+            A,
+            Changes { threads: vec![unseen], transcripts: vec![next], ..Changes::default() },
+        );
+
+        views_shown(&tab, &[], cx);
+        let mirror = &cx.global::<Remotes>().mirror;
+        assert_eq!(texts(mirror.transcript(r(A, "t1")).unwrap()), ["before", "while away"]);
+        assert!(mirror.summary(r(A, "t1")).unwrap().unseen);
+
+        views_shown(&other, &[], cx);
+        assert!(cx.global::<Remotes>().mirror.live(A).is_empty());
+    });
+}

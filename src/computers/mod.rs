@@ -371,19 +371,22 @@ fn sync_servers(cx: &mut App) {
         actions::pump(cx);
         routing::servers_changed(cx);
         // A pane may show a thread of a server that just came (or went).
-        let shown = crate::plugins::screen::view_references(cx);
-        views_shown(shown.iter().map(String::as_str), cx);
+        sync_subscriptions(cx);
     }
 }
 
-/// Subscribe to the remote threads `shown` (views' references, one per
-/// view), and from the ones no view shows any more.
-pub fn views_shown<'a>(shown: impl Iterator<Item = &'a str>, cx: &mut App) {
+/// Follow open tabs across workspace switches, including on a new pairing.
+pub fn sync_subscriptions(cx: &mut App) {
+    use crate::plugins::screen;
     if cx.try_global::<Remotes>().is_none() {
         return;
     }
+    views_shown(&screen::view_references(cx), &screen::offscreen(cx), cx);
+}
+
+fn views_shown(visible: &[String], hidden: &[String], cx: &mut App) {
     let mut counts = std::collections::BTreeMap::<(String, String), u32>::new();
-    for reference in shown {
+    for reference in visible.iter().chain(hidden) {
         let Some(remote) = reference.strip_prefix("thread:").and_then(ids::remote) else {
             continue;
         };
@@ -391,11 +394,9 @@ pub fn views_shown<'a>(shown: impl Iterator<Item = &'a str>, cx: &mut App) {
     }
     let subs = cx.global_mut::<Remotes>().mirror.set_consumers(&counts);
     let Some(global) = cx.try_global::<Global_>() else { return };
-    let mut opened = Vec::new();
     for sub in subs {
         match sub {
             mirror::Sub::Open { server, thread } => {
-                opened.push((server.clone(), thread.clone()));
                 global.model.run_on(&server, Box::new(move |s| s.open_thread(thread)))
             }
             mirror::Sub::Close { server, thread } => {
@@ -403,8 +404,12 @@ pub fn views_shown<'a>(shown: impl Iterator<Item = &'a str>, cx: &mut App) {
             }
         };
     }
-    for (server, thread) in opened {
-        actions::shown(&server, &thread, cx);
+    // A tab can become visible without opening a subscription. Only visible
+    // views need the model list, which is cached per folder.
+    for reference in visible {
+        if let Some(remote) = reference.strip_prefix("thread:").and_then(ids::remote) {
+            actions::shown(remote.server, remote.id, cx);
+        }
     }
 }
 

@@ -10,7 +10,8 @@
 //!   it's offline (greyed by whoever draws them). `synced` says a project
 //!   list came on the current connection: until it does after launch,
 //!   nothing about a thread is known ([`Presence::PendingSync`]).
-//! - **Transcripts** are held per thread while a view shows it, counted
+//! - **Transcripts** stay live for visible views and tabs the layout keeps
+//!   off screen. Both count as showing the thread here. Views are counted
 //!   ([`Mirror::set_consumers`]): the first view subscribes, a second one
 //!   doesn't open it again (which would reset it), and the last one going
 //!   unsubscribes without discarding it. What no view shows stays as a
