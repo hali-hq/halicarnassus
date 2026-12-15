@@ -490,14 +490,21 @@ fn gaps(usage: &Usage, users: &[&UserIn]) -> Vec<Gap> {
 fn markers(turns: &[Turn], users: &[&UserIn]) -> Vec<Marker> {
     let mut out: Vec<Marker> = Vec::new();
     for u in users {
+        // A message's time holds whole seconds only: keep it after the turns
+        // that ended before it, in the same second.
+        let at_ms = turns
+            .iter()
+            .filter(|t| t.item.is_some_and(|end| end < u.item))
+            .map(|t| t.end_ms)
+            .fold(u.at_ms, u64::max);
         match u.compact {
             Some((before, after)) => out.push(Marker {
-                at_ms: u.at_ms,
+                at_ms,
                 item: Some(u.item),
                 kind: MarkerKind::Compaction { before, after },
             }),
             None => out.push(Marker {
-                at_ms: u.at_ms,
+                at_ms,
                 item: Some(u.item),
                 kind: MarkerKind::User(u.text.clone()),
             }),
@@ -1155,6 +1162,48 @@ mod tests {
             kinds.iter().any(|k| matches!(k, MarkerKind::ModelSwitch { to, .. } if to == "haiku"))
         );
         assert!(kinds.iter().any(|k| matches!(k, MarkerKind::Compaction { .. })));
+    }
+
+    /// A `/compact` sent after a turn ended in the same second sorts after
+    /// that turn, though its time holds whole seconds only.
+    #[test]
+    fn a_compaction_in_the_same_second_as_a_turn_comes_after_it() {
+        let t = tokens(10, 1000, 0, 0, 10);
+        let input = Input {
+            requests: vec![req(12_300, t), req(14_000, t)],
+            turns: vec![
+                TurnIn { item: end_item(12_800), at_ms: Some(12_800), ..TurnIn::default() },
+                TurnIn { item: end_item(15_000), at_ms: Some(15_000), ..TurnIn::default() },
+            ],
+            users: vec![
+                UserIn { item: 1, at_ms: 12_000, text: "go".into(), compact: None },
+                UserIn {
+                    item: end_item(12_800) + 1,
+                    at_ms: 12_000,
+                    text: "/compact".into(),
+                    compact: Some((Some(1000), Some(100))),
+                },
+                UserIn {
+                    item: end_item(12_800) + 2,
+                    at_ms: 13_000,
+                    text: "next".into(),
+                    compact: None,
+                },
+            ],
+            ..Input::default()
+        };
+        let usage = build(&input);
+        let compact = usage
+            .markers
+            .iter()
+            .find(|m| matches!(m.kind, MarkerKind::Compaction { .. }))
+            .expect("a compaction marker");
+        assert!(compact.at_ms >= usage.turns[0].end_ms, "{compact:?} vs {:?}", usage.turns[0]);
+        assert!(compact.at_ms <= usage.turns[1].start_ms);
+        // The user message that started the first turn keeps its time.
+        assert_eq!(usage.markers[0].kind, MarkerKind::User("go".into()));
+        assert_eq!(usage.markers[0].at_ms, 12_000);
+        assert!(usage.markers.is_sorted_by_key(|m| m.at_ms));
     }
 
     #[test]

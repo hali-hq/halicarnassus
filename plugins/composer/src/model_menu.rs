@@ -754,12 +754,13 @@ fn crosses_providers(info: &ThreadInfo, current: Option<&str>, id: &str) -> bool
 /// The effort levels the thread's model takes, as a row of small chips,
 /// the current one lit (or a note when it takes none).
 fn effort_row(levels: &[String], effort: Option<&str>) -> El {
-    // Wraps at the largest text sizes rather than spill out of the menu.
-    let row = div().flex_row().flex_wrap().items_center().gap(4.).px(6.).pb(2.).text_xs();
+    let row = div().flex_row().items_start().gap(4.).px(6.).pb(2.).text_xs();
     if levels.is_empty() {
         return row.text_color("text-muted").child("No effort levels for this model");
     }
-    row.child(text("Effort").text_color("text-faint").flex_none().mr(2.)).children(
+    // The chips wrap as a block of their own (at narrow widths and the
+    // largest text sizes), so a second line starts under the first chip.
+    let chips = div().flex_row().flex_wrap().items_center().gap(4.).flex_1().min_w_0().children(
         levels.iter().map(|level| {
             let selected = effort == Some(level.as_str());
             div()
@@ -772,12 +773,35 @@ fn effort_row(levels: &[String], effort: Option<&str>) -> El {
                 .on_click(action("effort", level))
                 .child(effort_label(level))
         }),
-    )
+    );
+    // Padded as a chip is, so the label sits on the first line's text.
+    row.child(text("Effort").text_color("text-faint").flex_none().py(2.).mr(2.)).child(chips)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Many effort levels wrap as a block of their own beside the label, so
+    /// a second line starts under the first chip, not under "Effort".
+    #[test]
+    fn effort_chips_wrap_beside_the_label() {
+        let levels: Vec<String> =
+            ["off", "minimal", "low", "medium", "high", "xhigh"].map(String::from).into();
+        let nodes = effort_row(&levels, Some("high")).into_nodes();
+        let wrapping: Vec<_> =
+            nodes.iter().filter(|n| n.style.iter().any(|s| matches!(s, Style::FlexWrap))).collect();
+        assert_eq!(wrapping.len(), 1);
+        let chips = &wrapping[0].children;
+        assert_eq!(chips.len(), levels.len());
+        for &ix in chips {
+            let chip = &nodes[ix as usize];
+            assert!(
+                chip.on.iter().any(|h| h.action.starts_with("effort:")),
+                "not a chip: {chip:?}"
+            );
+        }
+    }
 
     fn model(value: &str, name: &str) -> ModelInfo {
         ModelInfo {

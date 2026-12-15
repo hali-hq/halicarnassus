@@ -296,7 +296,14 @@ async fn query_models(c: &Connection, params: &[Value]) -> Result<Vec<ModelRow>>
     let sql = format!(
         "SELECT
            provider,
-           coalesce(resolved_model, requested_model, '') AS model,
+           -- An unresolved turn falls back to the model it asked for, without
+           -- its `<provider>:` qualifier, so it groups with resolved turns.
+           coalesce(
+             resolved_model,
+             CASE WHEN substr(requested_model, 1, length(provider) + 1) = provider || ':'
+               THEN substr(requested_model, length(provider) + 2)
+               ELSE requested_model END,
+             '') AS model,
            count(*),
            coalesce(sum(input_tokens), 0),
            coalesce(sum(output_tokens), 0),
@@ -585,6 +592,10 @@ mod tests {
     }
 
     async fn setup_db() -> Database {
+        setup_db_with(&sample_docs()).await
+    }
+
+    async fn setup_db_with(docs: &[serde_json::Value]) -> Database {
         let db = turso::Builder::new_local(":memory:").build().await.unwrap();
         {
             let c = db.connect().unwrap();
@@ -606,7 +617,6 @@ mod tests {
             .unwrap();
         }
 
-        let docs = sample_docs();
         let writes: Vec<ThreadWrite> = docs
             .iter()
             .map(|d| {
@@ -750,6 +760,60 @@ mod tests {
                 query_in(&crate::store::query::reader(&db).await.unwrap(), &q_bad, 4)
                     .await
                     .is_err()
+            );
+        });
+    }
+
+    /// A turn with no resolved model (it failed before the provider named
+    /// one) groups with the turns that did, under the bare model, not the
+    /// qualified id it asked for. A bare id may hold a colon itself.
+    #[test]
+    fn an_unresolved_turn_groups_under_the_bare_requested_model() {
+        let turn =
+            |id: &str, item: u64, provider: &str, requested: &str, resolved: Option<&str>| {
+                let mut t = json!({"id": id, "user_item": item, "end_item": item + 1,
+                "provider": provider, "requested_model": requested, "status": "completed",
+                "ended_at_ms": (BASE_S + 3600 + item) * 1000});
+                if let Some(r) = resolved {
+                    t["resolved_model"] = json!(r);
+                }
+                t
+            };
+        let doc = json!({
+            "id": "t1", "title": "Models", "cwd": "/p/app", "provider": "hal.pi",
+            "mode": "Ask", "created_at": BASE_S, "updated_at": BASE_S + 3700,
+            "turns": [
+                turn("p1", 1, "hal.pi", "hal.pi:pi-model", Some("pi-model")),
+                turn("p2", 3, "hal.pi", "hal.pi:pi-model", None),
+                turn("l1", 5, "hal.local", "hal.local:qwen3:8b", Some("qwen3:8b")),
+                turn("l2", 7, "hal.local", "hal.local:qwen3:8b", None),
+            ],
+            "items": (1..=8).map(|i| json!({"id": i, "at": BASE_S + 3600 + i, "kind":
+                if i % 2 == 1 { json!({"User": {"text": "hi"}}) } else { json!({"TurnEnd": {}}) }}))
+                .collect::<Vec<_>>()
+        });
+        block_on(async {
+            let q = Query {
+                from_at: None,
+                to_at: None,
+                bucket: Bucket::Day,
+                utc_offset: 0,
+                project: None,
+                provider: None,
+            };
+            let db = setup_db_with(&[doc]).await;
+            let ov =
+                query_in(&crate::store::query::reader(&db).await.unwrap(), &q, 1).await.unwrap();
+            drop(db);
+            let mut models: Vec<(String, String, u64)> =
+                ov.models.into_iter().map(|m| (m.provider, m.model, m.turns)).collect();
+            models.sort();
+            assert_eq!(
+                models,
+                [
+                    ("hal.local".to_owned(), "qwen3:8b".to_owned(), 2),
+                    ("hal.pi".to_owned(), "pi-model".to_owned(), 2),
+                ]
             );
         });
     }

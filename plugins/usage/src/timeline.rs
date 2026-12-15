@@ -647,7 +647,10 @@ fn order_entries(usage: &Usage) -> Vec<Entry> {
             .turns
             .iter()
             .find(|t| {
-                t.start_ms <= marker.at_ms
+                // A turn that ended before the marker's item can't be the
+                // one it introduces.
+                t.item.zip(marker.item).is_none_or(|(end, item)| item < end)
+                    && t.start_ms <= marker.at_ms
                     && marker.at_ms <= t.end_ms
                     && t.main_requests()
                         .next()
@@ -1836,6 +1839,52 @@ mod tests {
         assert_eq!(format_bar_axis_val(0.002, false, 3), "$0.002");
 
         assert_eq!(format_bar_axis_val(1_500_000., true, 0), "1.5M");
+    }
+
+    /// A `/compact` sent in the same second a turn ended is drawn after
+    /// that turn, whether its one request came at its end or before.
+    #[test]
+    fn a_same_second_compaction_is_drawn_after_the_turn_before_it() {
+        let tokens = model::Tokens { input: 10, output: 10, read: 1000, w5m: 0, w1h: 0 };
+        let req = |at_ms: u64| model::RequestIn {
+            turn_id: None,
+            item: Some(at_ms * 10),
+            at_ms,
+            model: "opus".into(),
+            subagent: None,
+            tokens,
+        };
+        let user = |item: u64, at_ms: u64, compact: bool| model::UserIn {
+            item,
+            at_ms,
+            text: "hi".into(),
+            compact: compact.then_some((Some(1000), Some(100))),
+        };
+        for first in [12_300, 12_800] {
+            let input = model::Input {
+                requests: vec![req(first), req(14_000)],
+                turns: vec![
+                    model::TurnIn { item: 128_005, at_ms: Some(12_800), ..Default::default() },
+                    model::TurnIn { item: 150_005, at_ms: Some(15_000), ..Default::default() },
+                ],
+                users: vec![
+                    user(1, 12_000, false),
+                    user(128_006, 12_000, true),
+                    user(128_007, 13_000, false),
+                ],
+                ..Default::default()
+            };
+            let usage = model::build(&input);
+            let order: Vec<String> = order_entries(&usage)
+                .into_iter()
+                .map(|e| match e {
+                    Entry::Turn(ti) => format!("turn{ti}"),
+                    Entry::Gap(_) => "gap".into(),
+                    Entry::Marker { .. } => "compact".into(),
+                })
+                .collect();
+            assert_eq!(order, ["turn0", "compact", "turn1"], "first request at {first}");
+        }
     }
 
     #[test]
