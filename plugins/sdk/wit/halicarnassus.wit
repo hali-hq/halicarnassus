@@ -3806,7 +3806,7 @@ interface host {
     /// phone's or another computer's view stays read-only): a view that gets
     /// the keyboard loads the file's text into a draft, shared by every
     /// handle and view of that file, kept until it's saved or discarded.
-    /// Refused, with the reason, for files that aren't editable (over 50 MB,
+    /// Refused, with the reason, for files that aren't editable (over 500 MB,
     /// binary, not UTF-8, a line over 16 KiB). While the file is still being
     /// indexed, a long line or a bad byte may turn up later: you get
     /// `file-changed`, and calling this again says why.

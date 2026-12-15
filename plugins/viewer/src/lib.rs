@@ -1,5 +1,5 @@
 //! Viewer: shows `file:` references, whatever their size, and edits text
-//! files up to 50 MB.
+//! files up to 500 MB.
 //!
 //! It's the app's viewer for files: whatever opens a `file:` reference (the
 //! Files panel, a file mentioned or linked in a conversation, ⌘P, `hal open`)
@@ -226,7 +226,7 @@ impl Plugin for Viewer {
     fn manifest(&self) -> Manifest {
         let manifest = manifest(ID, "Viewer")
             .description(
-                "Shows text files of any size, and edits them up to 50 MB: sources, logs, data",
+                "Shows text files of any size, and edits them up to 500 MB: sources, logs, data",
             )
             .panel("file", "File")
             .viewer(Ref::FILE, "file")

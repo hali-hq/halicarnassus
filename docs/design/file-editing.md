@@ -1,7 +1,8 @@
 # File editing in the viewer: design (#696, #697; agreed with the user, 2026-12-14)
 
 Status: approved by the user (2026-12-14) after one design challenge. Stage 1 is #696, stage 2
-#697. Changes from draft 1 are listed at the end.
+#697. Changes from draft 1 are listed at the end. On 2026-12-15 the user raised the size limit
+from 50 MB to 500 MB, with the file read straight into the rope.
 
 ## Problem
 
@@ -18,7 +19,7 @@ Decided with the user:
 - A rope (`ropey`) holds the text while editing.
 - Mac only. Phone and remote views stay read-only, with no edit support planned.
 - No auto-indent.
-- Files are always editable (no edit mode), up to 50 MB.
+- Files are always editable (no edit mode), up to 500 MB.
 - Closing the last tab of a file with unsaved changes asks: Save, Discard or Cancel.
 - Unsaved text survives a restart in place. Quitting drops it, without asking.
 
@@ -34,7 +35,7 @@ Decided with the user:
 5. An agent restarts the app in place after a merge. Opening the file shows its unsaved text
    and the dot.
 
-A file is editable when it is 50 MB (52,428,800 bytes) or less, valid UTF-8, not binary, and
+A file is editable when it is 500 MB (524,288,000 bytes) or less, valid UTF-8, not binary, and
 has no line longer than 16 KiB. Others show read-only with today's keys, and the header says
 why ("Read-only: a line is longer than 16 KB"). Binary files keep today's notice.
 
@@ -76,9 +77,10 @@ struct Draft {
   view of it has the keyboard. A dirty draft stays until it is saved or discarded, whether or
   not any tab shows it. Keys typed before the load finishes are kept and applied after it (a
   few milliseconds for most files).
-- **Loading** reads at most 50 MB + 1 byte, checks UTF-8 and the line length, and builds the
-  rope. A load that finishes after its draft was dropped, or after a newer load started, is
-  thrown away.
+- **Loading** refuses a file over 500 MB from its size, then reads at most 500 MB + 1 byte
+  straight into the rope (`Rope::from_reader`; the text is never held twice, so a draft takes
+  about 1.14 times the file), checking UTF-8 as it goes, then the line length. A load that
+  finishes after its draft was dropped, or after a newer load started, is thrown away.
 - **Undo** keeps rope snapshots: a ropey clone shares its nodes, so a snapshot costs only what
   changed. Typing merges into one step until a pause of a second, a caret move, a different
   kind of edit, an IME composition ending, or a save. Up to 200 steps; the oldest go first.
@@ -134,7 +136,7 @@ symlinks.
 - Different, draft dirty: `changed_on_disk = Changed` (or `Deleted`). The header shows a bar
   with **Reload** (drop my text, load the disk) and **Keep mine** (sets `seen` to that stamp;
   a later different stamp raises the bar again).
-- Growth past 50 MB or invalid UTF-8 on a reload: a clean draft is dropped and the view goes
+- Growth past 500 MB or invalid UTF-8 on a reload: a clean draft is dropped and the view goes
   read-only; a dirty draft is kept, with the bar.
 
 ### 2.5 Saving
@@ -187,7 +189,7 @@ Undo history doesn't carry over.
 
 ```wit
 /// Let your file views of `handle` edit it (Mac only). Refused, with the reason, for files
-/// that aren't editable (over 50 MB, binary, not UTF-8, a line over 16 KiB).
+/// that aren't editable (over 500 MB, binary, not UTF-8, a line over 16 KiB).
 file-edit: func(handle: u32) -> result<_, string>;
 /// The draft of file `handle`'s path, if there is one.
 file-edit-state: func(handle: u32) -> option<file-edit-info>;

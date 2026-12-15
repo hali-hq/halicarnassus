@@ -1778,12 +1778,19 @@ mod tests {
             indexed(&temp("edit-half.txt", b"ab\xc3")).editable().unwrap_err(),
             draft::NOT_UTF8
         );
-        // Exactly 50 MB, and a byte more.
-        let mut big: Vec<u8> =
-            b"0123456789abcde\n".repeat(usize::try_from(draft::MAX_BYTES).unwrap() / 16);
-        assert_eq!(indexed(&temp("edit-50mb.txt", &big)).editable(), Ok(()));
-        big.push(b'x');
-        assert_eq!(indexed(&temp("edit-50mb-1.txt", &big)).editable().unwrap_err(), draft::TOO_BIG);
+        // Exactly the size limit, and a byte more: text, then zeros (sparse,
+        // so no disk space used), one long line.
+        let big = temp("edit-max.txt", &b"0123456789abcde\n".repeat(1024));
+        std::fs::File::options().write(true).open(&big).unwrap().set_len(draft::MAX_BYTES).unwrap();
+        assert_eq!(indexed(&big).editable().unwrap_err(), draft::LONG_LINE);
+        let big = temp("edit-max-1.txt", &b"0123456789abcde\n".repeat(1024));
+        std::fs::File::options()
+            .write(true)
+            .open(&big)
+            .unwrap()
+            .set_len(draft::MAX_BYTES + 1)
+            .unwrap();
+        assert_eq!(indexed(&big).editable().unwrap_err(), draft::TOO_BIG);
         // The \r of a CRLF ending doesn't count toward the line's length.
         let crlf = indexed(&temp("edit-crlf.txt", format!("a\r\n{line}\r\nb").as_bytes()));
         assert_eq!(crlf.editable(), Ok(()));

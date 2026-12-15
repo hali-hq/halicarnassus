@@ -13,7 +13,7 @@
 use std::{
     borrow::Cow,
     collections::VecDeque,
-    io::Read as _,
+    io::{self, BufReader, Read},
     path::Path,
     sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
@@ -25,18 +25,21 @@ use unicode_segmentation::GraphemeCursor;
 
 use super::disk::Stamp;
 
-/// The biggest file that can be edited: 50 MB.
-pub const MAX_BYTES: u64 = 50 * 1024 * 1024;
+/// The biggest file that can be edited: 500 MB. Its draft takes about 1.14
+/// times that in memory.
+pub const MAX_BYTES: u64 = 500 * 1024 * 1024;
 /// The longest line a file can have to be edited, without its line break.
 pub const MAX_LINE: u64 = 16 * 1024;
 /// How far a file is looked at to tell whether it's binary (as
 /// `TextFile::open` does).
 const SNIFF: usize = 8 << 10;
+/// How much of the file is read at a time while loading.
+const READ_BUFFER: usize = 64 << 10;
 const MAX_UNDO: usize = 200;
 /// Typing merges into one undo step until a pause this long.
 const MERGE_PAUSE: Duration = Duration::from_secs(1);
 
-pub const TOO_BIG: &str = "it's over 50 MB";
+pub const TOO_BIG: &str = "it's over 500 MB";
 pub const BINARY: &str = "it's binary";
 pub const NOT_UTF8: &str = "it isn't UTF-8";
 pub const LONG_LINE: &str = "a line is longer than 16 KB";
@@ -159,11 +162,11 @@ pub struct Draft {
 pub fn load(path: &Path) -> Result<Draft, String> {
     let file = std::fs::File::open(path).map_err(|err| err.to_string())?;
     let meta = file.metadata().map_err(|err| err.to_string())?;
-    let disk = Stamp::of(&meta);
-    let mut bytes = Vec::with_capacity(usize::try_from(meta.len().min(MAX_BYTES)).unwrap_or(0));
-    file.take(MAX_BYTES + 1).read_to_end(&mut bytes).map_err(|err| err.to_string())?;
-    let text = check(bytes)?;
-    Ok(Draft::new(&text, disk))
+    if meta.len() > MAX_BYTES {
+        return Err(TOO_BIG.into());
+    }
+    let rope = read(file, MAX_BYTES)?;
+    Ok(Draft::from_rope(rope, Stamp::of(&meta)))
 }
 
 /// `why` is about the file's content (it can't be edited), not a read
@@ -172,25 +175,53 @@ pub fn refusal(why: &str) -> bool {
     [TOO_BIG, BINARY, NOT_UTF8, LONG_LINE].contains(&why)
 }
 
-/// `bytes` as text, if they can be edited.
-pub fn check(bytes: Vec<u8>) -> Result<String, String> {
-    if bytes.len() as u64 > MAX_BYTES {
-        return Err(TOO_BIG.into());
-    }
-    if bytes[..bytes.len().min(SNIFF)].contains(&0) {
+/// The text `reader` gives, straight into a rope (the file isn't held twice),
+/// if it can be edited: at most `max` bytes, not binary, UTF-8, no line over
+/// [`MAX_LINE`].
+fn read(reader: impl Read, max: u64) -> Result<Rope, String> {
+    let mut reader = reader.take(max + 1);
+    let mut head = Vec::with_capacity(SNIFF);
+    (&mut reader).take(SNIFF as u64).read_to_end(&mut head).map_err(|err| err.to_string())?;
+    if head.contains(&0) {
         return Err(BINARY.into());
     }
-    let Ok(text) = String::from_utf8(bytes) else { return Err(NOT_UTF8.into()) };
-    let mut start = 0;
-    for end in memchr::memchr_iter(b'\n', text.as_bytes()).chain([text.len()]) {
-        // The \r of a CRLF ending isn't part of the line.
-        let cr = end > start && text.as_bytes()[end - 1] == b'\r';
-        if (end - start - usize::from(cr)) as u64 > MAX_LINE {
-            return Err(LONG_LINE.into());
-        }
-        start = end + 1;
+    let built = Rope::from_reader(BufReader::with_capacity(
+        READ_BUFFER,
+        head.as_slice().chain(&mut reader),
+    ));
+    let rope = match built {
+        Ok(rope) => rope,
+        // Cut off at `max`, maybe inside a character.
+        Err(_) if reader.limit() == 0 => return Err(TOO_BIG.into()),
+        Err(err) if err.kind() == io::ErrorKind::InvalidData => return Err(NOT_UTF8.into()),
+        Err(err) => return Err(err.to_string()),
+    };
+    if rope.len_bytes() as u64 > max {
+        return Err(TOO_BIG.into());
     }
-    Ok(text)
+    if longest_line(&rope) > MAX_LINE {
+        return Err(LONG_LINE.into());
+    }
+    Ok(rope)
+}
+
+/// The longest line's length in bytes, without its line ending.
+fn longest_line(rope: &Rope) -> u64 {
+    let (mut at, mut start, mut last, mut longest) = (0, 0, 0, 0);
+    // The \r of a CRLF ending isn't part of the line.
+    let length = |end: usize, from: usize, before: u8| {
+        (end - from - usize::from(end > from && before == b'\r')) as u64
+    };
+    for chunk in rope.chunks().map(str::as_bytes) {
+        for pos in memchr::memchr_iter(b'\n', chunk) {
+            let before = if pos > 0 { chunk[pos - 1] } else { last };
+            longest = longest.max(length(at + pos, start, before));
+            start = at + pos + 1;
+        }
+        last = chunk.last().copied().unwrap_or(last);
+        at += chunk.len();
+    }
+    longest.max(length(at, start, last))
 }
 
 /// A line without its line ending.
@@ -220,16 +251,20 @@ fn class(c: char) -> u8 {
 
 impl Draft {
     pub fn new(text: &str, disk: Stamp) -> Draft {
-        let line_ending = match text.split_once('\n') {
-            Some((first, _)) if first.ends_with('\r') => "\r\n",
-            _ => "\n",
-        };
+        Draft::from_rope(Rope::from_str(text), disk)
+    }
+
+    pub fn from_rope(rope: Rope, disk: Stamp) -> Draft {
+        let first = rope.line(0);
+        let n = first.len_bytes();
+        let crlf = n >= 2 && first.byte(n - 2) == b'\r' && first.byte(n - 1) == b'\n';
+        let line_ending = if crlf { "\r\n" } else { "\n" };
         let indented =
-            text.lines().map(|l| l.as_bytes().first()).find(|b| matches!(b, Some(b' ' | b'\t')));
-        let indent = if indented == Some(Some(&b'\t')) { "\t" } else { "    " };
+            rope.lines().find_map(|l| l.bytes().next().filter(|b| matches!(b, b' ' | b'\t')));
+        let indent = if indented == Some(b'\t') { "\t" } else { "    " };
         let state = new_state();
         Draft {
-            rope: Rope::from_str(text),
+            rope,
             sel: Sel::default(),
             state,
             saved: Some(state),
@@ -524,27 +559,63 @@ mod tests {
         d.rope.to_string()
     }
 
+    fn read_bytes(bytes: &[u8], max: u64) -> Result<String, String> {
+        read(bytes, max).map(|rope| rope.to_string())
+    }
+
     #[test]
     fn edits_up_to_the_limits_and_no_further() {
-        let mut big = vec![b'a'; usize::try_from(MAX_BYTES).unwrap()];
+        const MAX: u64 = 1 << 20;
+        let mut big = vec![b'a'; usize::try_from(MAX).unwrap()];
         for i in (0..big.len()).step_by(1000) {
             big[i] = b'\n';
         }
-        assert!(check(big.clone()).is_ok(), "exactly 50 MB");
+        assert_eq!(read_bytes(&big, MAX).unwrap().len(), big.len(), "exactly the limit");
         big.push(b'a');
-        assert_eq!(check(big).unwrap_err(), TOO_BIG);
+        assert_eq!(read_bytes(&big, MAX).unwrap_err(), TOO_BIG);
+        // Cut off at the limit inside a character: too big, not "not UTF-8".
+        big.truncate(big.len() - 1);
+        big.extend("é".as_bytes());
+        assert_eq!(read_bytes(&big, MAX).unwrap_err(), TOO_BIG);
         let line = "x".repeat(usize::try_from(MAX_LINE).unwrap());
-        assert!(check(format!("a\n{line}\nb").into_bytes()).is_ok(), "a 16 KiB line");
-        assert_eq!(check(format!("a\n{line}x\nb").into_bytes()).unwrap_err(), LONG_LINE);
+        assert!(read_bytes(format!("a\n{line}\nb").as_bytes(), MAX).is_ok(), "a 16 KiB line");
+        assert_eq!(read_bytes(format!("a\n{line}x\nb").as_bytes(), MAX).unwrap_err(), LONG_LINE);
         // The last line, without a line break, counts too.
-        assert_eq!(check(format!("a\n{line}x").into_bytes()).unwrap_err(), LONG_LINE);
-        // The \r of a CRLF ending doesn't count.
-        assert!(check(format!("a\r\n{line}\r\nb").into_bytes()).is_ok());
-        assert_eq!(check(format!("a\r\n{line}x\r\n").into_bytes()).unwrap_err(), LONG_LINE);
+        assert_eq!(read_bytes(format!("a\n{line}x").as_bytes(), MAX).unwrap_err(), LONG_LINE);
+        // The \r of a CRLF ending doesn't count, wherever the rope's chunks
+        // split the text.
+        for pad in 0..2100 {
+            let pad = "p".repeat(pad);
+            let text = format!("{pad}\r\n{line}\r\nb");
+            assert_eq!(read_bytes(text.as_bytes(), MAX), Ok(text), "{} bytes before", pad.len());
+        }
+        assert_eq!(read_bytes(format!("a\r\n{line}x\r\n").as_bytes(), MAX).unwrap_err(), LONG_LINE);
         assert!(refusal(LONG_LINE) && !refusal("No such file or directory (os error 2)"));
-        assert_eq!(check(b"a\0b".to_vec()).unwrap_err(), BINARY);
-        assert_eq!(check(b"caf\xe9".to_vec()).unwrap_err(), NOT_UTF8);
-        assert_eq!(check(Vec::new()).unwrap(), "");
+        assert_eq!(read_bytes(b"a\0b", MAX).unwrap_err(), BINARY);
+        assert_eq!(read_bytes(b"caf\xe9", MAX).unwrap_err(), NOT_UTF8);
+        assert_eq!(read_bytes(b"ab\xc3", MAX).unwrap_err(), NOT_UTF8, "a character cut by the end");
+        // A bad byte past the part looked at for binary.
+        let mut late = vec![b'a'; SNIFF * 3];
+        late.push(0xff);
+        assert_eq!(read_bytes(&late, MAX).unwrap_err(), NOT_UTF8);
+        assert_eq!(read_bytes(b"", MAX).unwrap(), "");
+    }
+
+    #[test]
+    fn loads_a_file_and_refuses_one_over_the_limit_without_reading_it() {
+        let dir = std::env::temp_dir().join(format!("hal-draft-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("notes.txt");
+        std::fs::write(&path, "\tone\r\ntwo\r\n").unwrap();
+        let loaded = load(&path).unwrap();
+        assert_eq!(
+            (text(&loaded).as_str(), loaded.line_ending, loaded.indent),
+            ("\tone\r\ntwo\r\n", "\r\n", "\t")
+        );
+        // Sparse: no disk space used, and nothing read.
+        std::fs::File::create(&path).unwrap().set_len(MAX_BYTES + 1).unwrap();
+        assert_eq!(load(&path).err().as_deref(), Some(TOO_BIG));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
