@@ -85,7 +85,8 @@ pub fn approvals_reviewer(mode: PermissionMode) -> &'static str {
 }
 
 /// A turn's sandbox (`turn/start` takes a policy, not a mode).
-pub fn sandbox_policy(mode: PermissionMode) -> Value {
+/// `dirs`: more folders it may write in, beside its own (workspace-write only).
+pub fn sandbox_policy(mode: PermissionMode, dirs: &[String]) -> Value {
     match policy(mode).1 {
         "danger-full-access" => object([("type", string("dangerFullAccess"))]),
         "read-only" => {
@@ -93,7 +94,7 @@ pub fn sandbox_policy(mode: PermissionMode) -> Value {
         }
         _ => object([
             ("type", string("workspaceWrite")),
-            ("writableRoots", Value::Array(Vec::new())),
+            ("writableRoots", Value::Array(dirs.iter().map(|d| string(d)).collect())),
             ("networkAccess", Value::Bool(false)),
             ("excludeTmpdirEnvVar", Value::Bool(false)),
             ("excludeSlashTmp", Value::Bool(false)),
@@ -896,5 +897,15 @@ mod tests {
         assert_eq!(approvals_reviewer(PermissionMode::AcceptEdits), "user");
         assert_eq!(approvals_reviewer(PermissionMode::Plan), "user");
         assert_eq!(approvals_reviewer(PermissionMode::FullAccess), "user");
+    }
+
+    #[test]
+    fn extra_folders_are_writable_roots_where_the_workspace_is() {
+        let dirs = ["/q/one".to_owned()];
+        let roots = |mode| sandbox_policy(mode, &dirs).get("writableRoots").cloned();
+        assert_eq!(roots(PermissionMode::Auto), Some(Value::Array(vec![string("/q/one")])));
+        // Read-only and full access have no roots to add.
+        assert_eq!(roots(PermissionMode::Plan), None);
+        assert_eq!(roots(PermissionMode::FullAccess), None);
     }
 }

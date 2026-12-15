@@ -181,6 +181,8 @@ struct Sess {
     /// (`None` for a new thread, which Codex gives them itself): Codex keeps
     /// them from when that thread began ([`instructions_note`]).
     instructions_of: Option<String>,
+    /// Its project's extra folders, writable beside `cwd` in every turn.
+    dirs: Vec<String>,
 }
 persist!(Sess {
     offset,
@@ -215,7 +217,8 @@ persist!(Sess {
     deferred_thread,
     deferred_params,
     instructions,
-    instructions_of
+    instructions_of,
+    dirs
 });
 
 /// What Stop does, given where the session's turn is.
@@ -863,6 +866,7 @@ impl Codex {
             id.to_owned(),
             Sess {
                 cwd: config.cwd.clone(),
+                dirs: config.dirs.clone(),
                 hal_thread: config.hal.thread.clone(),
                 local_settings_pending: true,
                 mode: Some(config.permission_mode),
@@ -996,7 +1000,7 @@ impl Codex {
                     ("input".to_owned(), skills::with_mentions(input, &sess.skill_paths)),
                     ("approvalPolicy".to_owned(), string(rpc::policy(mode).0)),
                     ("approvalsReviewer".to_owned(), string(rpc::approvals_reviewer(mode))),
-                    ("sandboxPolicy".to_owned(), rpc::sandbox_policy(mode)),
+                    ("sandboxPolicy".to_owned(), rpc::sandbox_policy(mode, &sess.dirs)),
                     // Without it Codex sends reasoning items with no text.
                     ("summary".to_owned(), string("detailed")),
                 ]);

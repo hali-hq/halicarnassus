@@ -981,7 +981,13 @@ impl Host for HostState {
         } else {
             (self.sender(), false)
         };
-        let meta = options.meta.into_iter().filter(|(key, _)| !key.starts_with("hal.")).collect();
+        // The app's own keys are dropped, but for the composer's worktree
+        // request in a project with extra folders.
+        let meta = options
+            .meta
+            .into_iter()
+            .filter(|(key, _)| !key.starts_with("hal.") || key == thread::WORKTREE_NOTE_META)
+            .collect();
         let envelope = thread::Envelope { sender, meta, trusted, quiet: options.quiet };
         self.effects.push(Effect::Send { thread, text, attachments, envelope });
     }
@@ -1941,10 +1947,24 @@ impl Host for HostState {
             model: settings.model,
             effort: settings.effort,
             auto_archive_hours: settings.auto_archive_hours,
+            // Not in the WIT record: `set_project_settings` keeps them as saved.
+            extra_folders: Vec::new(),
         };
         crate::settings::set_project_settings(&path_buf, next)?;
         self.effects.push(Effect::Changed(Topics::of(Topic::Settings)));
         self.effects.push(Effect::SyncProjectName(path_buf));
+        Ok(())
+    }
+
+    fn project_folders(&mut self, path: String) -> Vec<String> {
+        self.reads("project-folders", &[Topic::Settings], Read::List);
+        crate::settings::project_folders(Path::new(&path)).iter().map(|f| f.plugin_path()).collect()
+    }
+
+    fn set_project_folders(&mut self, path: String, folders: Vec<String>) -> Result<(), String> {
+        let folders = folders.into_iter().map(PathBuf::from).collect();
+        crate::settings::set_project_folders(Path::new(&path), folders)?;
+        self.effects.push(Effect::Changed(Topics::of(Topic::Settings)));
         Ok(())
     }
 

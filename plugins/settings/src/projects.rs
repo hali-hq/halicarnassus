@@ -1,6 +1,6 @@
 //! Settings → Projects: per-project display name, icon & initials, default
-//! provider, model, and reasoning effort for new parentless threads, and
-//! when its inactive threads are archived.
+//! provider, model, and reasoning effort for new parentless threads, its
+//! extra folders, and when its inactive threads are archived.
 
 use hal_sdk::{
     interests::{self, Interest, Topic},
@@ -14,6 +14,8 @@ pub(crate) const NAME_INPUT: &str = "project-name-input";
 pub(crate) const INITIALS_INPUT: &str = "project-initials-input";
 pub(crate) const SYNC_FIELDS: &str = "proj-sync-fields";
 pub(crate) const ICON_PICK: &str = "proj-icon:";
+/// `pick-folder` token for an extra folder: this, then the project's path.
+pub(crate) const FOLDER_PICK: &str = "proj-folder:";
 
 const FALLBACK_EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 
@@ -105,6 +107,7 @@ impl ProjectsUi {
         let header = render_header(project, &saved);
         let name_section = render_name_section(project, &saved, hl);
         let icon_section = render_icon_section(project, &saved, hl);
+        let folders_section = render_folders(&host::project_folders(&project.path), hl);
         let defaults_section =
             render_defaults(&saved, &providers_list, &providers, &all_models, hl);
         let auto_archive_section = render_auto_archive(&saved, hl);
@@ -124,6 +127,8 @@ impl ProjectsUi {
             })
             .child(name_section)
             .child(icon_section)
+            .child(div().h(1.).flex_none().bg("border"))
+            .child(folders_section)
             .child(div().h(1.).flex_none().bg("border"))
             .child(defaults_section)
             .child(div().h(1.).flex_none().bg("border"))
@@ -177,7 +182,17 @@ impl ProjectsUi {
         true
     }
 
-    pub(crate) fn files_picked(token: &str, paths: &[String]) -> bool {
+    pub(crate) fn files_picked(&mut self, token: &str, paths: &[String]) -> bool {
+        // Keyed by the project it was asked for, which may no longer be the
+        // one shown.
+        if let Some(project) = token.strip_prefix(FOLDER_PICK) {
+            if let Some(folder) = paths.first() {
+                let mut folders = host::project_folders(project);
+                folders.push(folder.clone());
+                self.error = host::set_project_folders(project, &folders).err();
+            }
+            return true;
+        }
         let Some(project) = token.strip_prefix(ICON_PICK) else { return false };
         if let Some(image) = paths.first() {
             host::set_project_icon(project, Some(image));
@@ -204,6 +219,19 @@ impl ProjectsUi {
                     host::pick_files(&format!("{ICON_PICK}{}", self.selected), false);
                 }
             }
+            "proj-add-folder" => {
+                if !self.selected.is_empty() {
+                    let token = format!("{FOLDER_PICK}{}", self.selected);
+                    host::pick_folder(&token, "Add an extra folder");
+                }
+            }
+            "proj-remove-folder" => {
+                if !self.selected.is_empty() {
+                    let mut folders = host::project_folders(&self.selected);
+                    folders.retain(|f| f != arg);
+                    self.error = host::set_project_folders(&self.selected, &folders).err();
+                }
+            }
             "proj-reset-icon" => {
                 if !self.selected.is_empty() {
                     host::set_project_icon(&self.selected, None);
@@ -213,8 +241,9 @@ impl ProjectsUi {
                 if !self.selected.is_empty() {
                     let path = self.selected.clone();
                     host::set_project_icon(&path, None);
-                    self.error =
-                        host::set_project_settings(&path, &ProjectSettings::default()).err();
+                    self.error = host::set_project_settings(&path, &ProjectSettings::default())
+                        .and_then(|()| host::set_project_folders(&path, &[]))
+                        .err();
                     host::set_input_text(NAME_INPUT, "");
                     host::set_input_text(INITIALS_INPUT, "");
                     self.name_typed = None;
@@ -646,6 +675,37 @@ fn render_effort_section(
                 div().flex_row().flex_wrap().gap(6.).children(chips)
             }
         })
+}
+
+/// Its extra folders, each with Remove, and Add folder….
+fn render_folders(folders: &[String], hl: Option<&str>) -> El {
+    let rows = folders.iter().map(|folder| {
+        div()
+            .flex_row()
+            .items_center()
+            .gap(8.)
+            .child(icon("folder").size(13.).text_color("text-muted").flex_none())
+            .child(
+                text(tilde(folder))
+                    .text_sm()
+                    .text_color("text")
+                    .truncate()
+                    .flex_1()
+                    .min_w_0()
+                    .tooltip(folder.clone()),
+            )
+            .child(subtle_button("Remove", action("proj-remove-folder", folder)))
+    });
+    div()
+        .flex_col()
+        .gap(8.)
+        .child(settings_heading("Extra folders", hl == Some("project-folders")))
+        .children(rows)
+        .child(div().flex_row().child(subtle_button("Add folder…", "proj-add-folder")))
+        .child(note(
+            "Agents in this project's threads can read and edit these folders too, from their \
+             next session. New worktree leaves it to the agent where to make one.",
+        ))
 }
 
 /// When the project's inactive threads are archived: as Settings → Sessions

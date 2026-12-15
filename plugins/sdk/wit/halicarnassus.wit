@@ -3507,6 +3507,14 @@ interface host {
     all-project-settings: func() -> list<tuple<string, project-settings>>;
     /// Save overrides for the project at `path`. Clearing all fields removes the override.
     set-project-settings: func(path: string, settings: project-settings) -> result<_, string>;
+    /// The extra folders of the project at `path` (Settings → Projects):
+    /// absolute paths its threads' agents may read and edit beside the
+    /// project's own folder. As saved: some may be gone.
+    project-folders: func(path: string) -> list<string>;
+    /// Save the extra folders of the project at `path`, keeping its other
+    /// settings. Blanks, duplicates, relative paths and the project's own
+    /// folder are dropped. Threads get them when their next session starts.
+    set-project-folders: func(path: string, folders: list<string>) -> result<_, string>;
 
     // ---- Storage (per plugin, persisted) --------------------------------------
     kv-get: func(key: string) -> option<string>;

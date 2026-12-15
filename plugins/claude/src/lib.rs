@@ -327,6 +327,10 @@ fn rest(config: &StartRequest) -> Vec<String> {
     // thread's `CLAUDE_CODE_*` variables (see `settings_with_env`).
     let settings = hal_settings::session_settings(&config.hal);
     flag("--settings", &settings_with_env(settings.as_deref(), &config.env));
+    // Its project's extra folders.
+    for dir in &config.dirs {
+        cmd.extend(["--add-dir".to_owned(), dir.clone()]);
+    }
     if config.resume.is_some() && config.fork_session {
         cmd.push("--fork-session".into());
     }
@@ -1485,6 +1489,20 @@ mod tests {
             "/usr/bin/env CLAUDE_CONFIG_DIR=/Users/me/.claude work claude /limit-reset"
         );
         assert_eq!(limit_reset_args("~/.claude work", "/Users/me").len(), 4, "one argument");
+    }
+
+    #[test]
+    fn each_extra_folder_is_added() {
+        let config = StartRequest {
+            env: BTreeMap::from([("CLAUDE_BIN".to_owned(), "claude".to_owned())]),
+            dirs: vec!["/q/one".to_owned(), "/q/two".to_owned()],
+            ..StartRequest::default()
+        };
+        let cmd = command(&config);
+        let added: Vec<&[String]> = cmd.windows(2).filter(|w| w[0] == "--add-dir").collect();
+        assert_eq!(added, [["--add-dir", "/q/one"], ["--add-dir", "/q/two"]]);
+        // None: no flag.
+        assert!(!command(&StartRequest::default()).iter().any(|a| a == "--add-dir"));
     }
 
     #[test]

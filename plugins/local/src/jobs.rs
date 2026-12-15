@@ -346,6 +346,7 @@ fn run_hal(
 fn roots(sess: &Sess) -> Vec<String> {
     let mut roots = vec![host::home_dir(), sess.cwd.clone()];
     roots.extend(known_folders());
+    roots.extend(sess.dirs.iter().cloned());
     roots.into_iter().map(|r| if r.contains('\n') { String::new() } else { r }).collect()
 }
 

@@ -324,6 +324,13 @@ struct FolderGone {
 /// The `item-meta` key that marks a divider notice (a move to another
 /// account or provider), for a local thread's or a mirrored one's.
 pub const DIVIDER_META: &str = "hal.divider";
+/// Meta on a message whose sender wanted the work in a new worktree, in a
+/// project with extra folders, where the app doesn't pick the repository:
+/// the agent gets [`WORKTREE_NOTE`] with it.
+pub const WORKTREE_NOTE_META: &str = "hal.worktree-note";
+const WORKTREE_NOTE: &str = "The user asked for this work to happen in a new git worktree. This \
+     project spans several folders, so decide whether to make one, and in which repositories, \
+     before you change files.";
 
 /// How a message goes out, beside its text: who it's from and what the app
 /// keeps with it. Only the sender's header (if any) reaches Claude.
@@ -350,6 +357,14 @@ impl From<Option<Sender>> for Envelope {
     fn from(sender: Option<Sender>) -> Self {
         Self { sender, ..Self::default() }
     }
+}
+
+/// The note for the agent when one of `sent` asked for a new worktree in a
+/// project with extra folders ([`WORKTREE_NOTE_META`]); none when they're
+/// only lone slash commands (`commands_only`), which wouldn't run with it.
+fn worktree_note(sent: &[(Message, String)], commands_only: bool) -> Option<&'static str> {
+    let asked = sent.iter().any(|(m, _)| m.envelope.meta.contains_key(WORKTREE_NOTE_META));
+    (asked && !commands_only).then_some(WORKTREE_NOTE)
 }
 
 /// The message is a slash command and nothing else (`/compact`, `/compact
@@ -685,6 +700,9 @@ pub struct Thread {
     folder_pending: Option<u64>,
     /// `cwd` was found there, for the session about to start.
     folder_checked: bool,
+    /// Its project's extra folders that the same check found there, for the
+    /// session about to start (see [`Thread::prepare_folder`]).
+    extra_dirs: Vec<PathBuf>,
     /// `cwd` is gone: the notice that says so, which offers what can be
     /// done ([`crate::folder_gone`]). Messages wait until one is picked.
     folder_gone: Option<FolderGone>,
@@ -1148,6 +1166,7 @@ impl Thread {
             worktree_naming: None,
             folder_pending: None,
             folder_checked: false,
+            extra_dirs: Vec::new(),
             folder_gone: None,
             #[cfg(test)]
             check_folder: false,
@@ -2759,12 +2778,16 @@ impl Thread {
             self.set_background(false, cx);
         }
         let submitted_at_ms = first.submitted_at_ms;
+        let commands_only = sent.iter().all(|(_, wire)| is_lone_command(wire));
+        let content = match worktree_note(&sent, commands_only) {
+            Some(note) => std::iter::once(protocol::text_block(note)).chain(content).collect(),
+            None => content,
+        };
         // Just handed over: the new agent reads what came before first. Not
         // with a lone slash command, which wouldn't run with it: the next
         // message carries it then. (Only reached while idle, so never into
         // a running turn.)
-        let recap = (self.handover_pending && !sent.iter().all(|(_, wire)| is_lone_command(wire)))
-            .then(|| self.recap());
+        let recap = (self.handover_pending && !commands_only).then(|| self.recap());
         let content = match recap.as_ref() {
             Some(Some(recap)) => {
                 std::iter::once(protocol::text_block(recap)).chain(content).collect()
@@ -4075,13 +4098,29 @@ impl Thread {
     fn prepare_folder(&mut self, id: u64, cx: &mut Context<Self>) {
         self.folder_pending = Some(id);
         let cwd = self.cwd.clone();
-        let task = cx.background_spawn({
-            let cwd = cwd.clone();
-            async move { crate::folder_gone::check(&cwd) }
-        });
         cx.spawn(async move |this, cx| {
-            let gone = task.await;
-            let _ = this.update(cx, |thread, cx| thread.folder_ready(&cwd, gone, cx));
+            // Its project's extra folders, looked up here rather than in the
+            // caller, which may be inside an update of the app state.
+            let Ok(folders) = this.update(cx, |_, cx| {
+                let me = cx.entity();
+                cx.try_global::<crate::app_state::AppStateHandle>()
+                    .and_then(|state| state.0.read(cx).project_of(&me))
+                    .map(|project| crate::settings::project_folders(&project))
+                    .unwrap_or_default()
+            }) else {
+                return;
+            };
+            let (gone, dirs) = cx
+                .background_spawn({
+                    let cwd = cwd.clone();
+                    async move { (crate::folder_gone::check(&cwd), existing(folders)) }
+                })
+                .await;
+            this.update(cx, |thread, cx| {
+                thread.extra_dirs = dirs;
+                thread.folder_ready(&cwd, gone, cx);
+            })
+            .ok();
         })
         .detach();
     }
@@ -5115,6 +5154,7 @@ impl Thread {
         let drawing_note = crate::instance::drawing_note(&provider, cx);
         self.resume_prepared = None;
         let skills = self.take_prepared_skills(&provider);
+        let dirs = std::mem::take(&mut self.extra_dirs);
         let config = StartConfig {
             provider,
             cwd: self.cwd.clone(),
@@ -5142,10 +5182,12 @@ impl Thread {
                     .chain(self.instructions.clone().filter(|i| !i.trim().is_empty()))
                     .chain(self.began_in.as_deref().map(|from| move_note(from, &self.cwd)))
                     .chain(self.scratch_folder().map(|f| crate::scratch::agent_note(&f)))
+                    .chain(extra_dirs_note(&dirs))
                     .collect::<Vec<_>>()
                     .join("\n\n"),
             ),
             env: self.launch_env(),
+            dirs,
             hal: HalIntegration { thread: self.id.clone(), rules: self.rules.clone() },
             skills,
         };
@@ -6631,6 +6673,25 @@ impl Busy {
     }
 }
 
+/// The `folders` that are there (reads the disk: not on the main thread).
+fn existing(folders: Vec<PathBuf>) -> Vec<PathBuf> {
+    folders.into_iter().filter(|f| f.is_dir()).collect()
+}
+
+/// What the agent is told about its project's extra folders (`dirs`; none:
+/// nothing).
+fn extra_dirs_note(dirs: &[PathBuf]) -> Option<String> {
+    if dirs.is_empty() {
+        return None;
+    }
+    let list: Vec<String> = dirs.iter().map(|d| format!("- {}", d.display())).collect();
+    Some(format!(
+        "This project also includes these folders, which you can read and edit as you do your \
+         own:\n{}",
+        list.join("\n")
+    ))
+}
+
 /// What a session that moved is told when it starts (see
 /// [`Thread::move_to_folder`]), in its appended system prompt: the folder it
 /// began in and the one it works in now. Claude Code and Local models take
@@ -7124,6 +7185,49 @@ mod tests {
                 assert!(!t.handover_pending && !t.recap_in_flight);
             });
         });
+    }
+
+    #[test]
+    fn a_worktree_request_tells_the_agent_unless_its_a_lone_command() {
+        let message = |text: &str, asked: bool| {
+            let mut envelope = Envelope::default();
+            if asked {
+                envelope.meta.insert(WORKTREE_NOTE_META.to_owned(), String::new());
+            }
+            let m = Message {
+                text: text.to_owned(),
+                attachments: Vec::new(),
+                envelope,
+                submitted_at_ms: None,
+                delivery: None,
+                unconfirmed: false,
+            };
+            (m, text.to_owned())
+        };
+        let note = |sent: &[(Message, String)]| {
+            worktree_note(sent, sent.iter().all(|(_, wire)| is_lone_command(wire)))
+        };
+        assert_eq!(note(&[message("Fix the login", true)]), Some(WORKTREE_NOTE));
+        assert_eq!(note(&[message("Fix the login", false)]), None);
+        // A lone command wouldn't run with it.
+        assert_eq!(note(&[message("/compact", true)]), None);
+        // Asked once among several: told once.
+        let both = [message("First", false), message("Second", true)];
+        assert_eq!(note(&both), Some(WORKTREE_NOTE));
+    }
+
+    #[test]
+    fn extra_folders_that_are_gone_are_left_out() {
+        let here = std::env::temp_dir();
+        let gone = here.join(format!("hal-gone-{}", uuid::Uuid::new_v4()));
+        assert_eq!(existing(vec![gone, here.clone()]), [here]);
+    }
+
+    #[test]
+    fn the_extra_folders_note_lists_them() {
+        assert_eq!(extra_dirs_note(&[]), None);
+        let note = extra_dirs_note(&["/q/one".into(), "/q/two".into()]).unwrap();
+        assert!(note.ends_with(":\n- /q/one\n- /q/two"), "{note}");
     }
 
     #[test]

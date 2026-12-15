@@ -181,6 +181,11 @@ impl Plugin for Settings {
                 "project icon logo image initials badge avatar",
             )
             .setting(
+                "project-folders",
+                "Project extra folders",
+                "project extra folders more repositories repos directories workspace multi root add dir",
+            )
+            .setting(
                 "project-auto-archive",
                 "Project auto-archive",
                 "project auto archive inactive old stale threads tidy clean up",
@@ -274,7 +279,7 @@ impl Plugin for Settings {
                 return;
             }
             UiEvent::FilesPicked((token, paths))
-                if projects::ProjectsUi::files_picked(&token, &paths) =>
+                if self.projects_ui.files_picked(&token, &paths) =>
             {
                 return;
             }

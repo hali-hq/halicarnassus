@@ -4002,6 +4002,16 @@ fn path_basename(path: &str) -> &str {
 
 fn worktree_chip(thread_id: &str, loc: &WorkLocation, worktree_new: bool) -> El {
     let (label, accented, tip) = worktree_chip_state(loc, worktree_new);
+    // A project with extra folders: the agent picks the repository.
+    let tip = if worktree_new
+        && !loc.worktree
+        && !hal_sdk::workspace::extra_folders_of(thread_id).is_empty()
+    {
+        "This project has extra folders: the agent is asked to make a worktree where it needs one"
+            .to_owned()
+    } else {
+        tip
+    };
     div()
         .flex_row()
         .items_center()

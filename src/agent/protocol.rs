@@ -667,6 +667,10 @@ pub struct StartRequest {
     /// sent for that session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_state: Option<Value>,
+    /// More folders the agent may read and edit, beside `cwd`: its project's
+    /// extra folders that are there.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dirs: Vec<String>,
 }
 
 /// The app's own tools, for a provider to hand its agent as it can.
@@ -972,6 +976,7 @@ mod tests {
                 worktree: None,
                 account: None,
                 session_state: None,
+                dirs: vec!["/q".into()],
                 append_system_prompt: Some("hi".into()),
                 env: BTreeMap::from([("HAL_THREAD".into(), "t".into())]),
                 hal: HalTools {
@@ -992,7 +997,7 @@ mod tests {
             json!({"cwd": "/p", "model": "gpt-5.5", "effort": null, "permission_mode": "Ask", "resume": null,
                 "fork_session": false, "append_system_prompt": "hi", "env": {"HAL_THREAD": "t"},
                 "hal": {"thread": "t", "mcp": {"name": "hal", "command": "/bin/hal", "args": ["mcp"], "env": {}},
-                    "rules": {}, "skills_dir": null, "claude_settings": null}}),
+                    "rules": {}, "skills_dir": null, "claude_settings": null}, "dirs": ["/q"]}),
         );
         let info: ProviderInfo = serde_json::from_value(json!({"name": "Codex", "available": true,
             "models": [{"value": "gpt-5.5", "display_name": "GPT-5.5"}]}))
@@ -1208,6 +1213,7 @@ mod tests {
             worktree: None,
             account: Some("work".into()),
             session_state: Some(json!({"config_dir": "/c"})),
+            dirs: Vec::new(),
             append_system_prompt: Some("hi".into()),
             env: BTreeMap::from([("HAL_THREAD".into(), "t".into())]),
             hal: HalTools {

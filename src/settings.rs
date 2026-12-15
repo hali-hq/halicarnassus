@@ -37,6 +37,10 @@ pub struct ProjectSettings {
     /// `None`: the app-wide setting (see [`auto_archive_after`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_archive_hours: Option<u32>,
+    /// More folders its threads' agents may read and edit, beside the
+    /// project's own (absolute paths; see [`project_folders`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_folders: Vec<PathBuf>,
 }
 
 impl ProjectSettings {
@@ -47,6 +51,7 @@ impl ProjectSettings {
             && self.model.is_none()
             && self.effort.is_none()
             && self.auto_archive_hours.is_none()
+            && self.extra_folders.is_empty()
     }
 
     pub fn has_thread_defaults(&self) -> bool {
@@ -70,6 +75,14 @@ impl ProjectSettings {
         }
         self.effort = blank(self.effort);
         self.auto_archive_hours = self.auto_archive_hours.map(|h| h.min(MAX_AUTO_ARCHIVE_HOURS));
+        let mut seen = std::collections::HashSet::new();
+        self.extra_folders = std::mem::take(&mut self.extra_folders)
+            .into_iter()
+            .filter_map(|f| {
+                let f = PathBuf::from(f.to_string_lossy().trim());
+                (f.is_absolute() && seen.insert(f.clone())).then_some(f)
+            })
+            .collect();
         self
     }
 }
@@ -364,14 +377,38 @@ pub fn all_project_settings() -> Vec<(PathBuf, ProjectSettings)> {
     get(|s| s.projects.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
 }
 
+/// The extra folders of the project at `path` (see
+/// [`ProjectSettings::extra_folders`]), as saved: some may be gone.
+pub fn project_folders(path: &Path) -> Vec<PathBuf> {
+    if !has_project_settings() {
+        return Vec::new();
+    }
+    project_settings(path).extra_folders
+}
+
+/// Save the extra folders of the project at `path`, keeping its other
+/// settings. Blanks, duplicates, relative paths and the project's own
+/// folder are dropped.
+pub fn set_project_folders(path: &Path, folders: Vec<PathBuf>) -> Result<(), String> {
+    update(|s| {
+        let mut next = project_settings_in(&s.projects, path);
+        next.extra_folders = folders;
+        set_project_settings_in(&mut s.projects, path, next);
+    })
+}
+
 /// Custom display name for the project at `path`, if set.
 pub fn project_display_name(path: &Path) -> Option<String> {
     project_settings(path).name
 }
 
-/// Update saved settings for `path`. Clearing every field removes the entry.
-pub fn set_project_settings(path: &Path, next: ProjectSettings) -> Result<(), String> {
-    update(|s| set_project_settings_in(&mut s.projects, path, next))
+/// Update saved settings for `path`, keeping its extra folders as saved (see
+/// [`set_project_folders`]). Clearing every field removes the entry.
+pub fn set_project_settings(path: &Path, mut next: ProjectSettings) -> Result<(), String> {
+    update(|s| {
+        next.extra_folders = project_settings_in(&s.projects, path).extra_folders;
+        set_project_settings_in(&mut s.projects, path, next);
+    })
 }
 
 fn project_settings_in(
@@ -400,8 +437,9 @@ fn set_project_settings_in(
     path: &Path,
     next: ProjectSettings,
 ) {
-    let normalized = next.normalized();
+    let mut normalized = next.normalized();
     let key = refresh_project_key(path);
+    normalized.extra_folders.retain(|f| f != path && canonical_project_path(f) != key);
     let stale: Vec<PathBuf> = projects
         .keys()
         .filter(|k| k.as_path() == path || canonical_project_path(k) == key)
@@ -510,6 +548,51 @@ mod tests {
         assert_eq!(archive_after(None, true, 0), None);
     }
 
+    /// A plugin saving the other settings (`set-project-settings`, whose
+    /// record has no folders) keeps them.
+    #[test]
+    fn saving_other_settings_keeps_the_extra_folders() {
+        let path = std::env::temp_dir().join(format!("hal-proj-{}", uuid::Uuid::new_v4()));
+        set_project_folders(&path, vec!["/q/one".into()]).unwrap();
+        let renamed = ProjectSettings { name: Some("App".into()), ..ProjectSettings::default() };
+        set_project_settings(&path, renamed).unwrap();
+        let got = project_settings(&path);
+        assert_eq!(got.name.as_deref(), Some("App"));
+        assert_eq!(got.extra_folders, [PathBuf::from("/q/one")]);
+        // Clearing the rest keeps them too; clearing them is its own call.
+        set_project_settings(&path, ProjectSettings::default()).unwrap();
+        assert_eq!(project_folders(&path), [PathBuf::from("/q/one")]);
+        set_project_folders(&path, Vec::new()).unwrap();
+        assert_eq!(project_settings(&path), ProjectSettings::default());
+    }
+
+    #[test]
+    fn extra_folders_are_cleaned_and_kept_on_their_own() {
+        let mut map = BTreeMap::new();
+        let path = PathBuf::from("/nonexistent/hal-proj-folders");
+        let folders =
+            ["/q/one", " /q/two ", "/q/one", "relative", "", "/nonexistent/hal-proj-folders"];
+        set_project_settings_in(
+            &mut map,
+            &path,
+            ProjectSettings {
+                extra_folders: folders.iter().map(PathBuf::from).collect(),
+                ..ProjectSettings::default()
+            },
+        );
+        // No other setting, yet it's kept.
+        let got = project_settings_in(&map, &path);
+        assert_eq!(got.extra_folders, [PathBuf::from("/q/one"), PathBuf::from("/q/two")]);
+        // Saved and read back; an older file without them reads as none.
+        let json = serde_json::to_value(&got).unwrap();
+        assert_eq!(json, serde_json::json!({"extra_folders": ["/q/one", "/q/two"]}));
+        let older: ProjectSettings = serde_json::from_str(r#"{"name": "App"}"#).unwrap();
+        assert!(older.extra_folders.is_empty());
+        // Clearing them leaves nothing saved.
+        set_project_settings_in(&mut map, &path, ProjectSettings::default());
+        assert!(map.is_empty());
+    }
+
     #[test]
     fn project_settings_normalize_and_prune_empty() {
         let mut map = BTreeMap::new();
@@ -524,6 +607,7 @@ mod tests {
                 model: Some("hal.codex:gpt-5.4".into()),
                 effort: Some(" high ".into()),
                 auto_archive_hours: Some(u32::MAX),
+                extra_folders: Vec::new(),
             },
         );
         let got = project_settings_in(&map, &path);

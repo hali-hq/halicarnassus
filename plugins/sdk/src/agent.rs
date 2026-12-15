@@ -428,6 +428,11 @@ pub struct StartRequest {
     /// With `resume`: the last [`Event::SessionState`] you sent for that
     /// session. `None` from an app that doesn't keep it.
     pub session_state: Option<Value>,
+    /// More folders the agent may read and edit, beside `cwd`: its project's
+    /// extra folders (Settings → Projects) that are there. Give them to the
+    /// agent as your CLI can (Claude Code's `--add-dir`, say). Empty from an
+    /// app that doesn't send them.
+    pub dirs: Vec<String>,
 }
 
 impl Default for StartRequest {
@@ -446,6 +451,7 @@ impl Default for StartRequest {
             hal: HalTools::default(),
             account: None,
             session_state: None,
+            dirs: Vec::new(),
         }
     }
 }
@@ -462,7 +468,8 @@ persist!(StartRequest {
     env,
     hal,
     account,
-    session_state
+    session_state,
+    dirs
 });
 
 /// The app's own tools: give the agent what it can take.

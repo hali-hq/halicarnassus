@@ -1382,6 +1382,18 @@ impl Pane {
                     .tooltip(project.path.clone())
                     .on_click(action("pin", &project.path)),
             );
+            // Its extra folders (Settings → Projects), pinned the same way.
+            for folder in host::project_folders(&project.path) {
+                let current = self.saved.pinned.as_deref() == Some(folder.as_str());
+                let name = folder.rsplit('/').find(|s| !s.is_empty()).unwrap_or(&folder);
+                menu = menu.child(
+                    ui::menu_item(name)
+                        .icon("folder")
+                        .selected(current)
+                        .tooltip(folder.clone())
+                        .on_click(action("pin", &folder)),
+                );
+            }
         }
         if !self.worktrees.is_empty() {
             menu = menu.child(menu_heading("Worktrees"));

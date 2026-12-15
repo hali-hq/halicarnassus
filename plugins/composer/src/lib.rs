@@ -2124,9 +2124,14 @@ impl Composer {
         // title is in and git is done). A thread moved to an existing worktree
         // sends directly there without creating another one. A new thread on
         // another computer asks that computer to make it.
-        if self.worktree.default_new
-            && let Some(info) = host::thread(thread)
-            && can_start_new_worktree(&info)
+        let new_worktree = self.worktree.default_new
+            && host::thread(thread).is_some_and(|info| can_start_new_worktree(&info));
+        // A project with extra folders: the agent decides where, told so
+        // with the message.
+        let worktree_note =
+            new_worktree && !hal_sdk::workspace::extra_folders_of(thread).is_empty();
+        if new_worktree
+            && !worktree_note
             && let Err(err) = host::move_to_new_worktree(thread, &text)
         {
             host::log(&format!("couldn't start in a worktree: {err}"));
@@ -2143,10 +2148,22 @@ impl Composer {
         } else {
             self.pin_effort(thread);
         }
-        if queue {
+        // The note goes with the message, queued or not: a fresh thread is
+        // idle, so it's sent at once either way.
+        if worktree_note {
+            let meta = vec![(hal_sdk::workspace::WORKTREE_NOTE_META.to_owned(), String::new())];
+            host::send_with(
+                thread,
+                &text,
+                &attachments,
+                &SendOptions { meta, ..Default::default() },
+            );
+        } else if queue {
             host::queue_message(thread, &text, &attachments);
         } else {
             host::send(thread, &text, &attachments);
+        }
+        if !queue || worktree_note {
             // Scrolled up, the transcript would stay put: bring it down to
             // what was just sent, and follow the reply.
             host::call_plugin("hal.conversation", "follow", &[thread.to_owned()]);

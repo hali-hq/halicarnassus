@@ -3590,6 +3590,13 @@ pub struct Placed {
     project: PathBuf,
 }
 
+impl Placed {
+    /// Its project's folder, known or to be added.
+    pub fn project(&self) -> &Path {
+        &self.project
+    }
+}
+
 /// Where a new thread asked for in `path` goes, among `projects`
 /// ([`AppState::project_paths`]): the folder it runs in ([`live_folder`],
 /// falling back to the first project) and its project's folder

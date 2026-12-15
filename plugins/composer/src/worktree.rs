@@ -436,6 +436,15 @@ impl Composer {
         let items = current_rows.iter().enumerate().map(|(ix, row)| {
             let selected = self.is_worktree_row_selected(row, loc);
             let (glyph, label, detail, tip) = match row {
+                // A project with extra folders: the agent picks the repository.
+                Row::NewWorktree if !hal_sdk::workspace::extra_folders_of(thread).is_empty() => (
+                    "plus",
+                    "New worktree".to_owned(),
+                    "Agent decides".to_owned(),
+                    "This project has extra folders: on send, the agent is asked to make a \
+                     worktree where it needs one"
+                        .to_owned(),
+                ),
                 Row::NewWorktree => (
                     "plus",
                     "New worktree".to_owned(),

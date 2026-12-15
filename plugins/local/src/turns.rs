@@ -216,6 +216,8 @@ pub struct Sess {
     /// Messages that came while a turn ran: they join it at its next step.
     pub queued: Vec<String>,
     pub next_message: u64,
+    /// Its project's extra folders: inside, as its own folder is.
+    pub dirs: Vec<String>,
 }
 persist!(Sess {
     thread,
@@ -232,7 +234,8 @@ persist!(Sess {
     allowed,
     turn,
     queued,
-    next_message
+    next_message,
+    dirs
 });
 
 fn message(role: &str, content: &str) -> Value {
@@ -732,6 +735,7 @@ impl Sess {
                 || unprivate.is_some_and(|rest| crate::jobs::inside(rest, folder))
         };
         let known = within(&self.cwd)
+            || self.dirs.iter().any(|folder| within(folder))
             || env.known_folders().iter().any(|folder| within(folder))
             || roots.iter().any(|folder| within(folder));
         (!known).then(|| {
@@ -1009,6 +1013,7 @@ pub fn new_session(
         instructions: config.append_system_prompt.as_deref().map(own_instructions),
         parent_plugin,
         rules: config.hal.rules.clone(),
+        dirs: config.dirs.clone(),
         ..Sess::default()
     }
 }
@@ -1506,6 +1511,30 @@ data: [DONE]
         };
         let mut s = sess();
         s.send(&mut env, "a", "README?".into());
+        pump(&mut s, &mut env);
+        assert!(card(&env).is_none());
+        assert_eq!(env.ran.len(), 1);
+    }
+
+    #[test]
+    fn reads_in_the_projects_extra_folders_dont_ask() {
+        let read = || calling("read_file", r#"{\"path\":\"/q/notes.md\"}"#);
+        // Without the folder: outside.
+        let mut env = Fake { transport: Replay::new([read()]), ..Fake::default() };
+        let mut s = sess();
+        s.send(&mut env, "a", "Notes?".into());
+        pump(&mut s, &mut env);
+        assert!(card(&env).is_some());
+        // With it: inside.
+        let mut env = Fake {
+            transport: Replay::new([
+                read(),
+                Recording::ok(include_str!("../tests/recorded/text.sse")),
+            ]),
+            ..Fake::default()
+        };
+        let mut s = Sess { dirs: vec!["/q".into()], ..sess() };
+        s.send(&mut env, "a", "Notes?".into());
         pump(&mut s, &mut env);
         assert!(card(&env).is_none());
         assert_eq!(env.ran.len(), 1);

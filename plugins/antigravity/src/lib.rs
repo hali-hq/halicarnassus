@@ -1513,6 +1513,8 @@ impl Antigravity {
             .iter()
             .filter(|d| !d.is_empty())
             .chain(package)
+            // Its project's extra folders, for new and resumed sessions alike.
+            .chain(&config.dirs)
             .map(|d| string(d))
             .collect();
         let dirs = Value::Array(dirs);

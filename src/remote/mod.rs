@@ -4529,10 +4529,13 @@ fn start_new_thread(
         Place::Projectless => {
             let thread =
                 app_state::get(cx).update(cx, |s, cx| s.start_projectless_with(None, setup, cx));
-            return Ok(send_first(new, &thread, attachments, conn, device, cx));
+            return Ok(send_first(new, &thread, attachments, false, conn, device, cx));
         }
     };
-    let thread = match (folder.named, folder.auto_main) {
+    // A project with extra folders: the agent decides on a worktree.
+    let note = folder.auto_main.is_some()
+        && !crate::settings::project_folders(folder.placed.project()).is_empty();
+    let thread = match (folder.named, folder.auto_main.filter(|_| !note)) {
         (Some(named), _) => {
             let named = named?;
             app_state::get(cx).update(cx, |s, cx| s.start_in_worktree(named, None, setup, cx))?
@@ -4546,15 +4549,17 @@ fn start_new_thread(
         (None, None) => app_state::get(cx)
             .update(cx, |s, cx| s.start_thread_placed(folder.placed, None, setup, cx)),
     };
-    Ok(send_first(new, &thread, attachments, conn, device, cx))
+    Ok(send_first(new, &thread, attachments, note, conn, device, cx))
 }
 
 /// Puts a new thread on its account (its model's provider's), then sends
-/// its first message, if it has one.
+/// its first message, if it has one; with `worktree_note`, asking the agent
+/// to decide on a worktree (see [`crate::thread::WORKTREE_NOTE_META`]).
 fn send_first(
     new: &mut proto::NewThread,
     thread: &gpui::Entity<crate::thread::Thread>,
     attachments: Vec<crate::attachments::Attachment>,
+    worktree_note: bool,
     conn: u64,
     device: &str,
     cx: &mut App,
@@ -4563,7 +4568,10 @@ fn send_first(
         thread.update(cx, |t, cx| t.set_account(Some(account), cx));
     }
     if !new.prompt.trim().is_empty() || !attachments.is_empty() {
-        let envelope = from_device(device, granted(conn, cx).computer);
+        let mut envelope = from_device(device, granted(conn, cx).computer);
+        if worktree_note {
+            envelope.meta.insert(crate::thread::WORKTREE_NOTE_META.to_owned(), String::new());
+        }
         let prompt = std::mem::take(&mut new.prompt);
         thread.update(cx, |t, cx| t.send_with(prompt, attachments, envelope, cx));
     }

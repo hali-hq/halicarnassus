@@ -58,6 +58,9 @@ pub struct StartConfig {
     pub append_system_prompt: Option<String>,
     /// Extra environment for the agent (and so for its tools).
     pub env: Vec<(String, String)>,
+    /// More folders the agent may read and edit, beside `cwd` (its project's
+    /// extra folders that are there).
+    pub dirs: Vec<PathBuf>,
     /// What the agent gets of the app itself.
     pub hal: HalIntegration,
     /// The skills found for `cwd` (`crate::skills`), looked for just before
@@ -117,6 +120,11 @@ impl StartConfig {
             env: self.env.iter().cloned().collect(),
             account: self.account.clone(),
             session_state: self.session_state.clone(),
+            dirs: self
+                .dirs
+                .iter()
+                .map(|d| crate::plugins::paths::PluginPath::plugin_path(d.as_path()))
+                .collect(),
             hal: HalTools {
                 thread: self.hal.thread.clone(),
                 mcp: crate::plugins::skill::hal_mcp_server(&self.hal.thread),
@@ -245,6 +253,7 @@ mod tests {
             account: None,
             append_system_prompt: None,
             env: Vec::new(),
+            dirs: Vec::new(),
             hal: HalIntegration { thread: "t".into(), rules: Default::default() },
             skills: None,
         };
@@ -280,6 +289,7 @@ mod tests {
             account: None,
             append_system_prompt: None,
             env: Vec::new(),
+            dirs: Vec::new(),
             hal: HalIntegration { thread: "t".into(), rules: rules.clone() },
             skills: None,
         };

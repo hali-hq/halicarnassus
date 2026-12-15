@@ -56,6 +56,21 @@ fn project_of_thread(thread: &str) -> Option<String> {
     }
 }
 
+/// The extra folders of `thread`'s project (Settings → Projects): none for
+/// a thread on another computer or with no project. In such a project the
+/// agent, not the app, decides on a new worktree ([`WORKTREE_NOTE_META`]).
+pub fn extra_folders_of(thread: &str) -> Vec<String> {
+    if crate::is_remote(thread) {
+        return Vec::new();
+    }
+    project_of_thread(thread).map(|p| host::project_folders(&p)).unwrap_or_default()
+}
+
+/// Send-options meta for a first message that asks for a new worktree in a
+/// project with extra folders: the app makes none, and tells the agent the
+/// user wants one (the host adds that, out of sight).
+pub const WORKTREE_NOTE_META: &str = "hal.worktree-note";
+
 /// The layout publishes here its workspaces' ids, which stay the same
 /// across restarts, the one on screen first: one value, [`IDS_KEY`], a JSON
 /// array of numbers. A plugin that keeps a setting per workspace keys it by
