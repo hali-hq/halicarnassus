@@ -2,7 +2,8 @@
 
 Status: approved by the user (2026-12-14) after one design challenge. Stage 1 is #696, stage 2
 #697. Changes from draft 1 are listed at the end. On 2026-12-15 the user raised the size limit
-from 50 MB to 500 MB, with the file read straight into the rope.
+from 50 MB to 500 MB, with the file read straight into the rope, and the line limit from 16 KiB
+to 64 KiB (measured: frames stay near 6 ms; at 256 KiB some take 20 ms).
 
 ## Problem
 
@@ -36,8 +37,8 @@ Decided with the user:
    and the dot.
 
 A file is editable when it is 500 MB (524,288,000 bytes) or less, valid UTF-8, not binary, and
-has no line longer than 16 KiB. Others show read-only with today's keys, and the header says
-why ("Read-only: a line is longer than 16 KB"). Binary files keep today's notice.
+has no line longer than 64 KiB. Others show read-only with today's keys, and the header says
+why ("Read-only: a line is longer than 64 KB"). Binary files keep today's notice.
 
 What it must not do:
 
@@ -189,7 +190,7 @@ Undo history doesn't carry over.
 
 ```wit
 /// Let your file views of `handle` edit it (Mac only). Refused, with the reason, for files
-/// that aren't editable (over 500 MB, binary, not UTF-8, a line over 16 KiB).
+/// that aren't editable (over 500 MB, binary, not UTF-8, a line over 64 KiB).
 file-edit: func(handle: u32) -> result<_, string>;
 /// The draft of file `handle`'s path, if there is one.
 file-edit-state: func(handle: u32) -> option<file-edit-info>;

@@ -29,7 +29,7 @@ use super::disk::Stamp;
 /// times that in memory.
 pub const MAX_BYTES: u64 = 500 * 1024 * 1024;
 /// The longest line a file can have to be edited, without its line break.
-pub const MAX_LINE: u64 = 16 * 1024;
+pub const MAX_LINE: u64 = 64 * 1024;
 /// How far a file is looked at to tell whether it's binary (as
 /// `TextFile::open` does).
 const SNIFF: usize = 8 << 10;
@@ -42,7 +42,7 @@ const MERGE_PAUSE: Duration = Duration::from_secs(1);
 pub const TOO_BIG: &str = "it's over 500 MB";
 pub const BINARY: &str = "it's binary";
 pub const NOT_UTF8: &str = "it isn't UTF-8";
-pub const LONG_LINE: &str = "a line is longer than 16 KB";
+pub const LONG_LINE: &str = "a line is longer than 64 KB";
 
 /// A new state id, never used before in this run.
 pub fn new_state() -> u64 {
@@ -578,7 +578,7 @@ mod tests {
         big.extend("é".as_bytes());
         assert_eq!(read_bytes(&big, MAX).unwrap_err(), TOO_BIG);
         let line = "x".repeat(usize::try_from(MAX_LINE).unwrap());
-        assert!(read_bytes(format!("a\n{line}\nb").as_bytes(), MAX).is_ok(), "a 16 KiB line");
+        assert!(read_bytes(format!("a\n{line}\nb").as_bytes(), MAX).is_ok(), "a 64 KiB line");
         assert_eq!(read_bytes(format!("a\n{line}x\nb").as_bytes(), MAX).unwrap_err(), LONG_LINE);
         // The last line, without a line break, counts too.
         assert_eq!(read_bytes(format!("a\n{line}x").as_bytes(), MAX).unwrap_err(), LONG_LINE);

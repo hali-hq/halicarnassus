@@ -2333,6 +2333,18 @@ pub fn split_qualified(qualified: &str) -> Option<(&str, &str)> {
     qualified.rsplit_once('/')
 }
 
+/// Whether the running `plugin` scoped its command `name` to its views
+/// (`scope-commands`).
+pub fn is_scoped(plugin: &str, name: &str, cx: &App) -> bool {
+    cx.try_global::<PluginRegistry>().is_some_and(|registry| {
+        registry.entries.iter().any(|e| {
+            e.instance.is_some()
+                && e.id() == Some(plugin)
+                && e.scoped_commands.iter().any(|n| n == name)
+        })
+    })
+}
+
 pub fn instance(plugin_id: &str, cx: &App) -> Option<Rc<RefCell<Instance>>> {
     let registry = cx.try_global::<PluginRegistry>()?;
     registry.active(plugin_id, cx.global::<UiConfig>())?.instance.clone()

@@ -189,12 +189,11 @@ pub fn navigate_history(forward: bool, cx: &mut App) {
         let id = s.focused?;
         s.views.iter().find(|v| v.id == id).map(|v| v.plugin.to_string())
     });
-    if let Some(plugin) = focused_plugin {
-        let scoped_id = format!("{plugin}/{cmd}");
-        if cx.global::<PluginRegistry>().scoped_commands().contains(&scoped_id) {
-            registry::run_command(&scoped_id, cx);
-            return;
-        }
+    if let Some(plugin) = focused_plugin
+        && registry::is_scoped(&plugin, cmd, cx)
+    {
+        registry::run_command(&format!("{plugin}/{cmd}"), cx);
+        return;
     }
     let layout_plugin = registry::current_layout(cx)
         .and_then(|l| registry::split_qualified(&l).map(|(p, _)| p.to_owned()))

@@ -11349,8 +11349,11 @@ pub mod hal {
                 /// `pick-folder`: (token, paths). Empty if cancelled.
                 FilesPicked((_rt::String, _rt::Vec<_rt::String>)),
                 /// One of your contributed commands ran (keybinding or palette):
-                /// `view` is none. Run from a panel's menu in the mobile app, `view`
-                /// is that view (its `form-factor` says `phone`).
+                /// `view` is none, except for the keys of a command you scoped to
+                /// your views (`scope-commands`): then `view` is your view the key
+                /// went through, the one with the keyboard. Run from a panel's menu in
+                /// the mobile app, `view` is that view (its `form-factor` says
+                /// `phone`).
                 Command(_rt::String),
                 /// A `set-timer` fired.
                 Timer(_rt::String),
@@ -29236,9 +29239,10 @@ pub mod hal {
             /// views: their keys work only while one of your views has the keyboard,
             /// and there they win over another command with the same keys (⌘L can
             /// be Go to line in a file pane and focus the composer elsewhere). Other
-            /// commands work everywhere. Replaces the list you set before; set it in
-            /// `init` (it's forgotten when your plugin reloads). ⌘K still lists
-            /// them, and running one there is up to you.
+            /// commands work everywhere. Their keys send `ui-event::command` with
+            /// your view that has the keyboard. Replaces the list you set before; set
+            /// it in `init` (it's forgotten when your plugin reloads). ⌘K still lists
+            /// them, and running one there is up to you (no view comes with it).
             #[allow(async_fn_in_trait)]
             pub fn scope_commands(names: &[_rt::String]) -> () {
                 unsafe {
@@ -36703,7 +36707,7 @@ pub mod hal {
             /// the keyboard loads the file's text into a draft, shared by every
             /// handle and view of that file, kept until it's saved or discarded.
             /// Refused, with the reason, for files that aren't editable (over 500 MB,
-            /// binary, not UTF-8, a line over 16 KiB). While the file is still being
+            /// binary, not UTF-8, a line over 64 KiB). While the file is still being
             /// indexed, a long line or a bad byte may turn up later: you get
             /// `file-changed`, and calling this again says why.
             #[allow(async_fn_in_trait)]

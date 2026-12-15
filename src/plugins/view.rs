@@ -3997,6 +3997,29 @@ impl PluginView {
         self.selection.borrow_mut().dragging = false;
     }
 
+    /// The keys of a command its plugin scoped to its views
+    /// (`scope-commands`), pressed with the keyboard in this view or inside
+    /// it: the command hears this view. The host's focused view can be
+    /// another: a click on a button there doesn't move the keyboard (#704).
+    fn run_scoped_command(
+        &mut self,
+        action: &super::RunPluginCommand,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ours = registry::split_qualified(&action.id).filter(|(plugin, name)| {
+            *plugin == self.plugin && registry::is_scoped(plugin, name, cx)
+        });
+        let Some((plugin, name)) = ours else {
+            cx.propagate();
+            return;
+        };
+        let (plugin, event, info) =
+            (plugin.to_owned(), t::UiEvent::Command(name.to_owned()), self.info());
+        // Not while this view is being updated: the plugin's effects can reach it.
+        cx.defer(move |cx| registry::dispatch(&plugin, Some(&info), event, cx));
+    }
+
     fn copy_selection(&mut self, _: &text_input::Copy, _: &mut Window, cx: &mut Context<Self>) {
         // A page with the keyboard copies its own selection.
         #[cfg(target_os = "macos")]
@@ -4252,6 +4275,7 @@ impl Render for PluginView {
                     .on_mouse_down(MouseButton::Left, cx.listener(Self::selection_mouse_down))
             })
             .on_action(cx.listener(Self::copy_selection))
+            .on_action(cx.listener(Self::run_scoped_command))
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_move(cx.listener(Self::selection_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::selection_mouse_up))

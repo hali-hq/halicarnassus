@@ -522,7 +522,11 @@ impl Browser {
             UiEvent::Command(name) => {
                 if name == "new-page" {
                     self.new_page();
-                } else if let Some(id) = self.target_view() {
+                } else if let Some(id) = view
+                    .map(|v| v.id)
+                    .filter(|id| self.views.contains_key(id))
+                    .or_else(|| self.target_view())
+                {
                     self.run(&name, id);
                 }
             }
