@@ -309,7 +309,7 @@ jobs:
 
   windows:
     name: Windows x86_64
-    runs-on: windows-latest
+    runs-on: blacksmith-8vcpu-windows-2025 # Windows Server 2025 (8 vCPU, 28 GB)
     timeout-minutes: 90
     defaults:
       run:
