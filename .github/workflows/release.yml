@@ -83,6 +83,14 @@ jobs:
             . -> target
             plugins -> target
 
+      # GPUI pre-compiles its Metal shaders with `xcrun metal` + `metallib`.
+      # Install Xcode's Metal Toolchain component if the runner image omits it.
+      - name: Ensure Metal Toolchain
+        run: |
+          if ! xcrun -sdk macosx metal --version >/dev/null 2>&1; then
+            xcodebuild -downloadComponent MetalToolchain
+          fi
+
       # Compiles everything: dependencies' build scripts and proc macros run
       # here, in a job with no secrets and a read-only token. The signing key
       # only ever reaches the separate "macOS signing" job, on a fresh runner

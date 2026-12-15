@@ -22,9 +22,10 @@ path = "src/bin/hal/main.rs"
 # Pinned to a specific commit for reproducible builds — bump deliberately.
 gpui = { git = "https://github.com/zed-industries/gpui", rev = "5a8fc7705245321f2b099136710c4085c74b39ba" }
 # - `font-kit`: the macOS text system. Without it GPUI renders *no text at all*.
-# - `runtime_shaders`: compile Metal shaders at launch instead of build time, so
-#   we don't depend on Xcode's separately-downloaded Metal Toolchain component.
-gpui_platform = { git = "https://github.com/zed-industries/gpui", rev = "5a8fc7705245321f2b099136710c4085c74b39ba", features = ["font-kit", "runtime_shaders"] }
+# Metal shaders pre-compile at build time (requires Xcode's Metal Toolchain:
+# `xcodebuild -downloadComponent MetalToolchain`); enable `runtime-shaders`
+# below to compile them at launch instead.
+gpui_platform = { git = "https://github.com/zed-industries/gpui", rev = "5a8fc7705245321f2b099136710c4085c74b39ba", features = ["font-kit"] }
 
 anyhow = "1"
 base64 = "0.23"
@@ -188,6 +189,9 @@ dev-screenshot = ["window-capture"]
 # edits to render code are patched into the running app without a restart.
 # GPUI only enables it in debug builds, so it can't leak into release binaries.
 hot-reload = ["gpui/hot-reload", "dep:env_logger"]
+# Compile GPUI's Metal shaders at launch instead of build time, for macOS
+# machines without Xcode's Metal Toolchain component installed.
+runtime-shaders = ["gpui_platform/runtime_shaders"]
 
 [profile.dev]
 # GPUI is slow unoptimized; optimize dependencies but keep our crate fast to build.

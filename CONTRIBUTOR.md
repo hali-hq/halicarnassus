@@ -110,7 +110,7 @@ plugins/
 
 ### Requirements
 
-- macOS (Apple Silicon) with Xcode installed
+- macOS (Apple Silicon) with Xcode and its Metal Toolchain installed (`xcodebuild -downloadComponent MetalToolchain`; or pass `--features runtime-shaders` to compile Metal shaders at launch)
 - Rust 1.100+ with the WebAssembly target (`rustup target add wasm32-wasip2`)
 - At least one agent provider (e.g., Claude Code on `PATH` or `CLAUDE_BIN=/path/to/claude`, Codex, Antigravity, or Ollama)
 
@@ -194,7 +194,7 @@ Things to know:
 ### Notes
 
 - GPUI is pinned to a Zed `main` commit in `Cargo.toml`; bump `rev` deliberately.
-- `gpui_platform` requires `font-kit` on macOS; `runtime_shaders` avoids needing Xcode's separate Metal toolchain.
+- `gpui_platform` requires `font-kit` on macOS; Metal shaders pre-compile at build time by default (use `--features runtime-shaders` to compile at launch without Xcode's Metal Toolchain).
 - After editing `plugins/sdk/wit/halicarnassus.wit`, regenerate SDK bindings with:
   ```sh
   cargo run --manifest-path plugins/sdk/gen/Cargo.toml
