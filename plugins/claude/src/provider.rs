@@ -91,7 +91,13 @@ fi
 /// (`$2`), then drops both arguments.
 const PROFILE: &str = r#"case "$1" in
   "") ;;
-  "~/"*) export CLAUDE_CONFIG_DIR="$HOME/${1#\~/}" ;;
+  "~/"*)
+    case ${USERPROFILE:-} in
+      [A-Za-z]:*) h=$USERPROFILE ;;
+      *) h=$HOME ;;
+    esac
+    export CLAUDE_CONFIG_DIR="$h/${1#\~/}"
+    ;;
   *) export CLAUDE_CONFIG_DIR="$1" ;;
 esac
 if [ "$2" = on ]; then export ENABLE_PROMPT_CACHING_1H=1; else unset ENABLE_PROMPT_CACHING_1H; fi
@@ -665,6 +671,7 @@ mod tests {
                 .args(&cmd[1..])
                 .env("CLAUDE_BIN", "/bin/sh")
                 .env("HOME", "/test home")
+                .env_remove("USERPROFILE")
                 .env("CLAUDE_CONFIG_DIR", "/old")
                 .env("ENABLE_PROMPT_CACHING_1H", "bad")
                 .output()
@@ -680,6 +687,30 @@ mod tests {
         );
         assert_eq!(run("~/other dir", true), "/test home/other dir|1|$HOME/test ; x");
         assert_eq!(run("", true), "/old|1|$HOME/test ; x");
+
+        // On Windows a drive-letter `USERPROFILE` wins over MSYS2's `$HOME`
+        // for `~/…`; on Unix (e.g. WSL with `USERPROFILE=/mnt/c/…`) `$HOME`
+        // still wins, matching `host::home_dir()`.
+        let run_home = |home: &str, userprofile: &str| {
+            let cmd = command_with_prefs(
+                ["-c", r#"printf '%s' "$CLAUDE_CONFIG_DIR""#, "probe"].map(str::to_owned).into(),
+                "~/.claude-work".into(),
+                false,
+                ("", "", ""),
+                "",
+            );
+            let result = std::process::Command::new(&cmd[0])
+                .args(&cmd[1..])
+                .env("CLAUDE_BIN", "/bin/sh")
+                .env("HOME", home)
+                .env("USERPROFILE", userprofile)
+                .output()
+                .unwrap();
+            assert!(result.status.success());
+            String::from_utf8(result.stdout).unwrap()
+        };
+        assert_eq!(run_home("/c/Users/Other", r"C:\Users\Ada"), r"C:\Users\Ada/.claude-work");
+        assert_eq!(run_home("/home/ada", "/mnt/c/Users/Ada"), "/home/ada/.claude-work");
     }
 
     /// A fresh folder, by its real path (the trust check resolves links).

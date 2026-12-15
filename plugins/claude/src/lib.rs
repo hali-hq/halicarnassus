@@ -228,12 +228,15 @@ fn config_dir(dir: &str, config: &StartRequest, home: &str) -> String {
         .or(recorded)
         .or_else(|| config.env.get("CLAUDE_CONFIG_DIR").map(String::as_str))
         .unwrap_or("~/.claude");
-    match dir.strip_prefix('~') {
+    let windows = hal_sdk::path::is_windows(home);
+    let dir = if windows { session_copy::normalize_windows(dir) } else { dir.to_owned() };
+    let home = if windows { session_copy::normalize_windows(home) } else { home.to_owned() };
+    let home = home.trim_end_matches('/');
+    let expanded = match dir.strip_prefix('~') {
         Some(rest) if rest.is_empty() || rest.starts_with('/') => format!("{home}{rest}"),
-        _ => dir.to_owned(),
-    }
-    .trim_end_matches('/')
-    .to_owned()
+        _ => dir,
+    };
+    expanded.trim_end_matches('/').to_owned()
 }
 
 /// Flags for a Claude stream-json session.
@@ -1529,6 +1532,19 @@ mod tests {
         config.session_state = Value::parse(r#"{"config_dir":"/Users/me/.claude-a"}"#);
         assert_eq!(config_dir("", &config, "/Users/me"), "/Users/me/.claude-a");
         assert_eq!(config_dir("/b", &config, "/Users/me"), "/b");
+
+        // Windows: backslashes, lowercase drives and MSYS2 `/c/…` paths
+        // recorded by an earlier build normalize to `C:/…`.
+        let mut win = StartRequest::default();
+        assert_eq!(config_dir("", &win, "C:/Users/Ada"), "C:/Users/Ada/.claude");
+        assert_eq!(
+            config_dir(r"~\.claude-work\", &win, "C:/Users/Ada"),
+            "C:/Users/Ada/.claude-work"
+        );
+        win.session_state = Value::parse(r#"{"config_dir":"/c/Users/Ada/.claude"}"#);
+        assert_eq!(config_dir("", &win, "C:/Users/Ada"), "C:/Users/Ada/.claude");
+        win.session_state = Value::parse(r#"{"config_dir":"C:\\Users\\Ada\\.claude-old\\"}"#);
+        assert_eq!(config_dir("", &win, "C:/Users/Ada"), "C:/Users/Ada/.claude-old");
     }
 
     /// Tool results while a read is under way ask for one more; a new
