@@ -777,6 +777,16 @@ fn a_models_modes_reach_the_phone() {
     assert_eq!(modes, [vec![PermissionMode::FullAccess], vec![]]);
 }
 
+/// A provider's icon name reaches the phone, a plugin's own too; an older
+/// Mac's model names none (the picker draws `bot`).
+#[test]
+fn a_models_icon_reaches_the_phone() {
+    let pi = proto::Model { icon: Some("hal.pi/pi".into()), ..model("hal.pi:or/m", "Pi", false) };
+    let listed = models_by_account(vec![pi, model("hal.codex:gpt", "Codex", false)], Vec::new());
+    let icons: Vec<_> = listed.iter().map(|m| m.icon.as_deref()).collect();
+    assert_eq!(icons, [Some("hal.pi/pi"), None]);
+}
+
 #[test]
 fn claude_models_are_listed_once_per_account_the_default_first() {
     let models =

@@ -116,6 +116,12 @@ func byProvider(_ models: [ModelInfo]) -> [(provider: String, models: [ModelInfo
     return out
 }
 
+/// The icon a provider heading shows: its models' provider's, else the
+/// neutral `bot` (an older Mac).
+func providerIcon(_ models: [ModelInfo]) -> String {
+    models.lazy.compactMap(\.icon).first ?? "bot"
+}
+
 /// Calm until auto-compaction (or the limit) gets close, as on the desktop.
 private func levelColor(_ level: ContextLevel) -> Color {
     switch level {
@@ -301,6 +307,9 @@ struct ModelSheet: View {
     /// Asking whether to hand the thread over: shown instead of the list.
     var handover: HandoverQuestion?
 
+    /// Draws each provider heading's icon; none: no icons.
+    @Environment(\.halMachine) private var machine
+
     /// VoiceOver's place: the heading of whichever the sheet shows.
     @AccessibilityFocusState private var headingFocused: Bool
     /// How tall the question is with nothing in its way: the sheet's height while it asks.
@@ -381,12 +390,20 @@ struct ModelSheet: View {
                         let groups = byProvider(models)
                         ForEach(groups, id: \.provider) { group in
                             if groups.count > 1 {
-                                Text(group.provider)
-                                    .font(.subheadline.weight(.medium))
-                                    .foregroundStyle(HalColors.textFaint)
-                                    .padding(.leading, 4)
-                                    .padding(.top, 8)
-                                    .padding(.bottom, 4)
+                                HStack(spacing: 6) {
+                                    if let machine {
+                                        MacIcon(
+                                            machine: machine, name: providerIcon(group.models), size: 14,
+                                            tint: HalColors.textFaint, bot: true)
+                                            .accessibilityHidden(true)
+                                    }
+                                    Text(group.provider)
+                                        .font(.subheadline.weight(.medium))
+                                        .foregroundStyle(HalColors.textFaint)
+                                }
+                                .padding(.leading, 4)
+                                .padding(.top, 8)
+                                .padding(.bottom, 4)
                             }
                             ForEach(group.models, id: \.value) { model in
                                 let isSelected = selected(model)

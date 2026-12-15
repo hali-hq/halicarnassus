@@ -394,6 +394,7 @@ fun NewThreadScreen(
             onModel = vm::chooseModel,
             onEffort = vm::chooseEffort,
             onDismiss = { vm.sheet = null },
+            machine = machine,
         )
         NewThreadSheet.Mode -> PermissionModeSheet(
             mode = vm.mode,

@@ -136,4 +136,12 @@ class ComposerMetaTest {
         val groups = byProvider(listOf(routed, onWork, model("x", "Codex")))
         assertEquals(listOf("Pi · OpenRouter", "Pi · Work · Local", "Codex"), groups.map { it.first })
     }
+
+    @Test
+    fun aProviderHeadingShowsItsIconElseBot() {
+        val pi = model("hal.pi:openrouter/m", "Pi").copy(icon = "hal.pi/pi")
+        assertEquals("hal.pi/pi", providerIcon(listOf(pi)))
+        // An older Mac names none.
+        assertEquals("bot", providerIcon(listOf(model("x", "Codex"))))
+    }
 }

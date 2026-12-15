@@ -1423,6 +1423,25 @@ pub fn icon(name: &str) -> Option<VectorScene> {
             VectorShape::Circle(VectorCircle { x: 9.0, y: 9.0, radius: 2.0, paint: stroke() }),
             line(&[(21.0, 15.0), (16.0, 10.0), (5.0, 21.0)]),
         ],
+        // The generic icon, for a plugin icon the Mac doesn't have.
+        "tool" => vec![
+            line(&[(14.0, 6.0), (18.0, 2.0), (22.0, 6.0), (18.0, 10.0), (14.0, 6.0)]),
+            line(&[(14.0, 6.0), (3.0, 17.0), (7.0, 21.0), (18.0, 10.0)]),
+        ],
+        "bot" => vec![
+            rect(4.0, 8.0, 16.0, 12.0, 2.0),
+            line(&[(12.0, 8.0), (12.0, 4.0)]),
+            line(&[(9.0, 13.0), (9.0, 15.0)]),
+            line(&[(15.0, 13.0), (15.0, 15.0)]),
+        ],
+        // A plugin's own (`register-icon`), as the Pi plugin registers: a π.
+        "hal.pi/pi" => vec![
+            line(&[(4.0, 7.0), (20.0, 7.0)]),
+            line(&[(9.0, 7.0), (7.0, 19.0)]),
+            line(&[(15.0, 7.0), (15.0, 17.0), (18.0, 19.0)]),
+        ],
+        // Another plugin's name: a Mac without that plugin draws the generic one.
+        name if name.contains('/') => return icon("tool"),
         _ => return None,
     };
     Some(VectorScene { width: 24.0, height: 24.0, fit: VectorFit::Contain, shapes })

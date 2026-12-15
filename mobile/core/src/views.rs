@@ -486,6 +486,11 @@ pub struct ModelInfo {
     /// every mode. Defaults to empty in Kotlin and Swift.
     #[uniffi(default = [])]
     pub modes: Vec<PermissionMode>,
+    /// Its provider's icon name, built-in or a plugin's own
+    /// (`HalClient::icon` draws either). `None` (from an older Mac too):
+    /// the neutral `bot`. Defaults to `None` in Kotlin and Swift.
+    #[uniffi(default = None)]
+    pub icon: Option<String>,
 }
 
 impl From<proto::Model> for ModelInfo {
@@ -499,6 +504,7 @@ impl From<proto::Model> for ModelInfo {
             account: None,
             group: m.group,
             modes: m.modes.into_iter().filter_map(PermissionMode::from_wire).collect(),
+            icon: m.icon,
         }
     }
 }

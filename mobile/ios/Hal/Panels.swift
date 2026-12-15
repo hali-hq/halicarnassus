@@ -343,16 +343,48 @@ struct PanelIcon: View {
     var tint: Color = HalColors.textMuted
 
     var body: some View {
-        if let name = panel?.icon,
+        MacIcon(machine: machine, name: panel?.icon, size: size, tint: tint)
+    }
+}
+
+/// An icon from the Mac by name (built-in or a plugin's own), else the
+/// fallback: the panel grid, or a bot for a provider.
+struct MacIcon: View {
+    let machine: Machine
+    let name: String?
+    var size: CGFloat = 17
+    var tint: Color = HalColors.textMuted
+    var bot = false
+
+    var body: some View {
+        if let name,
             let scene = machine.plugins.icon(name, connected: machine.connection.isConnected).scene
         {
             SceneCanvas(scene: scene, tint: tint, interactive: false).frame(width: size, height: size)
+        } else if bot {
+            BotGlyph().stroke(tint, style: StrokeStyle(lineWidth: max(1, size / 12), lineCap: .round, lineJoin: .round))
+                .frame(width: size, height: size)
         } else {
             Image(systemName: "square.grid.2x2")
                 .font(.system(size: size * 0.9))
                 .foregroundStyle(tint)
                 .frame(width: size, height: size)
         }
+    }
+}
+
+/// The Mac's `bot` icon (a head with an antenna and two eyes), for when it
+/// hasn't come (offline, or not yet): SF Symbols has no robot.
+struct BotGlyph: Shape {
+    func path(in rect: CGRect) -> Path {
+        let u = min(rect.width, rect.height) / 24
+        let at = { (x: CGFloat, y: CGFloat) in CGPoint(x: rect.minX + x * u, y: rect.minY + y * u) }
+        var path = Path(roundedRect: CGRect(origin: at(4, 8), size: CGSize(width: 16 * u, height: 12 * u)), cornerRadius: 2 * u)
+        for (from, to) in [((12, 8), (12, 4)), ((9, 13), (9, 15)), ((15, 13), (15, 15))] as [((CGFloat, CGFloat), (CGFloat, CGFloat))] {
+            path.move(to: at(from.0, from.1))
+            path.addLine(to: at(to.0, to.1))
+        }
+        return path
     }
 }
 

@@ -284,6 +284,21 @@ fn hal_call_rows_follow_the_macs_plugin_names() {
     assert!(s.take_phone_changes().transcripts.is_empty());
 }
 
+/// New plugin names tell the apps to ask again for plugin icons (a plugin
+/// with no phone panels changes no catalog when it loads), once.
+#[test]
+fn new_plugin_names_ask_for_plugin_icons_again() {
+    let mut s = session();
+    let mut mac = connected(&mut s);
+    let _ = s.take_phone_changes();
+    let plugins = vec![proto::PluginName { id: "hal.pi".into(), name: "Pi".into() }];
+    mac.event(&mut s, Event::Plugins { plugins: plugins.clone() });
+    assert!(s.take_phone_changes().plugins_changed);
+    assert!(!s.take_phone_changes().plugins_changed, "once");
+    mac.event(&mut s, Event::Plugins { plugins });
+    assert!(!s.take_phone_changes().plugins_changed, "the same names");
+}
+
 fn op_send(op: &str, text: String) -> Request {
     Request::Send {
         mentions: Vec::new(),

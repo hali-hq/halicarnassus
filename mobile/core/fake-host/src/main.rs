@@ -2382,6 +2382,10 @@ fn request_ready(world: &Shared, conn: u64, request: Request) -> (ReplyResult, b
             }
             Err(e) => err(&e),
         },
+        // An older Mac draws no plugin's own icon: the generic one.
+        Request::Icon { name } if OLD_MAC.load(Ordering::Relaxed) && name.contains('/') => {
+            ok(Response::Icon { scene: views::icon("tool") })
+        }
         Request::Icon { name } => ok(Response::Icon { scene: views::icon(&name) }),
         Request::ViewInput { view, input, text, cursor: _, seq, reset, event } => {
             let edit = views::Edit { input: &input, text: &text, seq, reset, event };
@@ -2503,7 +2507,15 @@ fn models() -> Vec<Model> {
         model("hal.claude:haiku", "Haiku 5.5", "Claude Code", &[], false),
         // Only the Local account offers it, and it goes by its id.
         model("hal.claude:qwen3:8b", "qwen3:8b", "Claude Code", &[], false),
-        model("hal.codex:gpt", "GPT-5.5", "Codex", &["low", "medium", "high"], false),
+        Model {
+            icon: Some("terminal".into()),
+            ..model("hal.codex:gpt", "GPT-5.5", "Codex", &["low", "medium", "high"], false)
+        },
+        // A plugin provider with its own icon (`register-icon`).
+        Model {
+            icon: Some("hal.pi/pi".into()),
+            ..model("hal.pi:openrouter/kimi", "Kimi K3", "Pi", &[], false)
+        },
     ]
 }
 

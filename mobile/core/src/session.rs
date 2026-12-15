@@ -204,6 +204,11 @@ pub struct Changes {
     /// them after `transcripts`.
     #[uniffi(default = [])]
     pub details: Vec<DetailUpdate>,
+    /// The Mac's plugins changed (they finished loading after a restart, or
+    /// one was added, updated or removed): ask again for the plugin icons
+    /// (`"<plugin id>/<name>"`) shown. Defaults to false in Kotlin and Swift.
+    #[uniffi(default = false)]
+    pub plugins_changed: bool,
 }
 
 /// A message or new thread not answered yet ([`Changes::held`]).
@@ -251,6 +256,8 @@ pub(crate) struct Phone {
     /// A web page a tap opened, and whether the plugin asked for the browser.
     open_url: Option<(String, bool)>,
     terminals: Vec<TerminalChanged>,
+    /// The Mac's plugins changed since the app last took changes.
+    plugins_changed: bool,
 }
 
 /// Replies: which code blocks plugins draw changes how they read.
@@ -346,6 +353,9 @@ impl Extension for Phone {
     fn plugins_changed(&mut self, out: &mut ExtOut) {
         // Their `hal call` rows name plugins: draw those again.
         out.redraw(is_hal_call);
+        // A plugin without phone panels changes no catalog: its icons
+        // follow its name.
+        self.plugins_changed = true;
     }
 
     /// Only mounts are tagged (by view): an error ends the view.
@@ -554,6 +564,7 @@ impl PhoneSession for Session {
             terminals: std::mem::take(&mut phone.terminals),
             held: changes.held.map(|ops| ops.into_iter().map(HeldOp::from).collect()),
             details: changes.details.into_iter().filter_map(DetailUpdate::from_client).collect(),
+            plugins_changed: std::mem::take(&mut phone.plugins_changed),
         };
         RawChanges {
             changes: phone_changes,

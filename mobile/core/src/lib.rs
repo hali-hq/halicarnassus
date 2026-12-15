@@ -844,9 +844,11 @@ impl HalClient {
         self.run(|s| s.set_theme(ui_tree::Theme::new(tokens, dark)));
     }
 
-    /// A built-in icon as a scene, drawn in [`UiColor::Current`]: tint it
-    /// with the text color where it's shown. `None` for a name the Mac
-    /// doesn't know, or an older Mac. Kept for the Mac's version.
+    /// An icon as a scene, drawn in [`UiColor::Current`]: tint it with the
+    /// text color where it's shown. `None` for a name the Mac doesn't know,
+    /// or an older Mac. A built-in one is kept for the Mac's version; a
+    /// plugin's own (`"<plugin id>/<name>"`) is asked for every time, so ask
+    /// again after a reconnect or a catalog change to see a new one.
     pub async fn icon(&self, name: String) -> Option<UiScene> {
         let key = format!("icon/{name}");
         let held = {

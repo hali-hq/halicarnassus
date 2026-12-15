@@ -33,6 +33,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.outlined.Check
+import androidx.compose.material.icons.outlined.SmartToy
 import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -73,6 +74,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.halicarnassus.android.R
+import com.halicarnassus.android.data.Machine
 import com.halicarnassus.core.ContextInfo
 import com.halicarnassus.core.AccountInfo
 import com.halicarnassus.core.ContextLevel
@@ -157,6 +159,9 @@ fun needsHandover(thread: ThreadInfo, model: ModelInfo): Boolean {
  */
 fun byProvider(models: List<ModelInfo>): List<Pair<String, List<ModelInfo>>> =
     models.groupBy { m -> listOfNotNull(m.provider, m.account?.name, m.group).joinToString(" · ") }.toList()
+
+/** The icon a provider heading shows: its models' provider's, else the neutral `bot` (an older Mac). */
+fun providerIcon(models: List<ModelInfo>): String = models.firstNotNullOfOrNull { it.icon } ?: "bot"
 
 // ---- Colors -----------------------------------------------------------------------
 
@@ -420,6 +425,7 @@ fun ModelSheet(
     handingOver: Boolean = false,
     onHandover: () -> Unit = {},
     onCancelHandover: () -> Unit = {},
+    machine: Machine? = null,
 ) = ModelSheet(
     selected = { isCurrentModel(thread, it) },
     moving = handover?.takeIf { movesAccount(thread, it.model) }?.let { if (thread.running) Moving.Running else Moving.Idle },
@@ -436,6 +442,7 @@ fun ModelSheet(
     handingOver = handingOver,
     onHandover = onHandover,
     onCancelHandover = onCancelHandover,
+    machine = machine,
 )
 
 /**
@@ -462,6 +469,8 @@ fun ModelSheet(
     onHandover: () -> Unit = {},
     onCancelHandover: () -> Unit = {},
     moving: Moving? = null,
+    /** Draws each provider heading's icon; none: no icons. */
+    machine: Machine? = null,
 ) {
     val colors = HalTheme.colors
     val view = LocalView.current
@@ -556,12 +565,26 @@ fun ModelSheet(
                 Column(Modifier.selectableGroup()) {
                     groups.forEach { (provider, list) ->
                         if (groups.size > 1) {
-                            Text(
-                                provider,
-                                style = MaterialTheme.typography.labelLarge,
-                                color = colors.textFaint,
-                                modifier = Modifier.padding(start = 4.dp, top = 8.dp, bottom = 4.dp),
-                            )
+                            Row(
+                                Modifier.padding(start = 4.dp, top = 8.dp, bottom = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                if (machine != null) {
+                                    PanelIcon(
+                                        machine,
+                                        providerIcon(list),
+                                        tint = colors.textFaint,
+                                        size = 14.dp,
+                                        fallback = Icons.Outlined.SmartToy,
+                                    )
+                                }
+                                Text(
+                                    provider,
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = colors.textFaint,
+                                )
+                            }
                         }
                         list.forEach { m ->
                             val isSelected = selected(m)

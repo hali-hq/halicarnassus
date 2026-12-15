@@ -62,7 +62,8 @@ final class PluginStore {
     /// Scene keys, the longest-arrived first.
     private var sceneOrder: [String] = []
     private var icons: [String: SceneBox] = [:]
-    private var loadingIcons: Set<String> = []
+    /// Which icon fetches are in flight, and which to ask again when they land.
+    private var iconFetches = IconFetches()
     private var disposed = false
     /// Scenes kept before ones no tree names are dropped.
     private let maxScenes = 64
@@ -86,20 +87,39 @@ final class PluginStore {
         return box
     }
 
-    /// A built-in icon's scene box, fetched once while connected.
+    /// An icon's scene box, fetched once while connected.
     func icon(_ name: String, connected: Bool) -> SceneBox {
         let box = icons[name] ?? SceneBox()
         icons[name] = box
-        if box.scene == nil && connected && !disposed && loadingIcons.insert(name).inserted {
-            let client = client
-            Task { @MainActor [weak self] in
-                let scene = await Task.detached { await client.icon(name: name) }.value
-                guard let self, !self.disposed else { return }
-                self.loadingIcons.remove(name)
-                if let scene { box.scene = scene }
-            }
-        }
+        if box.scene == nil && connected { fetchIcon(name, into: box) }
         return box
+    }
+
+    /// Ask again for every plugin icon held (`<plugin id>/<name>`): the Mac
+    /// answers what the plugin registers now (or the generic icon while it's
+    /// still loading). The old scene stays until the answer.
+    func refetchPluginIcons() {
+        for (name, box) in icons where name.contains("/") { fetchIcon(name, into: box, refetch: true) }
+    }
+
+    /// The connection came back: no fetch is in flight any more.
+    func reconnected() {
+        iconFetches = IconFetches()
+    }
+
+    /// The plugin icons held, for tests.
+    var pluginIconNames: [String] { icons.keys.filter { $0.contains("/") }.sorted() }
+
+    private func fetchIcon(_ name: String, into box: SceneBox, refetch: Bool = false) {
+        guard !disposed, iconFetches.start(name, refetch: refetch) else { return }
+        let client = client
+        Task { @MainActor [weak self] in
+            let scene = await Task.detached { await client.icon(name: name) }.value
+            guard let self, !self.disposed else { return }
+            // None (the connection dropped): the old scene stays.
+            if let scene { box.scene = scene }
+            if self.iconFetches.finish(name) { self.fetchIcon(name, into: box) }
+        }
     }
 
     func mountView(
@@ -266,5 +286,25 @@ final class PluginStore {
         views.removeAll()
         scenes.removeAll()
         icons.removeAll()
+    }
+}
+
+/// Icon fetches in flight. A refetch of one still in flight is marked, and
+/// asked again when it lands: its answer may be from before the change.
+struct IconFetches {
+    private var loading: Set<String> = []
+    private var stale: Set<String> = []
+
+    /// Whether to fetch `name` now.
+    mutating func start(_ name: String, refetch: Bool) -> Bool {
+        if loading.insert(name).inserted { return true }
+        if refetch { stale.insert(name) }
+        return false
+    }
+
+    /// A fetch of `name` landed: true when it should be asked again.
+    mutating func finish(_ name: String) -> Bool {
+        loading.remove(name)
+        return stale.remove(name) != nil
     }
 }

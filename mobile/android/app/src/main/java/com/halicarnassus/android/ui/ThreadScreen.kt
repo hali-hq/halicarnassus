@@ -628,6 +628,7 @@ fun ThreadScreen(
                 handingOver = vm.handingOver,
                 onHandover = vm::confirmHandover,
                 onCancelHandover = vm::cancelHandover,
+                machine = machine,
                 onEffort = vm::setEffort,
                 onDismiss = vm::closeSheet,
             )

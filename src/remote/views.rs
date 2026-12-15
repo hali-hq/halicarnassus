@@ -2887,11 +2887,9 @@ const DRAWER_POINT: &str = "hal.conversation/drawer";
 
 /// A built-in icon as a vector scene (`Request::Icon`), its strokes and
 /// fills in the text color (`current`). Parses the SVG the first time a name
-/// is asked for: not on the main thread.
+/// is asked for: not on the main thread. A plugin's own icon goes through
+/// [`plugin_icon`].
 pub fn icon(name: &str) -> Option<wire::VectorScene> {
-    // A plugin's own icon ("<plugin id>/<name>") doesn't go to phones yet
-    // (#687): they get the generic one, as for a built-in name they lack.
-    let name = if name.contains('/') { "tool" } else { name };
     static ICONS: Mutex<Option<HashMap<String, wire::VectorScene>>> = Mutex::new(None);
     let cached = |icons: &mut Option<HashMap<String, wire::VectorScene>>| {
         icons.get_or_insert_with(HashMap::new).get(name).cloned()
@@ -2909,14 +2907,51 @@ pub fn icon(name: &str) -> Option<wire::VectorScene> {
     Some(scene)
 }
 
+/// A plugin's own icon (`"<plugin id>/<name>"`, `register-icon`) as a
+/// vector scene, from the `svg` its serving instance registered
+/// (`registry::icon`, read on the main thread), else the generic `tool`
+/// one, as desktop draws. Kept by content, never by name, so a new build's
+/// icon shows on the next ask. Not on the main thread.
+pub fn plugin_icon(svg: Option<&[u8]>) -> Option<wire::VectorScene> {
+    use std::hash::{Hash as _, Hasher as _};
+    static SCENES: Mutex<Option<HashMap<u64, wire::VectorScene>>> = Mutex::new(None);
+    let Some(svg) = svg else { return icon("tool") };
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    svg.hash(&mut hasher);
+    let key = hasher.finish();
+    let held = SCENES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()
+        .and_then(|scenes| scenes.get(&key).cloned());
+    if let Some(scene) = held {
+        return Some(scene);
+    }
+    let Some(scene) = svg_scene(svg) else { return icon("tool") };
+    let mut held = SCENES.lock().unwrap_or_else(PoisonError::into_inner);
+    let scenes = held.get_or_insert_with(HashMap::new);
+    // Plugins register a few each: bounded whatever they do.
+    if scenes.len() >= 64 {
+        scenes.clear();
+    }
+    scenes.insert(key, scene.clone());
+    std::mem::drop(held);
+    Some(scene)
+}
+
 fn icon_scene(name: &str) -> Option<wire::VectorScene> {
     use gpui::AssetSource as _;
-    use resvg::usvg::{self, tiny_skia_path::PathSegment};
-    if name.len() > 64 {
+    if name.len() > 64 || name.contains('/') {
         return None;
     }
     let svg = crate::ui::icons::Assets.load(&format!("icons/{name}.svg")).ok().flatten()?;
-    let tree = usvg::Tree::from_data(&svg, &usvg::Options::default()).ok()?;
+    svg_scene(&svg)
+}
+
+/// An SVG as a scene the size it says, every stroke and fill in `current`.
+fn svg_scene(svg: &[u8]) -> Option<wire::VectorScene> {
+    use resvg::usvg::{self, tiny_skia_path::PathSegment};
+    let tree = usvg::Tree::from_data(svg, &usvg::Options::default()).ok()?;
     let current = || wire::Color::Token("current".into());
     let mut shapes = Vec::new();
     let mut stack = vec![tree.root()];
@@ -2930,11 +2965,14 @@ fn icon_scene(name: &str) -> Option<wire::VectorScene> {
                 usvg::Node::Path(path) => path,
                 usvg::Node::Image(_) | usvg::Node::Text(_) => continue,
             };
-            let Some(data) = path.data().clone().transform(path.abs_transform()) else { continue };
+            let at = path.abs_transform();
+            let Some(data) = path.data().clone().transform(at) else { continue };
+            // Strokes scale with the path (a viewBox other than its size).
+            let scale = (at.sx * at.sy - at.kx * at.ky).abs().sqrt();
             let paint = wire::VectorPaint {
                 fill: path.fill().map(|_| current()),
                 stroke: path.stroke().map(|_| current()),
-                stroke_width: path.stroke().map_or(0., |s| s.width().get()),
+                stroke_width: path.stroke().map_or(0., |s| s.width().get() * scale),
                 dash: None,
             };
             // One path per subpath: the protocol's paths start once.
@@ -2995,7 +3033,13 @@ fn icon_scene(name: &str) -> Option<wire::VectorScene> {
             flush(&mut open, &mut shapes);
         }
     }
-    Some(wire::VectorScene { width: 24., height: 24., fit: wire::VectorFit::Contain, shapes })
+    let size = tree.size();
+    Some(wire::VectorScene {
+        width: size.width(),
+        height: size.height(),
+        fit: wire::VectorFit::Contain,
+        shapes,
+    })
 }
 
 /// For tests elsewhere: a view `handle` of connection `conn` (a desktop

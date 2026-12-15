@@ -146,6 +146,9 @@ internal class MachineCaches(
 ) {
     val loadingIcons = HashSet<String>()
 
+    /** Icons asked for again while a fetch was in flight: fetched once more when it lands. */
+    private val staleIcons = HashSet<String>()
+
     private val _scenes = MutableStateFlow<Map<String, SceneData>>(emptyMap())
     val scenes: StateFlow<Map<String, SceneData>> = _scenes.asStateFlow()
 
@@ -170,13 +173,44 @@ internal class MachineCaches(
         _icons.value = putBoundedLru(_icons.value, name, scene, maxIcons)
     }
 
+    /** The plugin icons held (`<plugin id>/<name>`), to ask for again: they change with their plugin. */
+    fun pluginIconNames(): List<String> = _icons.value.keys.filter { '/' in it }
+
+    /**
+     * Whether to fetch icon [name] now. Not while a fetch of it is in flight: a [refetch] then
+     * marks it, so it's asked again once that one lands (its answer may be from before the change).
+     */
+    fun startIconFetch(name: String, refetch: Boolean): Boolean {
+        if (loadingIcons.add(name)) return true
+        if (refetch) staleIcons.add(name)
+        return false
+    }
+
+    /**
+     * A fetch of icon [name] landed: keep [scene] (none: the old one stays). True when it was
+     * asked for again meanwhile, so fetch it once more.
+     */
+    fun finishIconFetch(name: String, scene: SceneData?): Boolean {
+        loadingIcons.remove(name)
+        if (scene != null) putIcon(name, scene)
+        return staleIcons.remove(name)
+    }
+
+    /** The connection came back: no fetch is in flight any more. */
+    fun onReconnect() {
+        loadingIcons.clear()
+        staleIcons.clear()
+    }
+
     fun onPause() {
         loadingIcons.clear()
+        staleIcons.clear()
         _icons.value = emptyMap()
     }
 
     fun clearAll() {
         loadingIcons.clear()
+        staleIcons.clear()
         _scenes.value = emptyMap()
         _icons.value = emptyMap()
     }
@@ -385,7 +419,8 @@ class Machine internal constructor(
             if (!wasConnected && nextConn is ConnectionState.Connected) {
                 // Whatever changed in the archive while away: read it again.
                 _archiveRevision.value++
-                caches.loadingIcons.clear()
+                caches.onReconnect()
+                refetchPluginIcons()
                 // Older Macs send no Catalog event: treat Connected as catalog known (empty)
                 // until a Catalog event arrives with panels.
                 _catalogLoaded.value = true
@@ -397,8 +432,12 @@ class Machine internal constructor(
         changes.held?.let { _heldOps.value = applyHeldOps(_heldOps.value, it) }
         changes.catalog?.let {
             refreshPanels()
+            // Plugins loaded or changed: their icons may have too.
+            refetchPluginIcons()
             _catalogLoaded.value = true
         }
+        // A plugin without phone panels changes no catalog when it loads: its name says so.
+        if (changes.pluginsChanged) refetchPluginIcons()
         if (changes.threads.isNotEmpty() || changes.removedThreads.isNotEmpty()) {
             val next = _threads.value.toMutableMap()
             changes.removedThreads.forEach { next.remove(it) }
@@ -795,15 +834,25 @@ class Machine internal constructor(
         if (changed) flow.value = pruned
     }
 
-    /** Fetch a built-in Mac icon scene once and publish it in [icons]. Main thread only. */
+    /** Fetch a Mac icon scene once and publish it in [icons]. Main thread only. */
     fun requestIcon(name: String) {
-        if (caches.icons.value.containsKey(name) || !caches.loadingIcons.add(name)) return
+        if (caches.icons.value.containsKey(name)) return
+        fetchIcon(name)
+    }
+
+    /**
+     * Ask again for every plugin icon held: the Mac answers what the plugin registers now (or the
+     * generic icon while it's still loading). The old scene stays until the answer.
+     */
+    private fun refetchPluginIcons() {
+        caches.pluginIconNames().forEach { fetchIcon(it, refetch = true) }
+    }
+
+    private fun fetchIcon(name: String, refetch: Boolean = false) {
+        if (!caches.startIconFetch(name, refetch)) return
         scope.launch {
             val scene = orNull { client.icon(name) }?.toSceneData()
-            caches.loadingIcons.remove(name)
-            if (scene != null) {
-                caches.putIcon(name, scene)
-            }
+            if (caches.finishIconFetch(name, scene)) fetchIcon(name)
         }
     }
 

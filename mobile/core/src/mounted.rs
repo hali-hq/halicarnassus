@@ -264,8 +264,10 @@ impl Mounted {
         self.icons.get(name).cloned()
     }
 
+    /// Not a plugin's own (`"<plugin id>/<name>"`): it changes with the
+    /// plugin, and is the generic one while the plugin is still loading.
     pub(crate) fn keep_icon(&mut self, name: String, scene: Option<proto::VectorScene>) {
-        if self.icons.len() < 512 {
+        if self.icons.len() < 512 && !name.contains('/') {
             self.icons.insert(name, scene.map(Arc::new));
         }
     }
@@ -476,5 +478,31 @@ impl RawViews {
             .map(|(key, scene)| ui_tree::ui_scene(key, &scene, theme))
             .collect();
         (views, rows, scenes)
+    }
+}
+
+#[cfg(test)]
+mod icon_tests {
+    use super::*;
+
+    /// A built-in icon (or a miss) is kept for the Mac's version; a
+    /// plugin's own is asked for again, so a new build's shows.
+    #[test]
+    fn only_built_in_icons_are_kept() {
+        let scene = proto::VectorScene {
+            width: 24.,
+            height: 24.,
+            fit: proto::view::VectorFit::Contain,
+            shapes: Vec::new(),
+        };
+        let mut mounted = Mounted::default();
+        mounted.keep_icon("copy".into(), Some(scene.clone()));
+        mounted.keep_icon("no-such".into(), None);
+        mounted.keep_icon("hal.pi/pi".into(), Some(scene.clone()));
+        mounted.keep_icon("hal.pi/gone".into(), None);
+        assert_eq!(mounted.icon("copy"), Some(Some(Arc::new(scene))));
+        assert_eq!(mounted.icon("no-such"), Some(None));
+        assert_eq!(mounted.icon("hal.pi/pi"), None);
+        assert_eq!(mounted.icon("hal.pi/gone"), None);
     }
 }

@@ -729,9 +729,11 @@ pub enum Request {
     /// link's URL). Answered with [`Response::Done`], or an error for an
     /// action the Mac didn't send.
     ViewAction { view: u64, rev: u64, action: String },
-    /// A built-in icon, as a vector scene to tint with the text color
-    /// (its colors are the token `current`). Answered with
-    /// [`Response::Icon`]. The same for the life of a Mac version.
+    /// An icon, as a vector scene to tint with the text color (its colors
+    /// are the token `current`). Answered with [`Response::Icon`]. A
+    /// built-in name's is the same for the life of a Mac version; a
+    /// plugin's own (`"<plugin id>/<name>"`) can change when the plugin
+    /// does, and is the generic `tool` one while it has none.
     Icon { name: String },
     /// A text input of the view's tree (`input`: its id) on the phone: its
     /// whole `text` now and the cursor's byte offset. `seq` goes up with each

@@ -178,7 +178,11 @@ final class Machine: Identifiable {
         guard !disposed else { return }
         if let state = changes.connection {
             // Older Macs send no catalog: connected, what's known is all there is.
-            if state.isConnected && !connection.isConnected { catalogChanged() }
+            if state.isConnected && !connection.isConnected {
+                // Fetches from before the drop answer nothing: ask afresh.
+                plugins.reconnected()
+                catalogChanged()
+            }
             if state.isConnected { catalogLoaded = true }
             let reconnected = state.isConnected && !connection.isConnected
             connection = state
@@ -201,6 +205,8 @@ final class Machine: Identifiable {
             catalogChanged()
             catalogLoaded = true
         }
+        // A plugin without phone panels changes no catalog when it loads: its name says so.
+        if changes.pluginsChanged { plugins.refetchPluginIcons() }
         if !changes.threads.isEmpty || !changes.removedThreads.isEmpty {
             var next = threads
             for id in changes.removedThreads { next[id] = nil }
@@ -221,6 +227,8 @@ final class Machine: Identifiable {
     }
 
     private func catalogChanged() {
+        // Plugins loaded or changed (or the Mac is back): their icons may have too.
+        plugins.refetchPluginIcons()
         panelCache.removeAll()
         appPanelCache = nil
         catalogVersion += 1

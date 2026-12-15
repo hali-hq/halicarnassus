@@ -473,6 +473,42 @@ final class ThreadTests: XCTestCase {
         XCTAssertEqual(grouped[0].models.map(\.value), ["a", "c"])
     }
 
+    /// A provider heading shows its provider's icon, a plugin's own too; an
+    /// older Mac names none: `bot`.
+    func testAProviderHeadingShowsItsIconElseBot() {
+        let pi = ModelInfo(
+            value: "pi:or/m", displayName: "M", provider: "Pi", effortLevels: [], default: false,
+            icon: "hal.pi/pi")
+        let codex = ModelInfo(value: "c", displayName: "", provider: "Codex", effortLevels: [], default: false)
+        XCTAssertEqual(providerIcon([pi]), "hal.pi/pi")
+        XCTAssertEqual(providerIcon([codex]), "bot")
+    }
+
+    /// Only plugin icons (`<plugin id>/<name>`) are asked for again after a
+    /// reconnect or a catalog change.
+    func testOnlyPluginIconsAreAskedForAgain() {
+        let (drafts, _) = store()
+        let machine = testMachine(owner: DraftOwner(drafts: drafts))
+        defer { machine.dispose() }
+        _ = machine.plugins.icon("copy", connected: false)
+        _ = machine.plugins.icon("hal.pi/pi", connected: false)
+        XCTAssertEqual(machine.plugins.pluginIconNames, ["hal.pi/pi"])
+    }
+
+    /// A refetch while a fetch is in flight asks again when it lands; a
+    /// plain ask doesn't.
+    func testARefetchWhileInFlightAsksAgainWhenItLands() {
+        var fetches = IconFetches()
+        XCTAssertTrue(fetches.start("hal.pi/pi", refetch: false))
+        XCTAssertFalse(fetches.start("hal.pi/pi", refetch: true))
+        XCTAssertTrue(fetches.finish("hal.pi/pi"))
+        XCTAssertTrue(fetches.start("hal.pi/pi", refetch: false))
+        XCTAssertFalse(fetches.finish("hal.pi/pi"))
+        XCTAssertTrue(fetches.start("copy", refetch: false))
+        XCTAssertFalse(fetches.start("copy", refetch: false))
+        XCTAssertFalse(fetches.finish("copy"))
+    }
+
     func testMarkdownLinks() {
         let url = MarkdownLink.image("/tmp/a b.png")!
         XCTAssertEqual(MarkdownLink.imageRef(url), "/tmp/a b.png")

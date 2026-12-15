@@ -3454,7 +3454,22 @@ async fn answer(
             Ok(Response::Done)
         }),
         Request::Icon { name } => {
-            let scene = cx.background_executor().spawn(async move { views::icon(&name) }).await;
+            // A plugin's own ("<plugin id>/<name>"): its bytes from the
+            // instance serving it, read here; parsed off the main thread.
+            let plugin = if name.contains('/') {
+                Some(cx.update(|cx| crate::plugins::registry::icon(&name, cx)))
+            } else {
+                None
+            };
+            let scene = cx
+                .background_executor()
+                .spawn(async move {
+                    match plugin {
+                        Some(svg) => views::plugin_icon(svg.as_deref()),
+                        None => views::icon(&name),
+                    }
+                })
+                .await;
             Ok(Response::Icon { scene })
         }
         Request::ViewInput { view, input, text, cursor, seq, reset, event } => cx.update(|cx| {

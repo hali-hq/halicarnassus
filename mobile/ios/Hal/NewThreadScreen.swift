@@ -340,6 +340,7 @@ private struct NewThreadContent: View {
                     effortLevels: model.model?.effortLevels ?? [], effort: model.effort, models: model.models,
                     error: model.modelsError, onRetry: model.loadModels, onModel: model.chooseModel,
                     onEffort: model.chooseEffort)
+                .environment(\.halMachine, machine)
             case .mode:
                 PermissionModeSheet(mode: model.mode, modes: permissionModes(for: model.model)) {
                     model.chooseMode($0)

@@ -52,6 +52,49 @@ class BatteryOptimizationsTest {
     }
 
     @Test
+    fun onlyPluginIconsAreAskedForAgain() {
+        val caches = MachineCaches()
+        caches.putIcon("copy", scene("copy"))
+        caches.putIcon("hal.pi/pi", scene("pi"))
+        assertEquals(listOf("hal.pi/pi"), caches.pluginIconNames())
+    }
+
+    @Test
+    fun theOldPluginIconStaysUntilTheAnswer() {
+        val caches = MachineCaches()
+        caches.putIcon("hal.pi/pi", scene("old"))
+        assertTrue(caches.startIconFetch("hal.pi/pi", refetch = true))
+        assertEquals("old", caches.icons.value["hal.pi/pi"]?.key)
+        // No answer (the connection dropped): the old one stays.
+        assertFalse(caches.finishIconFetch("hal.pi/pi", null))
+        assertEquals("old", caches.icons.value["hal.pi/pi"]?.key)
+        assertTrue(caches.startIconFetch("hal.pi/pi", refetch = true))
+        assertFalse(caches.finishIconFetch("hal.pi/pi", scene("new")))
+        assertEquals("new", caches.icons.value["hal.pi/pi"]?.key)
+    }
+
+    @Test
+    fun aRefetchWhileInFlightAsksAgainWhenItLands() {
+        val caches = MachineCaches()
+        assertTrue(caches.startIconFetch("hal.pi/pi", refetch = false))
+        // Plugins changed while that one was out: its answer may be from before.
+        assertFalse(caches.startIconFetch("hal.pi/pi", refetch = true))
+        assertTrue(caches.finishIconFetch("hal.pi/pi", scene("before")))
+        assertTrue(caches.startIconFetch("hal.pi/pi", refetch = false))
+        assertFalse(caches.finishIconFetch("hal.pi/pi", scene("after")))
+        // A plain ask while in flight doesn't.
+        assertTrue(caches.startIconFetch("copy", refetch = false))
+        assertFalse(caches.startIconFetch("copy", refetch = false))
+        assertFalse(caches.finishIconFetch("copy", scene("copy")))
+        // A reconnect: nothing in flight, nothing stale.
+        assertTrue(caches.startIconFetch("x/y", refetch = false))
+        assertFalse(caches.startIconFetch("x/y", refetch = true))
+        caches.onReconnect()
+        assertTrue(caches.startIconFetch("x/y", refetch = false))
+        assertFalse(caches.finishIconFetch("x/y", null))
+    }
+
+    @Test
     fun serialExecutorPreservesFifoOrderOnSharedPoolAndDropsAfterShutdown() {
         val pool = Executors.newFixedThreadPool(2)
         try {

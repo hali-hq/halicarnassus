@@ -542,6 +542,7 @@ private struct ComposerSheetView: View {
                             onConfirm: { model.confirmHandover(in: thread) }, onCancel: model.cancelHandover)
                     }
                 )
+                .environment(\.halMachine, model.machine)
                 .onChange(of: thread.provider) { _, _ in model.threadChanged(thread) }
                 .onChange(of: thread.started) { _, _ in model.threadChanged(thread) }
                 .onChange(of: thread.account) { _, _ in model.threadChanged(thread) }

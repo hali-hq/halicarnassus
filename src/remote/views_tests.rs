@@ -505,13 +505,39 @@ fn icons_are_scenes_in_the_text_color() {
 }
 
 #[test]
-fn a_plugin_icon_is_the_generic_one_on_phones() {
-    // Plugin icons don't go over the wire yet (#687), and a path never
-    // reaches the asset loader.
-    let tool = icon("tool").expect("a built-in icon");
+fn a_qualified_or_path_name_is_no_built_in_icon() {
+    // Plugin icons go through `plugin_icon`, and a path never reaches the
+    // asset loader.
     for name in ["hal.pi/pi", "test.unknown/x", "../../etc/passwd"] {
-        assert_eq!(icon(name), Some(tool.clone()), "{name}");
+        assert_eq!(icon(name), None, "{name}");
     }
+}
+
+#[test]
+fn a_plugin_icon_is_its_svg_in_the_text_color() {
+    // 48×48 drawn from a 24×24 viewBox: strokes scale with the paths.
+    let ring = br#"<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" fill="none" stroke="red" stroke-width="2"/></svg>"#;
+    let scene = plugin_icon(Some(ring)).expect("a scene");
+    assert_eq!((scene.width, scene.height), (48., 48.));
+    assert!(!scene.shapes.is_empty());
+    for shape in &scene.shapes {
+        let wire::VectorShape::Path(path) = shape else { panic!("paths only: {shape:?}") };
+        assert_eq!(path.paint.stroke, Some(wire::Color::Token("current".into())));
+        assert_eq!(path.paint.fill, None);
+        assert_eq!(path.paint.stroke_width, 4.);
+    }
+
+    // Kept by content, not by name: another SVG is another scene.
+    let bar = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M4 12h16" stroke="black"/></svg>"#;
+    let other = plugin_icon(Some(bar)).expect("a scene");
+    assert_ne!(other, scene);
+    assert_eq!((other.width, other.height), (24., 24.));
+    assert_eq!(plugin_icon(Some(ring)), Some(scene), "the same bytes, the same scene");
+
+    // None registered, or bytes that don't parse: the generic one.
+    let tool = icon("tool").expect("a built-in icon");
+    assert_eq!(plugin_icon(None), Some(tool.clone()));
+    assert_eq!(plugin_icon(Some(b"<svg")), Some(tool));
 }
 
 #[test]

@@ -16,6 +16,8 @@ pub const RANGES: [(&str, &str); 3] = [("7d", "7 days"), ("30d", "30 days"), ("a
 struct Model {
     id: &'static str,
     name: &'static str,
+    /// Its provider's icon: a built-in name or a plugin's own.
+    icon: &'static str,
     /// Tokens per day, oldest first, over the last 7 days.
     daily: [u32; 7],
     cost: f32,
@@ -25,16 +27,24 @@ const MODELS: [Model; 3] = [
     Model {
         id: "opus",
         name: "Claude Opus",
+        icon: "bot",
         daily: [120, 340, 260, 410, 380, 150, 290],
         cost: 41.2,
     },
     Model {
         id: "sonnet",
         name: "Claude Sonnet",
+        icon: "bot",
         daily: [80, 60, 140, 90, 120, 200, 170],
         cost: 9.8,
     },
-    Model { id: "gpt", name: "GPT", daily: [10, 0, 30, 45, 0, 20, 15], cost: 2.1 },
+    Model {
+        id: "kimi",
+        name: "Kimi K3 (Pi)",
+        icon: "hal.pi/pi",
+        daily: [10, 0, 30, 45, 0, 20, 15],
+        cost: 2.1,
+    },
 ];
 
 /// How much more a longer range shows than 7 days, so pills change the numbers.
@@ -161,6 +171,15 @@ pub fn usage(range: &str, open: Option<&str>) -> (Tree, Vec<(String, VectorScene
                     ],
                     vec![],
                 );
+                let icon = t.add(
+                    NodeKind::Icon(model.icon.into()),
+                    vec![
+                        Style::W(Length::Px(16.0)),
+                        Style::H(Length::Px(16.0)),
+                        Style::TextColor(token("accent")),
+                    ],
+                    vec![],
+                );
                 let name = t.text(model.name, vec![Style::Grow(1.0), Style::Truncate]);
                 let total: u32 = model.daily.iter().sum::<u32>() * k;
                 let amount = t.text(
@@ -177,7 +196,7 @@ pub fn usage(range: &str, open: Option<&str>) -> (Tree, Vec<(String, VectorScene
                         Style::Px(16.0),
                         Style::MinH(Length::Px(44.0)),
                     ],
-                    vec![swatch, name, amount],
+                    vec![swatch, icon, name, amount],
                 );
                 t.on(row, EventKind::Click, &format!("open:{}", model.id));
                 body.push(row);
