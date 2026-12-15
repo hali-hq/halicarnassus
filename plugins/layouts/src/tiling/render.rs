@@ -621,6 +621,7 @@ impl Tiling {
                 d.child(self.tab_strip(pane, top, left, right, cx))
             })
             .child(self.header(pane, top && pane.tab_count() < 2, left, cx))
+            .children(self.unsaved_card(id))
             .child({
                 // Tell what it shows that it's in an island, so it can
                 // frame its insides to match (the conversation's drawer, a
@@ -779,6 +780,7 @@ impl Tiling {
                         d.reference_drop_target(format!("tab-drop:{id}:{ix}"))
                     })
                     .when_some(marks, |d, (marks, _)| d.child(marks))
+                    .when(unsaved::has_draft(show), |d| d.child(unsaved::dot()))
                     .children(match chip {
                         // The computer mark stays beside the truncated title.
                         Some(chip) => {
@@ -1406,14 +1408,16 @@ impl Tiling {
                 .highlighted(row_ix == picked)
                 .on_click(format!("tab-go:{id}:{}", row.ix));
             let mark = row.computer.then(|| cx.computer_mark(&row.show)).flatten();
-            if status.is_some() || mark.is_some() {
+            let dirty = unsaved::has_draft(&row.show);
+            if status.is_some() || mark.is_some() || dirty {
                 item = item.leading(
                     div()
                         .flex_row()
                         .items_center()
                         .gap(6.)
                         .when_some(status, |d, status| d.child(cx.tab_marks(&row.show, &status).0))
-                        .when_some(mark, El::child),
+                        .when_some(mark, El::child)
+                        .when(dirty, |d| d.child(unsaved::dot())),
                 );
             }
             if let Some(detail) = row.detail {

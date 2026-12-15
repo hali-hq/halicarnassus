@@ -137,6 +137,9 @@ pub struct Handoff {
     /// builds didn't hand it over.
     #[serde(default)]
     boot: Option<String>,
+    /// Files' unsaved text. Older builds didn't hand it over.
+    #[serde(default)]
+    drafts: Vec<crate::textfiles::drafts::DraftHandoff>,
 }
 
 /// Transition compatibility for an upgrade restart from an older build that
@@ -602,7 +605,7 @@ pub fn take_processes() -> Vec<processes::ProcHandoff> {
 
 /// Plugins' `save_state` and session store; call before plugins load.
 pub fn restore_plugin_state() {
-    if let Some((states, store, inputs, scrolls, focus)) = take(|h| {
+    if let Some((states, store, inputs, scrolls, focus, drafts)) = take(|h| {
         (
             plugins::manager::HandedOverStates {
                 by_source: h.plugin_states_by_source.take(),
@@ -612,8 +615,10 @@ pub fn restore_plugin_state() {
             std::mem::take(&mut h.inputs),
             std::mem::take(&mut h.scrolls),
             h.focus.take(),
+            std::mem::take(&mut h.drafts),
         )
     }) {
+        crate::textfiles::drafts::import(drafts);
         plugins::manager::set_handed_over_state(states);
         plugins::session_store::import(store);
         plugins::inputs::import(inputs);
@@ -1182,16 +1187,18 @@ fn hand_over_and_exec(
         curtain: None,
         remote_active: app_state::get(cx).read(cx).remote_active().map(str::to_owned),
         boot: Some(boot_id().to_owned()),
+        drafts: crate::textfiles::drafts::export(cx),
     };
     let path = dir.join("handoff.json");
     let json = serde_json::to_vec(&handoff).map_err(|err| err.to_string())?;
     std::fs::write(&path, json).map_err(|err| format!("Can't write {}: {err}", path.display()))?;
 
     log!(
-        "[handoff] restarting in place: {} conversation(s), {} process(es), {} input(s) with text",
+        "[handoff] restarting in place: {} conversation(s), {} process(es), {} input(s) with text, {} unsaved file(s)",
         handoff.threads.len(),
         handoff.processes.len(),
-        handoff.inputs.len()
+        handoff.inputs.len(),
+        handoff.drafts.len()
     );
     let mut command = std::process::Command::new(exe);
     command.args(std::env::args_os().skip(1)).env(ENV, &path);
@@ -1329,6 +1336,25 @@ mod tests {
         let ending = end_native_sessions(&mut handoff);
         assert!(ending.is_empty(), "a reaped pid isn't signalled");
         assert!(handoff.threads.is_empty(), "restored as interrupted, not adopted");
+    }
+
+    #[test]
+    fn drafts_are_handed_over_and_older_handoffs_have_none() {
+        let old = handoff_text(&[]);
+        let handoff: Handoff = serde_json::from_str(&old).unwrap();
+        assert!(handoff.drafts.is_empty());
+        let mut value: serde_json::Value = serde_json::from_str(&old).unwrap();
+        value["drafts"] = serde_json::json!([{
+            "plugin": "hal.viewer", "path": "/Users/me/notes.txt", "text": "hi\n",
+            "sel": {"anchor": {"line": 0, "byte": 1}, "head": {"line": 0, "byte": 2}},
+            "disk": {"dev": 1, "ino": 2, "len": 3, "mtime": [4, 5]},
+        }]);
+        let handoff: Handoff = serde_json::from_value(value).unwrap();
+        assert_eq!(handoff.drafts.len(), 1);
+        assert_eq!((handoff.drafts[0].text.as_str(), handoff.drafts[0].sel.head.byte), ("hi\n", 2));
+        let again: Handoff =
+            serde_json::from_slice(&serde_json::to_vec(&handoff).unwrap()).unwrap();
+        assert_eq!(again.drafts, handoff.drafts);
     }
 
     #[test]

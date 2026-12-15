@@ -87,11 +87,20 @@ impl Tiling {
     /// showed goes on running, and ⌘Z reopens it. Returns whether anything
     /// closed.
     pub fn close_tab(&mut self, pane: u32, ix: usize) -> bool {
+        self.close_tab_with(pane, ix, true)
+    }
+
+    /// [`Self::close_tab`]; `ask`: ask first when it's the last tab of a
+    /// file with unsaved changes.
+    pub(super) fn close_tab_with(&mut self, pane: u32, ix: usize, ask: bool) -> bool {
         let Some(p) = self.root.pane(pane) else { return false };
         if p.tab_count() < 2 {
-            return ix == 0 && self.request_close(pane);
+            return ix == 0 && self.request_close_with(pane, ask);
         }
         let shown = ix == p.current_tab();
+        if ask && self.asks_unsaved(pane, ix) {
+            return false;
+        }
         self.forget_redo();
         if !self.close_tab_undoably(pane, ix) {
             return false;

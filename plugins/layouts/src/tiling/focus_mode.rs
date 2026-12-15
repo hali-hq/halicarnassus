@@ -112,6 +112,7 @@ impl Tiling {
             .flex_col()
             .when(pane.show == SIDEBAR, |d| d.bg("sidebar-bg"))
             .child(self.tab_strip(pane, true, left, right, cx))
+            .children(self.unsaved_card(id))
             .child(content);
         div()
             .size_full()

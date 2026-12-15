@@ -2741,6 +2741,12 @@ pub fn rebind_keys(cx: &mut App) {
                     RunPluginCommand { id: binding.id.clone() },
                     Some(context),
                 ));
+                // In a file view with a draft, option keys type (Option-3
+                // is # on some layouts): the command doesn't fire there.
+                if super::keys::types_text(keys) {
+                    let edit = Some(crate::ui::file_view::EDIT_CONTEXT);
+                    bindings.push(super::keys::binding(keys, gpui::NoAction {}, edit));
+                }
                 if let Some(shifted) = super::keys::shifted_chord(keys) {
                     companions.push((context, intern(&shifted), binding.id.clone()));
                 }
@@ -2756,6 +2762,10 @@ pub fn rebind_keys(cx: &mut App) {
             && shifted.split_whitespace().all(|k| Keystroke::parse(k).is_ok())
         {
             bindings.push(super::keys::binding(shifted, RunPluginCommand { id }, Some(context)));
+            if super::keys::types_text(shifted) {
+                let edit = Some(crate::ui::file_view::EDIT_CONTEXT);
+                bindings.push(super::keys::binding(shifted, gpui::NoAction {}, edit));
+            }
         }
     }
     cx.bind_keys(bindings);
@@ -3047,6 +3057,8 @@ fn reach(effect: &Effect) -> Reach<'_> {
         | Effect::FileViewScroll(..)
         | Effect::FileViewReveal(..)
         | Effect::FileViewKeys(_)
+        | Effect::FileSave(_)
+        | Effect::FileEditResolve(..)
         | Effect::SetViewKeys(_)
         | Effect::Copy(_)
         | Effect::CopyImage(_)
@@ -3846,6 +3858,10 @@ fn apply_effects_for(plugin_id: &str, effects: Vec<Effect>, thread: Option<&str>
                 crate::ui::file_view::reveal(plugin_id, handle, line, cx)
             }
             Effect::FileViewKeys(keys) => crate::ui::file_view::set_keys(plugin_id, keys, cx),
+            Effect::FileSave(handle) => crate::textfiles::apply_save(plugin_id, handle, cx),
+            Effect::FileEditResolve(handle, keep) => {
+                crate::textfiles::apply_resolve(plugin_id, handle, keep, cx)
+            }
             Effect::FileViewWrap(handle, wrap) => {
                 crate::ui::file_view::set_wrap(plugin_id, handle, wrap, cx)
             }

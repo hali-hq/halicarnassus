@@ -589,6 +589,12 @@ impl Tiling {
     /// process): then ask first, and close when asked again. The last pane
     /// stays. ⌘Z reopens it. Returns whether the tree changed.
     pub(super) fn request_close(&mut self, pane: u32) -> bool {
+        self.request_close_with(pane, true)
+    }
+
+    /// [`Self::request_close`]; `ask`: ask first when it shows the last tab
+    /// of a file with unsaved changes.
+    pub(super) fn request_close_with(&mut self, pane: u32, ask: bool) -> bool {
         self.menu = None;
         if self.tab_list.as_ref().is_some_and(|(id, _)| *id == pane) {
             self.tab_list = None;
@@ -598,6 +604,10 @@ impl Tiling {
             return false;
         }
         let tabs = self.root.pane(pane).is_some_and(|p| p.tab_count() > 1);
+        // With tabs, `close_tab` asks.
+        if !tabs && ask && self.asks_unsaved(pane, 0) {
+            return false;
+        }
         let busy = self.root.pane(pane).is_some_and(|p| {
             host::catalog().iter().any(|i| i.entry.reference == p.show && i.entry.busy)
         });
@@ -608,7 +618,7 @@ impl Tiling {
         self.confirm_close = None;
         if tabs {
             let at = self.root.pane(pane).map_or(0, Pane::current_tab);
-            return self.close_tab(pane, at);
+            return self.close_tab_with(pane, at, ask);
         }
         self.forget_redo();
         self.close_undoably(pane)
@@ -753,7 +763,8 @@ impl Tiling {
     /// showing `old` (in front or behind another tab) so one tab follows the
     /// clicks like a preview (⌘[ goes back to `old`). If `new` is shown
     /// already it's revealed; if nothing shows `old`, `new` opens as a new
-    /// tab in `pane`. Returns whether the tree changed.
+    /// tab in `pane`. A tab whose file has unsaved changes is kept: `new`
+    /// opens in a tab of its own. Returns whether the tree changed.
     pub fn preview_in_tab(&mut self, pane: u32, new: &str, old: Option<&str>) -> bool {
         let Some((id, changed)) = self.preview_in_tab_tree(pane, new, old) else {
             return self.open_in_tab(new);
@@ -779,7 +790,11 @@ impl Tiling {
         if let Some(id) = self.reveal_hidden_tab(new) {
             return Some((id, true));
         }
-        if let Some(old) = old {
+        // A new preview: not edited yet, whatever a closed tab of it was.
+        self.kept.remove(new);
+        // Edited in the preview tab: that tab stays, as a normal one, and
+        // `new` gets the next clicks.
+        if let Some(old) = old.filter(|old| !self.kept.remove(*old) && !unsaved::has_draft(old)) {
             if let Some(id) = self.showing(old)
                 && let Some(p) = self.root.pane_mut(id)
             {

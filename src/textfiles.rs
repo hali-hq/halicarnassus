@@ -57,6 +57,10 @@ use crate::{
     watcher::{self, Scope},
 };
 
+pub mod disk;
+pub mod draft;
+pub mod drafts;
+
 /// The capability plugins ask for in their manifest.
 pub const CAPABILITY: &str = "read-files";
 
@@ -87,6 +91,12 @@ const SETTLE: Duration = Duration::from_millis(500);
 
 pub struct TextFile {
     path: PathBuf,
+    /// `path` with links and `..` resolved: drafts are by this.
+    canonical: PathBuf,
+    /// The plugin asked to edit it (`file-edit`).
+    pub edit: AtomicBool,
+    /// Why a draft of it couldn't be loaded, if one couldn't.
+    pub refused: Mutex<Option<String>>,
     /// Swapped for a new one when the file is replaced (see [`Change`]).
     file: RwLock<Arc<File>>,
     /// Bytes, as of the last check; grows with the file.
@@ -212,6 +222,15 @@ struct Index {
     scanned: u64,
     done: bool,
     error: Option<String>,
+    /// The longest line so far, without its line break.
+    longest: u64,
+    /// Where the line being indexed starts.
+    line_start: u64,
+    /// Bytes that aren't UTF-8 were found (only looked for up to
+    /// [`draft::MAX_BYTES`]); and the start of a character cut by the end
+    /// of the last chunk read.
+    not_utf8: bool,
+    utf8_carry: Vec<u8>,
 }
 
 /// How a pass of indexing ended.
@@ -263,6 +282,9 @@ impl TextFile {
         let binary = sniff[..n].contains(&0);
         let text = Arc::new(TextFile {
             path: path.to_owned(),
+            canonical: std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned()),
+            edit: AtomicBool::new(false),
+            refused: Mutex::new(None),
             file: RwLock::new(Arc::new(file)),
             size: AtomicU64::new(size),
             binary,
@@ -303,6 +325,27 @@ impl TextFile {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Whether it can be edited, as far as is known: not while indexing
+    /// hasn't got to a long line or a bad byte yet.
+    pub fn editable(&self) -> Result<(), String> {
+        let refused = self.refused.lock().unwrap().clone();
+        let index = self.index.lock().unwrap();
+        let why = if self.size() > draft::MAX_BYTES {
+            draft::TOO_BIG
+        } else if self.binary {
+            draft::BINARY
+        } else if index.longest > draft::MAX_LINE {
+            draft::LONG_LINE
+        } else if index.not_utf8 || (index.done && !index.utf8_carry.is_empty()) {
+            draft::NOT_UTF8
+        } else if let Some(why) = refused {
+            return Err(why);
+        } else {
+            return Ok(());
+        };
+        Err(why.to_owned())
     }
 
     fn size(&self) -> u64 {
@@ -641,6 +684,8 @@ impl TextFile {
             }
         };
         *self.file.write().unwrap() = Arc::new(file);
+        // A new file: whether it can be edited is checked again.
+        *self.refused.lock().unwrap() = None;
         self.reopens.fetch_add(1, Ordering::Relaxed);
         self.size.store(meta.len(), Ordering::Relaxed);
         *self.index.lock().unwrap() = Index { checkpoints: vec![0], ..Index::default() };
@@ -663,15 +708,17 @@ impl TextFile {
     /// Index from where indexing got to up to the file's size, then let a
     /// finished search carry on over what's new.
     fn index_to_end(self: &Arc<Self>) -> Indexed {
-        let (mut offset, mut lines) = {
+        let (mut offset, mut lines, mut line_start, mut longest, mut carry) = {
             let mut index = self.index.lock().unwrap();
             // An unterminated last line counted before is counted again
             // when its line break turns up (or at the end).
             if std::mem::take(&mut index.tail) {
                 index.lines -= 1;
             }
-            (index.scanned, index.lines)
+            let carry = std::mem::take(&mut index.utf8_carry);
+            (index.scanned, index.lines, index.line_start, index.longest, carry)
         };
+        let mut not_utf8 = false;
         let size = self.size();
         let file = self.handle();
         let mut buf = vec![0; INDEX_CHUNK];
@@ -692,9 +739,18 @@ impl TextFile {
             };
             for pos in memchr::memchr_iter(b'\n', &buf[..n]) {
                 lines += 1;
+                let at = offset + pos as u64;
+                // The \r of a CRLF ending isn't part of the line.
+                let before = if pos > 0 { buf[pos - 1] } else { last_byte };
+                let cr = u64::from(at > line_start && before == b'\r');
+                longest = longest.max(at - line_start - cr);
+                line_start = at + 1;
                 if lines.is_multiple_of(STRIDE) {
-                    fresh.push(offset + pos as u64 + 1);
+                    fresh.push(at + 1);
                 }
+            }
+            if size <= draft::MAX_BYTES && !utf8_chunk(&mut carry, &buf[..n]) {
+                not_utf8 = true;
             }
             last_byte = buf[n - 1];
             offset += n as u64;
@@ -702,6 +758,8 @@ impl TextFile {
             index.checkpoints.append(&mut fresh);
             index.lines = lines;
             index.scanned = offset;
+            index.longest = longest.max(offset - line_start);
+            index.not_utf8 |= not_utf8;
         }
         {
             let mut index = self.index.lock().unwrap();
@@ -709,6 +767,8 @@ impl TextFile {
                 index.lines += 1;
                 index.tail = true;
             }
+            index.line_start = line_start;
+            index.utf8_carry = carry;
             index.done = true;
         }
         // A no-op unless a search finished before these bytes came.
@@ -839,6 +899,41 @@ impl TextFile {
 }
 
 impl Find {
+    /// Search a draft's text, line by line.
+    fn search_rope(&self, rope: &ropey::Rope) {
+        let finder = memchr::memmem::Finder::new(self.query.as_bytes());
+        let lowered;
+        let finder = if self.case_sensitive {
+            finder
+        } else {
+            lowered = self.query.to_ascii_lowercase();
+            memchr::memmem::Finder::new(lowered.as_bytes())
+        };
+        let (mut lines, mut scanned, mut capped) = (Vec::new(), 0, false);
+        for (n, line) in rope.lines().enumerate() {
+            if self.cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            let text: std::borrow::Cow<'_, str> = line.into();
+            let hay = if self.case_sensitive || !text.bytes().any(|b| b.is_ascii_uppercase()) {
+                text
+            } else {
+                text.to_ascii_lowercase().into()
+            };
+            if finder.find(hay.as_bytes()).is_some() {
+                if lines.len() == MAX_FIND_LINES {
+                    capped = true;
+                    break;
+                }
+                lines.push(n as u64);
+            }
+            scanned += line.len_bytes() as u64;
+        }
+        let mut progress = self.progress.lock().unwrap();
+        (progress.lines, progress.scanned, progress.capped, progress.done) =
+            (lines, scanned, capped, true);
+    }
+
     fn new(query: &str, case_sensitive: bool) -> Find {
         Find {
             query: query.to_owned(),
@@ -883,6 +978,29 @@ impl Find {
                 if ix == 0 { last } else { lines[ix - 1] }
             }
         })
+    }
+}
+
+/// Feed `bytes` to a running UTF-8 check; `carry` holds a character the
+/// last chunk cut. False once a byte isn't UTF-8.
+fn utf8_chunk(carry: &mut Vec<u8>, mut bytes: &[u8]) -> bool {
+    while !carry.is_empty() {
+        let Some((&byte, rest)) = bytes.split_first() else { return true };
+        carry.push(byte);
+        bytes = rest;
+        match std::str::from_utf8(carry) {
+            Ok(_) => carry.clear(),
+            Err(err) if err.error_len().is_some() => return false,
+            Err(_) => {}
+        }
+    }
+    match std::str::from_utf8(bytes) {
+        Ok(_) => true,
+        Err(err) if err.error_len().is_some() => false,
+        Err(err) => {
+            carry.extend_from_slice(&bytes[err.valid_up_to()..]);
+            true
+        }
     }
 }
 
@@ -1018,6 +1136,73 @@ fn registry() -> &'static Registry {
 #[cfg(test)]
 pub fn open_as(plugin: &str, handle: u32, file: Arc<TextFile>) {
     registry().files.lock().unwrap().insert((plugin.to_owned(), handle), file);
+}
+
+/// What a view and its highlighting read lines from: the file on disk, or
+/// a draft's text.
+#[derive(Clone)]
+pub enum Source {
+    Disk(Arc<TextFile>),
+    Draft(ropey::Rope),
+}
+
+impl Source {
+    pub fn line_count(&self) -> u64 {
+        match self {
+            Source::Disk(file) => file.line_count(),
+            Source::Draft(rope) => rope.len_lines() as u64,
+        }
+    }
+
+    /// Line `line`, without its line ending (cut at [`VIEW_LINE_BYTES`]
+    /// from disk).
+    pub fn line(&self, line: u64) -> String {
+        match self {
+            Source::Disk(file) => {
+                file.block(line / STRIDE).get((line % STRIDE) as usize).cloned().unwrap_or_default()
+            }
+            Source::Draft(rope) if line < rope.len_lines() as u64 => {
+                let line = rope.line(usize::try_from(line).unwrap_or(usize::MAX));
+                draft::content(line.into()).into_owned()
+            }
+            Source::Draft(_) => String::new(),
+        }
+    }
+
+    /// Block `n` (lines `n * STRIDE ..`).
+    pub fn block(&self, n: u64) -> Arc<[String]> {
+        match self {
+            Source::Disk(file) => file.block(n),
+            Source::Draft(_) => (n * STRIDE..((n + 1) * STRIDE).min(self.line_count()))
+                .map(|l| self.line(l))
+                .collect(),
+        }
+    }
+}
+
+/// The open files of `key`'s plugin that are `key`'s file.
+fn files_of(key: &drafts::Key) -> Vec<Arc<TextFile>> {
+    let files = registry().files.lock().unwrap();
+    files
+        .iter()
+        .filter(|((plugin, _), f)| *plugin == key.0 && f.canonical == key.1)
+        .map(|(_, f)| f.clone())
+        .collect()
+}
+
+/// The plugin's handles of `key`'s file.
+fn handles_of(key: &drafts::Key) -> Vec<u32> {
+    let files = registry().files.lock().unwrap();
+    files
+        .iter()
+        .filter(|((plugin, _), f)| *plugin == key.0 && f.canonical == key.1)
+        .map(|((_, h), _)| *h)
+        .collect()
+}
+
+/// The draft key of `plugin`'s view of `file`.
+pub fn draft_key(plugin: &str, file: &TextFile) -> drafts::Key {
+    (plugin.to_owned(), file.canonical.clone())
 }
 
 /// A plugin's open file, for the native view.
@@ -1204,6 +1389,67 @@ pub fn find(host: &mut HostState, handle: u32, query: &str, case_sensitive: bool
         && let Some(file) = get(&host.plugin_id, handle)
     {
         file.find(query, case_sensitive);
+        if crate::plugins::registry::remote_origin().is_none() {
+            drafts::find(&draft_key(&host.plugin_id, &file), query, case_sensitive, host.app());
+        }
+    }
+}
+
+/// The search the plugin's view of `file` shows: its draft's, if it has one
+/// (a remote view reads the disk).
+fn find_of(host: &HostState, file: &TextFile) -> Option<Arc<Find>> {
+    let key = draft_key(&host.plugin_id, file);
+    let local = crate::plugins::registry::remote_origin().is_none();
+    if local && drafts::exists(&key, host.app()) {
+        return drafts::current_find(&key, host.app());
+    }
+    file.current_find()
+}
+
+/// `file-edit`: let the plugin's views of `handle` edit it.
+pub fn edit(host: &mut HostState, handle: u32) -> Result<(), String> {
+    gate(host, false)?;
+    let file = get(&host.plugin_id, handle).ok_or("That file isn't open.")?;
+    file.editable()?;
+    file.edit.store(true, Ordering::Relaxed);
+    Ok(())
+}
+
+pub fn edit_state(host: &mut HostState, handle: u32) -> Option<t::FileEditInfo> {
+    gate(host, false).ok()?;
+    let file = get(&host.plugin_id, handle)?;
+    drafts::info(&draft_key(&host.plugin_id, &file), host.app()).map(Into::into)
+}
+
+/// `file-save`: start saving the draft of `handle`'s file.
+pub fn save(host: &mut HostState, handle: u32) -> Result<(), String> {
+    crate::processes::grants::gate(host, crate::plugins::fs::WRITE, "write files", true)?;
+    let file = get(&host.plugin_id, handle).ok_or("That file isn't open.")?;
+    if drafts::get(&draft_key(&host.plugin_id, &file), host.app()).is_none() {
+        return Err("There are no changes to save.".into());
+    }
+    host.effects.push(Effect::FileSave(handle));
+    Ok(())
+}
+
+pub fn edit_resolve(host: &mut HostState, handle: u32, keep: bool) {
+    if gate(host, false).is_ok() && get(&host.plugin_id, handle).is_some() {
+        host.effects.push(Effect::FileEditResolve(handle, keep));
+    }
+}
+
+/// `FileSave`, with the app.
+pub fn apply_save(plugin: &str, handle: u32, cx: &mut gpui::App) {
+    let Some(file) = get(plugin, handle) else { return };
+    if let Err(err) = drafts::save(&draft_key(plugin, &file), cx) {
+        plugin_log!(plugin, "[files] {plugin}: {err}");
+    }
+}
+
+/// `FileEditResolve`, with the app.
+pub fn apply_resolve(plugin: &str, handle: u32, keep: bool, cx: &mut gpui::App) {
+    if let Some(file) = get(plugin, handle) {
+        drafts::resolve(&draft_key(plugin, &file), keep, cx);
     }
 }
 
@@ -1211,7 +1457,7 @@ pub fn find(host: &mut HostState, handle: u32, query: &str, case_sensitive: bool
 pub fn find_state(host: &mut HostState, handle: u32) -> Option<t::FileFindInfo> {
     gate(host, false).ok()?;
     let file = get(&host.plugin_id, handle)?;
-    let find = file.current_find()?;
+    let find = find_of(host, &file)?;
     let cursor = cursor_of(host, handle, &file);
     let info = find.info();
     Some(t::FileFindInfo {
@@ -1230,7 +1476,7 @@ pub fn find_state(host: &mut HostState, handle: u32) -> Option<t::FileFindInfo> 
 pub fn find_next(host: &mut HostState, handle: u32, forward: bool) -> Option<u64> {
     gate(host, false).ok()?;
     let file = get(&host.plugin_id, handle)?;
-    let find = file.current_find()?;
+    let find = find_of(host, &file)?;
     let line = find.next(cursor_of(host, handle, &file), forward)?;
     cursor_moves(&file, line, host.app());
     host.effects.push(Effect::FileViewReveal(handle, line));
@@ -1506,6 +1752,49 @@ mod tests {
         assert_eq!(file.copy_range(0, 1, 4, 1 << 20), "line\nline");
         assert_eq!(file.copy_range(0, 599, 100, 20), "line 0\nline 1\nline 2");
         assert_eq!(file.copy_range(700, 800, 100, 100), "");
+    }
+
+    #[test]
+    fn says_whether_a_file_can_be_edited() {
+        let line = "x".repeat(usize::try_from(draft::MAX_LINE).unwrap());
+        assert_eq!(
+            indexed(&temp("edit-ok.txt", format!("a\n{line}\nb").as_bytes())).editable(),
+            Ok(())
+        );
+        let long = indexed(&temp("edit-long.txt", format!("a\n{line}x\nb").as_bytes()));
+        assert_eq!(long.editable().unwrap_err(), draft::LONG_LINE);
+        assert_eq!(indexed(&temp("edit-bin.dat", b"a\0b")).editable().unwrap_err(), draft::BINARY);
+        // A character cut by the end of an index chunk is UTF-8; a bad byte isn't.
+        let mut text: Vec<u8> = b"abcdefghi\n".repeat(INDEX_CHUNK / 10);
+        text.truncate(INDEX_CHUNK - 1);
+        text.extend("é\n".as_bytes());
+        assert_eq!(indexed(&temp("edit-cut.txt", &text)).editable(), Ok(()));
+        text.extend(b"caf\xe9\n");
+        assert_eq!(
+            indexed(&temp("edit-latin1.txt", &text)).editable().unwrap_err(),
+            draft::NOT_UTF8
+        );
+        assert_eq!(
+            indexed(&temp("edit-half.txt", b"ab\xc3")).editable().unwrap_err(),
+            draft::NOT_UTF8
+        );
+        // Exactly 50 MB, and a byte more.
+        let mut big: Vec<u8> =
+            b"0123456789abcde\n".repeat(usize::try_from(draft::MAX_BYTES).unwrap() / 16);
+        assert_eq!(indexed(&temp("edit-50mb.txt", &big)).editable(), Ok(()));
+        big.push(b'x');
+        assert_eq!(indexed(&temp("edit-50mb-1.txt", &big)).editable().unwrap_err(), draft::TOO_BIG);
+        // The \r of a CRLF ending doesn't count toward the line's length.
+        let crlf = indexed(&temp("edit-crlf.txt", format!("a\r\n{line}\r\nb").as_bytes()));
+        assert_eq!(crlf.editable(), Ok(()));
+        let crlf = indexed(&temp("edit-crlf-long.txt", format!("a\r\n{line}x\r\nb").as_bytes()));
+        assert_eq!(crlf.editable().unwrap_err(), draft::LONG_LINE);
+        // A load that failed says why, until the file is opened again.
+        let refused = indexed(&temp("edit-refused.txt", b"ok"));
+        *refused.refused.lock().unwrap() = Some("it changed".into());
+        assert_eq!(refused.editable().unwrap_err(), "it changed");
+        assert!(refused.reopen());
+        assert_eq!(refused.editable(), Ok(()));
     }
 
     #[test]

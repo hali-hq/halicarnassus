@@ -126,6 +126,7 @@ pub struct RunPluginCommand {
 
 pub fn bind_base_keys(cx: &mut App) {
     text_input::bind_keys(cx);
+    crate::ui::file_view::bind_keys(cx);
     // Copies the selection of whichever plugin view has focus.
     cx.bind_keys([keys::binding("cmd-c", text_input::Copy, Some("PluginView"))]);
     // The app's own keys, as the user bound them (Settings → Keybindings).
@@ -165,6 +166,7 @@ pub fn bind_base_keys(cx: &mut App) {
 pub fn init(cx: &mut App) {
     // After a restart in place: what plugins kept, before any of them loads.
     crate::handoff::restore_plugin_state();
+    crate::textfiles::drafts::adopt(cx);
     cx.set_global(config::load());
     cx.set_global(registry::RenderEpoch(0));
     cx.set_global(registry::PluginRegistry::default());

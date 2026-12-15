@@ -196,7 +196,7 @@ For a "before" on the same build, add `HAL_NO_VIEW_CACHE=1`.
 - **Screenshots show what the window shows.** `hal screenshot` draws a normal frame, with
   unchanged views reused, so a view drawn stale shows up stale in it too.
 
-- **Draws per second:** launch with `ZED_MEASUREMENTS=1`. GPUI prints `frame duration: …` to
+- **Draws per second:** launch with `GPUI_MEASUREMENTS=1`. GPUI prints `frame duration: …` to
   stderr for every frame it draws. Count the lines over 10 seconds and look at their times.
   - With a thread working and nothing else changing, expect a few draws a second (timers,
     the cursor blink), not one per refresh.

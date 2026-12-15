@@ -37,7 +37,7 @@ use syntect::{
 };
 
 use crate::{
-    textfiles::{STRIDE, TextFile},
+    textfiles::{STRIDE, Source},
     ui::theme,
 };
 
@@ -424,18 +424,21 @@ pub fn code(language: &str, text: &str) -> Option<Arc<Spans>> {
 /// background thread as the view asks for them.
 pub struct FileHighlights {
     language: Language,
-    file: Arc<TextFile>,
     inner: Arc<Mutex<Inner>>,
 }
 
-#[derive(Default)]
 struct Inner {
+    /// The text: the file, or a draft's (replaced at each edit).
+    source: Source,
     /// The state at the start of block `n`, for blocks passed so far (at
     /// most [`MAX_STATES`], the ones nearest the last block asked for).
     states: BTreeMap<u64, Lines>,
     /// Highlighted blocks: spans per line, and how many lines the block had
     /// (a block at the end of a growing file is done again once it has more).
     blocks: HashMap<u64, (usize, Arc<[Spans]>)>,
+    /// Blocks from before a draft's edit, shown until they're done again
+    /// (rather than plain text at every key).
+    stale: HashMap<u64, Arc<[Spans]>>,
     /// Least recently used first, for evicting.
     order: VecDeque<u64>,
     /// Blocks asked for and not done yet, the latest last; only the last
@@ -460,8 +463,53 @@ const MAX_WANTED: usize = 4;
 const MAX_STATES: usize = 2048;
 
 impl FileHighlights {
-    pub fn new(language: Language, file: Arc<TextFile>) -> FileHighlights {
-        FileHighlights { language, file, inner: Arc::default() }
+    pub fn new(language: Language, source: Source) -> FileHighlights {
+        let inner = Inner {
+            source,
+            states: BTreeMap::new(),
+            blocks: HashMap::new(),
+            stale: HashMap::new(),
+            order: VecDeque::new(),
+            wanted: Vec::new(),
+            working: false,
+            epoch: 0,
+            seen: (0, 0),
+            covered: 0,
+            dropped: false,
+        };
+        FileHighlights { language, inner: Arc::new(Mutex::new(inner)) }
+    }
+
+    /// Read from `source` from now on, keeping what's done (a draft loaded
+    /// with the file's text, or dropped once saved).
+    pub fn set_source(&self, source: Source) {
+        self.inner.lock().unwrap().source = source;
+    }
+
+    /// The text from `line` on changed (to `source`'s): the blocks from
+    /// that line's down, and the states after it, are done again; work
+    /// started before can't store its result.
+    pub fn invalidate_from(&self, line: u64, source: Source) {
+        let mut inner = self.inner.lock().unwrap();
+        let block = line / STRIDE;
+        inner.source = source;
+        inner.states.retain(|b, _| *b <= block);
+        let edited: Vec<u64> = inner.blocks.keys().copied().filter(|b| *b >= block).collect();
+        for b in edited {
+            if let Some((_, spans)) = inner.blocks.remove(&b) {
+                inner.stale.insert(b, spans);
+            }
+        }
+        // Only the blocks nearest the edit stay, as many as are cached.
+        while inner.stale.len() > CACHED_BLOCKS {
+            let far = inner.stale.keys().copied().max_by_key(|b| b.abs_diff(block));
+            if let Some(far) = far {
+                inner.stale.remove(&far);
+            }
+        }
+        inner.order.retain(|b| *b < block);
+        inner.covered = inner.covered.min(block * STRIDE);
+        inner.epoch += 1;
     }
 
     pub fn language(&self) -> Language {
@@ -472,8 +520,8 @@ impl FileHighlights {
     /// asked for (see [`Self::pending`]).
     pub fn block(&self, n: u64) -> Option<Arc<[Spans]>> {
         let mut inner = self.inner.lock().unwrap();
-        self.forget_stale(&mut inner);
-        let have = self.file.line_count().saturating_sub(n * STRIDE).min(STRIDE);
+        forget_stale(&mut inner);
+        let have = inner.source.line_count().saturating_sub(n * STRIDE).min(STRIDE);
         if let Some((lines, spans)) = inner.blocks.get(&n)
             && *lines as u64 == have
         {
@@ -488,46 +536,49 @@ impl FileHighlights {
         inner.wanted.drain(..excess);
         if !inner.working {
             inner.working = true;
-            let (language, file, shared) = (self.language, self.file.clone(), self.inner.clone());
+            let (language, shared) = (self.language, self.inner.clone());
             let spawned = std::thread::Builder::new()
                 .name("highlight".into())
-                .spawn(move || work(language, &file, &shared));
+                .spawn(move || work(language, &shared));
             if spawned.is_err() {
                 inner.working = false;
                 inner.wanted.clear();
             }
         }
-        None
+        inner.stale.get(&n).cloned()
     }
 
     /// Blocks asked for are still being highlighted.
     pub fn pending(&self) -> bool {
         !self.inner.lock().unwrap().wanted.is_empty()
     }
+}
 
-    /// The file grew (the block its old last line was in, and those after,
-    /// are done again: that line may have been partly written) or was
-    /// reopened (everything is).
-    fn forget_stale(&self, inner: &mut Inner) {
-        let now = self.file.changes();
-        if now == inner.seen {
-            return;
-        }
-        if now.0 == inner.seen.0 {
-            let last = inner.covered.saturating_sub(1) / STRIDE;
-            inner.states.retain(|b, _| *b <= last);
-            inner.blocks.retain(|b, _| *b < last);
-            inner.order.retain(|b| *b < last);
-            inner.covered = inner.covered.min(last * STRIDE);
-        } else {
-            inner.states.clear();
-            inner.blocks.clear();
-            inner.order.clear();
-            inner.covered = 0;
-        }
-        inner.seen = now;
-        inner.epoch += 1;
+/// The file grew (the block its old last line was in, and those after, are
+/// done again: that line may have been partly written) or was reopened
+/// (everything is). A draft's edits say themselves (`invalidate_from`).
+fn forget_stale(inner: &mut Inner) {
+    let now = match &inner.source {
+        Source::Disk(file) => file.changes(),
+        Source::Draft(_) => return,
+    };
+    if now == inner.seen {
+        return;
     }
+    if now.0 == inner.seen.0 {
+        let last = inner.covered.saturating_sub(1) / STRIDE;
+        inner.states.retain(|b, _| *b <= last);
+        inner.blocks.retain(|b, _| *b < last);
+        inner.order.retain(|b| *b < last);
+        inner.covered = inner.covered.min(last * STRIDE);
+    } else {
+        inner.states.clear();
+        inner.blocks.clear();
+        inner.order.clear();
+        inner.covered = 0;
+    }
+    inner.seen = now;
+    inner.epoch += 1;
 }
 
 impl Drop for FileHighlights {
@@ -539,9 +590,9 @@ impl Drop for FileHighlights {
 }
 
 /// The background thread: highlight the blocks asked for, latest first.
-fn work(language: Language, file: &TextFile, shared: &Mutex<Inner>) {
+fn work(language: Language, shared: &Mutex<Inner>) {
     loop {
-        let (n, start, mut lines, epoch) = {
+        let (n, start, mut lines, epoch, file) = {
             let mut inner = shared.lock().unwrap();
             let next = if inner.dropped { None } else { inner.wanted.last().copied() };
             let Some(n) = next else {
@@ -555,7 +606,7 @@ fn work(language: Language, file: &TextFile, shared: &Mutex<Inner>) {
                 _ if n <= CATCH_UP_BLOCKS => (0, Lines::new(language)),
                 _ => (n - FRESH_BLOCKS, Lines::new(language)),
             };
-            (n, start, lines, inner.epoch)
+            (n, start, lines, inner.epoch, inner.source.clone())
         };
         for b in start..=n {
             let texts = file.block(b);
@@ -577,6 +628,7 @@ fn work(language: Language, file: &TextFile, shared: &Mutex<Inner>) {
             }
             inner.covered = inner.covered.max(b * STRIDE + texts.len() as u64);
             inner.blocks.insert(b, (texts.len(), Arc::from(spans)));
+            inner.stale.remove(&b);
             inner.order.retain(|x| *x != b);
             inner.order.push_back(b);
             while inner.order.len() > CACHED_BLOCKS {
@@ -613,6 +665,7 @@ mod tests {
     use std::io::Write as _;
 
     use super::*;
+    use crate::textfiles::TextFile;
 
     fn kinds(text: &str, spans: &Spans) -> Vec<(String, Kind)> {
         spans.iter().map(|(r, k)| (text[r.clone()].to_owned(), *k)).collect()
@@ -720,7 +773,7 @@ mod tests {
         let file = TextFile::open(&temp("blocks.rs", &text)).unwrap();
         eventually("indexing", || file.is_indexed().then_some(()));
         let language = Language::detect(file.path(), "").unwrap();
-        let highlights = FileHighlights::new(language, file);
+        let highlights = FileHighlights::new(language, Source::Disk(file));
         let first = eventually("block 0", || highlights.block(0));
         assert_eq!(first.len(), STRIDE as usize);
         assert_eq!(kinds_of(&first[0], "// note"), [("// note".to_owned(), Kind::Comment)]);
@@ -732,11 +785,52 @@ mod tests {
     }
 
     #[test]
+    fn redoes_a_draft_from_the_edited_line() {
+        let text: String =
+            (0..600).map(|i| if i % 2 == 0 { "// note\n" } else { "let x = 1;\n" }).collect();
+        let rope = ropey::Rope::from_str(&text);
+        let highlights =
+            FileHighlights::new(Language::named("rust").unwrap(), Source::Draft(rope.clone()));
+        let first = eventually("block 0", || highlights.block(0));
+        eventually("block 2", || highlights.block(2));
+        // Line 300 (in block 1) opens a comment that runs to the end.
+        let mut edited = rope;
+        edited.insert(edited.line_to_char(300), "/*");
+        highlights.invalidate_from(300, Source::Draft(edited));
+        assert!(Arc::ptr_eq(&first, &highlights.block(0).unwrap()), "above the edit: kept");
+        assert!(highlights.block(2).is_some(), "the old colours until it's done again");
+        let after =
+            eventually("block 2 again", || highlights.block(2).filter(|_| !highlights.pending()));
+        assert_eq!(kinds_of(&after[1], "let x = 1;"), [("let x = 1;".to_owned(), Kind::Comment)]);
+    }
+
+    #[test]
+    fn keeps_old_colours_only_for_the_blocks_nearest_an_edit() {
+        let rope = ropey::Rope::from_str("x\n");
+        let highlights =
+            FileHighlights::new(Language::named("rust").unwrap(), Source::Draft(rope.clone()));
+        let blocks = CACHED_BLOCKS as u64 * 3;
+        {
+            let mut inner = highlights.inner.lock().unwrap();
+            inner.dropped = true; // no worker
+            for b in 0..blocks {
+                inner.stale.insert(b, Arc::from(Vec::new()));
+            }
+        }
+        highlights.invalidate_from(blocks / 2 * STRIDE, Source::Draft(rope));
+        let kept: Vec<u64> = highlights.inner.lock().unwrap().stale.keys().copied().collect();
+        assert_eq!(kept.len(), CACHED_BLOCKS);
+        let (near, far) = (blocks / 2, blocks / 2 + CACHED_BLOCKS as u64);
+        assert!(kept.contains(&near) && !kept.contains(&far));
+    }
+
+    #[test]
     fn redoes_the_end_of_a_growing_file() {
         let path = temp("grow.rs", "fn a() {}\n/* open");
         let file = TextFile::open(&path).unwrap();
         eventually("indexing", || file.is_indexed().then_some(()));
-        let highlights = FileHighlights::new(Language::named("rust").unwrap(), file.clone());
+        let highlights =
+            FileHighlights::new(Language::named("rust").unwrap(), Source::Disk(file.clone()));
         let before = eventually("block 0", || highlights.block(0));
         assert_eq!(before.len(), 2);
         // The comment closes, and a line after it is code again.

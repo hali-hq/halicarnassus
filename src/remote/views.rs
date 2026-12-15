@@ -2667,6 +2667,8 @@ fn on_phone(effect: &Effect) -> OnPhone<'_> {
         | Effect::SetProjectTrust(..)
         | Effect::FollowFile(_)
         | Effect::FileViewKeys(_)
+        | Effect::FileSave(_)
+        | Effect::FileEditResolve(..)
         | Effect::FileViewLanguage(..)
         | Effect::FileViewWrap(..)
         | Effect::BackdropBlur(..)

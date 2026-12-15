@@ -316,6 +316,10 @@ impl Tiling {
                 true
             }
             ("tile-close", Some(id)) => self.request_close(id),
+            ("unsaved-cancel" | "unsaved-discard" | "unsaved-save", _) => {
+                self.unsaved_action(name);
+                false
+            }
             ("tile-close-cancel", _) => {
                 self.confirm_close = None;
                 false

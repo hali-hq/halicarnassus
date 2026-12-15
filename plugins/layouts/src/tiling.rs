@@ -27,7 +27,10 @@
 //! (clicks, drags, the pane menu), `undo` (⌘Z reopens what was closed),
 //! `render`, `persist`. `tests/` follows suit.
 
-use std::{cell::OnceCell, collections::HashMap};
+use std::{
+    cell::OnceCell,
+    collections::{BTreeSet, HashMap},
+};
 
 use hal_sdk::{
     json::{Persist, Value},
@@ -55,6 +58,7 @@ mod tabs;
 mod tests;
 mod tree;
 mod undo;
+mod unsaved;
 
 pub use self::ghost::{GHOST_INPUT, Landed};
 pub(crate) use self::open::project_holding;
@@ -69,6 +73,7 @@ pub use self::{
     presets::Preset,
     render::{CatalogIndex, Statuses, title_of},
     resize::focus_resize_field,
+    unsaved::refresh as refresh_unsaved,
 };
 
 const SIDEBAR: &str = "panel:hal.sidebar/threads";
@@ -579,6 +584,8 @@ pub struct Tiling {
     tab_list: Option<(u32, ui::FilterMenu)>,
     /// The pane whose close is waiting for a confirmation (something runs in it).
     confirm_close: Option<u32>,
+    /// The tab whose close asks about its file's unsaved changes. Not saved.
+    unsaved: Option<unsaved::Unsaved>,
     /// The pane whose picker is being typed in, and what's typed there.
     query: Option<(u32, String)>,
     /// The tab that pane's picker shows (`hal_sdk::scopes`), while its
@@ -619,6 +626,9 @@ pub struct Tiling {
     sidebar_share: Option<f32>,
     /// Only the focused pane shows, centred (see `focus_mode`).
     focus_mode: bool,
+    /// Tabs edited since they were shown (`unsaved`): the Files pane's
+    /// next click doesn't take their place, even once saved.
+    kept: BTreeSet<String>,
     /// The last pane added, with the tree's shape just before and just after:
     /// closing it while the tree still looks like `after` (nothing resized,
     /// moved or added since) puts every split's sizes back as in `before`.
@@ -698,6 +708,7 @@ impl Tiling {
             tab_menu: None,
             tab_list: None,
             confirm_close: None,
+            unsaved: None,
             query: None,
             pick_scope: None,
             pick_typed: scopes::TypedTab::default(),
@@ -712,6 +723,7 @@ impl Tiling {
             stepped: None,
             sidebar_share: None,
             focus_mode: false,
+            kept: BTreeSet::new(),
             added: None,
             resize: None,
             elsewhere: Vec::new(),

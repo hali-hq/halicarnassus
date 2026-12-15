@@ -318,6 +318,10 @@ pub enum Effect {
     FileViewLanguage(u32, Option<String>),
     /// Soft-wrap the plugin's view of a file, or not.
     FileViewWrap(u32, bool),
+    /// `file-save`: save the draft of a file.
+    FileSave(u32),
+    /// `file-edit-resolve`: keep the draft over a change on disk, or drop it.
+    FileEditResolve(u32, bool),
     /// `scroll-to-child` / `scroll-child-to-bottom`: (id, child, the view
     /// whose render asked, whether the row goes at the bottom).
     ScrollToChild(String, u32, Option<u64>, bool),

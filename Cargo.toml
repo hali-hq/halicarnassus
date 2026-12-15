@@ -99,6 +99,7 @@ hal-call = { path = "plugins/sdk/hal-call" }
 tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 qrcodegen = "1.8"
 getrandom = "0.4"
+ropey = { version = "1.6", default-features = false, features = ["simd"] }
 
 # mDNS advertising for a Linux or Windows server (`src/remote/lan.rs`),
 # which has no Bonjour daemon to ask. Pure Rust with no async runtime: its

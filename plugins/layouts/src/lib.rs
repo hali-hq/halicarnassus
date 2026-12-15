@@ -348,6 +348,8 @@ impl Layouts {
             Interest::channels([hal_sdk::remote::SERVERS_CHANNEL]),
             // How wide focus mode's pane gets.
             Interest::channels([tiling::CONVERSATION_WIDTH]),
+            // Files with unsaved changes: their tabs' dots, and the close card.
+            Interest::channels([hal_sdk::unsaved::CHANNEL]),
         ];
         if self.ws.tiling().searches_files() {
             // The picker's Files tab (`search_files`).
@@ -956,6 +958,7 @@ impl Plugin for Layouts {
         host::watch_modifiers(Some(MODIFIERS_TIMER), NUMBERS_DELAY_MS);
         // Before anything draws: ⌘K may be what the user opens first.
         self.load();
+        tiling::refresh_unsaved();
         self.sync_interests();
         self.publish_command_states();
     }
@@ -1122,6 +1125,15 @@ impl Plugin for Layouts {
             return;
         }
         self.load();
+        let unsaved =
+            matches!(&event, HostEvent::ChannelChanged(c) if c == hal_sdk::unsaved::CHANNEL);
+        if unsaved {
+            tiling::refresh_unsaved();
+            // A card waiting for its Save or Discard closes its tab.
+            if self.ws.all_mut().fold(false, |closed, t| t.unsaved_changed() | closed) {
+                self.save();
+            }
+        }
         let again = match &event {
             HostEvent::PluginsChanged => workspaces::Again::Reload,
             HostEvent::FocusChanged(_) => workspaces::Again::Local,

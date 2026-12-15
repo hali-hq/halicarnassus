@@ -2154,6 +2154,18 @@ impl Host for HostState {
     fn file_find_next(&mut self, handle: u32, forward: bool) -> Option<u64> {
         crate::textfiles::find_next(self, handle, forward)
     }
+    fn file_edit(&mut self, handle: u32) -> Result<(), String> {
+        crate::textfiles::edit(self, handle)
+    }
+    fn file_edit_state(&mut self, handle: u32) -> Option<t::FileEditInfo> {
+        crate::textfiles::edit_state(self, handle)
+    }
+    fn file_save(&mut self, handle: u32) -> Result<(), String> {
+        crate::textfiles::save(self, handle)
+    }
+    fn file_edit_resolve(&mut self, handle: u32, keep: bool) {
+        crate::textfiles::edit_resolve(self, handle, keep)
+    }
     fn set_blur(&mut self, radius: f32) {
         self.effects.push(Effect::SetBlur(radius));
     }

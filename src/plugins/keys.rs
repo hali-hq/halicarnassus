@@ -102,6 +102,14 @@ pub fn binding<A: gpui::Action>(keys: &str, action: A, context: Option<&str>) ->
     KeyBinding::new(super::registry::intern(&to_os(keys)), action, context)
 }
 
+/// Whether `keys` (one keystroke, as written) types a character in a text
+/// field: option, maybe with shift, but neither `cmd` nor ctrl.
+pub fn types_text(keys: &'static str) -> bool {
+    !keys.contains(' ')
+        && Keystroke::parse(keys)
+            .is_ok_and(|k| k.modifiers.alt && !k.modifiers.platform && !k.modifiers.control)
+}
+
 /// A keystroke from GPUI as written ("cmd-k" for Ctrl+K off the Mac).
 pub fn written(keystroke: &Keystroke) -> String {
     Keystroke { modifiers: as_written(keystroke.modifiers), ..keystroke.clone() }
@@ -456,7 +464,30 @@ pub fn captured(keys: &str, cx: &mut App) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{display_on, normalize, os_keys, same_on, shifted_chord};
+    use super::{display_on, normalize, os_keys, same_on, shifted_chord, types_text};
+
+    #[test]
+    fn option_keys_type_in_a_file_being_edited() {
+        assert!(types_text("alt-z") && types_text("alt-shift-3"));
+        assert!(!types_text("cmd-alt-z") && !types_text("ctrl-alt-z") && !types_text("z"));
+        assert!(!types_text("alt-z alt-x"), "a chord");
+        // A global command's alt-z, hidden in an editing view's context.
+        let command =
+            gpui::KeyBinding::new("alt-z", crate::ui::text_input::Undo, Some(super::ROOT_CONTEXT));
+        let hidden = gpui::KeyBinding::new(
+            "alt-z",
+            gpui::NoAction {},
+            Some(crate::ui::file_view::EDIT_CONTEXT),
+        );
+        let keymap = gpui::Keymap::new(vec![command, hidden]);
+        let stack = |editing: bool| {
+            let view = if editing { "FileView FileEdit" } else { "FileView" };
+            [super::ROOT_CONTEXT, view].map(|c| gpui::KeyContext::parse(c).unwrap())
+        };
+        let alt_z = [gpui::Keystroke::parse("alt-z").unwrap()];
+        assert_eq!(keymap.bindings_for_input(&alt_z, &stack(false)).0.len(), 1);
+        assert!(keymap.bindings_for_input(&alt_z, &stack(true)).0.is_empty());
+    }
 
     #[test]
     fn cmd_is_ctrl_off_the_mac() {

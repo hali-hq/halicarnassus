@@ -2458,6 +2458,27 @@ interface types {
         selection: option<tuple<u64, u64>>,
     }
 
+    /// What happened on disk to a file whose draft has changes.
+    enum disk-change {
+        /// Another program changed it.
+        changed,
+        /// It's gone.
+        deleted,
+    }
+
+    /// The draft of an open file (`file-edit-state`). You get `file-changed`
+    /// when any of this changes.
+    record file-edit-info {
+        /// It has changes that aren't saved.
+        dirty: bool,
+        saving: bool,
+        /// The file changed on disk while the draft had changes. Resolve it
+        /// with `file-edit-resolve`.
+        changed-on-disk: option<disk-change>,
+        /// Why the last save failed.
+        error: option<string>,
+    }
+
     /// A search in an open file (`file-find`), as it stands.
     record file-find-info {
         query: string,
@@ -2510,7 +2531,7 @@ interface host {
         slash-command, permission-mode, plugin-status, plugin-update, plugin-build, plugin-source, source-git, surface-ref, command-ref, command-state,
         settings-section, settings-item, keybinding,
         toolchain-info, spawn-options, process-info, process-read-result, claude-config-info, thread-defaults, project-settings, auto-archive,
-        item-kind, file-info, file-view-info, file-find-info, folder-entry, reference, placement, view-entry, workspace-context, catalog-entry, catalog-item, entry-status, backdrop-spec,
+        item-kind, file-info, file-view-info, file-find-info, disk-change, file-edit-info, folder-entry, reference, placement, view-entry, workspace-context, catalog-entry, catalog-item, entry-status, backdrop-spec,
         input-span, input-chip, message-sender, work-location, worktree-status, mention-source, send-options,
         background-task, extension, extension-ref, axis, drag-state, drag-card, reference-hover,
         notification-spec, notification,
@@ -3781,6 +3802,25 @@ interface host {
     /// it (`forward`) or before it, wrapping around, and scroll there.
     /// Returns that line (0-based), or none when there's no match yet.
     file-find-next: func(handle: u32, forward: bool) -> option<u64>;
+    /// Let your file views of `handle` edit it in the desktop app (a
+    /// phone's or another computer's view stays read-only): a view that gets
+    /// the keyboard loads the file's text into a draft, shared by every
+    /// handle and view of that file, kept until it's saved or discarded.
+    /// Refused, with the reason, for files that aren't editable (over 50 MB,
+    /// binary, not UTF-8, a line over 16 KiB). While the file is still being
+    /// indexed, a long line or a bad byte may turn up later: you get
+    /// `file-changed`, and calling this again says why.
+    file-edit: func(handle: u32) -> result<_, string>;
+    /// The draft of file `handle`'s path, if there is one.
+    file-edit-state: func(handle: u32) -> option<file-edit-info>;
+    /// Save the draft (needs "write-files"). Returns once the save has
+    /// started; the result shows in `file-edit-state`, and you get
+    /// `file-changed`.
+    file-save: func(handle: u32) -> result<_, string>;
+    /// `keep: false` drops the draft (also when the disk can't be read; not
+    /// while it saves); `true` keeps the text over the change on disk
+    /// `file-edit-state` shows.
+    file-edit-resolve: func(handle: u32, keep: bool);
     /// Scroll your `scroll-y`/`scroll-x` box with node id `id` the least it
     /// takes to show its `child`-th child (0-based), when it next draws. For
     /// lists navigated with the keyboard: call it when the highlight moves.

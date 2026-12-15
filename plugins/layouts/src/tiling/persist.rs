@@ -172,6 +172,9 @@ impl Persist for Tiling {
         if self.focus_mode {
             map.insert("focus_mode".into(), true.to_json());
         }
+        if !self.kept.is_empty() {
+            map.insert("kept".into(), self.kept.to_json());
+        }
         // Kept so a closed pane's id isn't given to a new one after a restart:
         // plugins key a pane's state by its slot (`pane-<id>`).
         map.insert("next_id".into(), self.next_id.to_json());
@@ -209,6 +212,7 @@ impl Persist for Tiling {
             tab_menu: None,
             tab_list: None,
             confirm_close: None,
+            unsaved: None,
             query: None,
             pick_scope: None,
             pick_typed: scopes::TypedTab::default(),
@@ -223,6 +227,7 @@ impl Persist for Tiling {
             stepped: None,
             sidebar_share: value.get("sidebar_share").and_then(f32::from_json),
             focus_mode: value.get("focus_mode").and_then(bool::from_json).unwrap_or(false),
+            kept: value.get("kept").and_then(BTreeSet::from_json).unwrap_or_default(),
             added: None,
             resize: None,
             elsewhere: Vec::new(),

@@ -17,6 +17,7 @@ mod sizes;
 mod tabs;
 mod tree;
 mod undo;
+mod unsaved;
 
 fn ids(t: &Tiling) -> Vec<u32> {
     let mut out = Vec::new();

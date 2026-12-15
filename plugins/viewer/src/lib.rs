@@ -1,4 +1,5 @@
-//! Viewer: shows `file:` references, read-only, whatever their size.
+//! Viewer: shows `file:` references, whatever their size, and edits text
+//! files up to 50 MB.
 //!
 //! It's the app's viewer for files: whatever opens a `file:` reference (the
 //! Files panel, a file mentioned or linked in a conversation, ⌘P, `hal open`)
@@ -22,6 +23,13 @@
 //! The keys inside the file (cursor, selection, copy…) are the host's
 //! `file-view` actions; they're declared here as keys, so the user can
 //! rebind them in Settings, and handed to the host with `file-view-keys`.
+//!
+//! Editing is the host's too: a text file it can edit (`file-edit`) gets
+//! a draft once its view has the keyboard, and ⌘S saves it (`file-save`).
+//! The header shows the unsaved dot, a save running or failing, and the
+//! bar for a change on disk. Files with unsaved changes stay open with no
+//! pane showing them, and go on `hal_sdk::unsaved::CHANNEL`, so the
+//! layout can ask before closing their last tab.
 
 mod preview;
 
@@ -32,12 +40,19 @@ use hal_sdk::{
     interests::{self, Interest, Topic},
     panes::Panes,
     ui::{self, FilterAction, FilterMenu},
-    *,
+    unsaved, *,
 };
 
 const ID: &str = "hal.viewer";
 /// Session-state key for the open files: absolute path → handle.
 const FILES_KEY: &str = "files";
+/// Where the paths with unsaved changes are kept (`session`), so they're
+/// opened again after a restart in place.
+const UNSAVED_KEY: &str = "unsaved";
+/// Below this width (px) the header drops the size and the language menu.
+const NARROW_PANE: f32 = 360.;
+/// The unsaved-changes toast's key: this, then the path.
+const UNSAVED_TOAST: &str = "unsaved:";
 /// A pane's Go to line input is `goto:<pane key>`.
 const GOTO: &str = "goto:";
 /// Timer token to give pane `<view id>`'s keyboard back to its file once the
@@ -62,7 +77,8 @@ const FIND_POLL_MS: u32 = 150;
 const WRAP_KEY: &str = "wrap";
 
 /// Every command; all belong to file panes (`scope-commands`).
-const COMMANDS: [&str; 9] = [
+const COMMANDS: [&str; 10] = [
+    "save",
     "go-to-line",
     "find",
     "language",
@@ -74,8 +90,9 @@ const COMMANDS: [&str; 9] = [
     "toggle-wrap",
 ];
 
-/// The keys inside a file, as (`file-view-keys` action, title, defaults).
-const VIEW_KEYS: [(&str, &str, &[&str]); 17] = [
+/// The keys inside a file, as (`file-view-keys` action, title, defaults):
+/// reading it, then editing it (`edit-`, once it has the keyboard).
+const VIEW_KEYS: [(&str, &str, &[&str]); 53] = [
     ("cursor-up", "Viewer: Cursor up a line", &["up"]),
     ("cursor-down", "Viewer: Cursor down a line", &["down"]),
     ("page-up", "Viewer: Page up", &["pageup"]),
@@ -93,6 +110,50 @@ const VIEW_KEYS: [(&str, &str, &[&str]); 17] = [
     ("clear-selection", "Viewer: Clear the selection", &["escape"]),
     ("scroll-left", "Viewer: Scroll left", &["left"]),
     ("scroll-right", "Viewer: Scroll right", &["right"]),
+    ("edit-left", "Viewer: Move left (editing)", &["left"]),
+    ("edit-right", "Viewer: Move right (editing)", &["right"]),
+    ("edit-up", "Viewer: Move up a row (editing)", &["up"]),
+    ("edit-down", "Viewer: Move down a row (editing)", &["down"]),
+    ("edit-select-left", "Viewer: Select left (editing)", &["shift-left"]),
+    ("edit-select-right", "Viewer: Select right (editing)", &["shift-right"]),
+    ("edit-select-up", "Viewer: Select up a row (editing)", &["shift-up"]),
+    ("edit-select-down", "Viewer: Select down a row (editing)", &["shift-down"]),
+    ("edit-word-left", "Viewer: Move a word left (editing)", &["alt-left"]),
+    ("edit-word-right", "Viewer: Move a word right (editing)", &["alt-right"]),
+    ("edit-select-word-left", "Viewer: Select a word left (editing)", &["alt-shift-left"]),
+    ("edit-select-word-right", "Viewer: Select a word right (editing)", &["alt-shift-right"]),
+    ("edit-line-start", "Viewer: Move to the line's start (editing)", &["cmd-left", "home"]),
+    ("edit-line-end", "Viewer: Move to the line's end (editing)", &["cmd-right", "end"]),
+    (
+        "edit-select-line-start",
+        "Viewer: Select to the line's start (editing)",
+        &["cmd-shift-left", "shift-home"],
+    ),
+    (
+        "edit-select-line-end",
+        "Viewer: Select to the line's end (editing)",
+        &["cmd-shift-right", "shift-end"],
+    ),
+    ("edit-top", "Viewer: Move to the start (editing)", &["cmd-up"]),
+    ("edit-bottom", "Viewer: Move to the end (editing)", &["cmd-down"]),
+    ("edit-select-top", "Viewer: Select to the start (editing)", &["cmd-shift-up"]),
+    ("edit-select-bottom", "Viewer: Select to the end (editing)", &["cmd-shift-down"]),
+    ("edit-page-up", "Viewer: Move a page up (editing)", &["pageup"]),
+    ("edit-page-down", "Viewer: Move a page down (editing)", &["pagedown"]),
+    ("edit-select-page-up", "Viewer: Select a page up (editing)", &["shift-pageup"]),
+    ("edit-select-page-down", "Viewer: Select a page down (editing)", &["shift-pagedown"]),
+    ("edit-delete-back", "Viewer: Delete back (editing)", &["backspace", "shift-backspace"]),
+    ("edit-delete-forward", "Viewer: Delete forward (editing)", &["delete"]),
+    ("edit-delete-word-back", "Viewer: Delete a word back (editing)", &["alt-backspace"]),
+    ("edit-delete-word-forward", "Viewer: Delete a word forward (editing)", &["alt-delete"]),
+    ("edit-delete-line-start", "Viewer: Delete to the line's start (editing)", &["cmd-backspace"]),
+    ("edit-newline", "Viewer: New line (editing)", &["enter", "shift-enter"]),
+    ("edit-tab", "Viewer: Indent (editing)", &["tab"]),
+    ("edit-select-all", "Viewer: Select all (editing)", &["cmd-a"]),
+    ("edit-undo", "Viewer: Undo (editing)", &["cmd-z"]),
+    ("edit-redo", "Viewer: Redo (editing)", &["cmd-shift-z"]),
+    ("edit-cut", "Viewer: Cut (editing)", &["cmd-x"]),
+    ("edit-paste", "Viewer: Paste (editing)", &["cmd-v"]),
 ];
 
 /// Per-pane UI state (keyed by layout slot via [`Panes`]), so two file panes
@@ -150,14 +211,26 @@ struct Viewer {
     wrap: bool,
     /// What we last put in the catalog.
     published: Vec<String>,
+    /// Files with unsaved changes, as last published (`unsaved::CHANNEL`).
+    unsaved: BTreeMap<String, unsaved::Draft>,
+    /// Saves asked for by `call-plugin`, by path (`Draft::tries`).
+    tries: BTreeMap<String, u64>,
+    /// Why the host wouldn't start a save, by path, until the next one.
+    refusals: BTreeMap<String, String>,
+    /// The paths panes showed when they last changed: a file with unsaved
+    /// changes gone from them gets a toast.
+    shown: BTreeSet<String>,
 }
 
 impl Plugin for Viewer {
     fn manifest(&self) -> Manifest {
         let manifest = manifest(ID, "Viewer")
-            .description("Shows text files of any size, read-only: sources, logs, data")
+            .description(
+                "Shows text files of any size, and edits them up to 50 MB: sources, logs, data",
+            )
             .panel("file", "File")
             .viewer(Ref::FILE, "file")
+            .command("save", "Viewer: Save", Some("cmd-s"))
             .command("go-to-line", "Viewer: Go to line…", Some("cmd-l"))
             .command("find", "Viewer: Find…", Some("cmd-f"))
             .command("language", "Viewer: Set the language…", None)
@@ -167,7 +240,8 @@ impl Plugin for Viewer {
             .command("mention", "Viewer: Mention the file in the composer", None)
             .command("copy-path", "Viewer: Copy the file's path", None)
             .command("open-default", "Viewer: Open the file with its default app", None)
-            .capability("read-files");
+            .capability("read-files")
+            .capability("write-files");
         VIEW_KEYS
             .iter()
             .fold(manifest, |m, (name, title, defaults)| m.key(name, title, defaults))
@@ -191,6 +265,16 @@ impl Plugin for Viewer {
             // Rebound keys (`KeybindingsChanged`), sent on to the file views.
             Interest::all(Topic::Keybindings),
         ]);
+        // After a restart in place the host still has the unsaved text:
+        // open those files again, so they're published and can be saved.
+        let paths: Vec<String> = session::load(UNSAVED_KEY).unwrap_or_default();
+        for path in paths {
+            self.handle(&path);
+        }
+        self.sync_drafts(None);
+        // Paths whose changes are gone by now (recovered, dropped) aren't
+        // opened again next time.
+        session::save(UNSAVED_KEY, &self.unsaved.keys().cloned().collect::<Vec<String>>());
     }
 
     fn render(&mut self, view: &ViewInfo) -> El {
@@ -198,7 +282,7 @@ impl Plugin for Viewer {
         else {
             return notice("No file to show.", None);
         };
-        let (path, line) = location(&reference);
+        let (path, line) = Ref::file_location(&reference);
         // A literal filename such as "notes.txt:2" still opens from Files.
         let (path, line) = if line.is_some() && self.handle(&reference).is_some() {
             (reference.as_str(), None)
@@ -218,6 +302,12 @@ impl Plugin for Viewer {
         }
         let info = handle.and_then(host::file);
         let text_file = info.as_ref().is_some_and(|i| !i.binary);
+        // Asked each time: a long line or a bad byte can turn up as it's indexed.
+        let refused = handle.filter(|_| text_file).and_then(|h| host::file_edit(h).err());
+        let mut draft = handle.and_then(host::file_edit_state);
+        if let Some(d) = draft.as_mut().filter(|d| d.error.is_none()) {
+            d.error = self.refusals.get(&path).cloned();
+        }
         let key = self.panes.key(view.id);
         let (goto, find, case_sensitive) = {
             let pane = self.panes.get_or_default(view.id);
@@ -279,6 +369,16 @@ impl Plugin for Viewer {
         if learned && self.narrowed_views.insert(view.id) {
             interests::subscribe_view(view.id, &viewer_view_interests());
         }
+        // Another device's view shows the saved file, read-only: no dot,
+        // save, refusal or disk-change bar there.
+        let (refused, draft) = if remote { (None, None) } else { (refused, draft) };
+        // Why it didn't save, or why it can't be edited: under the header,
+        // where it has room.
+        let note = match (draft.as_ref().and_then(|d| d.error.clone()), refused) {
+            (Some(error), _) => Some((format!("Couldn't save: {error}"), true)),
+            (None, Some(why)) if text_file => Some((format!("Read-only: {why}"), false)),
+            _ => None,
+        };
         div()
             .size_full()
             .flex_col()
@@ -289,8 +389,19 @@ impl Plugin for Viewer {
                 info.as_ref(),
                 current_lang,
                 lang_menu,
-                Shown { wrap: self.wrap, preview: available.then_some(preview), remote },
+                Shown {
+                    wrap: self.wrap,
+                    narrow: view.width > 0. && view.width < NARROW_PANE,
+                    preview: available.then_some(preview),
+                    remote,
+                },
+                draft.as_ref(),
             ))
+            .when_some(note, |d, (note, error)| d.child(note_bar(note, error)))
+            .when_some(
+                draft.and_then(|d| Some((d.changed_on_disk?, d.saving))),
+                |d, (change, saving)| d.child(disk_bar(view.id, change, saving)),
+            )
             .when(goto, |d| d.child(goto_bar(&key)))
             .when(find, |d| d.child(find_bar(view.id, &key, found.as_ref(), case_sensitive)))
             .child(body)
@@ -299,6 +410,29 @@ impl Plugin for Viewer {
     fn handle(&mut self, view: Option<&ViewInfo>, event: UiEvent) {
         self.handle_event(view, event);
         self.publish();
+        if self.sync_drafts(None) {
+            self.close_unshown();
+        }
+    }
+
+    /// `save` and `discard` a file's unsaved changes, by path (the layout's
+    /// card when its last tab closes).
+    fn call(&mut self, method: &str, args: Vec<String>, _: &Caller) -> Result<String, String> {
+        let path = args.first().ok_or("Give the file's path.")?.clone();
+        match method {
+            "save" => {
+                *self.tries.entry(path.clone()).or_default() += 1;
+                let saved = self.save(&path);
+                self.sync_drafts(saved.is_ok().then_some(path.as_str()));
+                saved.map(|()| String::new())
+            }
+            "discard" => {
+                let &handle = self.files.get(&path).ok_or_else(|| format!("{path} isn't open."))?;
+                host::file_edit_resolve(handle, false);
+                Ok(String::new())
+            }
+            _ => Err(format!("No method \"{method}\".")),
+        }
     }
 
     fn on_host_event(&mut self, event: HostEvent) {
@@ -322,6 +456,10 @@ impl Plugin for Viewer {
             _ => {}
         }
         self.publish();
+        // Saved or dropped while no pane shows it: close it now.
+        if self.sync_drafts(None) {
+            self.close_unshown();
+        }
     }
 }
 
@@ -332,6 +470,15 @@ impl Viewer {
         }
         let action = match event {
             UiEvent::Action(a) | UiEvent::Command(a) => a,
+            // The unsaved-changes toast's Open.
+            UiEvent::NotificationActivated(n) => {
+                if let Some(path) = n.key.strip_prefix(UNSAVED_TOAST)
+                    && n.action.as_deref() == Some("open")
+                {
+                    host::open(&Ref::file(path.to_owned()).as_string(), Placement::Auto);
+                }
+                return;
+            }
             UiEvent::InputKey((state, key)) => {
                 if let Some(pane_key) = parse_key(&state.id, GOTO) {
                     if let Some(id) =
@@ -500,6 +647,25 @@ impl Viewer {
                     host::file_find(handle, &q, case_sensitive);
                 }
             }
+            ("save", _, Some(path)) => {
+                let dirty = self.files.get(&path).and_then(|h| host::file_edit_state(*h));
+                if dirty.is_some_and(|d| d.dirty) {
+                    // Why it won't start shows in the header too.
+                    if let Err(err) = self.save(&path) {
+                        host::log(&format!("couldn't save {path}: {err}"));
+                    }
+                }
+            }
+            ("disk-reload", Some(id), _) => {
+                if let Some(handle) = self.handle_of(id) {
+                    host::file_edit_resolve(handle, false);
+                }
+            }
+            ("disk-keep", Some(id), _) => {
+                if let Some(handle) = self.handle_of(id) {
+                    host::file_edit_resolve(handle, true);
+                }
+            }
             ("mention", _, Some(path)) => host::call_plugin("hal.composer", "mention", &[path]),
             ("copy-path", _, Some(path)) => host::copy_to_clipboard(&path),
             ("open-default", _, Some(path)) => host::open_url(&file_url(&path)),
@@ -546,7 +712,7 @@ impl Viewer {
         let view =
             hal_sdk::panes::all_views().into_iter().find(|v| v.id == id && v.plugin == ID)?;
         let r = Ref::parse(&view.reference)?;
-        let path = location(r.id_of(Ref::FILE)?).0.to_owned();
+        let path = Ref::file_location(r.id_of(Ref::FILE)?).0.to_owned();
         Some(slot.insert(path).clone())
     }
 
@@ -860,14 +1026,23 @@ impl Viewer {
             .chain(host::offscreen())
             .filter_map(|r| Some(Ref::parse(&r)?.id_of(Ref::FILE)?.to_owned()))
             .flat_map(|path| {
-                let (base, line) = location(&path);
+                let (base, line) = Ref::file_location(&path);
                 let base = line.map(|_| base.to_owned());
                 std::iter::once(path).chain(base)
             })
             .collect();
+        // The last pane of a file with unsaved changes closed without the
+        // layout asking (a workspace closed, say): they're kept, and said.
+        for path in self.unsaved.keys() {
+            if self.shown.contains(path) && !shown.contains(path) {
+                unsaved_toast(path);
+            }
+        }
+        self.shown.clone_from(&shown);
         let before = self.files.len();
         self.files.retain(|path, handle| {
-            let keep = shown.contains(path);
+            // Unsaved changes stay open, to be saved or dropped later.
+            let keep = shown.contains(path) || self.unsaved.contains_key(path);
             if !keep {
                 self.previews.forget(*handle);
                 if preview::is_markdown(path)
@@ -883,6 +1058,56 @@ impl Viewer {
         if self.files.len() != before {
             session::save(FILES_KEY, &self.files);
         }
+    }
+
+    /// Start saving `path`'s unsaved changes. Why the host won't shows in
+    /// the header until the next try.
+    fn save(&mut self, path: &str) -> Result<(), String> {
+        let &handle = self.files.get(path).ok_or_else(|| format!("{path} isn't open."))?;
+        self.refusals.remove(path);
+        host::file_save(handle).inspect_err(|err| {
+            self.refusals.insert(path.to_owned(), err.clone());
+        })
+    }
+
+    /// Publish the files with unsaved changes (`unsaved::CHANNEL`), as
+    /// they are now; `asked` was just asked to save (the host starts once
+    /// this call returns). Returns whether one went (saved or dropped).
+    fn sync_drafts(&mut self, asked: Option<&str>) -> bool {
+        let mut now = BTreeMap::new();
+        for (path, &handle) in &self.files {
+            let Some(state) = host::file_edit_state(handle).filter(|s| s.dirty) else { continue };
+            let draft = unsaved::Draft {
+                saving: state.saving || asked == Some(path.as_str()),
+                error: state.error.or_else(|| self.refusals.get(path).cloned()),
+                changed: state.changed_on_disk,
+                tries: self.tries.get(path).copied().unwrap_or_default(),
+            };
+            now.insert(path.clone(), draft);
+        }
+        if now == self.unsaved {
+            return false;
+        }
+        for (path, draft) in &now {
+            if self.unsaved.get(path) != Some(draft)
+                && let Err(err) = channels::publish(unsaved::CHANNEL, path, &draft.encode())
+            {
+                host::log(&format!("couldn't publish unsaved changes of {path}: {err}"));
+            }
+        }
+        let gone: Vec<String> =
+            self.unsaved.keys().filter(|p| !now.contains_key(*p)).cloned().collect();
+        for path in &gone {
+            self.refusals.remove(path);
+            if let Err(err) = channels::withdraw(unsaved::CHANNEL, path) {
+                host::log(&format!("couldn't withdraw {path}'s unsaved changes: {err}"));
+            }
+        }
+        if !self.unsaved.keys().eq(now.keys()) {
+            session::save(UNSAVED_KEY, &now.keys().cloned().collect::<Vec<String>>());
+        }
+        self.unsaved = now;
+        !gone.is_empty()
     }
 
     /// Put the open files in the catalog, so a pane's picker and ⌘P offer
@@ -919,6 +1144,8 @@ impl Viewer {
 /// when there's none), and in another device's view.
 struct Shown {
     wrap: bool,
+    /// A narrow pane: no size or language menu, so the path and buttons fit.
+    narrow: bool,
     preview: Option<bool>,
     remote: bool,
 }
@@ -929,37 +1156,37 @@ fn header(
     info: Option<&FileInfo>,
     language: Option<String>,
     menu: Option<El>,
-    Shown { wrap, preview, remote }: Shown,
+    Shown { wrap, narrow, preview, remote }: Shown,
+    draft: Option<&FileEditInfo>,
 ) -> El {
-    let status = match info {
-        Some(info) if !info.done => {
-            let pct = (info.indexed * 100).checked_div(info.size).unwrap_or(100);
-            format!(
-                "{} · indexing {pct}% · {} lines so far",
-                format_bytes(info.size),
-                group(info.lines)
-            )
-        }
-        Some(info) => format!("{} · {} lines", format_bytes(info.size), group(info.lines)),
-        None => String::new(),
-    };
+    let status = status_of(info);
+    let saving = draft.is_some_and(|d| d.saving);
     let text_file = info.is_some_and(|i| !i.binary);
+    let dirty = draft.as_ref().is_some_and(|d| d.dirty);
+    let editing = draft.is_some();
+    let status = if saving { "Saving…".to_owned() } else { status };
+    // In a narrow pane only "Saving…" shows here.
+    let status = if narrow && !saving { String::new() } else { status };
     // The pane's title has the name already: the full path, here.
     div()
         .flex_none()
         .flex_row()
         .items_center()
-        .gap(6.)
+        .gap(4.)
         .px(10.)
         .py(3.)
         .border_b(1.)
         .border_color("border")
         .text_xs()
         .text_color("text-faint")
+        .when(dirty, |d| {
+            d.child(div().flex_none().size(6.).rounded(3.).bg("accent").tooltip("Unsaved changes"))
+        })
+        // Some of the path stays before the size gives way.
         .child(
             div()
                 .flex_1()
-                .min_w_0()
+                .min_w(40.)
                 .truncate()
                 .child(sel_text(path.to_owned()))
                 .tooltip(path.to_owned()),
@@ -978,7 +1205,8 @@ fn header(
                     .child(if active { "Source" } else { "Preview" }),
             )
         })
-        .when(text_file && preview != Some(true), |d| {
+        // An open menu hangs from its trigger: it shows while the menu does.
+        .when(text_file && preview != Some(true) && (!narrow || menu.is_some()), |d| {
             d.child(
                 ui::menu_trigger(language.unwrap_or_else(|| "Plain text".into()))
                     .compact()
@@ -989,19 +1217,8 @@ fn header(
                     .into_el()
                     .flex_none(),
             )
-            .child(
-                div()
-                    .flex_none()
-                    .px(5.)
-                    .py(1.)
-                    .rounded(4.)
-                    .when(wrap, |d| d.bg("accent-soft").text_color("accent"))
-                    .hover(|s| s.bg("surface-hover").text_color("text"))
-                    .tooltip(format!("Soft wrap ({})", hal_sdk::util::pretty_keys("alt-z")))
-                    .on_click(format!("toggle-wrap:{view}"))
-                    .child("Wrap"),
-            )
         })
+        .when(text_file && preview != Some(true), |d| d.child(wrap_button(view, wrap, editing)))
         .when(text_file, |d| {
             d.child(
                 icon_button("search").size(20.).tooltip("Find").on_click(format!("find:{view}")),
@@ -1028,6 +1245,145 @@ fn header(
                 .tooltip("Copy path")
                 .on_click(format!("copy-path:{view}")),
         )
+}
+
+/// Soft wrap on or off. While editing, ⌥Z types: this is the way to wrap.
+fn wrap_button(view: u64, wrap: bool, editing: bool) -> El {
+    let tip = if editing {
+        "Soft wrap".to_owned()
+    } else {
+        format!("Soft wrap ({})", hal_sdk::util::pretty_keys("alt-z"))
+    };
+    div()
+        .flex_none()
+        .px(5.)
+        .py(1.)
+        .rounded(4.)
+        .when(wrap, |d| d.bg("accent-soft").text_color("accent"))
+        .hover(|s| s.bg("surface-hover").text_color("text"))
+        .tooltip(tip)
+        .on_click(format!("toggle-wrap:{view}"))
+        .child("Wrap")
+}
+
+/// The file's size and lines, and how far indexing got.
+fn status_of(info: Option<&FileInfo>) -> String {
+    match info {
+        Some(info) if !info.done => {
+            let pct = (info.indexed * 100).checked_div(info.size).unwrap_or(100);
+            format!(
+                "{} · indexing {pct}% · {} lines so far",
+                format_bytes(info.size),
+                group(info.lines)
+            )
+        }
+        Some(info) => format!("{} · {} lines", format_bytes(info.size), group(info.lines)),
+        None => String::new(),
+    }
+}
+
+/// Why the file didn't save (`error`), or why it can't be edited, under
+/// the header: it wraps in a narrow pane.
+fn note_bar(note: String, error: bool) -> El {
+    div()
+        .flex_none()
+        .flex_row()
+        .items_center()
+        .gap(6.)
+        .px(10.)
+        .py(4.)
+        .border_b(1.)
+        .border_color("border")
+        .text_xs()
+        .bg(if error { "warning-soft" } else { "surface" })
+        .when(error, |d| d.child(icon("alert").size(12.).text_color("warning").flex_none()))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_color(if error { "text" } else { "text-muted" })
+                .child(note),
+        )
+}
+
+/// "Changed on disk" (or deleted) under the header, while the file has
+/// unsaved changes: drop them and load the file, or keep them. Not
+/// Reload while a save runs. The buttons go under the text in a narrow pane.
+fn disk_bar(view: u64, change: DiskChange, saving: bool) -> El {
+    let what = match change {
+        DiskChange::Changed => "Changed",
+        DiskChange::Deleted => "Deleted",
+    };
+    let reload = bar_button("Reload");
+    let reload = if saving {
+        reload.text_color("text-faint").tooltip("Saving…")
+    } else {
+        reload
+            .tooltip("Drop your changes and show the file as it is now")
+            .on_click(format!("disk-reload:{view}"))
+    };
+    div()
+        .flex_none()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(6.)
+        .px(10.)
+        .py(4.)
+        .border_b(1.)
+        .border_color("border")
+        .bg("warning-soft")
+        .text_xs()
+        .child(icon("alert").size(12.).text_color("warning").flex_none())
+        .child(
+            div()
+                .flex_1()
+                .min_w(120.)
+                .text_color("text")
+                .child(format!("{what} on disk. Your changes aren't saved.")),
+        )
+        .child(
+            div().flex_none().flex_row().gap(6.).child(reload).child(
+                bar_button("Keep mine")
+                    .tooltip("Keep your text; saving writes it over the file")
+                    .on_click(format!("disk-keep:{view}")),
+            ),
+        )
+}
+
+/// A small button for the bars under the header.
+fn bar_button(label: &str) -> El {
+    div()
+        .flex_none()
+        .nowrap()
+        .px(8.)
+        .py(2.)
+        .rounded(6.)
+        .text_xs()
+        .medium()
+        .bg("surface-raised")
+        .border_1()
+        .border_color("border-strong")
+        .text_color("text")
+        .hover(|s| s.bg("surface-hover"))
+        .child(label.to_owned())
+}
+
+/// "config.toml has unsaved changes", with Open.
+fn unsaved_toast(path: &str) {
+    let spec = NotificationSpec {
+        key: format!("{UNSAVED_TOAST}{path}"),
+        kind: "viewer.unsaved".into(),
+        level: NotificationLevel::Warning,
+        title: format!("{} has unsaved changes", file_name(path)),
+        body: Some("Open it to save them, or to drop them.".into()),
+        open: Some(Ref::file(path.to_owned()).as_string()),
+        actions: vec![NotificationAction { id: "open".into(), label: "Open".into() }],
+        ..Default::default()
+    };
+    if let Err(err) = host::notify(&spec) {
+        host::log(&format!("couldn't say {path} has unsaved changes: {err}"));
+    }
 }
 
 /// The Go to line box, under the header.
@@ -1200,30 +1556,6 @@ fn group(n: u64) -> String {
     out
 }
 
-fn line_fragment(fragment: &str) -> Option<u64> {
-    let first = fragment.split_once('-').map_or(fragment, |(start, _)| start);
-    first.strip_prefix('L')?.parse().ok().filter(|&n| n > 0)
-}
-
-/// A trailing `:<n>` of `reference`: what comes before it, and `n`.
-fn number_suffix(reference: &str) -> Option<(&str, u64)> {
-    reference.rsplit_once(':').and_then(|(p, s)| Some((p, s.parse().ok()?)))
-}
-
-/// The file `reference` names and the line it points at, for any file:
-/// `path:<line>`, `path:<line>:<col>` (the column is ignored for now) or
-/// `path#L<line>`. The caller opens the whole `reference` first, in case a
-/// file has that literal name.
-fn location(reference: &str) -> (&str, Option<u64>) {
-    let suffix = number_suffix(reference)
-        .map(|(p, n)| number_suffix(p).unwrap_or((p, n)))
-        .or_else(|| reference.rsplit_once('#').and_then(|(p, s)| Some((p, line_fragment(s)?))));
-    match suffix {
-        Some((path, line)) if line > 0 && !path.is_empty() => (path, Some(line)),
-        _ => (reference, None),
-    }
-}
-
 export_plugin!(Viewer, worker: preview::Reader);
 
 /// Per-view render interests once a viewer pane has learned its slot and
@@ -1236,26 +1568,6 @@ fn viewer_view_interests() -> [Interest; 2] {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn source_locations() {
-        // Markdown, as before.
-        assert_eq!(location("/tmp/notes.MD:20"), ("/tmp/notes.MD", Some(20)));
-        assert_eq!(location("/tmp/a.markdown#L4-L7"), ("/tmp/a.markdown", Some(4)));
-        // Every other file type too, with or without a column.
-        assert_eq!(location("/tmp/notes.txt:42"), ("/tmp/notes.txt", Some(42)));
-        assert_eq!(location("/tmp/main.rs:10:5"), ("/tmp/main.rs", Some(10)));
-        assert_eq!(location("/tmp/main.rs#L3"), ("/tmp/main.rs", Some(3)));
-        // A colon in the name that isn't a line number stays in the name.
-        assert_eq!(location("/tmp/a:b.txt:7"), ("/tmp/a:b.txt", Some(7)));
-        // A line past the end is still a line: the view clamps it.
-        assert_eq!(location("/tmp/a.txt:99999999"), ("/tmp/a.txt", Some(99_999_999)));
-        for path in
-            ["/tmp/a.md", "/tmp/a.md:0", "/tmp/a.md#heading", "/tmp/a:b.txt", "/tmp/a.txt:", ":3"]
-        {
-            assert_eq!(location(path), (path, None));
-        }
-    }
 
     #[test]
     fn parses_line_numbers() {

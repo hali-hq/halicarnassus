@@ -153,3 +153,20 @@ fn focus_mode_makes_room_for_a_wider_conversation() {
     // Full: wider than any window, so the pane takes the window's width.
     assert!(focus_max_w(100_000.) > 10_000.);
 }
+
+#[test]
+fn focus_mode_shows_the_unsaved_changes_card() {
+    let mut t = three_panes();
+    let mut cx = empty_ctx();
+    let id = |n: &hal_sdk::Node| n.id.as_deref() == Some("tile-unsaved-3");
+    let nodes = t.focus_mode_view(t.root.pane(3).unwrap(), 1200., &mut cx).into_nodes();
+    assert!(!nodes.iter().any(id));
+    t.unsaved = Some(crate::tiling::unsaved::Unsaved {
+        pane: 3,
+        show: "file:/work/a.txt".into(),
+        path: "/work/a.txt".into(),
+        phase: crate::tiling::unsaved::Phase::Asking,
+    });
+    let nodes = t.focus_mode_view(t.root.pane(3).unwrap(), 1200., &mut cx).into_nodes();
+    assert!(nodes.iter().any(id), "the card asking about a.txt");
+}

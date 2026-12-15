@@ -74,12 +74,36 @@ impl Ref {
     pub fn as_string(&self) -> String {
         self.to_string()
     }
+
+    /// The file a `file:` id names and the line it points at:
+    /// `path:<line>`, `path:<line>:<col>` (the column is ignored for now) or
+    /// `path#L<line>`. The viewer opens the whole id first, in case a file
+    /// has that literal name.
+    pub fn file_location(reference: &str) -> (&str, Option<u64>) {
+        let suffix = number_suffix(reference)
+            .map(|(p, n)| number_suffix(p).unwrap_or((p, n)))
+            .or_else(|| reference.rsplit_once('#').and_then(|(p, s)| Some((p, line_fragment(s)?))));
+        match suffix {
+            Some((path, line)) if line > 0 && !path.is_empty() => (path, Some(line)),
+            _ => (reference, None),
+        }
+    }
 }
 
 impl fmt::Display for Ref {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}:{}", self.kind, self.id)
     }
+}
+
+fn line_fragment(fragment: &str) -> Option<u64> {
+    let first = fragment.split_once('-').map_or(fragment, |(start, _)| start);
+    first.strip_prefix('L')?.parse().ok().filter(|&n| n > 0)
+}
+
+/// A trailing `:<n>` of `reference`: what comes before it, and `n`.
+fn number_suffix(reference: &str) -> Option<(&str, u64)> {
+    reference.rsplit_once(':').and_then(|(p, s)| Some((p, s.parse().ok()?)))
 }
 
 impl From<Ref> for String {
@@ -101,5 +125,26 @@ mod tests {
         assert!(Ref::parse("nothing").is_none());
         assert!(Ref::parse(":x").is_none());
         assert_eq!(Ref::panel("hal.sidebar/threads").to_string(), "panel:hal.sidebar/threads");
+    }
+
+    #[test]
+    fn source_locations() {
+        let location = Ref::file_location;
+        // Markdown, as before.
+        assert_eq!(location("/tmp/notes.MD:20"), ("/tmp/notes.MD", Some(20)));
+        assert_eq!(location("/tmp/a.markdown#L4-L7"), ("/tmp/a.markdown", Some(4)));
+        // Every other file type too, with or without a column.
+        assert_eq!(location("/tmp/notes.txt:42"), ("/tmp/notes.txt", Some(42)));
+        assert_eq!(location("/tmp/main.rs:10:5"), ("/tmp/main.rs", Some(10)));
+        assert_eq!(location("/tmp/main.rs#L3"), ("/tmp/main.rs", Some(3)));
+        // A colon in the name that isn't a line number stays in the name.
+        assert_eq!(location("/tmp/a:b.txt:7"), ("/tmp/a:b.txt", Some(7)));
+        // A line past the end is still a line: the view clamps it.
+        assert_eq!(location("/tmp/a.txt:99999999"), ("/tmp/a.txt", Some(99_999_999)));
+        for path in
+            ["/tmp/a.md", "/tmp/a.md:0", "/tmp/a.md#heading", "/tmp/a:b.txt", "/tmp/a.txt:", ":3"]
+        {
+            assert_eq!(location(path), (path, None));
+        }
     }
 }

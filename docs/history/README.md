@@ -3,6 +3,8 @@
 One line per closed day, newest first. Open the day file for detail. How these files are
 kept is described in `AGENTS.md`.
 
+- [2026-12-14](2026-12-14.md): Remote scroll-back loading, Windows remote access, provider facts
+  and prices (#683–#685), Pi provider (#686, #691), project extra folders, file editing (#696, #697).
 - [2026-12-13](2026-12-13.md): Windows build_info deletion tests fixed, so the Windows workflow
   passes again.
 - [2026-12-12](2026-12-12.md): Android thread and issue mentions (#678–#680); dependency round

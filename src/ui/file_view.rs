@@ -27,24 +27,35 @@
 //! Like terminals, each (plugin, file handle) gets one `FileView` entity in a
 //! global map, so the position survives re-renders and hot reloads. It's
 //! dropped once the plugin closes the file.
+//!
+//! A file the plugin lets its views edit (`file-edit`) gets a draft when a
+//! view of it gets the keyboard (`crate::textfiles::drafts`): the view then
+//! draws the draft's text, with a caret, and the `edit-` keys and typing
+//! change it ([`edit`]). Until then it reads the disk as above.
 
-use std::{borrow::Cow, cell::Cell, collections::HashMap, ops::Range, sync::Arc, time::Duration};
+mod edit;
+
+use std::{
+    borrow::Cow, cell::Cell, collections::HashMap, ops::Range, rc::Rc, sync::Arc, time::Duration,
+};
 
 use gpui::{
-    AnyElement, App, AppContext as _, Bounds, ClipboardItem, Context, CursorStyle, Entity,
-    FocusHandle, Font, FontFeatures, FontStyle, FontWeight, Global, HighlightStyle,
-    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    ParentElement, Pixels, Render, ScrollEvent, SharedString, Styled, StyledText, Window, canvas,
-    div, prelude::FluentBuilder as _, px,
+    AnyElement, App, AppContext as _, Bounds, ClipboardItem, Context, CursorStyle,
+    ElementInputHandler, Entity, FocusHandle, Font, FontFeatures, FontStyle, FontWeight, Global,
+    HighlightStyle, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, ParentElement, Pixels, Render, ScrollEvent, SharedString, Styled, StyledText,
+    Subscription, Window, canvas, div, prelude::FluentBuilder as _, px,
 };
 use unicode_width::{UnicodeWidthChar as _, UnicodeWidthStr as _};
 
 use crate::{
     highlight::{FileHighlights, Language, Spans, expand_tabs},
     plugins::{keys, runtime::t},
-    textfiles::{self, Find, STRIDE, TextFile},
+    textfiles::{self, Find, STRIDE, Source, TextFile, draft, drafts},
     ui::{fonts, text_input, theme},
 };
+
+pub use edit::{CONTEXT as EDIT_CONTEXT, bind_keys};
 
 /// The app's mono size (code blocks and terminals use it too).
 const DEFAULT_FONT_SIZE: f32 = 12.5;
@@ -86,6 +97,8 @@ enum Verb {
     ClearSelection,
     ScrollLeft,
     ScrollRight,
+    /// An `edit-` action: only with a draft.
+    Edit(edit::Edit),
 }
 
 impl Verb {
@@ -110,7 +123,21 @@ impl Verb {
     ];
 
     fn parse(name: &str) -> Option<Verb> {
-        Verb::ALL.iter().find(|(n, _)| *n == name).map(|(_, v)| *v)
+        Verb::ALL
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map(|(_, v)| *v)
+            .or_else(|| edit::parse(name).map(Verb::Edit))
+    }
+
+    /// Whether it does anything in a view with a draft (`editing`) or
+    /// without: `edit-` actions only with one, copy in both.
+    fn applies(self, editing: bool) -> bool {
+        match self {
+            Verb::Copy => true,
+            Verb::Edit(_) => editing,
+            _ => !editing,
+        }
     }
 }
 
@@ -200,6 +227,7 @@ pub fn scroll(plugin: &str, handle: u32, line: u64, cx: &mut App) {
     match cx.global::<Store>().views.get(&key).cloned() {
         Some(view) => view.update(cx, |v, cx| {
             v.go_to(line);
+            v.caret_to_line(line, cx);
             cx.notify();
         }),
         None => {
@@ -220,6 +248,7 @@ pub fn reveal(plugin: &str, handle: u32, line: u64, cx: &mut App) {
         Some(view) => view.update(cx, |v, cx| {
             v.anchor = None;
             v.cursor = Some(line);
+            v.caret_to_line(line, cx);
             if line < v.top || line >= v.top + v.page() {
                 v.top = line.saturating_sub(v.page() / 3);
                 v.row = 0;
@@ -306,11 +335,21 @@ pub fn language(plugin: &str, handle: u32, cx: &App) -> Option<String> {
 /// `file-view-state`: where `plugin`'s view of file `handle` is.
 pub fn state(plugin: &str, handle: u32, cx: &App) -> Option<t::FileViewInfo> {
     let view = cx.try_global::<Store>()?.views.get(&(plugin.to_owned(), handle))?.read(cx);
+    let (cursor, selection) = match drafts::get(&view.key, cx).map(|d| d.sel.range()) {
+        Some((from, to)) => {
+            let (from, to) = (from.line as u64, to.line as u64);
+            (
+                Some(drafts::get(&view.key, cx).map_or(from, |d| d.sel.head.line as u64)),
+                (from != to).then_some((from, to)),
+            )
+        }
+        None => (view.cursor, view.selection()),
+    };
     Some(t::FileViewInfo {
         top: view.top,
         rows: u32::try_from(view.page()).unwrap_or(u32::MAX),
-        cursor: view.cursor,
-        selection: view.selection(),
+        cursor,
+        selection,
     })
 }
 
@@ -356,13 +395,45 @@ fn sweep(cx: &mut App) {
     }
 }
 
-/// What `keystroke` does in `plugin`'s file views.
-fn verb_for(plugin: &str, keystroke: &str, cx: &App) -> Option<Verb> {
+/// What `keystroke` does in `plugin`'s file views, with a draft
+/// (`editing`) or without.
+fn verb_for(plugin: &str, keystroke: &str, editing: bool, cx: &App) -> Option<Verb> {
     match cx.try_global::<Store>().and_then(|s| s.keys.get(plugin)) {
-        Some(keys) => {
-            keys.iter().find(|(k, _)| crate::plugins::keys::same(k, keystroke)).map(|(_, v)| *v)
+        Some(keys) => keys
+            .iter()
+            .find(|(k, v)| v.applies(editing) && crate::plugins::keys::same(k, keystroke))
+            .map(|(_, v)| *v),
+        None => {
+            let edits = edit::DEFAULT_KEYS
+                .iter()
+                .filter_map(|(k, a)| Some((*k, Verb::Edit(edit::parse(a)?))));
+            DEFAULT_KEYS
+                .iter()
+                .copied()
+                .chain(edits)
+                .find(|(k, v)| v.applies(editing) && *k == keystroke)
+                .map(|(_, v)| v)
         }
-        None => DEFAULT_KEYS.iter().find(|(k, _)| *k == keystroke).map(|(_, v)| *v),
+    }
+}
+
+/// The views of `key`'s file, whichever handle they show it by, but `skip`
+/// (one being updated, which can't be read).
+fn views_of(key: &drafts::Key, skip: Option<gpui::EntityId>, cx: &App) -> Vec<Entity<FileView>> {
+    let Some(store) = cx.try_global::<Store>() else { return Vec::new() };
+    let views = store.views.values().filter(|v| Some(v.entity_id()) != skip);
+    views.filter(|v| v.read(cx).key == *key).cloned().collect()
+}
+
+/// `key`'s draft changed from line `from` (`None`: it loaded, was dropped
+/// or replaced): its views (but `skip`) read it again and redraw.
+pub fn draft_changed(key: &drafts::Key, from: Option<usize>, cx: &mut App) {
+    redraw(key, from, None, cx);
+}
+
+fn redraw(key: &drafts::Key, from: Option<usize>, skip: Option<gpui::EntityId>, cx: &mut App) {
+    for view in views_of(key, skip, cx) {
+        view.update(cx, |v, cx| v.draft_changed(from, cx));
     }
 }
 
@@ -422,14 +493,36 @@ enum Drag {
     Thumb,
     /// Lines: the selection follows the pointer.
     Lines,
+    /// Text, in a draft: the selection follows the pointer.
+    Text,
 }
 
 // ---- The view ----------------------------------------------------------------------
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent view settings and flags (wrap, line numbers, load asked…)"
+)]
 pub struct FileView {
     plugin: String,
     handle: u32,
     file: Arc<TextFile>,
+    /// What's drawn: the file, or its draft's text.
+    source: Source,
+    /// The file's draft key.
+    key: drafts::Key,
+    /// Bumped when the draft's text changes, for [`Self::max_pos`].
+    rev: u64,
+    /// Moving up and down keeps to this column.
+    goal: Option<usize>,
+    /// The IME's composition, while one goes on.
+    marked: Option<(draft::Pos, draft::Pos)>,
+    /// Keys typed while the draft loads.
+    queued: Vec<edit::Queued>,
+    /// A draft was asked for since this view got the keyboard.
+    load_asked: bool,
+    /// Loading the draft on focus, dropping it on blur.
+    focus_watch: Vec<Subscription>,
     focus: FocusHandle,
     font_size: f32,
     line_numbers: bool,
@@ -446,8 +539,9 @@ pub struct FileView {
     /// Characters a row holds when wrapping, from the last layout.
     cols: usize,
     /// The line each row drawn last time shows, from the top (partly
-    /// hidden) row: for clicks.
-    drawn: Vec<u64>,
+    /// hidden) row, and where the row starts in the tab-expanded line: for
+    /// clicks.
+    drawn: Vec<(u64, usize)>,
     /// Horizontal scroll, px.
     left: f32,
     /// The cursor line: clicked, moved with the keys, or scrolled to.
@@ -485,6 +579,7 @@ pub struct FileView {
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct MaxPosKey {
     version: u64,
+    rev: u64,
     total: u64,
     wrap: bool,
     cols: usize,
@@ -496,6 +591,14 @@ impl FileView {
         FileView {
             plugin: plugin.to_owned(),
             handle,
+            source: Source::Disk(file.clone()),
+            key: textfiles::draft_key(plugin, &file),
+            rev: 0,
+            goal: None,
+            marked: None,
+            queued: Vec::new(),
+            load_asked: false,
+            focus_watch: Vec::new(),
             file,
             focus: cx.focus_handle(),
             font_size: DEFAULT_FONT_SIZE,
@@ -536,7 +639,7 @@ impl FileView {
     }
 
     fn last_line(&self) -> u64 {
-        self.file.line_count().saturating_sub(1)
+        self.source.line_count().saturating_sub(1)
     }
 
     /// Rows line `line` takes: 1 unless wrapping.
@@ -544,9 +647,7 @@ impl FileView {
         if !self.wrap {
             return 1;
         }
-        let block = self.file.block(line / STRIDE);
-        let text = block.get((line % STRIDE) as usize).map_or("", String::as_str);
-        wrap_rows(&expand_tabs(text), self.cols).len() as u64
+        wrap_rows(&expand_tabs(&self.source.line(line)), self.cols).len() as u64
     }
 
     fn forward(&self, pos: Pos, n: u64) -> (Pos, u64) {
@@ -559,13 +660,14 @@ impl FileView {
 
     /// The furthest the top can go: the last row at the bottom.
     fn max_pos(&self) -> Pos {
-        let total = self.file.line_count();
+        let total = self.source.line_count();
         if total == 0 {
             return (0, 0);
         }
         let page = self.page();
         let key = MaxPosKey {
             version: self.file.version(),
+            rev: self.rev,
             total,
             wrap: self.wrap,
             cols: self.cols,
@@ -670,7 +772,7 @@ impl FileView {
     fn page_by(&mut self, rows: i64, select: bool) {
         let before = (self.top, self.row);
         // The cursor line's first row on screen, counted from the top.
-        let at = self.cursor.and_then(|c| self.drawn.iter().position(|l| *l == c));
+        let at = self.cursor.and_then(|c| self.drawn.iter().position(|l| l.0 == c));
         self.scroll_rows(rows);
         if (self.top, self.row) == before {
             self.move_cursor(if rows < 0 { 0 } else { self.last_line() }, select);
@@ -725,14 +827,41 @@ impl FileView {
             Verb::ScrollLeft | Verb::ScrollRight if self.wrap => {}
             Verb::ScrollLeft => self.left = (self.left - self.char_w * 8.).max(0.),
             Verb::ScrollRight => self.left += self.char_w * 8.,
+            Verb::Edit(edit) => self.edit(edit, cx),
         }
         true
+    }
+
+    /// The draft changed from line `from` (`None`: it loaded, or was
+    /// dropped or replaced): read it again.
+    fn draft_changed(&mut self, from: Option<usize>, cx: &mut Context<Self>) {
+        let source = edit::source_of(self, cx);
+        if let Some(highlights) = &self.highlights {
+            match from {
+                Some(line) => highlights.invalidate_from(line as u64, source.clone()),
+                None => highlights.set_source(source.clone()),
+            }
+        }
+        self.source = source;
+        self.rev += 1;
+        // Keys typed while it loaded go into it; a load that stopped
+        // (refused, or the view lost the keyboard) drops them.
+        if !self.editing(cx) {
+            self.queued.clear();
+        } else if from.is_none() {
+            self.apply_queued(cx);
+        }
+        cx.notify();
     }
 
     /// Copy the selected lines (or the cursor's), each cut at
     /// [`COPY_LINE_LIMIT`], stopping at [`COPY_LIMIT`] bytes. Read on a
     /// background thread: a big selection is a lot of disk.
     fn copy(&self, cx: &mut Context<Self>) {
+        if self.editing(cx) {
+            self.copy_selection(cx);
+            return;
+        }
         let Some((first, last)) = self.selection().or_else(|| self.cursor.map(|c| (c, c))) else {
             return;
         };
@@ -763,7 +892,8 @@ impl FileView {
 
     fn on_key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         let pressed = crate::plugins::keys::written(&event.keystroke);
-        let Some(verb) = verb_for(&self.plugin, &pressed, cx) else { return };
+        // With a draft, keys that do nothing here go to the input handler.
+        let Some(verb) = verb_for(&self.plugin, &pressed, self.editing(cx), cx) else { return };
         if self.apply(verb, cx) {
             cx.stop_propagation();
             cx.notify();
@@ -774,7 +904,7 @@ impl FileView {
     /// before key listeners see it: copy here if this plugin's keys say ⌘C
     /// copies, else let it pass.
     fn on_copy(&mut self, _: &text_input::Copy, _: &mut Window, cx: &mut Context<Self>) {
-        if verb_for(&self.plugin, "cmd-c", cx) == Some(Verb::Copy) {
+        if verb_for(&self.plugin, "cmd-c", self.editing(cx), cx) == Some(Verb::Copy) {
             self.copy(cx);
         } else {
             cx.propagate();
@@ -782,41 +912,65 @@ impl FileView {
     }
 
     /// The line at `y` px from the top of the text, as last drawn.
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "floored, and not below 0"
+    )]
     fn line_at(&self, y: f32) -> u64 {
         let ix = ((y + self.shift) / self.line_h).floor();
         let line = if ix < 0. {
             self.top
         } else {
-            self.drawn.get(ix as usize).or_else(|| self.drawn.last()).copied().unwrap_or(self.top)
+            self.drawn.get(ix as usize).or_else(|| self.drawn.last()).map_or(self.top, |r| r.0)
         };
         line.min(self.last_line())
     }
 
+    /// A press, in the view that was drawn at `bounds` (two panes can show
+    /// one view).
     fn on_mouse_down(
         &mut self,
         event: &MouseDownEvent,
+        bounds: Option<Bounds<Pixels>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         window.focus(&self.focus, cx);
-        let Some(bounds) = self.bounds else { return };
+        // Already focused: no focus event comes.
+        self.focused(cx);
+        let Some(bounds) = bounds else { return };
         let local = event.position - bounds.origin;
         let on_scrollbar = f32::from(local.x) >= f32::from(bounds.size.width) - SCROLLBAR_W;
         if on_scrollbar && self.max_pos() > (0, 0) {
             self.drag = Drag::Thumb;
             self.drag_to(f32::from(local.y), bounds);
-        } else if local.y >= px(0.) && self.file.line_count() > 0 {
+        } else if local.y >= px(0.) && self.editing(cx) {
+            self.press(local, event.click_count, event.modifiers.shift, cx);
+            self.drag = Drag::Text;
+        } else if local.y >= px(0.) && self.source.line_count() > 0 {
             let line = self.line_at(f32::from(local.y));
             // Shift-click extends the selection from where it started.
             self.anchor = if event.modifiers.shift { self.anchor.or(self.cursor) } else { None }
                 .or(Some(line));
             self.cursor = Some(line);
             self.drag = Drag::Lines;
+            // The draft is loading: the caret goes here once it's there.
+            if self.can_edit()
+                && let Some(at) = self.pos_at(local)
+            {
+                self.queued.push(edit::Queued::Press(at));
+            }
         }
         cx.notify();
     }
 
-    fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        bounds: Option<Bounds<Pixels>>,
+        cx: &mut Context<Self>,
+    ) {
         if self.drag == Drag::None {
             return;
         }
@@ -824,8 +978,9 @@ impl FileView {
             self.drag = Drag::None;
             return;
         }
-        let Some(bounds) = self.bounds else { return };
-        let y = f32::from((event.position - bounds.origin).y);
+        let Some(bounds) = bounds else { return };
+        let local = event.position - bounds.origin;
+        let y = f32::from(local.y);
         if self.drag == Drag::Thumb {
             self.drag_to(y, bounds);
         } else {
@@ -836,7 +991,12 @@ impl FileView {
             } else if y > height {
                 self.scroll_rows(1);
             }
-            self.cursor = Some(self.line_at(y.clamp(0., (height - 1.).max(0.))));
+            let y = y.clamp(0., (height - 1.).max(0.));
+            if self.drag == Drag::Text {
+                self.drag_text(gpui::point(local.x, px(y)), cx);
+            } else {
+                self.cursor = Some(self.line_at(y));
+            }
         }
         cx.notify();
     }
@@ -857,7 +1017,7 @@ impl FileView {
 
     /// The thumb's height and top for a view `height` px tall.
     fn thumb(&self, height: f32) -> (f32, f32) {
-        let total = self.file.line_count().max(1) as f64;
+        let total = self.source.line_count().max(1) as f64;
         let page = self.page() as f64;
         let thumb = ((page / total) as f32 * height).clamp(MIN_THUMB.min(height), height);
         let max_top = self.max_pos().0;
@@ -890,7 +1050,7 @@ impl FileView {
             _ => false,
         };
         if !same {
-            self.highlights = language.map(|l| FileHighlights::new(l, self.file.clone()));
+            self.highlights = language.map(|l| FileHighlights::new(l, self.source.clone()));
         }
     }
 
@@ -952,6 +1112,9 @@ impl FileView {
     /// One row: `range` of line `line`'s (tab-expanded) `text`, with the
     /// line's search `matches` and highlight `spans` that fall in it.
     /// The line number shows on its first row.
+    /// With a draft, `edit` is its selection and caret on the line, and
+    /// `last` says this is the line's last row.
+    #[expect(clippy::too_many_arguments, reason = "one row's parts, gathered once per line")]
     fn row(
         &self,
         line: u64,
@@ -959,7 +1122,10 @@ impl FileView {
         range: Range<usize>,
         matches: &[Range<usize>],
         spans: Option<&Spans>,
+        edit: &edit::LineEdit,
+        last: bool,
     ) -> impl IntoElement {
+        let overlays = self.overlays(text, &range, edit, last);
         let selected = self.selection().is_some_and(|(a, b)| (a..=b).contains(&line));
         let cursor = self.cursor == Some(line);
         let first = range.start == 0;
@@ -1025,9 +1191,55 @@ impl FileView {
                         .child(number),
                 )
             })
-            .child(div().flex_1().min_w_0().overflow_hidden().child(
-                div().ml(px(-self.left)).pl(px(self.char_w)).whitespace_nowrap().child(content),
-            ))
+            .child(
+                div().flex_1().min_w_0().overflow_hidden().child(
+                    div()
+                        .relative()
+                        .ml(px(-self.left))
+                        .pl(px(self.char_w))
+                        .whitespace_nowrap()
+                        .children(overlays.0)
+                        .child(content)
+                        .children(overlays.1),
+                ),
+            )
+    }
+
+    /// What a row draws of a draft: the selection (under the text), and the
+    /// caret and composition's underline (over it).
+    fn overlays(
+        &self,
+        text: &str,
+        range: &Range<usize>,
+        edit: &edit::LineEdit,
+        last: bool,
+    ) -> (Option<AnyElement>, Vec<AnyElement>) {
+        let x = |at: usize| {
+            let at = at.clamp(range.start, range.end);
+            self.char_w + edit::cols(text, range.start..at) as f32 * self.char_w
+        };
+        let bar = |from: f32, to: f32, top: f32, height: f32| {
+            div().absolute().left(px(from)).w(px((to - from).max(0.))).top(px(top)).h(px(height))
+        };
+        let selected =
+            edit.selected.as_ref().filter(|(r, _)| r.start <= range.end && r.end >= range.start);
+        let selection = selected.map(|(r, past)| {
+            let end = x(r.end) + if *past && last { self.char_w / 2. } else { 0. };
+            bar(x(r.start), end, 0., self.line_h).bg(theme::selection()).into_any_element()
+        });
+        let mut over = Vec::new();
+        if let Some(m) = edit.marked.as_ref().filter(|m| m.start < range.end && m.end > range.start)
+        {
+            over.push(
+                bar(x(m.start), x(m.end), self.line_h - 2., 1.)
+                    .bg(theme::text())
+                    .into_any_element(),
+            );
+        }
+        if let Some(c) = edit.caret.filter(|c| range.start <= *c && (*c < range.end || last)) {
+            over.push(bar(x(c), x(c) + 2., 0., self.line_h).bg(theme::accent()).into_any_element());
+        }
+        (selection, over)
     }
 }
 
@@ -1042,12 +1254,39 @@ impl Render for FileView {
             .unwrap_or(self.font_size * 0.6);
         self.line_h = (self.font_size * LINE_HEIGHT).round();
 
+        if self.focus_watch.is_empty() {
+            self.focus_watch = vec![
+                cx.on_focus(&self.focus, window, |this, _, cx| this.focused(cx)),
+                cx.on_blur(&self.focus, window, |this, window, cx| this.blurred(window, cx)),
+            ];
+        }
+        // It had the keyboard before it could edit (focused before it was
+        // first drawn, or before the plugin allowed editing).
+        if !self.load_asked && self.focus.is_focused(window) {
+            self.focused(cx);
+        }
+        // The draft's text if there is one (another view of it may have
+        // changed it), else the file.
+        let source = edit::source_of(self, cx);
+        let draft = drafts::get(&self.key, cx).map(|d| d.sel);
+        if matches!(source, Source::Draft(_)) != matches!(self.source, Source::Draft(_)) {
+            if let Some(highlights) = &self.highlights {
+                highlights.set_source(source.clone());
+            }
+            self.marked = None;
+        }
+        self.source = source;
+        if let Some(sel) = draft {
+            (self.cursor, self.anchor) = (Some(sel.head.line as u64), None);
+        }
+        let editing = self.editing(cx);
+
         // Read once: the index thread adds lines meanwhile, and everything
         // below has to agree on the count. The version first, so a change
         // while this draws is drawn next.
         self.seen = self.file.version();
-        let total = self.file.line_count();
-        let indexed = self.file.is_indexed();
+        let total = self.source.line_count();
+        let indexed = draft.is_some() || self.file.is_indexed();
         self.gutter_w = gutter_w(total, self.char_w);
         if self.wrap {
             // What fits beside the gutter, its padding and the scrollbar.
@@ -1082,7 +1321,8 @@ impl Render for FileView {
         // end just because the lines found so far fit.
         self.following = if indexed { (at >= max).then_some(at) } else { follow.then_some(at) };
 
-        let find = self.file.current_find();
+        let find =
+            if editing { drafts::current_find(&self.key, cx) } else { self.file.current_find() };
         let finder = find.as_deref().and_then(|f| LineFinder::new(&f.query, f.case_sensitive));
         self.pick_language(total);
         // Two more rows than fit: the partly visible ones at the top and
@@ -1090,32 +1330,46 @@ impl Render for FileView {
         let want = usize::try_from(self.page() + 2).unwrap_or(usize::MAX);
         let mut lines = Vec::with_capacity(want);
         let mut drawn = Vec::with_capacity(want);
-        type Block = (u64, Arc<[String]>, Option<Arc<[Spans]>>);
+        // Lines from disk come a block at a time (one read per block, not per row).
         let mut block: Option<Block> = None;
         let (mut line, mut skip) = (self.top, self.row);
         while lines.len() < want && line < total {
             let n = line / STRIDE;
             if block.as_ref().is_none_or(|(b, _, _)| *b != n) {
-                let spans = self.highlights.as_ref().and_then(|h| h.block(n));
-                block = Some((n, self.file.block(n), spans));
+                let texts = match &self.source {
+                    Source::Disk(file) => Some(file.block(n)),
+                    Source::Draft(_) => None,
+                };
+                block = Some((n, self.highlights.as_ref().and_then(|h| h.block(n)), texts));
             }
-            let ix = (line % STRIDE) as usize;
-            let text = expand_tabs(
-                block.as_ref().and_then(|(_, b, _)| b.get(ix)).map_or("", String::as_str),
-            );
-            let spans = block.as_ref().and_then(|(_, _, s)| s.as_ref()?.get(ix));
+            let texts = block.as_ref().and_then(|(_, _, t)| t.as_ref());
+            let raw = match texts {
+                Some(texts) => texts.get((line % STRIDE) as usize).cloned().unwrap_or_default(),
+                None => self.source.line(line),
+            };
+            let text = expand_tabs(&raw);
+            let spans =
+                block.as_ref().and_then(|(_, s, _)| s.as_ref()?.get((line % STRIDE) as usize));
             let matches = finder.as_ref().map(|f| f.matches_in(&text)).unwrap_or_default();
+            let edit = draft
+                .map(|sel| edit::LineEdit::of(line, &raw, sel, self.marked))
+                .unwrap_or_default();
             let ranges = if self.wrap {
                 wrap_rows(&text, self.cols)
             } else {
                 std::iter::once(0..text.len()).collect()
             };
-            for range in ranges.into_iter().skip(usize::try_from(skip).unwrap_or(usize::MAX)) {
+            let count = ranges.len();
+            for (ix, range) in
+                ranges.into_iter().enumerate().skip(usize::try_from(skip).unwrap_or(usize::MAX))
+            {
                 if lines.len() >= want {
                     break;
                 }
-                lines.push(self.row(line, &text, range, &matches, spans).into_any_element());
-                drawn.push(line);
+                let start = range.start;
+                let row = self.row(line, &text, range, &matches, spans, &edit, ix + 1 == count);
+                lines.push(row.into_any_element());
+                drawn.push((line, start));
             }
             skip = 0;
             line += 1;
@@ -1125,6 +1379,9 @@ impl Render for FileView {
         self.wait_for_highlights(cx);
 
         let this = cx.entity();
+        // Where this element is painted: two panes can show one view, and
+        // each hit-tests its own.
+        let painted: Rc<Cell<Option<Bounds<Pixels>>>> = Rc::default();
         let height = self.bounds.map_or(0., |b| f32::from(b.size.height));
         let scrollable = max > (0, 0);
         let (thumb_h, thumb_top) = self.thumb(height);
@@ -1132,7 +1389,7 @@ impl Render for FileView {
         div()
             .id(SharedString::from(format!("file-view-{}-{}", self.plugin, self.handle)))
             .track_focus(&self.focus)
-            .key_context("FileView")
+            .key_context(if editing { "FileView FileEdit" } else { "FileView" })
             .size_full()
             .relative()
             .overflow_hidden()
@@ -1145,22 +1402,57 @@ impl Render for FileView {
             .on_scroll(cx.listener(Self::on_scroll))
             .on_key_down(cx.listener(Self::on_key))
             .on_action(cx.listener(Self::on_copy))
-            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
-            .on_mouse_move(cx.listener(Self::on_mouse_move))
+            .on_action(
+                cx.listener(|this, _: &text_input::SelectAll, _, cx| this.text_action("cmd-a", cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &text_input::Cut, _, cx| this.text_action("cmd-x", cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &text_input::Paste, _, cx| this.text_action("cmd-v", cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &text_input::Undo, _, cx| this.text_action("cmd-z", cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &text_input::Redo, _, cx| {
+                    this.text_action("cmd-shift-z", cx)
+                }),
+            )
+            .on_mouse_down(MouseButton::Left, {
+                let painted = painted.clone();
+                cx.listener(move |this, event, window, cx| {
+                    this.on_mouse_down(event, painted.get(), window, cx)
+                })
+            })
+            .on_mouse_move({
+                let painted = painted.clone();
+                cx.listener(move |this, event, _, cx| this.on_mouse_move(event, painted.get(), cx))
+            })
             .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, _| this.end_drag()))
             .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, _| this.end_drag()))
             // Measure the view: rows and the scrollbar depend on its height.
             .child(
                 canvas(
-                    move |bounds, _, cx| {
-                        this.update(cx, |view, cx| {
-                            if view.bounds != Some(bounds) {
-                                view.bounds = Some(bounds);
-                                cx.notify();
-                            }
-                        })
+                    {
+                        let this = this.clone();
+                        move |bounds, _, cx| {
+                            painted.set(Some(bounds));
+                            this.update(cx, |view, cx| {
+                                if view.bounds != Some(bounds) {
+                                    view.bounds = Some(bounds);
+                                    cx.notify();
+                                }
+                            })
+                        }
                     },
-                    |_, _, _, _| {},
+                    // Typing and the IME, while there's a draft.
+                    move |bounds, _, window, cx| {
+                        if editing {
+                            let focus = this.read(cx).focus.clone();
+                            window.handle_input(&focus, ElementInputHandler::new(bounds, this), cx);
+                        }
+                    },
                 )
                 .absolute()
                 .size_full(),
@@ -1323,10 +1615,15 @@ pub struct Shown {
 /// What `plugin`'s view of file `handle` shows, once it's drawn.
 pub fn describe(plugin: &str, handle: u32, cx: &App) -> Option<Shown> {
     let view = cx.try_global::<Store>()?.views.get(&(plugin.to_owned(), handle))?.read(cx);
-    let total = view.file.line_count();
+    let total = view.source.line_count();
     let end = view.top.saturating_add(view.page()).min(total);
     let first = (view.top + 1).min(end);
     let indexing = if view.file.is_indexed() { "" } else { " (indexing)" };
+    let indexing = match drafts::get(&view.key, cx) {
+        Some(d) if d.dirty() => " · draft, unsaved",
+        Some(_) => " · draft",
+        None => indexing,
+    };
     let cursor = view.cursor.map(|line| format!(" · cursor {}", line + 1)).unwrap_or_default();
     let selection = view
         .selection()
@@ -1345,10 +1642,20 @@ pub fn describe(plugin: &str, handle: u32, cx: &App) -> Option<Shown> {
         "lines {first}–{end} of {total}{indexing}{language}{wrapped}{cursor}{selection}{find}"
     );
     let count = usize::try_from(end - view.top.min(end)).unwrap_or(0);
-    let texts = view.file.lines(view.top, count, textfiles::VIEW_LINE_BYTES);
-    let lines = (view.top..).zip(texts).collect();
+    let lines = match &view.source {
+        Source::Disk(file) => {
+            (view.top..).zip(file.lines(view.top, count, textfiles::VIEW_LINE_BYTES)).collect()
+        }
+        Source::Draft(_) => {
+            (view.top..view.top + count as u64).map(|l| (l, view.source.line(l))).collect()
+        }
+    };
     Some(Shown { summary, lines })
 }
+
+/// A block being drawn: its number, its colours if they're done, and its
+/// lines when they come from disk.
+type Block = (u64, Option<Arc<[Spans]>>, Option<Arc<[String]>>);
 
 /// The focus handle of `plugin`'s view of file `handle`, once it's drawn.
 pub fn focus_handle(plugin: &str, handle: u32, cx: &App) -> Option<FocusHandle> {
