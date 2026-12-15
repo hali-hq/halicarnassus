@@ -2489,6 +2489,7 @@ fn models() -> Vec<Model> {
         default,
         icon: None,
         group: None,
+        modes: Vec::new(),
     };
     vec![
         model(

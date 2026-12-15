@@ -60,6 +60,18 @@ func permissionModeName(_ mode: PermissionMode) -> String {
     }
 }
 
+/// The modes a thread on `model` may use: its provider's, or every mode when it names none.
+func permissionModes(for model: ModelInfo?) -> [PermissionMode] {
+    let modes = model?.modes ?? []
+    return modes.isEmpty ? allPermissionModes : modes
+}
+
+/// `mode` if a thread on `model` may use it, else its provider's first mode.
+func modeAllowed(_ mode: PermissionMode, for model: ModelInfo?) -> PermissionMode {
+    let modes = permissionModes(for: model)
+    return modes.contains(mode) ? mode : modes[0]
+}
+
 /// A saved permission mode, or Auto when there's none (or it's from another version).
 func permissionModeOf(_ saved: String?) -> PermissionMode {
     allPermissionModes.first { permissionModeName($0) == saved } ?? .auto

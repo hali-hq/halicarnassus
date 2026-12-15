@@ -1989,11 +1989,16 @@ impl Composer {
                 if !hal_sdk::remote::supports(thread, "settings") {
                     return;
                 }
+                let allowed = thread_modes(&info);
                 let cycle: Vec<PermissionMode> = MODES
                     .iter()
                     .map(|(m, _, _)| *m)
-                    .filter(|m| *m != PermissionMode::FullAccess)
+                    .filter(|m| *m != PermissionMode::FullAccess && allowed.contains(m))
                     .collect();
+                // A provider that runs in Full access alone has nothing to cycle.
+                if cycle.is_empty() {
+                    return;
+                }
                 let at = cycle.iter().position(|m| *m == info.mode);
                 let next = cycle[at.map_or(0, |i| (i + 1) % cycle.len())];
                 host::set_mode(thread, next);
@@ -3409,18 +3414,38 @@ impl Composer {
 }
 
 fn mode_menu(info: &ThreadInfo) -> El {
+    let allowed = thread_modes(info);
     ui::menu_frame(OverlayAnchor::AboveLeft, "close-menu")
         .id("mode-menu")
         .w(360.)
         .max_h(420.)
         .scroll_y()
-        .children(MODES.iter().enumerate().map(|(i, (mode, label, desc))| {
-            ui::menu_item(*label)
-                .icon("shield")
-                .description(*desc)
-                .selected(info.mode == *mode)
-                .on_click(action("mode", i))
-        }))
+        .children(MODES.iter().enumerate().filter(|(_, (m, _, _))| allowed.contains(m)).map(
+            |(i, (mode, label, desc))| {
+                ui::menu_item(*label)
+                    .icon("shield")
+                    .description(*desc)
+                    .selected(info.mode == *mode)
+                    .on_click(action("mode", i))
+            },
+        ))
+}
+
+/// The permission modes thread `info` may use: those its model's provider
+/// declares, else every mode.
+fn thread_modes(info: &ThreadInfo) -> Vec<PermissionMode> {
+    let value =
+        info.model.clone().or_else(|| host::thread_provider(&info.id).map(|p| format!("{p}:")));
+    value.map_or_else(|| models::ALL_MODES.to_vec(), |v| modes_for(&info.id, &v))
+}
+
+/// The permission modes a thread on qualified model `value` may use.
+fn modes_for(thread: &str, value: &str) -> Vec<PermissionMode> {
+    if hal_sdk::is_remote(thread) {
+        remote_facts(thread).modes(value)
+    } else {
+        FACTS.with(|f| f.borrow().modes(value))
+    }
 }
 
 /// Plain text shown in the read-only composer card when `send` isn't supported.
@@ -5513,7 +5538,8 @@ type Known = BTreeMap<String, BTreeSet<String>>;
 
 /// Tell the user about models they haven't seen, with a notification that
 /// stays until dismissed. A provider seen for the first time (a fresh
-/// install, Codex just turned on) brings no news: its models are noted.
+/// install, Codex just turned on) brings no news: its models are noted. Nor
+/// does a model the user ticked themselves (`picks_models`: Pi).
 fn announce_new_models(models: &[ModelInfo]) {
     let mut found: Known = BTreeMap::new();
     for m in latest_models(models, None) {
@@ -5528,7 +5554,11 @@ fn announce_new_models(models: &[ModelInfo]) {
         }
         news
     });
+    let picked = |provider: &str| FACTS.with(|f| f.borrow().provider(provider).picks_models);
     for (provider, id) in new {
+        if picked(&provider) {
+            continue;
+        }
         if let Some(m) = models.iter().find(|m| model_id(m) == id) {
             notify_new_model(&provider, m, &id);
         }

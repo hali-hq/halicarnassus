@@ -97,6 +97,14 @@ class NewThreadPrefs(
 fun permissionModeOf(saved: String?): PermissionMode =
     PermissionMode.entries.firstOrNull { it.name == saved } ?: PermissionMode.AUTO
 
+/** The modes a thread on `model` may use: its provider's, or every mode when it names none. */
+fun permissionModes(model: ModelInfo?): List<PermissionMode> =
+    model?.modes.orEmpty().ifEmpty { PermissionMode.entries }
+
+/** `mode` if a thread on `model` may use it, else its provider's first mode. */
+fun modeAllowed(mode: PermissionMode, model: ModelInfo?): PermissionMode =
+    permissionModes(model).let { if (mode in it) mode else it.first() }
+
 /**
  * The model a new thread starts on: `wanted` (the user's last) if the Mac still offers
  * it, else the folder's default, else the first.

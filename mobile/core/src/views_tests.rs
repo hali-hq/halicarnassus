@@ -736,6 +736,7 @@ fn model(value: &str, provider: &str, default: bool) -> proto::Model {
         default,
         icon: None,
         group: None,
+        modes: Vec::new(),
     }
 }
 
@@ -752,7 +753,8 @@ fn account(id: &str, name: &str) -> proto::Account {
 /// Mac's has none.
 #[test]
 fn a_models_group_reaches_the_phone() {
-    let routed = proto::Model { group: Some("OpenRouter".into()), ..model("hal.pi:or/m", "Pi", false) };
+    let routed =
+        proto::Model { group: Some("OpenRouter".into()), ..model("hal.pi:or/m", "Pi", false) };
     let accounts = vec![proto::ProviderAccounts {
         provider: "hal.pi".into(),
         accounts: vec![account("work", "Work"), account("home", "Home")],
@@ -760,6 +762,19 @@ fn a_models_group_reaches_the_phone() {
     let listed = models_by_account(vec![routed, model("hal.codex:gpt", "Codex", false)], accounts);
     let groups: Vec<_> = listed.iter().map(|m| m.group.as_deref()).collect();
     assert_eq!(groups, [Some("OpenRouter"), Some("OpenRouter"), None]);
+}
+
+/// A provider's modes reach the phone; one a newer Mac knows and this
+/// build doesn't is left out; an older Mac's model says none (every mode).
+#[test]
+fn a_models_modes_reach_the_phone() {
+    let pi = proto::Model {
+        modes: vec![proto::PermissionMode::FullAccess, proto::PermissionMode::Unknown],
+        ..model("hal.pi:or/m", "Pi", false)
+    };
+    let listed = models_by_account(vec![pi, model("hal.codex:gpt", "Codex", false)], Vec::new());
+    let modes: Vec<_> = listed.iter().map(|m| m.modes.clone()).collect();
+    assert_eq!(modes, [vec![PermissionMode::FullAccess], vec![]]);
 }
 
 #[test]

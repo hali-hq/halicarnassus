@@ -154,6 +154,7 @@ class NewThreadViewModel(
                 models = list
                 model = pickModel(list, wantedModel)
                 effort = pickEffort(model, wantedEffort)
+                mode = modeAllowed(mode, model)
             } catch (e: ClientException) {
                 modelsError = e.message.orEmpty()
             }
@@ -164,6 +165,8 @@ class NewThreadViewModel(
         model = choice
         wantedModel = choice.value
         effort = pickEffort(choice, wantedEffort)
+        // A provider that runs only some modes (Pi: Full access) switches to its first.
+        mode = modeAllowed(mode, choice)
         prefs.model = choice.value
         saveDraft()
     }
@@ -394,6 +397,7 @@ fun NewThreadScreen(
         )
         NewThreadSheet.Mode -> PermissionModeSheet(
             mode = vm.mode,
+            modes = permissionModes(vm.model),
             onMode = {
                 vm.chooseMode(it)
                 vm.sheet = null
@@ -778,12 +782,17 @@ private fun StartButton(enabled: Boolean, starting: Boolean, onClick: () -> Unit
 
 /** Pick how much the new thread may do unasked, as the desktop's permission menu. */
 @Composable
-fun PermissionModeSheet(mode: PermissionMode, onMode: (PermissionMode) -> Unit, onDismiss: () -> Unit) {
+fun PermissionModeSheet(
+    mode: PermissionMode,
+    onMode: (PermissionMode) -> Unit,
+    onDismiss: () -> Unit,
+    modes: List<PermissionMode> = PermissionMode.entries,
+) {
     val colors = HalTheme.colors
     val view = LocalView.current
     HalSheet(onDismiss, pinned = { SheetHeading(stringResource(R.string.new_thread_mode)) }) {
         Column(Modifier.selectableGroup()) {
-            PermissionMode.entries.forEach { m ->
+            modes.forEach { m ->
                 SheetOptionRow(
                     title = modeName(m),
                     description = modeDescription(m),

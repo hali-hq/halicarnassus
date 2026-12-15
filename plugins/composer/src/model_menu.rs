@@ -476,6 +476,14 @@ impl Composer {
         }
         self.handover = None;
         let model_changes = current.as_deref() != Some(id);
+        // A provider that runs only some modes (Pi: Full access): the host
+        // switched to its first; say so.
+        let allowed = crate::modes_for(thread, id);
+        if !allowed.contains(&info.mode)
+            && let Some(mode) = allowed.first()
+        {
+            crate::notify_mode(info, *mode);
+        }
         if model_changes {
             if !hal_sdk::is_remote(thread) {
                 self.pin_effort(thread);

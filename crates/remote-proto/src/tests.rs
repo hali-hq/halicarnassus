@@ -124,9 +124,11 @@ fn model_icons_and_groups_are_optional_both_ways() {
         default: false,
         icon: Some("bot".into()),
         group: Some("OpenRouter".into()),
+        modes: vec![PermissionMode::FullAccess],
     };
     let json = round_trip(&new);
     assert_eq!((json["icon"].as_str(), json["group"].as_str()), (Some("bot"), Some("OpenRouter")));
+    assert_eq!(json["modes"], json!(["full_access"]));
 
     /// `Model` as an older app has it.
     #[derive(Deserialize)]
@@ -146,9 +148,13 @@ fn model_icons_and_groups_are_optional_both_ways() {
         "provider": "Codex", "effort_levels": [], "default": true});
     let model: Model = serde_json::from_value(from_old).expect("an older computer's reads");
     assert_eq!((model.icon, model.group), (None, None));
-    let plain = Model { icon: None, group: None, ..new };
+    assert!(model.modes.is_empty(), "an older computer's model: every mode");
+    let plain = Model { icon: None, group: None, modes: Vec::new(), ..new };
     let json = serde_json::to_value(&plain).unwrap();
-    assert!(json.get("icon").is_none() && json.get("group").is_none(), "{json}");
+    assert!(
+        json.get("icon").is_none() && json.get("group").is_none() && json.get("modes").is_none(),
+        "{json}"
+    );
 }
 
 #[test]

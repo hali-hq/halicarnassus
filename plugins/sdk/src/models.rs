@@ -10,9 +10,18 @@
 use std::collections::BTreeMap;
 
 use crate::{
-    ModelInfo, ThreadInfo, host,
+    ModelInfo, PermissionMode, ThreadInfo, host,
     json::{Persist, Value},
 };
+
+/// Every permission mode, in the order composers list them.
+pub const ALL_MODES: [PermissionMode; 5] = [
+    PermissionMode::Auto,
+    PermissionMode::Ask,
+    PermissionMode::AcceptEdits,
+    PermissionMode::Plan,
+    PermissionMode::FullAccess,
+];
 
 /// Claude Code's provider id.
 pub const CLAUDE: &str = "hal.claude";
@@ -45,6 +54,10 @@ pub struct ProviderFacts {
     pub recap_bytes: Option<usize>,
     /// The commands Terminal may run for it (program and arguments).
     pub sign_in: Vec<Vec<String>>,
+    /// The permission modes its agents run in; empty: every mode.
+    pub modes: Vec<PermissionMode>,
+    /// The user picks its models: a new one is no news.
+    pub picks_models: bool,
 }
 
 /// What a model announces beyond `host::models()`.
@@ -55,6 +68,9 @@ pub struct ModelFacts {
     pub group: Option<String>,
     /// Its provider's icon, for another computer's models.
     pub icon: Option<String>,
+    /// Its provider's permission modes, for another computer's models;
+    /// empty: as its provider says here, else every mode.
+    pub modes: Vec<PermissionMode>,
 }
 
 /// The facts providers announce (`host::provider_facts`), by provider id and
@@ -92,6 +108,15 @@ impl Facts {
             root.get(key).and_then(Value::as_object).cloned().unwrap_or_default().into_iter()
         };
         let text = |v: &Value, key: &str| v.get(key).and_then(Value::as_str).map(str::to_owned);
+        // A mode this SDK doesn't know is left out, not the whole list.
+        let modes = |v: &Value| -> Vec<PermissionMode> {
+            v.get("modes")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(PermissionMode::from_json)
+                .collect()
+        };
         let providers = entries("providers")
             .map(|(id, v)| {
                 let facts = ProviderFacts {
@@ -116,13 +141,20 @@ impl Facts {
                                 .collect::<Option<Vec<_>>>()
                         })
                         .collect(),
+                    modes: modes(&v),
+                    picks_models: v.get("picks_models").and_then(Value::as_bool) == Some(true),
                 };
                 (id, facts)
             })
             .collect();
         let models = entries("models")
             .map(|(value, v)| {
-                (value, ModelFacts { group: text(&v, "group"), icon: text(&v, "icon") })
+                let facts = ModelFacts {
+                    group: text(&v, "group"),
+                    icon: text(&v, "icon"),
+                    modes: modes(&v),
+                };
+                (value, facts)
             })
             .collect();
         Facts { providers, models }
@@ -140,6 +172,8 @@ impl Facts {
             imports_in_place: false,
             recap_bytes: None,
             sign_in: Vec::new(),
+            modes: Vec::new(),
+            picks_models: false,
         };
         self.providers.get(id).unwrap_or(&NONE)
     }
@@ -165,6 +199,16 @@ impl Facts {
             .filter(|(v, _)| qualified_provider(v) == Some(provider))
             .find_map(|(_, m)| m.icon.as_deref())
             .unwrap_or(DEFAULT_ICON)
+    }
+
+    /// The permission modes a thread on qualified model `value` may use: its
+    /// own (another computer's), else its provider's, else every mode
+    /// ([`ALL_MODES`]). An unqualified value is an older Claude id.
+    pub fn modes(&self, value: &str) -> Vec<PermissionMode> {
+        let own = self.models.get(value).map(|m| m.modes.as_slice()).unwrap_or_default();
+        let provider = &self.provider(qualified_provider(value).unwrap_or(CLAUDE)).modes;
+        let said = if own.is_empty() { provider.as_slice() } else { own };
+        if said.is_empty() { ALL_MODES.to_vec() } else { said.to_vec() }
     }
 
     /// Qualified model `value`'s sub-heading, if it has one.
@@ -448,7 +492,7 @@ mod tests {
             r#"{"providers": {"hal.codex": {"blurb": "b", "install_url": "u",
                 "resume_hint": "r", "icon": "codex", "cost_panel": "thread-cost",
                 "diagrams_skill": "diagrams", "imports_in_place": true, "recap_bytes": 60000,
-                "sign_in": [["codex", "login"], ["bad", 1]]}},
+                "sign_in": [["codex", "login"], ["bad", 1]], "picks_models": true}},
               "models": {"hal.codex:a": {"group": "G"}, "hal.pi:m": {"icon": "pi"}}}"#,
         );
         let codex = facts.provider("hal.codex");
@@ -458,6 +502,8 @@ mod tests {
         assert_eq!(codex.cost_panel.as_deref(), Some("hal.codex/thread-cost"), "qualified");
         assert_eq!(codex.diagrams_skill.as_deref(), Some("diagrams"));
         assert!(codex.imports_in_place);
+        assert!(codex.picks_models);
+        assert!(!facts.provider("hal.claude").picks_models, "not said: no");
         assert_eq!(codex.recap_bytes, Some(60_000));
         assert_eq!(codex.sign_in, [["codex", "login"]], "a command that isn't all text is dropped");
         assert_eq!(facts.icon("hal.codex"), "codex");
@@ -465,6 +511,22 @@ mod tests {
         assert_eq!(facts.group("hal.codex:a"), Some("G"));
         // Another computer's: icons on the models only.
         assert_eq!(facts.model_icon("hal.pi:other"), "pi", "another of its provider's");
+    }
+
+    /// A provider that declares modes gets only those; one that doesn't
+    /// (or an older host) keeps every mode. Another computer's model says
+    /// its own; a mode this SDK doesn't know is skipped.
+    #[test]
+    fn modes_come_from_the_provider_or_are_all() {
+        let facts = Facts::parse(
+            r#"{"providers": {"hal.pi": {"modes": ["FullAccess", "Someday"]}, "hal.codex": {}},
+              "models": {"hal.far:m": {"modes": ["Ask", "FullAccess"]}}}"#,
+        );
+        assert_eq!(facts.modes("hal.pi:openrouter/org/model:free"), [PermissionMode::FullAccess]);
+        assert_eq!(facts.modes("hal.codex:gpt-9"), ALL_MODES);
+        assert_eq!(facts.modes("claude-opus-5-5"), ALL_MODES);
+        assert_eq!(facts.modes("hal.far:m"), [PermissionMode::Ask, PermissionMode::FullAccess]);
+        assert_eq!(Facts::parse("").modes("hal.pi:x"), ALL_MODES);
     }
 
     fn m(value: &str, name: &str, desc: &str) -> ModelInfo {

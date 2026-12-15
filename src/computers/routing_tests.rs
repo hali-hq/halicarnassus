@@ -1005,6 +1005,7 @@ fn catalog(accounts: &[(&str, &str)], cx: &mut App) {
         default,
         icon: None,
         group: None,
+        modes: Vec::new(),
     };
     let accounts = accounts.iter().map(|(id, name)| account(id, name)).collect();
     let models = vec![model(OPUS, true), model("hal.codex:gpt-6", false)];
@@ -1134,6 +1135,7 @@ fn the_same_account_id_on_two_providers_is_two_accounts() {
             default,
             icon: None,
             group: None,
+            modes: Vec::new(),
         };
         let models = vec![model(OPUS, true), model("hal.codex:gpt-6", false)];
         let accounts = vec![

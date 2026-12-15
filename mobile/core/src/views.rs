@@ -481,6 +481,11 @@ pub struct ModelInfo {
     /// Defaults to `None` in Kotlin and Swift.
     #[uniffi(default = None)]
     pub group: Option<String>,
+    /// The permission modes a thread on it may use, its provider's choice;
+    /// the first is the one to switch to. Empty (from an older Mac too):
+    /// every mode. Defaults to empty in Kotlin and Swift.
+    #[uniffi(default = [])]
+    pub modes: Vec<PermissionMode>,
 }
 
 impl From<proto::Model> for ModelInfo {
@@ -493,6 +498,7 @@ impl From<proto::Model> for ModelInfo {
             default: m.default,
             account: None,
             group: m.group,
+            modes: m.modes.into_iter().filter_map(PermissionMode::from_wire).collect(),
         }
     }
 }

@@ -41,7 +41,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::protocol::{
-    AgentCommand, AgentEvent, DeliveryOrigin, ModelInfo, PrepareRequest, ProviderInfo, StartRequest,
+    AgentCommand, AgentEvent, DeliveryOrigin, ModelInfo, PermissionMode, PrepareRequest,
+    ProviderInfo, StartRequest,
 };
 use crate::plugins::{registry, runtime::t};
 
@@ -624,11 +625,17 @@ pub fn facts(cx: &App) -> Value {
         if info.imports_in_place {
             put("imports_in_place", true.into());
         }
+        if info.picks_models {
+            put("picks_models", true.into());
+        }
         if let Some(bytes) = info.recap_bytes {
             put("recap_bytes", bytes.into());
         }
         if !info.sign_in.is_empty() {
             put("sign_in", info.sign_in.into());
+        }
+        if !info.modes.is_empty() {
+            put("modes", serde_json::json!(info.modes));
         }
         providers.insert(id, facts.into());
     }
@@ -700,6 +707,18 @@ pub fn first_model_for(id: &str, cx: &App) -> Option<String> {
         let model = info.models.first().map_or("default", |m| m.value.as_str());
         format!("{id}:{model}")
     })
+}
+
+/// `mode` if provider `id`'s agents run in it ([`ProviderInfo::modes`]),
+/// else the first mode it declares. A provider that declares none, or isn't
+/// known, keeps every mode.
+pub fn allowed_mode(id: Option<&str>, mode: PermissionMode) -> PermissionMode {
+    let providers = lock(&PROVIDERS);
+    let modes = id.and_then(|id| providers.get(id)).map(|info| info.modes.as_slice());
+    match modes {
+        Some(modes @ [first, ..]) if !modes.contains(&mode) => *first,
+        _ => mode,
+    }
 }
 
 /// Whether provider `id` takes skills from other CLIs' folders
@@ -1113,6 +1132,7 @@ mod tests {
         let (ours, users, quiet) = ("test.facts-ours", "test.facts-users", "test.facts-quiet");
         let ours_info = r#"{"name": "Ours", "available": false, "resume_hint": "Resumes",
             "cost_panel": "thread-cost", "recap_bytes": 60000, "sign_in": [["ours", "login"]],
+            "modes": ["FullAccess", "NotYetInvented"], "picks_models": true,
             "models": [{"value": "a", "display_name": "A", "group": "G"},
                        {"value": "b", "display_name": "B"}]}"#;
         provide_from(ours, ours_info, true).unwrap();
@@ -1130,7 +1150,8 @@ mod tests {
         assert_eq!(
             facts["providers"][ours],
             serde_json::json!({"resume_hint": "Resumes", "cost_panel": "thread-cost",
-                "recap_bytes": 60000, "sign_in": [["ours", "login"]]})
+                "recap_bytes": 60000, "sign_in": [["ours", "login"]], "modes": ["FullAccess"],
+                "picks_models": true})
         );
         assert_eq!(facts["providers"][users], serde_json::json!({}), "no sign-in from a user's");
         assert_eq!(facts["providers"][quiet], serde_json::json!({}));

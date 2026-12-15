@@ -150,6 +150,14 @@ pub struct ProviderInfo {
     /// The models.dev vendors (`openai`, `anthropic`, …) the app looks up
     /// a model in when `prices` has none. Empty: none (no cost shown).
     pub models_dev: Vec<String>,
+    /// The permission modes your agents run in. Composers offer only these
+    /// for a thread on one of your models, and picking one of your models
+    /// in another mode switches the thread to the first. Empty: every mode.
+    pub modes: Vec<PermissionMode>,
+    /// The user picks which of your models the picker shows (in your
+    /// Settings tab), so a model joining `models` is no news: the composer
+    /// doesn't announce it.
+    pub picks_models: bool,
 }
 persist!(ProviderInfo {
     name,
@@ -176,7 +184,9 @@ persist!(ProviderInfo {
     recap_bytes,
     sign_in,
     prices,
-    models_dev
+    models_dev,
+    modes,
+    picks_models
 });
 
 /// Your price for one model (see [`ProviderInfo::prices`]).
@@ -1431,7 +1441,13 @@ mod tests {
             (&info.blurb, &info.install_url, &info.icon, &info.sign_in, info.imports_in_place),
             (&defaults.blurb, &defaults.install_url, &defaults.icon, &defaults.sign_in, false)
         );
+        assert!(!info.picks_models, "a provider that doesn't say: its new models are news");
         assert!(info.models[0].to_json().get("group").is_none());
+        assert!(info.modes.is_empty(), "no modes said: every mode");
+        let pi =
+            ProviderInfo { modes: vec![PermissionMode::FullAccess], ..ProviderInfo::default() };
+        assert_eq!(pi.to_json().get("modes").unwrap().to_string(), r#"["FullAccess"]"#);
+        assert_eq!(ProviderInfo::from_json(&pi.to_json()).unwrap().modes, pi.modes);
         let grouped = Model { group: Some("G".into()), ..info.models[0].clone() };
         assert_eq!(Model::from_json(&grouped.to_json()), Some(grouped));
     }

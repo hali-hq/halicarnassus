@@ -1099,8 +1099,10 @@ impl Thread {
         Self::with_provider(cwd, model, effort, mode, None)
     }
 
-    /// A saved or imported provider is authoritative, including while plugins
-    /// are loading. Older Claude models can contain colons (Bedrock ids).
+    /// A new thread. A saved or imported provider is authoritative, including
+    /// while plugins are loading. Older Claude models can contain colons
+    /// (Bedrock ids). A provider that runs only some modes (Pi: Full access)
+    /// starts in its first; restored threads keep theirs (`from_snapshot`).
     pub(crate) fn with_provider(
         cwd: PathBuf,
         model: Option<String>,
@@ -1109,7 +1111,10 @@ impl Thread {
         provider: Option<String>,
     ) -> Self {
         let checkout = git::checkout(&cwd);
-        Self::with_provider_and_checkout(cwd, model, effort, mode, provider, checkout)
+        let mut thread =
+            Self::with_provider_and_checkout(cwd, model, effort, mode, provider, checkout);
+        thread.mode = agent::plugins::allowed_mode(thread.provider.as_deref(), thread.mode);
+        thread
     }
 
     #[expect(clippy::too_many_lines, reason = "struct initializer for Thread's fields")]
@@ -4568,6 +4573,15 @@ impl Thread {
         self.model = model;
         self.resolved_model = None;
         self.persist_dirty = true;
+        // A provider that runs only some modes (Pi: Full access) gets its
+        // first: the composer, the phones and `hal` all switch models here.
+        // It deliberately emits no ModeChosen: that event records the user's
+        // own choice, and this switch is the provider's.
+        let mode = agent::plugins::allowed_mode(self.provider.as_deref(), self.mode);
+        if mode != self.mode {
+            self.mode = mode;
+            self.mode_before_plan = None;
+        }
         if let Some(session) = &self.session {
             let value = self.model.as_deref().unwrap_or("default");
             if let Err(err) = session.send(AgentCommand::SetModel { model: value.to_owned() }) {
@@ -7850,6 +7864,47 @@ mod tests {
         let json =
             String::from_utf8(store::encode_thread(&idle.snapshot().unwrap()).unwrap()).unwrap();
         assert!(!json.contains("skills_pending"));
+    }
+
+    /// A provider that runs only some modes (Pi: Full access): a new thread
+    /// on it starts in its first, and switching an unstarted thread to its
+    /// model (composer, phone or `hal`) switches the mode too. A provider
+    /// that declares none leaves the mode alone.
+    #[test]
+    fn a_providers_declared_modes_apply_when_its_model_is_picked() {
+        let (pi, plain) = ("test.modes-pi", "test.modes-plain");
+        agent::plugins::provide(pi, r#"{"name": "P", "available": true, "modes": ["FullAccess"]}"#)
+            .unwrap();
+        agent::plugins::provide(plain, r#"{"name": "Q", "available": true}"#).unwrap();
+        let fresh =
+            Thread::new("/repo".into(), Some(format!("{pi}:b/m")), None, PermissionMode::Plan);
+        assert_eq!(fresh.mode, PermissionMode::FullAccess);
+        // The app's new-thread paths (`hal thread new`, the composer) pin
+        // the provider and start in Auto.
+        let pinned = Thread::with_provider(
+            "/repo".into(),
+            Some("b/m".into()),
+            None,
+            PermissionMode::Auto,
+            Some(pi.into()),
+        );
+        assert_eq!(pinned.mode, PermissionMode::FullAccess);
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            let thread = cx.new(|_| {
+                Thread::new("/repo".into(), Some(format!("{plain}:m")), None, PermissionMode::Ask)
+            });
+            thread.update(cx, |t, cx| {
+                assert_eq!(t.mode, PermissionMode::Ask);
+                t.set_model(Some(format!("{pi}:openrouter/org/model:free")), cx).unwrap();
+                assert_eq!(t.mode, PermissionMode::FullAccess);
+                // Back to a provider with every mode: Full access stays.
+                t.set_model(Some(format!("{plain}:m")), cx).unwrap();
+                assert_eq!(t.mode, PermissionMode::FullAccess);
+            });
+        });
+        agent::plugins::forget(pi);
+        agent::plugins::forget(plain);
     }
 
     #[test]

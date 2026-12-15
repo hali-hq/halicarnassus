@@ -418,6 +418,18 @@ final class ThreadTests: XCTestCase {
         XCTAssertEqual(pickEffort(model("c", efforts: ["low"]), wanted: nil), "low")
     }
 
+    func testAProviderThatNamesModesOffersOnlyThose() {
+        let pi = ModelInfo(
+            value: "hal.pi:openai-codex/gpt", displayName: "GPT", provider: "Pi", effortLevels: [],
+            default: false, modes: [.fullAccess])
+        XCTAssertEqual(permissionModes(for: pi), [.fullAccess])
+        XCTAssertEqual(modeAllowed(.auto, for: pi), .fullAccess)
+        // A provider that names none (an older Mac too) keeps every mode.
+        XCTAssertEqual(permissionModes(for: model("a")), allPermissionModes)
+        XCTAssertEqual(modeAllowed(.plan, for: model("a")), .plan)
+        XCTAssertEqual(permissionModes(for: nil), allPermissionModes)
+    }
+
     func testPrefsRemember() {
         var values: [String: String] = [:]
         let prefs = NewThreadPrefs(read: { values[$0] }, write: { values[$0] = $1 })

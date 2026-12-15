@@ -73,6 +73,17 @@ class NewThreadPrefsTest {
     }
 
     @Test
+    fun aProviderThatNamesModesOffersOnlyThoseAndSwitchesToItsFirst() {
+        val pi = ModelInfo("hal.pi:openai-codex/gpt", "GPT", "Pi", emptyList(), false, modes = listOf(PermissionMode.FULL_ACCESS))
+        assertEquals(listOf(PermissionMode.FULL_ACCESS), permissionModes(pi))
+        assertEquals(PermissionMode.FULL_ACCESS, modeAllowed(PermissionMode.AUTO, pi))
+        // A provider that names none (an older Mac too) keeps every mode.
+        assertEquals(PermissionMode.entries, permissionModes(sonnet))
+        assertEquals(PermissionMode.PLAN, modeAllowed(PermissionMode.PLAN, sonnet))
+        assertEquals(PermissionMode.entries, permissionModes(null))
+    }
+
+    @Test
     fun theRememberedEffortWinsWhenTheModelTakesIt() {
         assertEquals("high", pickEffort(sonnet, "high"))
         assertEquals("xhigh", pickEffort(opus, "xhigh"))

@@ -85,6 +85,7 @@ final class NewThreadModel {
                 models = list
                 model = pickModel(list, wanted: wantedModel)
                 effort = pickEffort(model, wanted: wantedEffort)
+                mode = modeAllowed(mode, for: model)
             } catch {
                 modelsError = clientMessage(error)
             }
@@ -95,6 +96,8 @@ final class NewThreadModel {
         model = choice
         wantedModel = choice.value
         effort = pickEffort(choice, wanted: wantedEffort)
+        // A provider that runs only some modes (Pi: Full access) switches to its first.
+        mode = modeAllowed(mode, for: choice)
         prefs.model = choice.value
         saveDraft()
     }
@@ -338,7 +341,7 @@ private struct NewThreadContent: View {
                     error: model.modelsError, onRetry: model.loadModels, onModel: model.chooseModel,
                     onEffort: model.chooseEffort)
             case .mode:
-                PermissionModeSheet(mode: model.mode) {
+                PermissionModeSheet(mode: model.mode, modes: permissionModes(for: model.model)) {
                     model.chooseMode($0)
                     model.sheet = nil
                 }

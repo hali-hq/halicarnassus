@@ -1487,6 +1487,10 @@ pub struct Model {
     /// route to several back ends. `None`: none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
+    /// The permission modes a thread on it may use, its provider's choice.
+    /// Empty (from an older computer too): every mode.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub modes: Vec<PermissionMode>,
 }
 
 /// One provider's accounts ([`Response::Models::provider_accounts`]).

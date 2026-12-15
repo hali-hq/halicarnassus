@@ -1291,11 +1291,28 @@ pub fn model_facts(thread: &str, cx: &App) -> serde_json::Value {
         if let Some(group) = &m.group {
             facts.insert("group".into(), group.clone().into());
         }
+        // By the names plugins read (`PermissionMode`'s variants).
+        let modes: Vec<&str> = m.modes.iter().filter_map(|mode| mode_name(*mode)).collect();
+        if !modes.is_empty() {
+            facts.insert("modes".into(), modes.into());
+        }
         if !facts.is_empty() {
             models.insert(m.value.clone(), facts.into());
         }
     }
     serde_json::json!({ "providers": {}, "models": models })
+}
+
+/// A mode as plugins name it, if this build knows it.
+fn mode_name(mode: proto::PermissionMode) -> Option<&'static str> {
+    Some(match mode {
+        proto::PermissionMode::Auto => "Auto",
+        proto::PermissionMode::Ask => "Ask",
+        proto::PermissionMode::AcceptEdits => "AcceptEdits",
+        proto::PermissionMode::Plan => "Plan",
+        proto::PermissionMode::FullAccess => "FullAccess",
+        proto::PermissionMode::Unknown => return None,
+    })
 }
 
 /// A view started showing remote thread `thread` of `server`.

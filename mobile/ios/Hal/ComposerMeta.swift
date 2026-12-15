@@ -716,6 +716,8 @@ private struct ContextRow: View {
 /// Pick how much a new thread may do unasked, as the desktop's permission menu.
 struct PermissionModeSheet: View {
     let mode: PermissionMode
+    /// The modes the chosen model's provider offers.
+    var modes: [PermissionMode] = allPermissionModes
     let onMode: (PermissionMode) -> Void
 
     var body: some View {
@@ -723,7 +725,7 @@ struct PermissionModeSheet: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 8) {
                 SheetHeading(text: Strings.permissionsTitle).padding(.top, 20)
-                ForEach(allPermissionModes, id: \.self) { m in
+                ForEach(modes, id: \.self) { m in
                     SheetOptionRow(
                         title: Strings.modeName(m), description: Strings.modeDescription(m), selected: m == mode,
                         titleColor: m == .fullAccess ? HalColors.warning : HalColors.text

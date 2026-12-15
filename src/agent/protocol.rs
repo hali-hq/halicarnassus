@@ -558,6 +558,19 @@ pub struct ProviderInfo {
     /// The models.dev vendors (`openai`, `anthropic`, …) to look up a
     /// model it doesn't price in. Empty: none.
     pub models_dev: Vec<String>,
+    /// The permission modes its agents run in; empty: every mode. A mode
+    /// this build doesn't know is left out, not the whole announcement.
+    #[serde(deserialize_with = "known_modes", skip_serializing_if = "Vec::is_empty")]
+    pub modes: Vec<PermissionMode>,
+    /// The user picks which of its models the picker shows: a new one is
+    /// no news.
+    pub picks_models: bool,
+}
+
+/// The modes in a list that this build knows.
+fn known_modes<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<PermissionMode>, D::Error> {
+    let values: Vec<Value> = Deserialize::deserialize(d)?;
+    Ok(values.into_iter().filter_map(|v| serde_json::from_value(v).ok()).collect())
 }
 
 /// A provider's price for one model (`ProviderInfo::prices`).

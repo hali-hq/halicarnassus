@@ -4389,6 +4389,8 @@ fn models(dir: Option<&std::path::Path>, hidden: &[String], cx: &mut App) -> Res
         .flat_map(|(id, info)| {
             let provider = info.name.clone();
             let icon = info.icon.clone();
+            let modes: Vec<proto::PermissionMode> =
+                info.modes.iter().map(|m| convert::mode(*m)).collect();
             info.models.into_iter().map(move |m| {
                 let raw = format!("{id}:{}", m.value);
                 let value = convert::model_id(&raw, &m.display_name, &m.description);
@@ -4403,6 +4405,7 @@ fn models(dir: Option<&std::path::Path>, hidden: &[String], cx: &mut App) -> Res
                         effort_levels: m.effort_levels,
                         icon: icon.clone(),
                         group: m.group,
+                        modes: modes.clone(),
                     },
                 }
             })

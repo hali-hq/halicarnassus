@@ -1379,6 +1379,7 @@ mod tests {
                 default: false,
                 icon: None,
                 group: None,
+                modes: Vec::new(),
             },
         }
     }
