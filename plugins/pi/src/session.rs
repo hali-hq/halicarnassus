@@ -3,20 +3,31 @@
 //! step returns the events to emit and the records to write ([`Out`]), so
 //! the plugin carries them out and tests read them.
 //!
-//! - **Start:** `get_state` (its session id and file), then `set_model` with
-//!   the exact back end and id. Sends wait until both answer.
+//! - **Start and switches:** `get_state` (its session id and file), then
+//!   `set_model` with the exact back end and id, then the chosen effort
+//!   (`set_thinking_level`), then `get_state` again to confirm both. Sends
+//!   wait until the chain answers; a model that fails blocks them, visibly,
+//!   until another works. A model change mid-run takes the same path.
 //! - **Turns:** every send is a `prompt` with `streamingBehavior: "steer"`.
 //!   The app's turn starts with the first one and ends once, at
 //!   `agent_settled`; `agent_end`, `turn_end` and `abort`'s answer never end
 //!   it. A prompt Pi handled without a run, or refused, ends it at once.
 //! - **Stop:** `clear_queue`, then `abort`. Messages Pi drops unread say so.
+//! - **Usage:** one `Usage` per request (each assistant message, a tool's
+//!   own model work, a compaction's summary), and `TurnUsage` just before
+//!   the turn's `Result`, with what Pi says each model cost.
+//! - **Compaction:** `/compact` runs Pi's `compact` (after the run, if one
+//!   is going). `Compacted` comes from `compaction_end` only, on success.
 //! - **Dialogs** an extension opens are answered as cancelled.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use hal_sdk::{
     PermissionMode,
-    agent::{self, BlockKind, ContentBlock, Delta, Event},
+    agent::{
+        self, BlockKind, ContentBlock, ContextCategory, ContextKind, ContextUsage, Delta, Event,
+        ModelUsage, RequestUsage, TokenCounts,
+    },
     json::{Persist, Value},
     persist,
 };
@@ -24,6 +35,13 @@ use hal_sdk::{
 /// Why a send in another mode is refused.
 pub const FULL_ACCESS_ONLY: &str = "Pi runs only in Full access: Pi has no permission prompts. \
 Pick Full access in the composer's mode menu, then send again.";
+
+/// How a failed model switch starts: a switch that works again clears it.
+const MODEL_FAILED: &str = "Pi couldn't use";
+/// Why an ended process takes nothing more.
+const EXITED: &str = "Pi exited.";
+/// Request purposes that hold sends back until they answer.
+const SWITCHING: [&str; 3] = ["model", "effort", "confirm"];
 
 /// One assistant message streaming now.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -83,8 +101,22 @@ pub struct Sess {
     pub stop_reason: Option<String>,
     pub error: Option<String>,
     pub last_text: Option<String>,
-    /// This start's timeout timer: an earlier start's that fires late is ignored.
+    /// This start's (or switch's) timeout timer: an earlier one that fires
+    /// late is ignored.
     pub start_timer: String,
+    /// The effort the thread chose (`None`: Pi's default).
+    pub effort: Option<String>,
+    /// Pi's thinking level when it started: what `None` goes back to.
+    pub default_effort: Option<String>,
+    /// The model that answered last (`<back end>/<id>`), for usage that
+    /// doesn't say.
+    pub last_model: Option<String>,
+    /// What this turn used so far, per model.
+    pub turn_usage: Vec<ModelUsage>,
+    /// A `/compact` that waits for the run to end: its instructions.
+    pub compact_queued: Option<String>,
+    /// The context's size after the last compaction, until Pi knows better.
+    pub post_compact: Option<u64>,
 }
 persist!(Sess {
     offset,
@@ -109,7 +141,13 @@ persist!(Sess {
     stop_reason,
     error,
     last_text,
-    start_timer
+    start_timer,
+    effort,
+    default_effort,
+    last_model,
+    turn_usage,
+    compact_queued,
+    post_compact
 });
 
 /// Session storage: every session, and each one's next unread byte
@@ -205,19 +243,6 @@ fn text_of<'v>(value: &'v Value, key: &str) -> Option<&'v str> {
     value.get(key).and_then(Value::as_str)
 }
 
-/// A turn that can't run: says why, and ends it.
-pub fn failed_turn(command: &str, error: &str) -> Vec<Event> {
-    vec![
-        Event::CommandFailed { command: command.to_owned(), error: error.to_owned() },
-        Event::Result(agent::TurnResult {
-            is_error: true,
-            subtype: "error".into(),
-            result: Some(error.to_owned()),
-            ..Default::default()
-        }),
-    ]
-}
-
 /// The end of a turn Stop ended before it started.
 fn interrupted() -> Event {
     Event::Result(agent::TurnResult {
@@ -266,6 +291,64 @@ fn content_text(content: Option<&Value>) -> String {
     }
 }
 
+/// `/compact`, with or without instructions: the instructions.
+pub fn compact_command(text: &str) -> Option<&str> {
+    let rest = text.trim().strip_prefix("/compact")?;
+    (rest.is_empty() || rest.starts_with(char::is_whitespace)).then(|| rest.trim())
+}
+
+fn count(value: &Value, key: &str) -> u64 {
+    value.get(key).and_then(u64::from_json).unwrap_or_default()
+}
+
+/// Pi's `usage`: its tokens, whether the cache writes came unsplit, and what
+/// Pi says it cost. `cacheWrite1h` is the part of `cacheWrite` kept an hour.
+pub fn usage_of(usage: &Value) -> (TokenCounts, bool, f64) {
+    let written = count(usage, "cacheWrite");
+    let hour = usage.get("cacheWrite1h").and_then(u64::from_json);
+    let tokens = TokenCounts {
+        input: count(usage, "input"),
+        output: count(usage, "output"),
+        cache_read: count(usage, "cacheRead"),
+        written_5m: written.saturating_sub(hour.unwrap_or_default()),
+        written_1h: hour.unwrap_or_default().min(written),
+    };
+    let cost = usage.get("cost").and_then(|c| c.get("total")).and_then(Value::as_f64);
+    (tokens, hour.is_none() && written > 0, cost.unwrap_or_default())
+}
+
+fn add_tokens(sum: &mut TokenCounts, more: &TokenCounts) {
+    sum.input += more.input;
+    sum.output += more.output;
+    sum.cache_read += more.cache_read;
+    sum.written_5m += more.written_5m;
+    sum.written_1h += more.written_1h;
+}
+
+/// `get_session_stats`'s `contextUsage` as the meter shows it. Tokens are
+/// `null` just after a compaction: `estimate` (its size after) stands in.
+pub fn context_of(stats: &Value, estimate: Option<u64>) -> Option<ContextUsage> {
+    let usage = stats.get("contextUsage")?;
+    let window = usage.get("contextWindow").and_then(u64::from_json).filter(|w| *w > 0)?;
+    let used = usage.get("tokens").and_then(u64::from_json).or(estimate)?.min(window);
+    let slice = |id: &str, name: &str, tokens, kind| ContextCategory {
+        id: id.into(),
+        name: name.into(),
+        tokens,
+        kind,
+    };
+    Some(ContextUsage {
+        categories: vec![
+            slice("messages", "Conversation", used, ContextKind::Used),
+            slice("free_space", "Free space", window - used, ContextKind::Free),
+        ],
+        message_parts: Vec::new(),
+        total_tokens: used,
+        max_tokens: window,
+        auto_compact_at: None,
+    })
+}
+
 /// Pi's tool, as the app's shared views know it: `bash` is `Bash`, and the
 /// file tools take `file_path`.
 pub fn tool(name: &str, input: &Value) -> (String, Value) {
@@ -294,8 +377,10 @@ impl Sess {
         Sess {
             cwd: config.cwd.clone(),
             model: config.model.clone().filter(|m| m != "default"),
+            effort: config.effort.clone(),
             mode: Some(config.permission_mode),
-            resume: config.resume.clone(),
+            // A fork opens a new session: its id is Pi's to choose.
+            resume: config.resume.clone().filter(|_| !config.fork_session),
             ..Sess::default()
         }
     }
@@ -311,61 +396,119 @@ impl Sess {
         fields
     }
 
-    /// Ask for the session's state and set its model.
+    /// Ask for the session's state, then set its model and effort.
     pub fn open(&mut self) -> Out {
         let mut out = Out::default();
         out.writes.push(self.request("state", object([("type", string("get_state"))])));
-        if let Some(write) = self.set_model_request() {
-            out.writes.push(write);
-        }
+        out.writes.extend(self.switch());
         out
     }
 
-    fn set_model_request(&mut self) -> Option<Value> {
-        let model = self.model.clone()?;
-        let (backend, id) = split_model(&model)?;
-        let fields = object([
-            ("type", string("set_model")),
-            ("provider", string(backend)),
-            ("modelId", string(id)),
-        ]);
-        Some(self.request("model", fields))
+    /// The first step of a switch: the model if the thread names one, else
+    /// the effort if it chose one. Sends wait until the chain answers.
+    fn switch(&mut self) -> Option<Value> {
+        let write = match self.model.clone().as_deref().and_then(split_model) {
+            Some((backend, id)) => {
+                let fields = object([
+                    ("type", string("set_model")),
+                    ("provider", string(backend)),
+                    ("modelId", string(id)),
+                ]);
+                self.request("model", fields)
+            }
+            None => self.effort_request()?,
+        };
+        self.ready = false;
+        Some(write)
     }
 
-    /// The app's `SetModel`: switch when no turn runs.
+    /// Set the chosen effort, or Pi's default for none.
+    fn effort_request(&mut self) -> Option<Value> {
+        let level = self.effort.clone().or_else(|| self.default_effort.clone())?;
+        let fields = object([("type", string("set_thinking_level")), ("level", string(&level))]);
+        Some(self.request("effort", fields))
+    }
+
+    /// After the effort: ask what Pi runs now, before any send.
+    fn confirm(&mut self) -> Out {
+        let write = self.request("confirm", object([("type", string("get_state"))]));
+        Out { events: Vec::new(), writes: vec![write], kill: false }
+    }
+
+    /// The app's `SetModel`, mid-run too: Pi takes it for its next request.
     pub fn set_model(&mut self, model: &str) -> Out {
-        if self.running {
-            return Out::default().event(Event::CommandFailed {
-                command: "set_model".into(),
-                error: "Pi can't change the model while a turn runs: stop it first.".into(),
-            });
-        }
         self.model = Some(model.to_owned()).filter(|m| m != "default");
-        let mut out = Out::default();
-        if let Some(write) = self.set_model_request() {
-            self.ready = false;
-            out.writes.push(write);
+        Out { events: Vec::new(), writes: self.switch().into_iter().collect(), kill: false }
+    }
+
+    /// The app's `SetEffort` (`None`: Pi's default).
+    pub fn set_effort(&mut self, effort: Option<String>) -> Out {
+        self.effort = effort;
+        // A switch on its way applies it when its model answers.
+        if self.failed.is_some() || self.pending.values().any(|p| p == "model") {
+            return Out::default();
         }
-        out
+        let Some(write) = self.effort_request() else { return Out::default() };
+        self.ready = false;
+        Out { events: Vec::new(), writes: vec![write], kill: false }
+    }
+
+    /// Whether a switch waits for an answer.
+    pub fn switching(&self) -> bool {
+        self.pending.values().any(|p| SWITCHING.contains(&p.as_str()))
+    }
+
+    /// The app's `ContextUsage`: ask Pi how full the window is.
+    pub fn context(&mut self) -> Out {
+        let gone = self.failed.as_deref().is_some_and(|f| !f.starts_with(MODEL_FAILED));
+        if gone || self.session_id.is_none() {
+            return Out::default();
+        }
+        let write = self.request("stats", object([("type", string("get_session_stats"))]));
+        Out { events: Vec::new(), writes: vec![write], kill: false }
     }
 
     /// The thread's message: refused, queued until ready, or sent.
     pub fn send(&mut self, content: Vec<Value>) -> Out {
         if self.mode != Some(PermissionMode::FullAccess) {
             return Out {
-                events: failed_turn("send", FULL_ACCESS_ONLY),
+                events: self.failed_turn(FULL_ACCESS_ONLY),
                 writes: Vec::new(),
                 kill: false,
             };
         }
-        if let Some(why) = &self.failed {
-            return Out { events: failed_turn("send", why), writes: Vec::new(), kill: false };
+        if let Some(why) = self.failed.clone() {
+            return Out { events: self.failed_turn(&why), writes: Vec::new(), kill: false };
         }
-        if !self.ready {
+        // Pi refuses prompts while it compacts: they wait for its answer.
+        if !self.ready || self.pending.values().any(|p| p == "compact") {
             self.queued.push(content);
             return Out::default();
         }
+        let (text, images) = prompt_parts(&content);
+        if let Some(instructions) = compact_command(&text).filter(|_| images.is_empty()) {
+            let instructions = instructions.to_owned();
+            if self.active {
+                // Pi's compact would abort the run: it goes once the run ends.
+                self.compact_queued = Some(instructions);
+                return Out::default();
+            }
+            return self.compact(&instructions);
+        }
         self.prompt(&content)
+    }
+
+    /// Run Pi's `compact`: a turn of its own, ended by its answer.
+    fn compact(&mut self, instructions: &str) -> Out {
+        let mut fields = object([("type", string("compact"))]);
+        if !instructions.is_empty()
+            && let Value::Object(map) = &mut fields
+        {
+            map.insert("customInstructions".into(), string(instructions));
+        }
+        let write = self.request("compact", fields);
+        self.running = true;
+        Out { events: Vec::new(), writes: vec![write], kill: false }
     }
 
     fn prompt(&mut self, content: &[Value]) -> Out {
@@ -407,7 +550,7 @@ impl Sess {
     /// The process ended: nothing more goes to it.
     pub fn exited(&mut self) {
         self.ready = false;
-        self.failed.get_or_insert_with(|| "Pi exited.".to_owned());
+        self.failed.get_or_insert_with(|| EXITED.to_owned());
     }
 
     /// Stop: drop the unread queue, then abort the run.
@@ -415,35 +558,88 @@ impl Sess {
         if self.running {
             let clear = self.request("clear", object([("type", string("clear_queue"))]));
             let abort = self.request("abort", object([("type", string("abort"))]));
-            return Out { events: Vec::new(), writes: vec![clear, abort], kill: false };
+            // Held back (a switch or a /compact on its way): Pi never saw them.
+            let held = std::mem::take(&mut self.queued).into_iter().map(|c| prompt_parts(&c).0);
+            let events = self
+                .compact_queued
+                .take()
+                .map(|_| "/compact".to_owned())
+                .into_iter()
+                .chain(held)
+                .map(|text| Event::CommandFailed {
+                    command: "send".into(),
+                    error: format!("Stopped before Pi read this message: {text}"),
+                });
+            return Out {
+                events: events.into_iter().collect(),
+                writes: vec![clear, abort],
+                kill: false,
+            };
         }
         if !self.queued.is_empty() {
             self.queued.clear();
             return Out::default().event(interrupted());
         }
+        self.compact_queued = None;
         Out::default()
     }
 
-    /// It can't take messages: say why, and end what waited.
+    /// It can't take messages: say why, and end what waited. A run Pi has
+    /// going ends on its own, at `agent_settled`.
     pub fn fail(&mut self, why: &str) -> Vec<Event> {
         self.failed = Some(why.to_owned());
         self.ready = false;
         let mut events = vec![Event::Stderr { line: why.to_owned() }];
-        if !self.queued.is_empty() || self.running {
+        if self.active {
+            if !std::mem::take(&mut self.queued).is_empty() {
+                events.push(Event::CommandFailed { command: "send".into(), error: why.to_owned() });
+            }
+        } else if !self.queued.is_empty() || self.running {
             self.queued.clear();
             self.running = false;
-            events.extend(failed_turn("send", why));
+            events.extend(self.failed_turn(why));
         }
         events
     }
 
-    /// Timer `token` fired: if it's this start's and the start hasn't
-    /// answered, it took too long.
-    pub fn start_timed_out(&mut self, token: &str) -> Vec<Event> {
-        if token != self.start_timer || self.ready || self.failed.is_some() {
-            return Vec::new();
+    /// A model (or effort) switch failed: say so at once, and refuse sends
+    /// until another model works. Nothing waiting runs on the old model.
+    fn model_failed(&mut self, error: &str) -> Vec<Event> {
+        let model = self.model.clone().unwrap_or_else(|| "the model".into());
+        let why = format!(
+            "{MODEL_FAILED} {model}: {error}. Pick another model, or check Settings › \
+             Providers › Pi."
+        );
+        let mut events: Vec<Event> =
+            self.fail(&why).into_iter().filter(|e| !matches!(e, Event::Stderr { .. })).collect();
+        // Said once: as the error of a turn it ended, else on its own.
+        if !events.iter().any(|e| matches!(e, Event::Result(_) | Event::CommandFailed { .. })) {
+            events.push(Event::CommandFailed { command: "set_model".into(), error: why });
         }
-        self.fail("Pi didn't answer within 30 seconds of starting.")
+        events
+    }
+
+    /// Timer `token` fired: if it's this start's or switch's and it hasn't
+    /// answered, it took too long. A start that hangs is ended (`kill`); a
+    /// switch that hangs blocks sends until another model works.
+    pub fn start_timed_out(&mut self, token: &str) -> Out {
+        if token != self.start_timer || self.ready || self.failed.is_some() {
+            return Out::default();
+        }
+        if self.session_id.is_none() {
+            let events = self.fail("Pi didn't answer within 30 seconds of starting.");
+            return Out { events, writes: Vec::new(), kill: true };
+        }
+        if !self.switching() {
+            return Out::default();
+        }
+        // Its late answers mean nothing now: the next switch decides.
+        self.pending.retain(|_, p| !SWITCHING.contains(&p.as_str()));
+        Out {
+            events: self.model_failed("Pi didn't answer within 30 seconds"),
+            writes: Vec::new(),
+            kill: false,
+        }
     }
 
     /// One line of the process's output.
@@ -464,9 +660,13 @@ impl Sess {
                 })
             }
             "agent_start" => {
+                // A run Pi starts on its own (a steer that came as the last
+                // one settled) is a turn too.
                 self.active = true;
+                self.running = true;
                 Out::default()
             }
+            "compaction_end" => self.compaction_end(&record),
             "agent_settled" => self.settled(record.get("aborted").and_then(Value::as_bool)),
             "message_start" => self.message_start(record.get("message").unwrap_or(&Value::Null)),
             "message_update" => self.message_update(&record),
@@ -489,28 +689,48 @@ impl Sess {
                 kill: true,
             },
             "state" => self.got_state(data),
-            "model" if !ok => {
-                let model = self.model.clone().unwrap_or_default();
-                let why = format!(
-                    "Pi couldn't use {model}: {error}. Pick another model, or check Settings › \
-                     Providers › Pi."
-                );
-                Out { events: self.fail(&why), writes: Vec::new(), kill: false }
-            }
+            "model" | "confirm" if !ok => Out {
+                events: self.model_failed(error.trim_end_matches('.')),
+                writes: Vec::new(),
+                kill: false,
+            },
             "model" => {
                 // A model that works again takes messages again.
-                if self.failed.as_deref().is_some_and(|f| f.starts_with("Pi couldn't use")) {
+                if self.failed.as_deref().is_some_and(|f| f.starts_with(MODEL_FAILED)) {
                     self.failed = None;
                 }
-                self.check_ready()
+                // `set_model` resets the effort: set it again, then confirm.
+                match self.effort_request() {
+                    Some(write) => Out { events: Vec::new(), writes: vec![write], kill: false },
+                    None => self.confirm(),
+                }
             }
+            "effort" => {
+                let mut out = self.confirm();
+                if !ok {
+                    out.events.push(Event::CommandFailed { command: "set_effort".into(), error });
+                }
+                out
+            }
+            "confirm" => self.confirmed(data),
+            "stats" if ok => {
+                let usage = data.get("contextUsage").unwrap_or(&Value::Null);
+                if usage.get("tokens").and_then(u64::from_json).is_some() {
+                    self.post_compact = None;
+                }
+                let events = context_of(data, self.post_compact).map(Event::ContextUsage);
+                Out { events: events.into_iter().collect(), writes: Vec::new(), kill: false }
+            }
+            "compact" => self.compact_answer(ok, &error),
             "prompt" => self.prompt_answer(id, ok, &error, data),
             "clear" => self.dropped(data),
             // Pi hadn't started the run: nothing will settle it.
             "abort" if self.running && !self.active => {
                 self.running = false;
                 self.echoes.clear();
-                Out::default().event(interrupted())
+                let mut events = self.turn_usage();
+                events.push(interrupted());
+                Out { events, writes: Vec::new(), kill: false }
             }
             _ => Out::default(),
         }
@@ -530,15 +750,151 @@ impl Sess {
         }
         self.session_id = id;
         self.session_file = text_of(data, "sessionFile").map(str::to_owned);
+        self.default_effort = text_of(data, "thinkingLevel").map(str::to_owned);
         self.check_ready()
+    }
+
+    /// `get_state` after a switch: Pi runs the model we asked for, at the
+    /// effort we asked for or the nearest it offers.
+    fn confirmed(&mut self, data: &Value) -> Out {
+        if self.switching() {
+            // A later switch is on its way: its own confirmation decides.
+            return Out::default();
+        }
+        let model = data.get("model").unwrap_or(&Value::Null);
+        let running = match (text_of(model, "provider"), text_of(model, "id")) {
+            (Some(backend), Some(id)) => format!("{backend}/{id}"),
+            _ => "no model".into(),
+        };
+        if let Some(wanted) = self.model.clone()
+            && running != wanted
+        {
+            let events = self.model_failed(&format!("Pi runs {running} instead"));
+            return Out { events, writes: Vec::new(), kill: false };
+        }
+        let mut out = self.check_ready();
+        let level = text_of(data, "thinkingLevel").unwrap_or("off");
+        if let Some(wanted) = self.effort.as_deref()
+            && wanted != level
+        {
+            out.events.insert(
+                0,
+                Event::CommandFailed {
+                    command: "set_effort".into(),
+                    error: format!(
+                        "{running} doesn't offer {wanted} effort: Pi runs it at {level}."
+                    ),
+                },
+            );
+        }
+        out
+    }
+
+    /// `compact`'s answer ends its turn. `compaction_end` said how it went.
+    fn compact_answer(&mut self, ok: bool, error: &str) -> Out {
+        let mut events = Vec::new();
+        if std::mem::take(&mut self.running) {
+            events = if ok {
+                let mut events = self.turn_usage();
+                events.push(Event::Result(agent::TurnResult {
+                    subtype: "success".into(),
+                    ..Default::default()
+                }));
+                events
+            } else {
+                self.failed_turn(error)
+            };
+        }
+        // What was sent while it compacted goes now.
+        let flushed = self.flush();
+        events.extend(flushed.events);
+        Out { events, writes: flushed.writes, kill: false }
+    }
+
+    /// `compaction_end`: `Compacted` and its usage on success, once; a
+    /// failure Pi chose to compact on its own is said. (A `/compact`'s
+    /// failure comes with its answer.)
+    fn compaction_end(&mut self, record: &Value) -> Out {
+        let reason = text_of(record, "reason").unwrap_or_default();
+        let Some(result) = record.get("result").filter(|r| r.as_object().is_some()) else {
+            let error = text_of(record, "errorMessage").filter(|_| reason != "manual");
+            return match error {
+                Some(error) => Out::default()
+                    .event(Event::CommandFailed { command: "compact".into(), error: error.into() }),
+                None => Out::default(),
+            };
+        };
+        let after = result.get("estimatedTokensAfter").and_then(u64::from_json);
+        self.post_compact = after;
+        let mut out = Out::default().event(Event::Compacted {
+            trigger: Some(if reason == "manual" { "manual" } else { "auto" }.into()),
+            pre_tokens: result.get("tokensBefore").and_then(u64::from_json),
+            post_tokens: after,
+        });
+        if let Some(usage) = result.get("usage") {
+            self.messages += 1;
+            let id = format!("pi-compact-{}", self.messages);
+            out.events.extend(self.usage(id, None, usage));
+        }
+        out
+    }
+
+    /// One request's usage, counted toward the turn. `model`: the one that
+    /// answered, else the last one that did.
+    fn usage(&mut self, message_id: String, model: Option<String>, usage: &Value) -> Option<Event> {
+        usage.as_object()?;
+        if model.is_some() {
+            self.last_model.clone_from(&model);
+        }
+        let name = model.or_else(|| self.last_model.clone()).or_else(|| self.model.clone());
+        let (tokens, writes_unsplit, cost) = usage_of(usage);
+        let key = name.clone().unwrap_or_default();
+        match self.turn_usage.iter_mut().find(|m| m.model == key) {
+            Some(sum) => {
+                add_tokens(&mut sum.tokens, &tokens);
+                sum.cost_usd = Some(sum.cost_usd.unwrap_or_default() + cost);
+            }
+            None => {
+                self.turn_usage.push(ModelUsage { model: key, tokens, cost_usd: Some(cost) });
+            }
+        }
+        Some(Event::Usage(RequestUsage {
+            message_id,
+            parent_tool_use_id: None,
+            model: name,
+            tokens,
+            writes_unsplit,
+        }))
+    }
+
+    /// What the turn used, once, for just before its `Result`. A turn that
+    /// used nothing still names its model, at no cost.
+    fn turn_usage(&mut self) -> Vec<Event> {
+        let mut models = std::mem::take(&mut self.turn_usage);
+        if models.is_empty()
+            && let Some(model) = self.model.clone().or_else(|| self.last_model.clone())
+        {
+            models.push(ModelUsage { model, cost_usd: Some(0.0), ..ModelUsage::default() });
+        }
+        if models.is_empty() { Vec::new() } else { vec![Event::TurnUsage { models }] }
+    }
+
+    /// A turn that can't run, or failed before Pi ran it: it ends with
+    /// the error as its result (said once).
+    fn failed_turn(&mut self, error: &str) -> Vec<Event> {
+        let mut events = self.turn_usage();
+        events.push(Event::Result(agent::TurnResult {
+            is_error: true,
+            subtype: "error".into(),
+            result: Some(error.to_owned()),
+            ..Default::default()
+        }));
+        events
     }
 
     /// Ready once `get_state` and `set_model` answered; then what waited goes.
     fn check_ready(&mut self) -> Out {
-        if self.failed.is_some()
-            || self.session_id.is_none()
-            || self.pending.values().any(|p| p == "model")
-        {
+        if self.failed.is_some() || self.session_id.is_none() || self.switching() {
             return Out::default();
         }
         self.ready = true;
@@ -589,15 +945,26 @@ impl Sess {
                 error: if ok { "Pi handled that message itself.".into() } else { error.to_owned() },
             });
         }
-        self.running = false;
-        if ok {
-            // An extension command or input handler took it: no run.
-            return Out::default().event(Event::Result(agent::TurnResult {
-                subtype: "success".into(),
-                ..Default::default()
-            }));
+        if !std::mem::take(&mut self.running) {
+            // The turn ended already (it settled as this came): say why only.
+            return match ok {
+                true => Out::default(),
+                false => Out::default().event(Event::CommandFailed {
+                    command: "send".into(),
+                    error: error.to_owned(),
+                }),
+            };
         }
-        Out { events: failed_turn("send", error), writes: Vec::new(), kill: false }
+        if !ok {
+            return Out { events: self.failed_turn(error), writes: Vec::new(), kill: false };
+        }
+        // An extension command or input handler took it: no run.
+        let mut events = self.turn_usage();
+        events.push(Event::Result(agent::TurnResult {
+            subtype: "success".into(),
+            ..Default::default()
+        }));
+        Out { events, writes: Vec::new(), kill: false }
     }
 
     /// `clear_queue`'s answer: messages Pi dropped before reading them.
@@ -699,10 +1066,29 @@ impl Sess {
     }
 
     fn message_end(&mut self, message: &Value) -> Out {
-        if text_of(message, "role") != Some("assistant") {
-            return Out::default();
+        match text_of(message, "role") {
+            Some("assistant") => {}
+            // A tool's own model work.
+            Some("toolResult") => {
+                let call = text_of(message, "toolCallId").unwrap_or_default();
+                let usage = message.get("usage").unwrap_or(&Value::Null);
+                let id = format!("pi-tool-{call}");
+                return Out {
+                    events: self.usage(id, None, usage).into_iter().collect(),
+                    ..Out::default()
+                };
+            }
+            _ => return Out::default(),
         }
-        let message_id = self.stream.take().map(|s| s.message_id).unwrap_or_default();
+        // One that didn't stream (a retry's error, say) still gets its own id.
+        let message_id = self.stream.take().map_or_else(
+            || {
+                self.messages += 1;
+                let stamp = message.get("timestamp").and_then(Value::as_f64).unwrap_or_default();
+                format!("pi-{stamp:.0}-{}", self.messages)
+            },
+            |s| s.message_id,
+        );
         let mut blocks = Vec::new();
         let mut text = Vec::new();
         for block in message.get("content").and_then(Value::as_array).into_iter().flatten() {
@@ -730,12 +1116,20 @@ impl Sess {
         if !text.is_empty() {
             self.last_text = Some(text.join("\n"));
         }
-        Out::default().event(Event::Assistant {
+        let model = match (text_of(message, "provider"), text_of(message, "model")) {
+            (Some(backend), Some(id)) => Some(format!("{backend}/{id}")),
+            _ => None,
+        };
+        let usage = message.get("usage").unwrap_or(&Value::Null);
+        let usage = self.usage(message_id.clone(), model, usage);
+        let mut out = Out::default().event(Event::Assistant {
             message_id,
             parent_tool_use_id: None,
             blocks,
             cache: None,
-        })
+        });
+        out.events.extend(usage);
+        out
     }
 
     fn tool_end(&mut self, record: &Value) -> Out {
@@ -763,7 +1157,9 @@ impl Sess {
         if !std::mem::take(&mut self.running) {
             return Out::default();
         }
-        self.echoes.clear();
+        // A send Pi hasn't answered yet starts a run of its own.
+        let pending = &self.pending;
+        self.echoes.retain(|(id, _)| pending.contains_key(id));
         let error = self.stop_reason.as_deref() == Some("error");
         let result = if aborted == Some(true) {
             agent::TurnResult {
@@ -790,7 +1186,16 @@ impl Sess {
         self.stop_reason = None;
         self.error = None;
         self.last_text = None;
-        Out::default().event(Event::Result(result))
+        let mut out = Out { events: self.turn_usage(), ..Out::default() };
+        out.events.push(Event::Result(result));
+        // A `/compact` sent during the run goes now, as a turn of its own.
+        if let Some(instructions) = self.compact_queued.take()
+            && aborted != Some(true)
+        {
+            let compact = self.compact(&instructions);
+            out.writes.extend(compact.writes);
+        }
+        out
     }
 }
 
@@ -817,12 +1222,22 @@ mod tests {
         }
     }
 
-    /// A session whose start has answered, as in the fixture (ids 1 and 2).
+    /// `get_state`'s answer to request `id`: Pi runs `model` at `level`.
+    fn state(id: u64, model: &str, level: &str) -> String {
+        let (backend, model) = split_model(model).unwrap();
+        format!(
+            r#"{{"id":"{id}","type":"response","command":"get_state","success":true,"data":{{"sessionId":"s-1","sessionFile":"/sessions/s-1.jsonl","model":{{"provider":"{backend}","id":"{model}"}},"thinkingLevel":"{level}"}}}}"#
+        )
+    }
+
+    /// A session whose start has answered, as in the fixture (ids 1 to 3).
     fn ready() -> Sess {
         let mut sess = Sess::new(&config(PermissionMode::FullAccess));
         sess.open();
         sess.line(r#"{"id":"1","type":"response","command":"get_state","success":true,"data":{"sessionId":"s-1","sessionFile":"/sessions/s-1.jsonl"}}"#);
         sess.line(r#"{"id":"2","type":"response","command":"set_model","success":true,"data":{}}"#);
+        assert!(!sess.ready, "not before Pi confirms it");
+        sess.line(&state(3, "openrouter/org/model:free", "medium"));
         assert!(sess.ready);
         sess
     }
@@ -842,6 +1257,11 @@ mod tests {
             .iter()
             .filter_map(|e| if let Event::Result(r) = e { Some(r) } else { None })
             .collect()
+    }
+
+    /// What the turns that ended said: each error, once.
+    fn errors(events: &[Event]) -> Vec<String> {
+        results(events).iter().filter(|r| r.is_error).filter_map(|r| r.result.clone()).collect()
     }
 
     fn failures(events: &[Event]) -> Vec<String> {
@@ -887,9 +1307,11 @@ mod tests {
         sess.line(r#"{"id":"1","type":"response","command":"get_state","success":true,"data":{"sessionId":"s-1","sessionFile":"/s.jsonl"}}"#);
         assert!(!sess.ready, "set_model hasn't answered");
         let out = sess.line(r#"{"id":"2","type":"response","command":"set_model","success":true}"#);
+        assert_eq!(out.writes[0].to_string(), r#"{"id":"3","type":"get_state"}"#, "it confirms");
+        let out = sess.line(&state(3, "openrouter/org/model:free", "medium"));
         assert_eq!(
             out.writes[0].to_string(),
-            r#"{"id":"3","images":[{"data":"AAAA","mimeType":"image/png","type":"image"}],"message":"look","streamingBehavior":"steer","type":"prompt"}"#
+            r#"{"id":"4","images":[{"data":"AAAA","mimeType":"image/png","type":"image"}],"message":"look","streamingBehavior":"steer","type":"prompt"}"#
         );
         assert!(sess.running && sess.queued.is_empty());
         // A new session announces itself when Pi reads the first message,
@@ -919,6 +1341,7 @@ mod tests {
                 "block_delta",
                 "block_stop",
                 "assistant",
+                "usage",
                 "tool_results",
                 "message_start",
                 "block_start",
@@ -929,6 +1352,8 @@ mod tests {
                 "block_delta",
                 "block_stop",
                 "assistant",
+                "usage",
+                "turn_usage",
                 "result",
             ]
         );
@@ -943,7 +1368,26 @@ mod tests {
                 input: parse(r#"{"command":"ls"}"#)
             }]
         );
-        let Event::ToolResults { results: tools, .. } = &out.events[9] else { panic!() };
+        let Event::Usage(usage) = &out.events[9] else { panic!() };
+        assert_eq!(usage.model.as_deref(), Some("example-backend/example-small"));
+        assert_eq!(
+            usage.tokens,
+            TokenCounts {
+                input: 120,
+                output: 20,
+                cache_read: 1000,
+                written_5m: 100,
+                written_1h: 200
+            }
+        );
+        assert!(!usage.writes_unsplit, "Pi split the writes");
+        let Event::Usage(second) = &out.events[20] else { panic!() };
+        assert!(second.writes_unsplit && second.tokens.written_5m == 40, "no split: all in 5m");
+        let Event::TurnUsage { models } = &out.events[21] else { panic!() };
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].tokens.input, 130);
+        assert!((models[0].cost_usd.unwrap() - 0.0064).abs() < 1e-9);
+        let Event::ToolResults { results: tools, .. } = &out.events[10] else { panic!() };
         assert_eq!((tools.len(), tools[0].content.as_str()), (1, "a.txt\n"), "not the nested one");
         let Event::SessionState { state } = &out.events[3] else { panic!() };
         assert_eq!(
@@ -984,7 +1428,7 @@ mod tests {
         assert_eq!(out.writes[0].get("streamingBehavior").and_then(Value::as_str), Some("steer"));
         let out = feed(
             &mut sess,
-            r#"{"id":"4","type":"response","command":"prompt","success":true,"data":{"disposition":"queued"}}
+            r#"{"id":"5","type":"response","command":"prompt","success":true,"data":{"disposition":"queued"}}
 {"type":"turn_end","message":{"role":"assistant","content":[]},"toolResults":[]}
 {"type":"agent_end","messages":[],"willRetry":true}"#,
         );
@@ -997,15 +1441,16 @@ mod tests {
     fn a_refused_prompt_ends_an_idle_turn_but_not_a_running_one() {
         let mut sess = ready();
         sess.send(vec![text_block("x")]);
-        let out = sess.line(r#"{"id":"3","type":"response","command":"prompt","success":false,"error":"No API key"}"#);
-        assert_eq!(failures(&out.events), ["No API key"]);
-        assert!(results(&out.events)[0].is_error && !sess.running);
+        let out = sess.line(r#"{"id":"4","type":"response","command":"prompt","success":false,"error":"No API key"}"#);
+        assert_eq!(errors(&out.events), ["No API key"]);
+        assert!(failures(&out.events).is_empty(), "said once, as the turn's error");
+        assert!(!sess.running);
 
         sess.send(vec![text_block("y")]);
         sess.line(r#"{"type":"agent_start"}"#);
         sess.send(vec![text_block("z")]);
         let out = sess.line(
-            r#"{"id":"5","type":"response","command":"prompt","success":false,"error":"busy"}"#,
+            r#"{"id":"6","type":"response","command":"prompt","success":false,"error":"busy"}"#,
         );
         assert_eq!(failures(&out.events), ["busy"]);
         assert!(results(&out.events).is_empty() && sess.running, "the run goes on");
@@ -1015,7 +1460,7 @@ mod tests {
     fn a_prompt_pi_handles_itself_ends_the_turn() {
         let mut sess = ready();
         sess.send(vec![text_block("/ext-command")]);
-        let out = sess.line(r#"{"id":"3","type":"response","command":"prompt","success":true,"data":{"disposition":"handled"}}"#);
+        let out = sess.line(r#"{"id":"4","type":"response","command":"prompt","success":true,"data":{"disposition":"handled"}}"#);
         let done = results(&out.events);
         assert_eq!((done.len(), done[0].is_error), (1, false));
         assert!(!sess.running && sess.echoes.is_empty());
@@ -1050,8 +1495,8 @@ mod tests {
         assert_eq!(types, ["clear_queue", "abort"]);
         let out = feed(
             &mut sess,
-            r#"{"id":"5","type":"response","command":"clear_queue","success":true,"data":{"steering":["unread steer"],"followUp":[]}}
-{"id":"6","type":"response","command":"abort","success":true}"#,
+            r#"{"id":"6","type":"response","command":"clear_queue","success":true,"data":{"steering":["unread steer"],"followUp":[]}}
+{"id":"7","type":"response","command":"abort","success":true}"#,
         );
         assert_eq!(failures(&out.events), ["Stopped before Pi read this message: unread steer"]);
         assert!(results(&out.events).is_empty(), "abort's answer doesn't end it");
@@ -1067,8 +1512,8 @@ mod tests {
         sess.interrupt();
         let out = feed(
             &mut sess,
-            r#"{"id":"4","type":"response","command":"clear_queue","success":true,"data":{"steering":[],"followUp":[]}}
-{"id":"5","type":"response","command":"abort","success":true}"#,
+            r#"{"id":"5","type":"response","command":"clear_queue","success":true,"data":{"steering":[],"followUp":[]}}
+{"id":"6","type":"response","command":"abort","success":true}"#,
         );
         assert_eq!(results(&out.events).len(), 1);
         assert!(!sess.running);
@@ -1097,7 +1542,7 @@ mod tests {
         let mut sess = Sess::new(&config(PermissionMode::FullAccess));
         sess.open();
         sess.exited();
-        assert!(sess.start_timed_out("").is_empty(), "the exit said it already");
+        assert_eq!(sess.start_timed_out(""), Out::default(), "the exit said it already");
         let out = sess.send(vec![text_block("x")]);
         assert!(out.writes.is_empty() && results(&out.events)[0].is_error);
     }
@@ -1126,8 +1571,7 @@ mod tests {
             sess.mode = Some(mode);
             let out = sess.send(vec![text_block("x")]);
             assert!(out.writes.is_empty(), "{mode:?}");
-            assert_eq!(failures(&out.events), [FULL_ACCESS_ONLY]);
-            assert!(results(&out.events)[0].is_error);
+            assert_eq!(errors(&out.events), [FULL_ACCESS_ONLY]);
         }
     }
 
@@ -1150,7 +1594,8 @@ mod tests {
         let mut sess = Sess::new(&cfg);
         sess.open();
         sess.line(r#"{"id":"1","type":"response","command":"get_state","success":true,"data":{"sessionId":"s-1","sessionFile":"/s.jsonl"}}"#);
-        let out = sess.line(r#"{"id":"2","type":"response","command":"set_model","success":true}"#);
+        sess.line(r#"{"id":"2","type":"response","command":"set_model","success":true}"#);
+        let out = sess.line(&state(3, "openrouter/org/model:free", "medium"));
         assert!(sess.ready);
         assert!(
             matches!(&out.events[0], Event::SessionInfo { session_id, .. } if session_id == "s-1")
@@ -1164,11 +1609,13 @@ mod tests {
         sess.line(r#"{"id":"1","type":"response","command":"get_state","success":true,"data":{"sessionId":"s-1","sessionFile":"/s.jsonl"}}"#);
         sess.line(r#"{"id":"2","type":"response","command":"set_model","success":false,"error":"Model not found: openrouter/org/model:free"}"#);
         let out = sess.send(vec![text_block("x")]);
-        assert!(failures(&out.events)[0].starts_with("Pi couldn't use openrouter/org/model:free"));
+        assert!(errors(&out.events)[0].starts_with("Pi couldn't use openrouter/org/model:free"));
         let out = sess.set_model("openai-codex/gpt-6-luna");
         assert_eq!(out.writes[0].get("modelId").and_then(Value::as_str), Some("gpt-6-luna"));
         sess.line(r#"{"id":"3","type":"response","command":"set_model","success":true}"#);
-        assert!(sess.ready && sess.failed.is_none());
+        assert!(!sess.ready && sess.failed.is_none(), "it works again; Pi confirms it next");
+        sess.line(&state(4, "openai-codex/gpt-6-luna", "medium"));
+        assert!(sess.ready);
         assert_eq!(sess.send(vec![text_block("x")]).writes.len(), 1);
     }
 
@@ -1179,12 +1626,16 @@ mod tests {
         sess.send(vec![text_block("x")]);
         sess.start_timer = "start:t1:new".into();
         // An earlier start's timer, firing late, leaves this one alone.
-        assert!(sess.start_timed_out("start:t1:old").is_empty());
-        let events = sess.start_timed_out("start:t1:new");
-        assert!(results(&events)[0].is_error);
+        assert_eq!(sess.start_timed_out("start:t1:old"), Out::default());
+        let out = sess.start_timed_out("start:t1:new");
+        assert!(results(&out.events)[0].is_error && out.kill);
         let mut started = ready();
         started.start_timer = "start:t1:new".into();
-        assert!(started.start_timed_out("start:t1:new").is_empty(), "a started one is left alone");
+        assert_eq!(
+            started.start_timed_out("start:t1:new"),
+            Out::default(),
+            "a started one is left alone"
+        );
     }
 
     #[test]
@@ -1210,6 +1661,378 @@ mod tests {
             ("Read", r#"{"file_path":"/a","offset":2}"#.into())
         );
         assert_eq!(tool("mcp__hal__hal", &Value::Null).0, "mcp__hal__hal");
+    }
+
+    fn usages(events: &[Event]) -> Vec<&RequestUsage> {
+        events.iter().filter_map(|e| if let Event::Usage(u) = e { Some(u) } else { None }).collect()
+    }
+
+    fn kinds_of(writes: &[Value]) -> Vec<String> {
+        writes.iter().filter_map(|w| w.get("type")?.as_str().map(str::to_owned)).collect()
+    }
+
+    #[test]
+    fn a_model_change_mid_run_holds_sends_until_pi_confirms_it() {
+        let mut sess = ready();
+        sess.send(vec![text_block("work")]);
+        sess.line(r#"{"type":"agent_start"}"#);
+        let out = sess.set_model("openai-codex/gpt-6-luna");
+        assert_eq!(kinds_of(&out.writes), ["set_model"]);
+        assert!(!sess.ready && sess.switching());
+        // A steer meanwhile waits: it must not reach Pi before the switch.
+        assert_eq!(sess.send(vec![text_block("and this")]), Out::default());
+        let out = sess.line(r#"{"id":"5","type":"response","command":"set_model","success":true}"#);
+        assert_eq!(kinds_of(&out.writes), ["get_state"]);
+        let out = sess.line(&state(6, "openai-codex/gpt-6-luna", "medium"));
+        assert_eq!(kinds_of(&out.writes), ["prompt"]);
+        assert_eq!(out.writes[0].get("streamingBehavior").and_then(Value::as_str), Some("steer"));
+        assert!(sess.running, "the run goes on");
+    }
+
+    #[test]
+    fn a_refused_model_says_so_at_once_and_nothing_runs_on_the_old_one() {
+        let mut sess = ready();
+        sess.set_model("gone/model");
+        sess.send(vec![text_block("waiting")]);
+        let out = sess.line(r#"{"id":"4","type":"response","command":"set_model","success":false,"error":"Model not found: gone/model"}"#);
+        let said = errors(&out.events);
+        assert!(said[0].starts_with("Pi couldn't use gone/model: Model not found"), "{said:?}");
+        assert!(failures(&out.events).is_empty(), "the waiting send's turn says it, once");
+        assert!(out.writes.is_empty());
+        let again = sess.send(vec![text_block("x")]);
+        assert!(again.writes.is_empty() && results(&again.events)[0].is_error);
+        // Idle and nothing waiting: still said at once.
+        let mut idle = ready();
+        idle.set_model("gone/model");
+        let out = idle.line(r#"{"id":"4","type":"response","command":"set_model","success":false,"error":"No API key for gone/model"}"#);
+        assert_eq!(failures(&out.events).len(), 1);
+        assert!(results(&out.events).is_empty());
+    }
+
+    #[test]
+    fn a_switch_that_never_answers_blocks_sends_until_another_model_works() {
+        let mut sess = ready();
+        sess.set_model("slow/model");
+        sess.start_timer = "start:t1:b".into();
+        let out = sess.start_timed_out("start:t1:b");
+        assert!(!out.kill, "the process stays: another model can still work");
+        assert!(failures(&out.events)[0].contains("didn't answer within 30 seconds"));
+        assert!(results(&sess.send(vec![text_block("x")]).events)[0].is_error);
+        sess.set_model("openai-codex/gpt-6-luna");
+        sess.line(r#"{"id":"5","type":"response","command":"set_model","success":true}"#);
+        sess.line(&state(6, "openai-codex/gpt-6-luna", "medium"));
+        assert!(sess.ready && sess.failed.is_none());
+    }
+
+    #[test]
+    fn pi_running_another_model_than_asked_blocks_sends() {
+        let mut sess = Sess::new(&config(PermissionMode::FullAccess));
+        sess.open();
+        sess.line(r#"{"id":"1","type":"response","command":"get_state","success":true,"data":{"sessionId":"s-1","sessionFile":"/s.jsonl"}}"#);
+        sess.line(r#"{"id":"2","type":"response","command":"set_model","success":true}"#);
+        let out = sess.line(&state(3, "other/model", "medium"));
+        assert!(failures(&out.events)[0].contains("Pi runs other/model instead"));
+        assert!(!sess.ready);
+    }
+
+    #[test]
+    fn effort_is_set_again_after_the_model_and_a_clamp_is_said() {
+        let mut cfg = config(PermissionMode::FullAccess);
+        cfg.effort = Some("xhigh".into());
+        let mut sess = Sess::new(&cfg);
+        sess.open();
+        sess.line(r#"{"id":"1","type":"response","command":"get_state","success":true,"data":{"sessionId":"s-1","sessionFile":"/s.jsonl","thinkingLevel":"medium"}}"#);
+        let out = sess.line(r#"{"id":"2","type":"response","command":"set_model","success":true}"#);
+        assert_eq!(
+            out.writes[0].to_string(),
+            r#"{"id":"3","level":"xhigh","type":"set_thinking_level"}"#,
+            "set_model reset it: set it again"
+        );
+        let out = sess
+            .line(r#"{"id":"3","type":"response","command":"set_thinking_level","success":true}"#);
+        assert_eq!(kinds_of(&out.writes), ["get_state"]);
+        let out = sess.line(&state(4, "openrouter/org/model:free", "high"));
+        assert_eq!(
+            failures(&out.events),
+            ["openrouter/org/model:free doesn't offer xhigh effort: Pi runs it at high."]
+        );
+        assert!(sess.ready, "a clamp doesn't block sends");
+
+        // Back to the default: Pi's level when it started.
+        let out = sess.set_effort(None);
+        assert_eq!(
+            out.writes[0].to_string(),
+            r#"{"id":"5","level":"medium","type":"set_thinking_level"}"#
+        );
+        // Refused: said, and confirmed all the same.
+        let out = sess.line(r#"{"id":"5","type":"response","command":"set_thinking_level","success":false,"error":"no"}"#);
+        assert_eq!(failures(&out.events), ["no"]);
+        assert_eq!(kinds_of(&out.writes), ["get_state"]);
+        let out = sess.line(&state(6, "openrouter/org/model:free", "medium"));
+        assert!(failures(&out.events).is_empty() && sess.ready, "no clamp to say for the default");
+    }
+
+    #[test]
+    fn effort_chosen_during_a_switch_waits_for_its_model() {
+        let mut sess = ready();
+        sess.set_model("openai-codex/gpt-6-luna");
+        assert_eq!(sess.set_effort(Some("low".into())), Out::default());
+        let out = sess.line(r#"{"id":"4","type":"response","command":"set_model","success":true}"#);
+        assert_eq!(out.writes[0].get("level").and_then(Value::as_str), Some("low"));
+    }
+
+    #[test]
+    fn a_steer_as_the_run_settles_gets_a_turn_of_its_own_with_its_echo() {
+        let mut sess = ready();
+        sess.send(vec![text_block("first")]);
+        feed(
+            &mut sess,
+            r#"{"id":"4","type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}
+{"type":"agent_start"}
+{"type":"message_start","message":{"role":"user","content":"first","timestamp":1}}"#,
+        );
+        sess.send(vec![text_block("late steer")]);
+        // The run settles before Pi reads the steer.
+        let out = sess.line(r#"{"type":"agent_settled","aborted":false}"#);
+        assert_eq!(results(&out.events).len(), 1);
+        assert_eq!(sess.echoes.len(), 1, "the unanswered steer keeps its echo");
+        let out = feed(
+            &mut sess,
+            r#"{"id":"5","type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}
+{"type":"agent_start"}
+{"type":"message_start","message":{"role":"user","content":"late steer (expanded)","timestamp":2}}
+{"type":"agent_settled","aborted":false}"#,
+        );
+        assert!(out.events.contains(&Event::UserEcho { text: "late steer".into() }));
+        assert_eq!(results(&out.events).len(), 1, "its own turn ends too");
+    }
+
+    #[test]
+    fn a_steer_refused_after_the_run_settled_ends_nothing_more() {
+        let mut sess = ready();
+        sess.send(vec![text_block("first")]);
+        sess.line(r#"{"type":"agent_start"}"#);
+        sess.send(vec![text_block("late")]);
+        sess.line(r#"{"type":"agent_settled","aborted":false}"#);
+        let out = sess.line(
+            r#"{"id":"5","type":"response","command":"prompt","success":false,"error":"busy"}"#,
+        );
+        assert_eq!(failures(&out.events), ["busy"]);
+        assert!(results(&out.events).is_empty());
+    }
+
+    #[test]
+    fn a_billed_retry_and_a_tools_own_work_are_each_counted_once() {
+        let mut sess = ready();
+        sess.send(vec![text_block("x")]);
+        let out = feed(
+            &mut sess,
+            r#"{"type":"agent_start"}
+{"type":"message_end","message":{"role":"assistant","content":[],"provider":"b","model":"m","usage":{"input":100,"output":0,"cacheRead":0,"cacheWrite":0,"cost":{"total":0.01}},"stopReason":"error","errorMessage":"529","timestamp":5}}
+{"type":"auto_retry_start","attempt":1,"maxAttempts":3,"delayMs":1,"errorMessage":"529"}
+{"type":"message_start","message":{"role":"assistant","content":[],"timestamp":6}}
+{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"ok"}],"provider":"b","model":"m","usage":{"input":100,"output":10,"cacheRead":0,"cacheWrite":0,"cost":{"total":0.02}},"stopReason":"stop","timestamp":6}}
+{"type":"message_end","message":{"role":"toolResult","toolCallId":"c1","usage":{"input":7,"output":3,"cacheRead":0,"cacheWrite":0,"cost":{"total":0.001}},"content":[]}}
+{"type":"agent_settled","aborted":false}"#,
+        );
+        let ids: Vec<&str> = usages(&out.events).iter().map(|u| u.message_id.as_str()).collect();
+        assert_eq!(ids.len(), 3);
+        assert!(ids[0] != ids[1] && !ids[0].is_empty(), "the retry's error has its own id");
+        assert_eq!(ids[2], "pi-tool-c1");
+        assert_eq!(usages(&out.events)[2].model.as_deref(), Some("b/m"), "the last model");
+        let turn = out.events.iter().find_map(|e| match e {
+            Event::TurnUsage { models } => Some(models.clone()),
+            _ => None,
+        });
+        let turn = turn.unwrap();
+        assert_eq!((turn[0].tokens.input, turn[0].tokens.output), (207, 13));
+        assert!((turn[0].cost_usd.unwrap() - 0.031).abs() < 1e-9);
+        let at = |kind: &str| {
+            out.events
+                .iter()
+                .position(|e| e.to_json().get("type").and_then(Value::as_str) == Some(kind))
+        };
+        assert_eq!(at("turn_usage").unwrap() + 1, at("result").unwrap(), "right before Result");
+        let Some(Event::Result(result)) = out.events.last() else { panic!() };
+        assert_eq!(result.cost_usd, None);
+    }
+
+    #[test]
+    fn compact_runs_pi_compact_and_counts_once_on_success() {
+        let mut sess = ready();
+        let out = sess.send(vec![text_block("/compact keep the plan")]);
+        assert_eq!(
+            out.writes[0].to_string(),
+            r#"{"customInstructions":"keep the plan","id":"4","type":"compact"}"#
+        );
+        let out = feed(
+            &mut sess,
+            r#"{"type":"compaction_start","reason":"manual"}
+{"type":"compaction_end","reason":"manual","result":{"summary":"s","tokensBefore":9000,"estimatedTokensAfter":1200,"usage":{"input":9000,"output":300,"cacheRead":0,"cacheWrite":0,"cost":{"total":0.05}}},"aborted":false,"willRetry":false}
+{"id":"4","type":"response","command":"compact","success":true,"data":{"tokensBefore":9000,"estimatedTokensAfter":1200}}"#,
+        );
+        let compacted: Vec<&Event> =
+            out.events.iter().filter(|e| matches!(e, Event::Compacted { .. })).collect();
+        assert_eq!(
+            compacted,
+            [&Event::Compacted {
+                trigger: Some("manual".into()),
+                pre_tokens: Some(9000),
+                post_tokens: Some(1200)
+            }]
+        );
+        assert_eq!(usages(&out.events).len(), 1, "the summary's usage");
+        assert!(!results(&out.events)[0].is_error && !sess.running);
+        // Plain text that starts with it isn't the command.
+        assert_eq!(kinds_of(&sess.send(vec![text_block("/compactify")]).writes), ["prompt"]);
+    }
+
+    #[test]
+    fn a_send_during_compact_waits_for_its_answer() {
+        let mut sess = ready();
+        sess.send(vec![text_block("/compact")]);
+        assert_eq!(sess.send(vec![text_block("next")]), Out::default(), "held");
+        let out = feed(
+            &mut sess,
+            r#"{"type":"compaction_end","reason":"manual","result":{"tokensBefore":9000,"estimatedTokensAfter":1200,"usage":{"input":9000,"output":300,"cacheRead":0,"cacheWrite":0,"cost":{"total":0.05}}},"aborted":false,"willRetry":false}
+{"id":"4","type":"response","command":"compact","success":true,"data":{}}"#,
+        );
+        let done = results(&out.events);
+        assert_eq!((done.len(), done[0].is_error), (1, false), "one success for the compaction");
+        let usage_at = out.events.iter().position(|e| matches!(e, Event::TurnUsage { .. }));
+        assert!(usage_at.is_some(), "its usage stays in its own turn");
+        assert_eq!(kinds_of(&out.writes), ["prompt"]);
+        assert_eq!(out.writes[0].get("message").and_then(Value::as_str), Some("next"));
+        assert!(sess.running && sess.turn_usage.is_empty());
+    }
+
+    #[test]
+    fn a_turn_that_used_nothing_names_the_chosen_model() {
+        let mut sess = ready();
+        sess.last_model = Some("openrouter/org/model:free".into());
+        sess.set_model("openai-codex/gpt-6-luna");
+        sess.line(r#"{"id":"4","type":"response","command":"set_model","success":true}"#);
+        sess.line(&state(5, "openai-codex/gpt-6-luna", "medium"));
+        sess.mode = Some(PermissionMode::Ask);
+        let out = sess.send(vec![text_block("x")]);
+        let Some(Event::TurnUsage { models }) = out.events.first() else { panic!() };
+        assert_eq!(models[0].model, "openai-codex/gpt-6-luna", "not the one before the switch");
+        assert_eq!(models[0].cost_usd, Some(0.0));
+    }
+
+    #[test]
+    fn stop_drops_what_was_held_back() {
+        let mut sess = ready();
+        sess.send(vec![text_block("/compact")]);
+        sess.send(vec![text_block("held")]);
+        let out = sess.interrupt();
+        assert_eq!(failures(&out.events), ["Stopped before Pi read this message: held"]);
+        assert!(sess.queued.is_empty());
+        let out = sess.line(
+            r#"{"id":"4","type":"response","command":"compact","success":false,"error":"aborted"}"#,
+        );
+        assert!(out.writes.is_empty(), "nothing goes to Pi after Stop");
+    }
+
+    #[test]
+    fn compaction_failures_are_said_once_and_count_nothing() {
+        let mut sess = ready();
+        sess.send(vec![text_block("/compact")]);
+        let out = feed(
+            &mut sess,
+            r#"{"type":"compaction_end","reason":"manual","aborted":false,"willRetry":false,"errorMessage":"Compaction failed: Nothing to compact"}
+{"id":"4","type":"response","command":"compact","success":false,"error":"Nothing to compact"}"#,
+        );
+        assert_eq!(errors(&out.events), ["Nothing to compact"]);
+        assert!(failures(&out.events).is_empty(), "one banner, not two");
+        let Some(Event::TurnUsage { models }) =
+            out.events.iter().find(|e| matches!(e, Event::TurnUsage { .. }))
+        else {
+            panic!()
+        };
+        assert_eq!(
+            models[0].model, "openrouter/org/model:free",
+            "the model, without the app's prefix"
+        );
+        assert!(!out.events.iter().any(|e| matches!(e, Event::Compacted { .. })));
+        // Pi's own: failure said; success counted as auto.
+        let out = sess.line(r#"{"type":"compaction_end","reason":"threshold","aborted":false,"willRetry":false,"errorMessage":"Auto-compaction failed: 500"}"#);
+        assert_eq!(failures(&out.events), ["Auto-compaction failed: 500"]);
+        let out = sess.line(
+            r#"{"type":"compaction_end","reason":"threshold","aborted":true,"willRetry":false}"#,
+        );
+        assert_eq!(out, Out::default());
+        let out = sess.line(r#"{"type":"compaction_end","reason":"overflow","result":{"tokensBefore":5},"aborted":false,"willRetry":true}"#);
+        assert!(matches!(&out.events[0], Event::Compacted { trigger: Some(t), .. } if t == "auto"));
+    }
+
+    #[test]
+    fn compact_during_a_run_goes_once_it_settles() {
+        let mut sess = ready();
+        sess.send(vec![text_block("work")]);
+        sess.line(r#"{"type":"agent_start"}"#);
+        assert_eq!(sess.send(vec![text_block("/compact")]), Out::default());
+        let out = sess.line(r#"{"type":"agent_settled","aborted":false}"#);
+        assert_eq!(results(&out.events).len(), 1);
+        assert_eq!(kinds_of(&out.writes), ["compact"]);
+        assert!(sess.running, "the compaction is a turn of its own");
+        // Stopped instead: it never runs, and says so.
+        let mut stopped = ready();
+        stopped.send(vec![text_block("work")]);
+        stopped.line(r#"{"type":"agent_start"}"#);
+        stopped.send(vec![text_block("/compact")]);
+        let out = stopped.interrupt();
+        assert_eq!(failures(&out.events), ["Stopped before Pi read this message: /compact"]);
+        let out = stopped.line(r#"{"type":"agent_settled","aborted":true}"#);
+        assert!(out.writes.is_empty());
+    }
+
+    #[test]
+    fn pi_dying_mid_compaction_counts_nothing_and_takes_nothing_more() {
+        let mut sess = ready();
+        sess.send(vec![text_block("/compact")]);
+        sess.line(r#"{"type":"compaction_start","reason":"manual"}"#);
+        sess.exited();
+        assert!(sess.context().writes.is_empty(), "nothing to ask");
+        let out = sess.send(vec![text_block("x")]);
+        assert!(out.writes.is_empty() && results(&out.events)[0].is_error);
+    }
+
+    #[test]
+    fn the_context_meter_reads_session_stats_and_survives_compaction() {
+        let mut sess = ready();
+        let out = sess.context();
+        assert_eq!(out.writes[0].to_string(), r#"{"id":"4","type":"get_session_stats"}"#);
+        let out = sess.line(r#"{"id":"4","type":"response","command":"get_session_stats","success":true,"data":{"cost":9.9,"contextUsage":{"tokens":60000,"contextWindow":200000,"percent":30}}}"#);
+        let Event::ContextUsage(usage) = &out.events[0] else { panic!() };
+        assert_eq!((usage.total_tokens, usage.max_tokens), (60000, 200000));
+        // Just after a compaction Pi doesn't know: its estimate stands in.
+        sess.line(r#"{"type":"compaction_end","reason":"threshold","result":{"tokensBefore":60000,"estimatedTokensAfter":8000},"aborted":false,"willRetry":false}"#);
+        sess.context();
+        let out = sess.line(r#"{"id":"5","type":"response","command":"get_session_stats","success":true,"data":{"contextUsage":{"tokens":null,"contextWindow":200000,"percent":null}}}"#);
+        let Event::ContextUsage(usage) = &out.events[0] else { panic!() };
+        assert_eq!(usage.total_tokens, 8000);
+        assert!(!out.events.contains(&Event::ContextUsageUnsupported));
+        // Nothing known: no reading, and the meter isn't turned off.
+        sess.post_compact = None;
+        sess.context();
+        let out = sess.line(r#"{"id":"6","type":"response","command":"get_session_stats","success":true,"data":{"contextUsage":{"tokens":null,"contextWindow":200000}}}"#);
+        assert_eq!(out, Out::default());
+        sess.context();
+        let out = sess.line(r#"{"id":"7","type":"response","command":"get_session_stats","success":true,"data":{}}"#);
+        assert_eq!(out, Out::default());
+    }
+
+    #[test]
+    fn a_fork_takes_the_new_session_pi_opens() {
+        let mut cfg = config(PermissionMode::FullAccess);
+        cfg.resume = Some("s-1".into());
+        cfg.fork_session = true;
+        let mut sess = Sess::new(&cfg);
+        sess.open();
+        let out = sess.line(r#"{"id":"1","type":"response","command":"get_state","success":true,"data":{"sessionId":"s-2","sessionFile":"/sessions/s-2.jsonl"}}"#);
+        assert!(!out.kill && sess.failed.is_none());
+        assert_eq!(sess.session_id.as_deref(), Some("s-2"));
     }
 
     #[test]

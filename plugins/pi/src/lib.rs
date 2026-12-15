@@ -67,8 +67,8 @@ the folder it began in.";
 const EXTENSION: &str = include_str!("../extension/hal.ts");
 
 /// Writes the extension to `$1` (once per start: the same text, renamed into
-/// place), checks a resumed session's file is there, and runs `pi` with the
-/// rest. A file that's missing would make Pi start a new session silently.
+/// place), checks a resumed or forked session's file is there, and runs `pi`
+/// with the rest. A file that's missing would make Pi start a new session silently.
 const LAUNCH: &str = r#"
 d=$1; shift
 (umask 077 && mkdir -p "$d") &&
@@ -79,6 +79,11 @@ if [ -n "${HAL_PI_SESSION:-}" ]; then
   [ -s "$HAL_PI_SESSION" ] || { echo "Pi's session file $HAL_PI_SESSION is missing or empty, so this conversation can't resume. Start a new thread to go on." >&2; exit 3; }
   set -- "$@" --session "$HAL_PI_SESSION"
   unset HAL_PI_SESSION
+fi
+if [ -n "${HAL_PI_FORK:-}" ]; then
+  [ -s "$HAL_PI_FORK" ] && [ -r "$HAL_PI_FORK" ] || { echo "Pi's session file $HAL_PI_FORK is missing, empty or unreadable, so this conversation can't be forked." >&2; exit 3; }
+  set -- "$@" --fork "$HAL_PI_FORK"
+  unset HAL_PI_FORK
 fi
 command -v pi >/dev/null 2>&1 || { echo "pi isn't on PATH. Install it with: npm install -g @earendil-works/pi-coding-agent" >&2; exit 127; }
 exec pi --mode rpc -e "$d/hal.ts" "$@"
@@ -147,7 +152,7 @@ fn launch(dir: &str, args: &[String]) -> Spawn {
 }
 
 /// The thread's agent: its folder, environment, system prompt, `hal` MCP
-/// server and (resumed) session file.
+/// server and (resumed, or forked into a new one) session file.
 fn command(dir: &str, config: &StartRequest, session_file: Option<&str>) -> Spawn {
     let mut args = Vec::new();
     if let Some(prompt) = config.append_system_prompt.as_deref().filter(|p| !p.is_empty()) {
@@ -166,9 +171,35 @@ fn command(dir: &str, config: &StartRequest, session_file: Option<&str>) -> Spaw
         spawn = spawn.env("HAL_PI_MCP", &json.to_string());
     }
     if let Some(file) = session_file {
-        spawn = spawn.env("HAL_PI_SESSION", file);
+        let key = if config.fork_session { "HAL_PI_FORK" } else { "HAL_PI_SESSION" };
+        spawn = spawn.env(key, file);
     }
     spawn
+}
+
+/// What every model Pi offers costs, ticked or not, keyed as turns record
+/// it (`<back end>/<id>`). One without prices has none (no cost shown).
+fn prices(catalog: &[PiModel]) -> Vec<agent::ModelPrice> {
+    catalog.iter().filter_map(|m| Some(agent::ModelPrice::new(&m.value(), &[], m.rate?))).collect()
+}
+
+/// A turn's cost per model is Pi's figure only for a model Pi has prices
+/// for: Pi says $0 for one it doesn't, which would read as free.
+/// An empty catalog (before the first probe after a restart) keeps Pi's.
+fn unprice(catalog: &[PiModel], events: &mut [Event]) {
+    if catalog.is_empty() {
+        return;
+    }
+    for event in events {
+        if let Event::TurnUsage { models } = event {
+            for usage in models {
+                let priced = catalog.iter().any(|m| m.rate.is_some() && m.value() == usage.model);
+                if !priced {
+                    usage.cost_usd = None;
+                }
+            }
+        }
+    }
 }
 
 /// The session file a resumed thread's state names.
@@ -226,6 +257,7 @@ impl Pi {
             resume_hint: Some("Resumes with pi --session".into()),
             icon: Some(ICON.into()),
             sign_in: backends.iter().map(|b| probe::sign_in(b)).collect(),
+            prices: prices(&self.catalog),
             modes: vec![PermissionMode::FullAccess],
             picks_models: true,
             ..ProviderInfo::default()
@@ -420,16 +452,18 @@ impl Pi {
     }
 
     fn start(&mut self, id: &str, config: &StartRequest) -> Result<(), String> {
-        if config.fork_session || config.resume_at.is_some() {
-            return Err("Pi can't fork a conversation yet: start a new thread instead.".into());
+        if config.resume_at.is_some() {
+            return Err("Pi can't fork from a point in a conversation yet: fork the whole \
+                        conversation, or start a new thread."
+                .into());
         }
         if config.permission_mode != PermissionMode::FullAccess {
             return Err(session::FULL_ACCESS_ONLY.into());
         }
         let file = session_file(config);
         if config.resume.is_some() && file.is_none() {
-            return Err("This conversation's Pi session file isn't known, so it can't resume. \
-                        Start a new thread to go on."
+            return Err("This conversation's Pi session file isn't known, so it can't resume \
+                        or fork. Start a new thread to go on."
                 .into());
         }
         let model = config.model.as_deref().filter(|m| *m != "default");
@@ -459,14 +493,19 @@ impl Pi {
         if let Some(pid) = host::process_pid(id).and_then(|p| i32::try_from(p).ok()) {
             emit(id, &[Event::ProcessStarted { pid }]);
         }
-        // Per start: an earlier start's timer, still to fire, is ignored.
+        self.arm(id);
+        self.save();
+        Ok(())
+    }
+
+    /// Time a start or a switch: one that doesn't answer fails visibly. An
+    /// earlier timer, still to fire, is ignored.
+    fn arm(&mut self, id: &str) {
         let token = timer_token(&format!("{START_TIMER}{id}"));
         if let Some(sess) = self.sessions.get_mut(id) {
             sess.start_timer.clone_from(&token);
         }
         host::set_timer(START_TIMEOUT_MS, &token);
-        self.save();
-        Ok(())
     }
 
     /// Emit a step's events and write its records, in order.
@@ -480,6 +519,7 @@ impl Pi {
 
     fn command(&mut self, id: &str, command: Command) -> Result<(), String> {
         let sess = self.sessions.get_mut(id).ok_or("There's no such session.")?;
+        let switch = matches!(command, Command::SetModel { .. } | Command::SetEffort { .. });
         let out = match command {
             Command::Send { content } => {
                 let out = sess.send(content);
@@ -496,6 +536,7 @@ impl Pi {
             }
             Command::Interrupt => sess.interrupt(),
             Command::SetModel { model } => sess.set_model(&model),
+            Command::SetEffort { effort } => sess.set_effort(effort),
             Command::SetMode { mode } => {
                 sess.mode = Some(mode);
                 let mut out = Out::default();
@@ -507,17 +548,15 @@ impl Pi {
                 }
                 out
             }
-            Command::SetEffort { .. } => Out::default(),
-            Command::ContextUsage => Out {
-                events: vec![Event::ContextUsageUnsupported],
-                writes: Vec::new(),
-                kill: false,
-            },
+            Command::ContextUsage => sess.context(),
             Command::StopTask { .. } => return Err("Pi doesn't run background tasks.".into()),
             Command::Allow { .. } | Command::Deny { .. } => {
                 return Err("Pi doesn't ask before using tools.".into());
             }
         };
+        if switch && !out.writes.is_empty() {
+            self.arm(id);
+        }
         let result = Self::apply(id, &out);
         self.save();
         result
@@ -556,6 +595,7 @@ impl Pi {
         }
         sess.offset = start;
         session::save_offset(id, start);
+        unprice(&self.catalog, &mut out.events);
         if let Err(err) = Self::apply(id, &out) {
             // A message that waited for the start never reached Pi.
             let events = sess.fail(&format!("Couldn't write to Pi: {err}"));
@@ -572,12 +612,14 @@ impl Pi {
 
     fn start_timed_out(&mut self, id: &str, token: &str) {
         let Some(sess) = self.sessions.get_mut(id) else { return };
-        let events = sess.start_timed_out(token);
-        if events.is_empty() {
+        let out = sess.start_timed_out(token);
+        if out.events.is_empty() {
             return;
         }
-        emit(id, &events);
-        process::kill(id);
+        emit(id, &out.events);
+        if out.kill {
+            process::kill(id);
+        }
         self.save();
     }
 }
@@ -777,6 +819,11 @@ mod tests {
                 r#"{"args":["mcp"],"command":"/Applications/Example.app/Contents/MacOS/hal","env":{},"name":"hal"}"#
             )
         );
+        // A fork names the file to fork, not to resume.
+        let fork = StartRequest { fork_session: true, ..config.clone() };
+        let spawn = command("/data/pi", &fork, Some("/sessions/s-1.jsonl"));
+        assert_eq!(env(&spawn, "HAL_PI_FORK"), Some("/sessions/s-1.jsonl"));
+        assert_eq!(env(&spawn, "HAL_PI_SESSION"), None);
         // No server, no file: neither is set.
         let plain = command("/data/pi", &StartRequest::default(), None);
         assert_eq!((env(&plain, "HAL_PI_MCP"), env(&plain, "HAL_PI_SESSION")), (None, None));
@@ -787,6 +834,14 @@ mod tests {
         name: &str,
         fake_pi: bool,
         session: Option<&str>,
+    ) -> (Option<i32>, String, std::path::PathBuf) {
+        run_launch_with(name, fake_pi, session.map(|f| ("HAL_PI_SESSION", f)))
+    }
+
+    fn run_launch_with(
+        name: &str,
+        fake_pi: bool,
+        session: Option<(&str, &str)>,
     ) -> (Option<i32>, String, std::path::PathBuf) {
         let root =
             std::env::temp_dir().join(format!("hal-pi-launch-{name}-{}", std::process::id()));
@@ -808,8 +863,8 @@ echo \"pi $*\"
         run.args(["-c", LAUNCH, "pi", dir.to_str().unwrap(), "--no-session"])
             .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
             .env("HAL_PI_EXTENSION", "// ext");
-        if let Some(file) = session {
-            run.env("HAL_PI_SESSION", file);
+        if let Some((key, file)) = session {
+            run.env(key, file);
         }
         let out = run.output().unwrap();
         let text = format!(
@@ -849,8 +904,61 @@ echo \"pi $*\"
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    #[test]
+    fn the_launcher_forks_a_session_file_that_is_there() {
+        let (code, out, root) =
+            run_launch_with("fork", true, Some(("HAL_PI_FORK", "/nowhere/s.jsonl")));
+        assert_eq!(code, Some(3));
+        assert!(out.contains("/nowhere/s.jsonl") && out.contains("can't be forked"), "{out}");
+        let file = root.join("s.jsonl");
+        std::fs::write(&file, "{}\n").unwrap();
+        let (code, out, _) =
+            run_launch_with("fork", true, Some(("HAL_PI_FORK", file.to_str().unwrap())));
+        assert_eq!(code, Some(0), "{out}");
+        assert!(out.contains(&format!("--fork {}", file.display())), "{out}");
+        assert!(!out.contains("--session"), "{out}");
+        // Unreadable: refused too.
+        Run::new("chmod").arg("000").arg(&file).status().unwrap();
+        let (code, out, _) =
+            run_launch_with("fork", true, Some(("HAL_PI_FORK", file.to_str().unwrap())));
+        Run::new("chmod").arg("600").arg(&file).status().unwrap();
+        assert_eq!(code, Some(3), "{out}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     fn model(backend: &str, id: &str, name: &str) -> PiModel {
-        PiModel { backend: backend.into(), id: id.into(), name: name.into(), context: 0 }
+        PiModel { backend: backend.into(), id: id.into(), name: name.into(), ..PiModel::default() }
+    }
+
+    #[test]
+    fn every_model_with_cost_fields_has_a_price_and_others_show_no_cost() {
+        let mut priced = model("openai-codex", "gpt-6-luna", "GPT-6 Luna");
+        priced.rate = Some(hal_sdk::usage::ModelRate::new(0.1, 0.5, Some(0.01), None, None));
+        let unticked_free = PiModel {
+            rate: Some(hal_sdk::usage::ModelRate::default()),
+            ..model("openrouter", "org/model:free", "")
+        };
+        let catalog = [priced, unticked_free, model("local", "llama", "")];
+        let list: Vec<String> = prices(&catalog).into_iter().map(|p| p.model).collect();
+        assert_eq!(list, ["openai-codex/gpt-6-luna", "openrouter/org/model:free"]);
+
+        let usage = |model: &str| agent::ModelUsage {
+            model: model.into(),
+            tokens: agent::TokenCounts::default(),
+            cost_usd: Some(0.0),
+        };
+        let mut events = [Event::TurnUsage {
+            models: vec![usage("openrouter/org/model:free"), usage("local/llama")],
+        }];
+        let mut before_probe = events.clone();
+        unprice(&catalog, &mut events);
+        let Event::TurnUsage { models } = &events[0] else { panic!() };
+        assert_eq!(models[0].cost_usd, Some(0.0), "free is free");
+        assert_eq!(models[1].cost_usd, None, "unknown isn't $0");
+        // No catalog yet (a restart, before the probe): Pi's figure stays.
+        unprice(&[], &mut before_probe);
+        let Event::TurnUsage { models } = &before_probe[0] else { panic!() };
+        assert_eq!(models[1].cost_usd, Some(0.0));
     }
 
     /// The picker gets the ticked models only, under their back end, with

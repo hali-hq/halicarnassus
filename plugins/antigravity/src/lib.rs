@@ -582,17 +582,15 @@ fn add_usage(models: &mut Vec<agent::ModelUsage>, usage: agent::ModelUsage) {
     same.cost_usd = same.cost_usd.zip(usage.cost_usd).map(|(a, b)| a + b);
 }
 
-/// A turn that can't run: says why, and ends it.
-fn failed_turn(command: &str, error: String) -> Vec<Event> {
-    vec![
-        Event::CommandFailed { command: command.to_owned(), error: error.clone() },
-        Event::Result(agent::TurnResult {
-            is_error: true,
-            subtype: "error".into(),
-            result: Some(error),
-            ..Default::default()
-        }),
-    ]
+/// A turn that can't run: ends it with why as its error, said once (a
+/// `CommandFailed` too would show it twice).
+fn failed_turn(error: String) -> Vec<Event> {
+    vec![Event::Result(agent::TurnResult {
+        is_error: true,
+        subtype: "error".into(),
+        result: Some(error),
+        ..Default::default()
+    })]
 }
 
 /// The end of a turn Stop ended before it started.
@@ -1583,7 +1581,7 @@ impl Antigravity {
             }
             process::kill(id);
             return if queued {
-                failed_turn("start", error)
+                failed_turn(error)
             } else {
                 vec![Event::CommandFailed { command: "start".into(), error }]
             };
@@ -1708,7 +1706,7 @@ impl Antigravity {
                 // The host counts the thread as running once a send is
                 // accepted: only a Result ends that.
                 let error = "Antigravity has no session to run this in: opening it failed.";
-                return Ok(failed_turn("send", error.to_owned()));
+                return Ok(failed_turn(error.to_owned()));
             }
             sess.queued.push(content);
             return Ok(Vec::new());
@@ -1736,7 +1734,7 @@ impl Antigravity {
                 // The running turn goes on: only this send failed.
                 vec![Event::CommandFailed { command: "send".into(), error }]
             } else {
-                failed_turn("send", error)
+                failed_turn(error)
             }
         })
     }
@@ -1961,7 +1959,7 @@ impl Antigravity {
                     let events = if std::mem::take(&mut sess.queued).is_empty() {
                         vec![Event::CommandFailed { command: "start".into(), error }]
                     } else {
-                        failed_turn("start", error)
+                        failed_turn(error)
                     };
                     process::kill(id);
                     events
@@ -1988,7 +1986,7 @@ impl Antigravity {
                 }
                 "prompt" => {
                     let mut events = sess.end_turn("failed");
-                    events.extend(failed_turn("send", error));
+                    events.extend(failed_turn(error));
                     events.extend(self.flush(id));
                     events
                 }
@@ -4649,6 +4647,14 @@ mod tests {
         assert!(matches!(events.last(), Some(Event::Result(r)) if !r.is_error));
         let s = &plugin.sessions["s1"];
         assert!(!s.prompting && s.steered_usage.is_empty() && s.pending.is_empty());
+    }
+
+    #[test]
+    fn a_turn_that_cant_run_ends_saying_why_once() {
+        let events = failed_turn("no session".into());
+        assert!(
+            matches!(&events[..], [Event::Result(r)] if r.is_error && r.result.as_deref() == Some("no session"))
+        );
     }
 
     #[test]

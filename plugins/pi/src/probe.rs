@@ -13,6 +13,7 @@ use hal_sdk::{
     agent,
     json::{Persist, Value},
     persist,
+    usage::ModelRate,
 };
 
 /// Back ends Sign in is offered for even before they have models: Pi's
@@ -46,8 +47,39 @@ pub struct PiModel {
     pub name: String,
     /// Its context window, in tokens (0: not said).
     pub context: u64,
+    /// The thinking levels it takes (none: it doesn't reason).
+    pub effort_levels: Vec<String>,
+    /// What it costs, if Pi says.
+    pub rate: Option<ModelRate>,
 }
-persist!(PiModel { backend, id, name, context });
+persist!(PiModel { backend, id, name, context, effort_levels, rate });
+
+/// Pi's thinking levels up to `high`: offered unless the model's map hides
+/// them (`null`).
+const LEVELS: [&str; 5] = ["off", "minimal", "low", "medium", "high"];
+/// Levels offered only when the map gives them a value.
+const OPT_IN: [&str; 2] = ["xhigh", "max"];
+
+/// A model's thinking levels, from `reasoning` and `thinkingLevelMap`.
+pub fn effort_levels(model: &Value) -> Vec<String> {
+    if model.get("reasoning").and_then(Value::as_bool) != Some(true) {
+        return Vec::new();
+    }
+    let map = model.get("thinkingLevelMap");
+    let said = |level: &str| map.and_then(|m| m.get(level));
+    let base = LEVELS.into_iter().filter(|l| !said(l).is_some_and(Value::is_null));
+    let extra = OPT_IN.into_iter().filter(|l| said(l).and_then(Value::as_str).is_some());
+    base.chain(extra).map(str::to_owned).collect()
+}
+
+/// A model's `cost` (USD per million tokens). Pi's cache writes have one
+/// price, so both lifetimes get it.
+pub fn rate(model: &Value) -> Option<ModelRate> {
+    let cost = model.get("cost")?;
+    let per = |key: &str| cost.get(key).and_then(Value::as_f64);
+    let write = per("cacheWrite");
+    Some(ModelRate::new(per("input")?, per("output")?, per("cacheRead"), write, write))
+}
 
 impl PiModel {
     /// Our value for it: `<back end>/<id>`.
@@ -61,7 +93,7 @@ impl PiModel {
             value: self.value(),
             display_name: if self.name.is_empty() { self.id.clone() } else { self.name.clone() },
             description: self.id.clone(),
-            effort_levels: Vec::new(),
+            effort_levels: self.effort_levels.clone(),
             group: Some(self.backend.clone()),
         }
     }
@@ -116,6 +148,8 @@ pub fn models(lines: &[String]) -> Result<Vec<PiModel>, Vec<String>> {
                 id: text(m, "id"),
                 name: text(m, "name"),
                 context: m.get("contextWindow").and_then(u64::from_json).unwrap_or_default(),
+                effort_levels: effort_levels(m),
+                rate: rate(m),
             })
             .filter(|m| !m.backend.is_empty() && !m.id.is_empty())
             .collect());
@@ -192,6 +226,46 @@ mod tests {
         let refused = [r#"{"id":"models","type":"response","command":"get_available_models","success":false,"error":"no"}"#.to_owned()];
         assert_eq!(models(&refused), Err(vec!["Pi couldn't list its models: no".to_owned()]));
         assert_eq!(models(&[]), Err(vec![]));
+    }
+
+    fn parse(text: &str) -> Value {
+        Value::parse(text).unwrap()
+    }
+
+    #[test]
+    fn effort_levels_follow_the_thinking_level_map() {
+        let levels = |json: &str| effort_levels(&parse(json));
+        // No map: off to high.
+        assert_eq!(levels(r#"{"reasoning":true}"#), ["off", "minimal", "low", "medium", "high"]);
+        // A level mapped to another value stays; null hides it; xhigh and max
+        // only with a value.
+        assert_eq!(
+            levels(
+                r#"{"reasoning":true,"thinkingLevelMap":{"off":null,"minimal":"low","xhigh":"xhigh","max":null}}"#
+            ),
+            ["minimal", "low", "medium", "high", "xhigh"]
+        );
+        assert_eq!(
+            levels(r#"{"reasoning":true,"thinkingLevelMap":{"max":"max"}}"#),
+            ["off", "minimal", "low", "medium", "high", "max"]
+        );
+        // A model that doesn't reason has none.
+        assert!(levels(r#"{"reasoning":false,"thinkingLevelMap":{"xhigh":"xhigh"}}"#).is_empty());
+        assert!(levels("{}").is_empty());
+    }
+
+    #[test]
+    fn prices_come_from_the_cost_fields() {
+        let r = rate(&parse(
+            r#"{"cost":{"input":2,"output":10,"cacheRead":0.2,"cacheWrite":2.5,"tiers":[]}}"#,
+        ))
+        .unwrap();
+        assert_eq!(r, ModelRate::new(2.0, 10.0, Some(0.2), Some(2.5), Some(2.5)));
+        assert_eq!(rate(&parse(r#"{"id":"m"}"#)), None, "no cost fields: no price");
+        assert_eq!(rate(&parse(r#"{"cost":{"output":1}}"#)), None);
+        let found = models(&[r#"{"id":"models","type":"response","command":"get_available_models","success":true,"data":{"models":[{"id":"m","provider":"b","reasoning":true,"thinkingLevelMap":{"off":null},"cost":{"input":1,"output":2}}]}}"#.to_owned()]).unwrap();
+        assert_eq!(found[0].to_model().effort_levels, ["minimal", "low", "medium", "high"]);
+        assert_eq!(found[0].rate, Some(ModelRate::new(1.0, 2.0, None, None, None)));
     }
 
     #[test]

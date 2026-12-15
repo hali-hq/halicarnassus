@@ -56,6 +56,11 @@ pub fn title(
                 log!("thread title: {error}");
                 None
             }
+            // A failed turn says why as its result.
+            Either::Left((Some(AgentEvent::Result(r)), _)) if r.is_error => {
+                log!("thread title: {}", r.result.as_deref().unwrap_or(&r.subtype));
+                None
+            }
             _ => None,
         }
     })

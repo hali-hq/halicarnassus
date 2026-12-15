@@ -265,7 +265,7 @@ pub enum AgentEvent {
     /// Host-internal transport/dispatch failure for a correlated `Send` command
     /// (never emitted by plugins): lets `Thread` reconcile only the exact turn
     /// start or mid-turn steer that failed without racing a plugin's own
-    /// `CommandFailed` + `Result` pair.
+    /// failed `Result`.
     DeliveryFailed {
         command: String,
         error: String,

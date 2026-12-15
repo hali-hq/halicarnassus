@@ -458,17 +458,15 @@ fn instructions_note(carried: Option<&str>, current: &str) -> Option<String> {
     ))
 }
 
-/// A turn that can't run: says why, and ends it.
-fn failed_turn(command: &str, error: String) -> Vec<Event> {
-    vec![
-        Event::CommandFailed { command: command.to_owned(), error: error.clone() },
-        Event::Result(agent::TurnResult {
-            is_error: true,
-            subtype: "error".into(),
-            result: Some(error),
-            ..Default::default()
-        }),
-    ]
+/// A turn that can't run: ends it with why as its error, said once (a
+/// `CommandFailed` too would show it twice).
+fn failed_turn(error: String) -> Vec<Event> {
+    vec![Event::Result(agent::TurnResult {
+        is_error: true,
+        subtype: "error".into(),
+        result: Some(error),
+        ..Default::default()
+    })]
 }
 
 /// The end of a turn Stop dropped before it started, as Codex reports one it
@@ -960,7 +958,7 @@ impl Codex {
                 // The host counts the thread as running once a send is
                 // accepted: only a Result ends that, an error alone wouldn't.
                 let error = "Codex has no thread to run this in: starting it failed.";
-                emit(id, &failed_turn("send", error.to_owned()));
+                emit(id, &failed_turn(error.to_owned()));
                 return Ok(());
             }
             sess.queued.push(input);
@@ -1054,7 +1052,7 @@ impl Codex {
         if waiting.is_empty() {
             emit(id, &[Event::CommandFailed { command: "start".into(), error }]);
         } else {
-            emit(id, &failed_turn("send", error));
+            emit(id, &failed_turn(error));
         }
         process::kill(id);
         self.save();
@@ -1075,7 +1073,7 @@ impl Codex {
             // Nothing would run what waits: end it as a failed send would.
             let waiting = self.sessions.get_mut(id).map(|s| std::mem::take(&mut s.queued));
             if waiting.is_some_and(|q| !q.is_empty()) {
-                emit(id, &failed_turn("send", error));
+                emit(id, &failed_turn(error));
             } else {
                 emit(id, &[Event::CommandFailed { command: "start".into(), error }]);
             }
@@ -1425,7 +1423,7 @@ impl Codex {
                 if purpose == "thread" {
                     sess.queued.clear();
                 }
-                failed_turn(purpose, error)
+                failed_turn(error)
             }
             _ => vec![Event::CommandFailed { command: purpose.to_owned(), error }],
         }
@@ -3046,10 +3044,11 @@ mod tests {
     }
 
     #[test]
-    fn a_turn_that_cant_run_ends() {
-        let events = failed_turn("send", "no thread".into());
-        assert!(matches!(&events[0], Event::CommandFailed { command, .. } if command == "send"));
-        assert!(matches!(&events[1], Event::Result(r) if r.is_error));
+    fn a_turn_that_cant_run_ends_saying_why_once() {
+        let events = failed_turn("no thread".into());
+        assert!(
+            matches!(&events[..], [Event::Result(r)] if r.is_error && r.result.as_deref() == Some("no thread"))
+        );
     }
 
     #[test]

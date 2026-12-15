@@ -1,5 +1,5 @@
 {"type":"extension_ui_request","id":"n1","method":"notify","message":"MCP servers need attention:\n  hal: failed: MCP connection closed","notifyType":"warning"}
-{"id":"3","type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}
+{"id":"4","type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}
 {"type":"agent_start"}
 {"type":"turn_start"}
 {"type":"message_start","message":{"role":"system","content":"","sections":{"preamble":"You are a coding assistant."}}}
@@ -9,7 +9,7 @@
 {"type":"message_update","usage":{"input":0},"assistantMessageEvent":{"type":"toolcall_start","contentIndex":0,"id":"call_a|fc_b","toolName":"bash"}}
 {"type":"message_update","usage":{"input":0},"assistantMessageEvent":{"type":"toolcall_delta","contentIndex":0,"delta":"{\"command\":\"ls\"}"}}
 {"type":"message_update","usage":{"input":0},"assistantMessageEvent":{"type":"toolcall_end","contentIndex":0,"toolCall":{"type":"toolCall","id":"call_a|fc_b","name":"bash","arguments":{"command":"ls"}}}}
-{"type":"message_end","message":{"role":"assistant","content":[{"type":"toolCall","id":"call_a|fc_b","name":"bash","arguments":{"command":"ls"}}],"stopReason":"toolUse","timestamp":1797000000100}}
+{"type":"message_end","message":{"role":"assistant","content":[{"type":"toolCall","id":"call_a|fc_b","name":"bash","arguments":{"command":"ls"}}],"provider":"example-backend","model":"example-small","usage":{"input":120,"output":20,"cacheRead":1000,"cacheWrite":300,"cacheWrite1h":200,"totalTokens":1440,"cost":{"input":0.001,"output":0.002,"cacheRead":0.0005,"cacheWrite":0.0015,"total":0.005}},"stopReason":"toolUse","timestamp":1797000000100}}
 {"type":"tool_execution_start","toolCallId":"call_a|fc_b","toolName":"bash","args":{"command":"ls"}}
 {"type":"tool_execution_update","toolCallId":"call_a|fc_b","toolName":"bash","args":{"command":"ls"},"partialResult":{"content":[{"type":"text","text":"a.txt\n"}]}}
 {"type":"tool_execution_end","toolCallId":"nested-1","toolName":"read","result":{"content":[{"type":"text","text":"nested"}]},"isError":false}
@@ -26,7 +26,7 @@
 {"type":"message_update","usage":{"input":0},"assistantMessageEvent":{"type":"text_delta","contentIndex":1,"delta":"do"}}
 {"type":"message_update","usage":{"input":0},"assistantMessageEvent":{"type":"text_delta","contentIndex":1,"delta":"ne"}}
 {"type":"message_update","usage":{"input":0},"assistantMessageEvent":{"type":"text_end","contentIndex":1,"content":"done"}}
-{"type":"message_end","message":{"role":"assistant","content":[{"type":"thinking","thinking":"One file."},{"type":"text","text":"done","textSignature":"{}"}],"stopReason":"stop","timestamp":1797000000300}}
+{"type":"message_end","message":{"role":"assistant","content":[{"type":"thinking","thinking":"One file."},{"type":"text","text":"done","textSignature":"{}"}],"provider":"example-backend","model":"example-small","usage":{"input":10,"output":5,"cacheRead":1300,"cacheWrite":40,"totalTokens":1355,"cost":{"input":0.0001,"output":0.0005,"cacheRead":0.0006,"cacheWrite":0.0002,"total":0.0014}},"stopReason":"stop","timestamp":1797000000300}}
 {"type":"turn_end","message":{"role":"assistant","content":[],"stopReason":"stop"},"toolResults":[]}
 {"type":"agent_end","messages":[],"willRetry":false}
 {"type":"agent_settled","aborted":false}
