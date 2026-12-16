@@ -4123,6 +4123,11 @@ fn computer_chip(name: String) -> El {
         .child(name)
 }
 
+/// Whether archived thread `a` belongs to `project_scope` (`None` matches every project).
+fn archived_in_scope(a: &ArchivedThread, project_scope: Option<&str>) -> bool {
+    project_scope.is_none_or(|scope| a.project == scope)
+}
+
 /// Whether archived thread `a` (on computer `computer`, if another's)
 /// has every word of a search (lowercase): in its title, first message,
 /// project or computer.
@@ -4136,6 +4141,18 @@ fn archived_matches(a: &ArchivedThread, computer: Option<&str>, words: &[String]
     )
     .to_lowercase();
     words.iter().all(|w| haystack.contains(w.as_str()))
+}
+
+/// Text shown when the archive list has no rows: none in scope yet, or none
+/// matched the search.
+fn archived_empty_message(total: usize, scoped: bool) -> &'static str {
+    if total > 0 {
+        "No archived threads match."
+    } else if scoped {
+        "Nothing archived in this project yet."
+    } else {
+        "Nothing archived yet. Archive a thread from its row or right-click menu; it stays here until you restore or delete it."
+    }
 }
 
 /// The chooser for moving a thread: the other projects, then a folder
@@ -4185,11 +4202,21 @@ impl Sidebar {
     fn render_archive(&self, archive: &Archive) -> El {
         let now = host::now();
         let words: Vec<String> = archive.query.split_whitespace().map(str::to_lowercase).collect();
-        let all = host::archived_threads();
+        let project_scope = self.scope.project();
+        let names = project_scope.as_deref().map(scope::project_names);
+        let all_projects = project_scope.is_none();
+        let all: Vec<ArchivedThread> = host::archived_threads()
+            .into_iter()
+            .filter(|a| archived_in_scope(a, project_scope.as_deref()))
+            .collect();
         let total = all.len();
-        // Read once: each of another computer's rows is named with it.
-        let servers = host::remote_servers();
+        // Read once: each of another computer's rows is named with it (when
+        // showing every project).
+        let servers = if all_projects { host::remote_servers() } else { Vec::new() };
         let computer = |a: &ArchivedThread| -> Option<String> {
+            if !all_projects {
+                return None;
+            }
             let server = hal_sdk::remote::server_id(&a.id)?;
             let named = servers.iter().find(|s| s.id == server).map(|s| s.name.clone());
             Some(named.unwrap_or_else(|| "Another computer".to_owned()))
@@ -4213,17 +4240,23 @@ impl Sidebar {
             .flex_col()
             .gap(1.);
         if matches.is_empty() {
-            let message = if total == 0 {
-                "Nothing archived yet. Archive a thread from its row or right-click menu; it stays here until you restore or delete it."
-            } else {
-                "No archived threads match."
-            };
+            let message = archived_empty_message(total, !all_projects);
             list =
                 list.child(div().px(8.).py(12.).text_sm().text_color("text-faint").child(message));
         }
         for (thread, computer) in &matches {
-            list = list.child(self.archived_row(thread, computer.clone(), archive, now));
+            list =
+                list.child(self.archived_row(thread, computer.clone(), all_projects, archive, now));
         }
+
+        let (heading, heading_tip, placeholder) = match &names {
+            Some((short, full)) => (
+                format!("Archived ({total}) · {short}"),
+                Some(full.as_str()),
+                format!("Search archived in {short}"),
+            ),
+            None => (format!("Archived ({total})"), None, "Search archived threads".to_owned()),
+        };
 
         div()
             .size_full()
@@ -4248,7 +4281,8 @@ impl Sidebar {
                                     .truncate()
                                     .text_sm()
                                     .medium()
-                                    .child(format!("Archived ({total})")),
+                                    .when_some(heading_tip, |d, tip| d.tooltip(tip))
+                                    .child(heading),
                             )
                             .child(
                                 icon_button("x")
@@ -4269,13 +4303,9 @@ impl Sidebar {
                             .border_1()
                             .border_color("border")
                             .child(icon("search").size(13.).text_color("text-faint"))
-                            .child(
-                                div().flex_1().min_w_0().child(
-                                    text_input(SEARCH, "Search archived threads")
-                                        .max_lines(1)
-                                        .intercept(&["escape"]),
-                                ),
-                            ),
+                            .child(div().flex_1().min_w_0().child(
+                                text_input(SEARCH, placeholder).max_lines(1).intercept(&["escape"]),
+                            )),
                     ),
             )
             .child(list)
@@ -4286,17 +4316,19 @@ impl Sidebar {
         &self,
         thread: &ArchivedThread,
         computer: Option<String>,
+        all_projects: bool,
         archive: &Archive,
         now: u64,
     ) -> El {
         let hovered = self.hovered.as_deref() == Some(&thread.id);
         let confirming = archive.confirm_delete.as_deref() == Some(&thread.id);
         let title = thread.title.clone().unwrap_or_else(|| "New thread".into());
-        let meta = format!(
-            "{} · archived {}",
-            thread.project_name,
-            util::short_age(now.saturating_sub(thread.archived_at))
-        );
+        let age = util::short_age(now.saturating_sub(thread.archived_at));
+        let meta = if all_projects {
+            format!("{} · archived {age}", thread.project_name)
+        } else {
+            format!("archived {age}")
+        };
         let mut row = div()
             .id(format!("archived-{}", thread.id))
             .flex_col()
@@ -4988,6 +5020,65 @@ mod tests {
         assert_eq!(archived_place("/Users/me/app"), "/Users/me/app");
         // Another computer's: its folder there, not the qualified id.
         assert_eq!(archived_place("remote:0123456789abcdef:/srv/app"), "/srv/app");
+    }
+
+    #[test]
+    fn archive_respects_workspace_project_scope() {
+        let archived = |id: &str, project: &str| ArchivedThread {
+            id: id.into(),
+            title: Some(id.into()),
+            project: project.into(),
+            project_name: "app".into(),
+            preview: String::new(),
+            parent: None,
+            updated_at: 1,
+            archived_at: 1,
+        };
+        let local_a = archived("a1", "/Users/me/app");
+        let local_b = archived("b1", "/Users/me/other");
+        let projectless = archived("p1", "");
+        let remote_a = archived("remote:srv1:r1", "remote:srv1:/Users/me/app");
+        let remote_other_server = archived("remote:srv2:r2", "remote:srv2:/Users/me/app");
+        let all = [&local_a, &local_b, &projectless, &remote_a, &remote_other_server];
+
+        let ids_for = |scope: Option<&str>| -> Vec<&str> {
+            all.iter().filter(|a| archived_in_scope(a, scope)).map(|a| a.id.as_str()).collect()
+        };
+
+        // Unscoped: every archived thread shows.
+        assert_eq!(ids_for(None), ["a1", "b1", "p1", "remote:srv1:r1", "remote:srv2:r2"]);
+        // Local workspace project: only that local project (not projectless or same path on a remote).
+        assert_eq!(ids_for(Some("/Users/me/app")), ["a1"]);
+        // Remote workspace project: only that project on that computer.
+        assert_eq!(ids_for(Some("remote:srv1:/Users/me/app")), ["remote:srv1:r1"]);
+        // A project with nothing archived: empty list, and the scoped empty message.
+        assert!(ids_for(Some("/Users/me/empty")).is_empty());
+        assert_eq!(archived_empty_message(0, true), "Nothing archived in this project yet.");
+        assert_eq!(archived_empty_message(2, true), "No archived threads match.");
+        assert!(archived_empty_message(0, false).starts_with("Nothing archived yet."));
+        assert_eq!(archived_empty_message(2, false), "No archived threads match.");
+    }
+
+    #[test]
+    fn scoped_archived_row_omits_redundant_project_name() {
+        let sidebar = Sidebar::default();
+        let archive = Archive::default();
+        let thread = ArchivedThread {
+            id: "a1".into(),
+            title: Some("Old bug".into()),
+            project: "/Users/me/app".into(),
+            project_name: "example-app".into(),
+            preview: String::new(),
+            parent: None,
+            updated_at: 100,
+            archived_at: 100,
+        };
+        let unscoped = format!("{:?}", sidebar.archived_row(&thread, None, true, &archive, 400));
+        assert!(unscoped.contains("example-app · archived 5m"), "{unscoped}");
+
+        let scoped = format!("{:?}", sidebar.archived_row(&thread, None, false, &archive, 400));
+        assert!(scoped.contains("archived 5m"), "{scoped}");
+        assert!(!scoped.contains("example-app · archived"), "{scoped}");
     }
 
     #[test]

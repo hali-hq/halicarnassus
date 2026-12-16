@@ -3,6 +3,10 @@
 One line per closed day, newest first. Open the day file for detail. How these files are
 kept is described in `AGENTS.md`.
 
+- [2026-12-15](2026-12-15.md): File editing up to 500 MB and 64 KiB lines (#697, #704); Pi
+  follow-ups (#692–#694); long-context price tiers (#689); plugin icons on phones (#687);
+  Usage/picker fixes (#698–#700); pre-compiled Metal shaders; background remote tabs; v0.4.6;
+  Windows CI and Claude resume fixes.
 - [2026-12-14](2026-12-14.md): Remote scroll-back loading, Windows remote access, provider facts
   and prices (#683–#685), Pi provider (#686, #691), project extra folders, file editing (#696, #697).
 - [2026-12-13](2026-12-13.md): Windows build_info deletion tests fixed, so the Windows workflow
