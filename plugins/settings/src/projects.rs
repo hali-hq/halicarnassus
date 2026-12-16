@@ -731,8 +731,8 @@ fn render_auto_archive(saved: &ProjectSettings, hl: Option<&str>) -> El {
         .child(settings_heading("Archive inactive threads", hl == Some("project-auto-archive")))
         .child(note(
             "After this long with nothing happening in them, this project's threads move to \
-             Archived. Pinned threads, threads on screen and ones with something running or \
-             waiting on you stay.",
+             Archived. Pinned threads, threads open in a pane or tab, and ones with something \
+             running or waiting on you stay.",
         ))
         .child(div().flex_row().flex_wrap().gap(6.).children(options.into_iter().map(
             |(value, label)| {

@@ -136,6 +136,9 @@ pub struct Screen {
     /// References each layout plugin keeps shown off screen (`set-offscreen`):
     /// only the current layout's count (see [`offscreen`]).
     offscreen: BTreeMap<String, Vec<String>>,
+    /// Test override for [`current_layout_plugin`] when no wasm layout is loaded.
+    #[cfg(test)]
+    pub(crate) test_layout_plugin: Option<String>,
     /// What a layout says (`offscreen`, `workspaces`) changed since the last
     /// finished frame: that frame's commit tells plugins (see [`set_offscreen`]).
     layout_said_changed: bool,
@@ -807,16 +810,14 @@ pub fn current_workspace(cx: &App) -> Option<WorkspaceContext> {
 
 /// The plugin id of the current layout.
 fn current_layout_plugin(cx: &App) -> Option<String> {
+    #[cfg(test)]
+    if let Some(plugin) = cx.try_global::<Screen>().and_then(|s| s.test_layout_plugin.clone()) {
+        return Some(plugin);
+    }
     let layout = registry::current_layout(cx)?;
     Some(
         registry::split_qualified(&layout).map_or(layout.as_str(), |(plugin, _)| plugin).to_owned(),
     )
-}
-
-/// Whether a view on screen shows thread `id` (as of the last frame drawn).
-pub fn shows_thread(id: &str, cx: &App) -> bool {
-    cx.try_global::<Screen>()
-        .is_some_and(|s| s.views.iter().any(|v| v.reference.strip_prefix("thread:") == Some(id)))
 }
 
 /// What each view on screen shows (`view.reference`), one per view.
@@ -827,7 +828,7 @@ pub fn view_references(cx: &App) -> Vec<String> {
 }
 
 /// The threads views show, or the layout keeps off screen: the ones that
-/// count as shown when keeping empty threads or picking one to reuse.
+/// count as shown when keeping empty threads, auto-archiving, or picking one to reuse.
 pub fn shown_threads(cx: &App) -> Vec<String> {
     let mut threads: Vec<String> = cx
         .try_global::<Screen>()

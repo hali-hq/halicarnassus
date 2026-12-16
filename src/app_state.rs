@@ -2733,16 +2733,18 @@ impl AppState {
     /// Archive the threads nothing has happened in for longer than their
     /// project allows (`settings::auto_archive_after`), as the user would
     /// (see [`Self::archive_thread`]). It leaves alone a thread that's
-    /// pinned, the active one, shown in a view, brought back from Archived
-    /// this session, or not idle (`Thread::may_auto_archive`): one with a
-    /// turn running, a message queued, a question or permission card
-    /// waiting, a result not seen yet, or something scheduled.
+    /// pinned, the active one, open in any pane or tab (`screen::shown_threads`),
+    /// brought back from Archived this session, or not idle
+    /// (`Thread::may_auto_archive`): one with a turn running, a message queued,
+    /// a question or permission card waiting, a result not seen yet, or
+    /// something scheduled.
     ///
     /// Archiving a thread not opened this session reads and re-encodes its
     /// file on the main thread, so each sweep takes the
     /// [`AUTO_ARCHIVE_PER_SWEEP`] oldest; the rest wait for later sweeps.
-    /// The view checks only the views drawn: a thread in a layout's hidden
-    /// tab can go, as the user chose.
+    /// Both visible panes and tabs or workspaces kept off screen stay; the
+    /// sweep waits until plugins finish starting so the layout has published
+    /// its off-screen tabs first.
     fn auto_archive(&mut self, cx: &mut Context<Self>) {
         let wanted = crate::settings::get(|s| {
             s.auto_archive || s.projects.values().any(|p| p.auto_archive_hours.is_some())
@@ -2750,15 +2752,31 @@ impl AppState {
         if !wanted {
             return;
         }
-        let now = store::now_unix();
-        let mut due = Vec::new();
-        for (group, project) in self.groups_by_kind() {
-            let after = match group {
+        self.auto_archive_with(
+            store::now_unix(),
+            |group, path| match group {
                 // No project settings: the global one.
                 Group::Projectless => crate::settings::global_auto_archive_after(),
-                Group::Project(_) => crate::settings::auto_archive_after(&project.path),
-            };
-            let Some(after) = after else {
+                Group::Project(_) => crate::settings::auto_archive_after(path),
+            },
+            cx,
+        );
+    }
+
+    fn auto_archive_with(
+        &mut self,
+        now: u64,
+        after_for: impl Fn(Group, &Path) -> Option<u64>,
+        cx: &mut Context<Self>,
+    ) {
+        if crate::plugins::registry::plugins_starting(cx) {
+            return;
+        }
+        let shown: HashSet<String> =
+            crate::plugins::screen::shown_threads(cx).into_iter().collect();
+        let mut due = Vec::new();
+        for (group, project) in self.groups_by_kind() {
+            let Some(after) = after_for(group, &project.path) else {
                 continue;
             };
             for thread in &project.threads {
@@ -2769,7 +2787,7 @@ impl AppState {
                 if t.may_auto_archive(after, now)
                     && !project.pinned.contains(&t.id)
                     && !self.auto_archive_spared.contains(&t.id)
-                    && !crate::plugins::screen::shows_thread(&t.id, cx)
+                    && !shown.contains(&t.id)
                 {
                     due.push((t.updated_at, t.id.clone()));
                 }
@@ -5817,6 +5835,83 @@ mod scratch_tests {
                 s.archive_thread(&id2, cx).unwrap();
                 assert!(s.collect_save(false, &[], cx).index.is_some());
             });
+        });
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn auto_archive_spares_visible_and_offscreen_tabs_and_waits_for_startup() {
+        use crate::plugins::{
+            config::UiConfig,
+            registry::{PluginRegistry, tests::registry},
+            screen::{Screen, ViewRecord, set_offscreen},
+        };
+
+        let app = gpui::TestAppContext::single();
+        let dir = std::env::temp_dir().join(format!("hal-auto-archive-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = app.update(|cx| cx.new(|cx| AppState::new(None, Index::default(), cx)));
+        app.update(|cx| {
+            cx.set_global(UiConfig::default());
+            cx.set_global(registry(Vec::new()));
+            cx.default_global::<Screen>().test_layout_plugin = Some("hal.layouts".into());
+
+            let make_idle = |cx: &mut App| {
+                let thread = state.update(cx, |s, cx| {
+                    s.start_thread_with(dir.clone(), None, NewThread::default(), cx)
+                });
+                thread.update(cx, |t, _| {
+                    t.push_for_test(ItemKind::Notice {
+                        text: "hi".into(),
+                        error: false,
+                        divider: false,
+                    });
+                    t.updated_at = 1_000;
+                    t.id.clone()
+                })
+            };
+
+            let active = make_idle(cx);
+            let on_screen = make_idle(cx);
+            let hidden_tab = make_idle(cx);
+            let other_layout_tab = make_idle(cx);
+            let unopened = make_idle(cx);
+
+            state.update(cx, |s, cx| s.select_thread(&active, cx));
+            cx.default_global::<Screen>().views.push(ViewRecord {
+                id: 1,
+                plugin: "hal.conversation".into(),
+                surface: "conversation".into(),
+                reference: format!("thread:{on_screen}").into(),
+                props: "{}".into(),
+                parent: None,
+                slot: "pane-1".into(),
+            });
+            set_offscreen("hal.layouts", vec![format!("thread:{hidden_tab}")], cx);
+            set_offscreen("other.layout", vec![format!("thread:{other_layout_tab}")], cx);
+
+            let now = 10_000;
+            let after = |_: Group, _: &Path| Some(3_600);
+
+            // Plugins are still starting up (`ready == false`): sweep waits.
+            state.update(cx, |s, cx| s.auto_archive_with(now, after, cx));
+            assert!(state.read(cx).archived.is_empty());
+
+            // Startup finished: unopened and non-current-layout threads archive;
+            // active, visible, and off-screen tabs/workspaces stay.
+            cx.global_mut::<PluginRegistry>().ready = true;
+            state.update(cx, |s, cx| s.auto_archive_with(now, after, cx));
+            let s = state.read(cx);
+            assert!(s.thread(&active, cx).is_some(), "active stays");
+            assert!(s.thread(&on_screen, cx).is_some(), "visible pane stays");
+            assert!(s.thread(&hidden_tab, cx).is_some(), "hidden tab / off-screen workspace stays");
+            assert!(s.thread(&other_layout_tab, cx).is_none(), "non-current layout entry archives");
+            assert!(s.thread(&unopened, cx).is_none(), "unopened thread archives");
+
+            // Once the hidden tab/workspace closes, the next sweep archives it.
+            set_offscreen("hal.layouts", Vec::new(), cx);
+            state.update(cx, |s, cx| s.auto_archive_with(now, after, cx));
+            assert!(state.read(cx).thread(&hidden_tab, cx).is_none());
         });
         drop(std::fs::remove_dir_all(&dir));
     }

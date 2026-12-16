@@ -750,9 +750,9 @@ impl Settings {
             .child(settings_heading("Archive inactive threads", hl == Some("auto-archive")))
             .child(note(
                 "Threads nothing has happened in for this long, no message either way, move to \
-                 Archived, where you can bring them back. Pinned threads, threads on screen and \
-                 ones with something running or waiting on you stay. A project can set its own \
-                 in Settings → Projects.",
+                 Archived, where you can bring them back. Pinned threads, threads open in a pane \
+                 or tab, and ones with something running or waiting on you stay. A project can \
+                 set its own in Settings → Projects.",
             ))
             .child(ui::toggle(
                 if enabled {
