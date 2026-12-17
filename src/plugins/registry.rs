@@ -1943,7 +1943,11 @@ pub fn open_near(
     if focus {
         args.push("--focus".into());
     }
-    let landed = call_layout("open-at", &args, cx)?;
+    place(&args, cx)
+}
+
+pub(super) fn place(args: &[String], cx: &mut App) -> Result<String, String> {
+    let landed = call_layout("open-at", args, cx)?;
     if let Some((plugin, _)) = layout_surface(cx) {
         interests::bump(Change::plugin(plugin), cx);
     }
@@ -2424,7 +2428,8 @@ pub(super) fn after_call(plugin_id: &str, crashed: bool, effects: Vec<Effect>, c
 /// still on behalf of whichever plugin that call was (see `drive`): a
 /// built-in that handles another plugin's command by running one of its
 /// own mustn't pass it on with its own rights.
-fn defer_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
+fn defer_effects(plugin_id: &str, mut effects: Vec<Effect>, cx: &mut App) {
+    super::cli::panes::collect(&mut effects);
     let id = plugin_id.to_owned();
     let thread = CALLING_THREAD.with_borrow(Clone::clone);
     let principal = super::drive::for_plugin();

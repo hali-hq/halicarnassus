@@ -5,6 +5,20 @@ use hal_sdk::unsaved::Draft;
 use super::*;
 use crate::workspaces::Workspaces;
 
+#[test]
+fn discovery_includes_minimised_panes_but_filters_their_tabs() {
+    let mut w = Workspaces::default();
+    w.list[0].tiling = Tiling::of_panes(&[
+        &[&["file:/private"], &["remote:a:file:/demo"]],
+        &[&["remote:b:file:/other"]],
+    ]);
+    let tiling = &mut w.list[0].tiling;
+    assert!(tiling.minimise_pane(tiling.panes()[0].id));
+    let views = w.for_agent("a");
+    assert!(views.contains("(minimised)  file:/demo"), "{views}");
+    assert!(!views.contains("private") && !views.contains("other"));
+}
+
 fn three_panes() -> Tiling {
     let mut t = Tiling::default();
     t.root.pane_mut(3).unwrap().show = "thread:a".into();

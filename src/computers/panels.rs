@@ -313,6 +313,13 @@ pub enum Effect {
         view: u64,
         process: String,
     },
+    AgentPane {
+        op: String,
+        thread: String,
+        project: Option<String>,
+        args: Vec<String>,
+        check: bool,
+    },
     /// A thread there replies to a local one ([`super::forward::deliver`]).
     ThreadMessage {
         op: String,
@@ -460,6 +467,10 @@ impl Extension for Desktop {
             Event::TerminalBoot { boot } => self.terminal_boot(boot, out),
             // Never dropped, unlike a burst of view effects: the computer
             // waits for its answer.
+            Event::AgentPane { op, thread, project, args, check } => {
+                self.effects.push(Effect::AgentPane { op, thread, project, args, check });
+                true
+            }
             Event::ThreadMessage { op, thread, text, queue, from } => {
                 self.effects.push(Effect::ThreadMessage { op, thread, text, queue, from });
                 true
@@ -3239,6 +3250,13 @@ fn pane_of(server: &str, view: u64, cx: &App) -> Option<String> {
 
 /// An effect of one of `server`'s views, on this Mac.
 #[expect(clippy::too_many_lines, reason = "one short arm per effect")]
+#[cfg_attr(
+    dylint_lib = "hal_lints",
+    expect(
+        non_local_effect_before_unhandled_error,
+        reason = "the result, including any layout error, goes back to the caller in PaneResult"
+    )
+)]
 fn carry_out(server: &str, effect: Effect, touched: &mut HashSet<u64>, cx: &mut App) {
     use crate::plugins::registry;
     // The app's handle of the computer's view `view` (they're the same).
@@ -3334,6 +3352,11 @@ fn carry_out(server: &str, effect: Effect, touched: &mut HashSet<u64>, cx: &mut 
             }
         }
         Effect::Copy { text } => crate::dev_terminals::write_clipboard(text, cx),
+        Effect::AgentPane { op, thread, project, args, check } => {
+            let result =
+                crate::plugins::cli::desktop_pane(server, &thread, project, &args, check, cx);
+            super::forward::respond(server, Request::PaneResult { op, result }, cx);
+        }
         Effect::ThreadMessage { op, thread, text, queue, from } => {
             super::forward::deliver(server, op, thread, text, queue, from, cx);
         }

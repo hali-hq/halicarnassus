@@ -334,7 +334,10 @@ async fn deliver_to(
 
 /// Tell server `server` what became of its message `op`.
 fn answer(server: &str, op: String, error: Option<String>, cx: &App) {
-    let request = Request::ThreadMessageResult { op, error };
+    respond(server, Request::ThreadMessageResult { op, error }, cx);
+}
+
+pub(super) fn respond(server: &str, request: Request, cx: &App) {
     let Some(global) = cx.try_global::<Global_>() else { return };
     global.model.run_on(
         server,

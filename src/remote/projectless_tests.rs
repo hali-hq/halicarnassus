@@ -476,3 +476,24 @@ fn missing_mentions_fail_before_a_message_or_new_thread_is_created() {
         assert!(!thread.read(cx).is_running());
     });
 }
+
+#[test]
+fn placement_before_the_first_flush_announces_the_thread_first() {
+    let setup = Setup::new();
+    let (id, _) = setup.chat();
+    let device = setup.pairing.0.clone();
+    setup.app.update(|cx| {
+        let remote = cx.global_mut::<Remote>();
+        remote.conns.remove(&OLD);
+        remote.conns.get_mut(&NEW).unwrap().granted.panes = true;
+        assert!(!remote.sent_threads.contains_key(&id));
+    });
+    let task = setup.app.to_async().spawn(async move |cx| {
+        super::pane_request(&device, "", vec![format!("thread:{id}")], false, cx).await
+    });
+    setup.app.run_until_parked();
+    let kinds: Vec<_> = setup.events(NEW).into_iter().map(|(kind, _)| kind).collect();
+    drop(task);
+    drop(setup);
+    assert_eq!(kinds, ["thread", "agent_pane"]);
+}

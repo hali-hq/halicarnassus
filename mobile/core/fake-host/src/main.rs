@@ -2470,6 +2470,7 @@ fn request_ready(world: &Shared, conn: u64, request: Request) -> (ReplyResult, b
         | Request::MoveThreadToFolder { .. }
         | Request::AnswerSecret { .. }
         | Request::Hal { .. }
+        | Request::PaneResult { .. }
         | Request::ThreadMessageResult { .. }
         | Request::ThreadOp { .. }
         | Request::Document { .. }

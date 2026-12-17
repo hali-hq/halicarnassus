@@ -100,6 +100,8 @@ pub enum Feature {
     /// [`Feature::DesktopViews`]**, so only to a device paired as a
     /// computer; an older host never grants it.
     HalCommands,
+    /// Agents can ask this desktop to list its workspaces or show a pane.
+    AgentPanes,
     /// [`crate::ThreadSummary::secret_requests`] shown as a password box,
     /// answered with [`crate::Request::AnswerSecret`]. Granted to any client
     /// that asks; an older host never grants it.
@@ -145,7 +147,7 @@ pub enum Feature {
 
 impl Feature {
     /// Every feature this build knows, which a host grants when asked.
-    pub const ALL: [Feature; 21] = [
+    pub const ALL: [Feature; 22] = [
         Feature::RichItems,
         Feature::ItemDetail,
         Feature::SeenApart,
@@ -167,6 +169,7 @@ impl Feature {
         Feature::Documents,
         Feature::ThreadsListed,
         Feature::Mentions,
+        Feature::AgentPanes,
     ];
 
     /// The features of `asked` that `known` has too, once each, in
@@ -187,9 +190,10 @@ impl Feature {
     /// The feature this one is granted only with.
     pub fn requires(self) -> Option<Feature> {
         match self {
-            Feature::TerminalInput | Feature::DesktopEvents | Feature::HalCommands => {
-                Some(Feature::DesktopViews)
-            }
+            Feature::TerminalInput
+            | Feature::DesktopEvents
+            | Feature::HalCommands
+            | Feature::AgentPanes => Some(Feature::DesktopViews),
             Feature::TerminalCreate | Feature::TerminalClose => Some(Feature::TerminalInput),
             _ => None,
         }

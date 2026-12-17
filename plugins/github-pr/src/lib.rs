@@ -356,6 +356,7 @@ enum Job {
     /// looking there, which may well have none. Without: Claude asked, so open
     /// it where the layout likes.
     Resolve(Option<LaunchTarget>),
+    AgentOpen,
     /// A list's search.
     List(String),
     /// Which repository a checkout is (its folder path).
@@ -371,6 +372,8 @@ struct Prs {
     /// By `owner/repo#n`.
     prs: HashMap<String, PrState>,
     jobs: HashMap<String, Job>,
+    /// Agent PR lookups waiting for the next poll, with completion time in seconds.
+    resolved: HashMap<String, (u64, Result<Key, String>)>,
     next: u64,
     /// A diff's rev → (pull request, path).
     revs: HashMap<u64, (String, String)>,
@@ -852,6 +855,10 @@ impl Plugin for Prs {
                     self.open(&key, false);
                     return Ok(format!("Showing {key}."));
                 }
+                if caller.thread.is_some() && caller.plugin.is_none() {
+                    let id = self.spawn(gh::resolve_args(which), &caller.cwd, Job::AgentOpen)?;
+                    return Ok(format!("hal-pending/1 open-result {id}"));
+                }
                 self.spawn(gh::resolve_args(which), &caller.cwd, Job::Resolve(None))?;
                 Ok(match which {
                     Some(w) => format!(
@@ -865,6 +872,14 @@ impl Plugin for Prs {
                 })
             }
             "help" => Ok(format!("{SKILL}\n\n{}", issues::SKILL)),
+            "open-result" => {
+                let id = args.first().ok_or("Expected a pull request lookup.")?;
+                let Some(key) = self.take_open(id, host::now())? else {
+                    return Ok(format!("hal-pending/1 open-result {id}"));
+                };
+                self.open(&key, false);
+                Ok(format!("Showing {key}."))
+            }
             "open-issue" => self.open_issue_call(&args),
             m if m.starts_with("issue-") => self.issues.call(m, args, caller),
             _ => Err(format!(
@@ -1095,6 +1110,22 @@ fn bump(index: Option<&str>, name: &str, cap: usize) -> (String, Vec<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agent_open_waits_for_the_lookup_and_delivers_each_result_once() {
+        let mut plugin = Prs::default();
+        let key = "example-org/example-app#7";
+        plugin.jobs.insert("job".into(), Job::AgentOpen);
+        assert_eq!(plugin.take_open("job", 1), Ok(None));
+        plugin.jobs.remove("job");
+        plugin.finish_open("job", key, true, || "missing".into(), 2);
+        assert_eq!(plugin.take_open("job", 3).unwrap().unwrap().to_string(), key);
+        assert!(plugin.take_open("job", 4).unwrap_err().contains("expired"));
+        plugin.finish_open("job", key, false, || "failed".into(), 5);
+        assert_eq!(plugin.take_open("job", 6).unwrap_err(), "failed");
+        plugin.finish_open("job", key, true, || "missing".into(), 7);
+        assert!(plugin.take_open("job", 67).unwrap_err().contains("expired"));
+    }
 
     #[test]
     fn indexes_keep_the_newest() {
@@ -1686,6 +1717,31 @@ impl Prs {
         files.get(file).map(|f| f.path.clone())
     }
 
+    fn finish_open(
+        &mut self,
+        id: &str,
+        out: &str,
+        ok: bool,
+        fail: impl FnOnce() -> String,
+        now: u64,
+    ) {
+        let result = out.lines().rev().find_map(Key::parse).filter(|_| ok).ok_or_else(fail);
+        self.resolved.retain(|_, (at, _)| now.saturating_sub(*at) < 60);
+        self.resolved.insert(id.to_owned(), (now, result));
+    }
+
+    fn take_open(&mut self, id: &str, now: u64) -> Result<Option<Key>, String> {
+        if matches!(self.jobs.get(id), Some(Job::AgentOpen)) {
+            return Ok(None);
+        }
+        let (_, result) = self
+            .resolved
+            .remove(id)
+            .filter(|(at, _)| now.saturating_sub(*at) < 60)
+            .ok_or("The pull request lookup expired.")?;
+        result.map(Some)
+    }
+
     /// One of our processes exited: read what it said.
     fn finished(&mut self, id: &str, code: Option<i32>) {
         let Some(job) = self.jobs.remove(id) else { return };
@@ -1835,6 +1891,10 @@ impl Prs {
             Job::Mutate(name) => self.mutated(id, &name, &out, ok, cut),
             Job::ThreadBranch(thread, dir, branch) => {
                 self.thread_branch_resolved(id, &thread, &dir, &branch, &out, ok);
+            }
+            Job::AgentOpen => {
+                // Only the poll still has the caller that requested the pane.
+                self.finish_open(id, &out, ok, || fail(&out), host::now());
             }
             Job::Resolve(target) => {
                 let key = out.lines().rev().find_map(Key::parse).filter(|_| ok);

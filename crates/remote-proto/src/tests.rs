@@ -1565,7 +1565,8 @@ fn another_computer_says_so_and_older_peers_take_it_for_a_phone() {
             "projects",
             "documents",
             "threads_listed",
-            "mentions"
+            "mentions",
+            "agent_panes"
         ])
     );
     // An older host reads it as a feature it doesn't know, and grants it
@@ -3144,4 +3145,23 @@ fn selected_occurrences_group_by_identity_and_preserve_utf16_positions() {
         mentions: picks.to_vec(),
         ..Default::default()
     }));
+}
+
+#[test]
+fn agent_panes_require_desktop_views_and_round_trip() {
+    assert!(Feature::granted(&[Feature::AgentPanes], &Feature::ALL).is_empty());
+    assert!(Feature::granted(&Feature::ALL, &Feature::ALL).contains(&Feature::AgentPanes));
+    let msg = Event::AgentPane {
+        op: "a".into(),
+        thread: "t".into(),
+        project: Some("/app".into()),
+        args: vec!["file:/app/main.rs".into(), "--tab".into()],
+        check: false,
+    };
+    let wire = round_trip(&ServerMessage::Event(msg));
+    assert_eq!(wire["event"], "agent_pane");
+    for result in [Ok("pane-1".to_string()), Err("missing pane".to_string())] {
+        let request = Request::PaneResult { op: "a".into(), result };
+        assert_eq!(round_trip(&ClientMessage { id: 2, request })["request"], "pane_result");
+    }
 }

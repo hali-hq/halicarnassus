@@ -43,6 +43,9 @@ pub fn socket_path() -> PathBuf {
     locations::socket_path(&store::data_dir())
 }
 
+pub(super) mod panes;
+pub(crate) use panes::desktop_pane;
+
 struct Request {
     args: Vec<String>,
     cwd: PathBuf,
@@ -624,10 +627,15 @@ async fn run(
             {
                 return cx.update(|cx| hold_preview(thread, method, &args[3..], caller.cwd.clone(), cx));
             }
+            let route = cx.update(|cx| panes::destination(caller.thread.as_deref(), cx));
+            let mut opens = panes::Opens::default();
+            let collect = route.is_some() || (caller.thread.is_some() && crate::headless());
             let started = cx.background_executor().now();
             let reply = cx.update(|cx| {
                 let id = super::registry::resolve_id(plugin, cx).unwrap_or_default();
-                let reply = match super::registry::call_method(plugin, method, &args[3..], &caller, cx) {
+                let reply = match opens.during(collect, || {
+                    super::registry::call_method(plugin, method, &args[3..], &caller, cx)
+                }) {
                     Ok(out) => ok(out),
                     Err(err) => fail(err),
                 };
@@ -642,13 +650,23 @@ async fn run(
             // each time in an update of its own, until it's done.
             let waited = if reply.ok {
                 super::cli_pending::wait(&id, &reply.output, started, cx, |pending, cx| {
-                    super::cli_pending::poll(&id, pending, &caller, cx)
+                    opens.during(collect, || super::cli_pending::poll(&id, pending, &caller, cx))
                 })
                 .await
             } else {
                 None
             };
             let mut reply = waited.unwrap_or(reply);
+            for open in opens.0 {
+                let shown = match open {
+                    Ok(opts) => panes::show(&opts, caller.thread.as_deref(), route.as_ref(), cx).await,
+                    Err(e) => Err(e),
+                };
+                match shown {
+                    Ok(s) => { write!(reply.output, "\n{s}").ok(); }
+                    Err(e) => return fail(format!("{}\nPane request failed: {e}", reply.output)),
+                }
+            }
             if held {
                 reply.output.push_str(
                     "\n(It opens a window, but the user isn't looking at this thread: a \
@@ -722,8 +740,11 @@ async fn run(
         (Some("panels"), _) => cx.update(panels),
         (Some("new"), Some(name)) => {
             // Run by a thread: its panel opens in that thread's workspace.
+            let route = cx.update(|cx| panes::destination(thread.as_deref(), cx));
             let created = manager::create_files(name, &rest(2), thread.is_none(), cx).await;
-            if let (Ok((id, _)), Some(thread)) = (&created, thread.as_deref()) {
+            if route.is_none() && !crate::headless()
+                && let (Ok((id, _)), Some(thread)) = (&created, thread.as_deref())
+            {
                 cx.update(|cx| {
                     let panel = format!("panel:{id}/main");
                     if registry::open_near(&panel, None, thread, false, cx).is_err() {
@@ -735,6 +756,15 @@ async fn run(
                 Ok((id, dir)) => {
                     let key = dir.file_name().unwrap_or_default().to_string_lossy().into_owned();
                     let built = manager::rebuild_now(&key, cx).await;
+                    if route.is_some() || (thread.is_some() && crate::headless()) {
+                        let header = format!("Created {id} in {}", dir.display());
+                        if let Err(err) = built { return fail(format!("{header}\nBuild failed: {err}")); }
+                        let opts = OpenArgs { reference: format!("panel:{id}/main"), ..OpenArgs::default() };
+                        return match panes::show(&opts, thread.as_deref(), route.as_ref(), cx).await {
+                            Ok(s) => ok(format!("{header}\n{s}")),
+                            Err(e) => fail(format!("{header}\n{e}")),
+                        };
+                    }
                     let header = format!(
                         "Created {id} in {}\nIts panel {id}/main is open in a pane.",
                         dir.display()
@@ -774,10 +804,14 @@ async fn run(
                     return fail(format!("{why}\n\n{usage}"));
                 }
             };
-            let reply = cx.update(|cx| open(&opts, thread.as_deref(), cx));
+            let route = cx.update(|cx| panes::destination(thread.as_deref(), cx));
+            let reply = panes::show(&opts, thread.as_deref(), route.as_ref(), cx).await;
             settled(reply, cx).await
         }
         (Some("views"), _) => {
+            if let Some(route) = cx.update(|cx| panes::destination(thread.as_deref(), cx)) {
+                return route.request(Vec::new(), false, cx).await.map_or_else(fail, ok);
+            }
             settled(Ok(String::new()), cx).await;
             cx.update(|cx| ok(views(cx)))
         }
@@ -1199,7 +1233,7 @@ impl OpenArgs {
     }
 
     /// The layout's `open-at` arguments: the reference, then the options.
-    fn layout_args(&self) -> Vec<String> {
+    pub(super) fn layout_args(&self) -> Vec<String> {
         let mut args = vec![self.reference.clone()];
         args.extend(self.how.map(|h| h.flag().to_owned()));
         for (option, value) in [("--workspace", &self.workspace), ("--pane", &self.pane)] {

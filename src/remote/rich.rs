@@ -55,6 +55,8 @@ pub(super) struct Granted {
     /// Forwarded `hal` commands and replies back ([`Feature::HalCommands`],
     /// only with `desktop`).
     pub hal: bool,
+    /// The desktop can place panes for agent turns it started.
+    pub panes: bool,
     /// Secret requests shown as a password box
     /// ([`Feature::SecretRequests`]).
     pub secrets: bool,
@@ -90,6 +92,7 @@ impl Granted {
             desktop_events: features.contains(&Feature::DesktopEvents),
             archive: features.contains(&Feature::ThreadArchive),
             projectless: features.contains(&Feature::Projectless),
+            panes: features.contains(&Feature::AgentPanes),
             hal: features.contains(&Feature::HalCommands),
             secrets: features.contains(&Feature::SecretRequests),
             completion: features.contains(&Feature::Completion),

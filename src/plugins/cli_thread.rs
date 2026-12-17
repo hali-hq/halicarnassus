@@ -1124,7 +1124,13 @@ async fn new(
         focus: opts.focus,
     };
     let targeted = show.targeted();
-    if crate::headless() && (opts.focus || targeted) {
+    let route = match remote {
+        Some(caller) if targeted || opts.focus => {
+            Some(super::cli::panes::Destination::forwarded(&caller.device))
+        }
+        _ => cx.update(|cx| super::cli::panes::destination(caller_id.as_deref(), cx)),
+    };
+    if route.is_none() && crate::headless() && (opts.focus || targeted) {
         return fail(
             "This computer has no window: --focus, --workspace and --pane don't apply here.",
         );
@@ -1138,7 +1144,11 @@ async fn new(
         return fail(msg);
     }
     let near = caller_id.as_deref().filter(|_| !targeted && !background);
-    if let Err(err) = cx.update(|cx| super::cli::check_target(&show, cx)) {
+    if let Some(route) = &route {
+        if targeted && let Err(err) = route.request(show.layout_args(), true, cx).await {
+            return fail(err);
+        }
+    } else if let Err(err) = cx.update(|cx| super::cli::check_target(&show, cx)) {
         return fail(err);
     }
     // Where it goes, worked out off the main thread.
@@ -1180,7 +1190,7 @@ async fn new(
             thread.update(cx, |t, cx| t.send_initial(prompt.clone(), Vec::new(), sender, cx));
         }
         // Shown somewhere in particular, `--focus` goes there below.
-        if opts.focus && !targeted && near.is_none() {
+        if opts.focus && !targeted && near.is_none() && route.is_none() {
             state.update(cx, |state, cx| state.activate(thread.clone(), cx));
         }
         Ok::<_, String>(thread)
@@ -1212,9 +1222,9 @@ async fn new(
             "{header}\nIt runs in the background and works for this thread: it sends its questions and results here rather than asking the user. Questions only the user can answer, and showing them its screenshots, are this thread's to do."
         );
     }
-    if targeted || near.is_some() {
+    if targeted || near.is_some() || (opts.focus && route.is_some()) {
         show.reference = format!("thread:{id}");
-        match cx.update(|cx| super::cli::open(&show, near, cx)) {
+        match super::cli::panes::show(&show, near, route.as_ref(), cx).await {
             Ok(shown) => header = format!("{header}\n{shown}"),
             Err(err) => return fail(format!("{header}\nBut it isn't shown: {err}")),
         }
@@ -1305,7 +1315,7 @@ pub(crate) async fn deliver(
 
 /// `reply:<device>:<thread>`'s device id and thread id, if well formed: 32
 /// hex digits and a UUID.
-fn reply_address(address: &str) -> Option<(&str, &str)> {
+pub(super) fn reply_address(address: &str) -> Option<(&str, &str)> {
     let (device, thread) = address.strip_prefix(REPLY_PREFIX)?.split_once(':')?;
     let hex = device.len() == 32 && device.bytes().all(|b| b.is_ascii_hexdigit());
     (hex && uuid::Uuid::parse_str(thread).is_ok()).then_some((device, thread))

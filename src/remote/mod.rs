@@ -32,7 +32,7 @@ mod term_stream;
 pub(crate) mod terminals;
 mod thumbnail;
 
-pub use hal::thread_message;
+pub use hal::{pane_request, thread_message};
 
 /// For `HAL_TERMINAL_DUMP`: each connection's terminal frames, parts and
 /// bytes written so far.
@@ -3686,6 +3686,10 @@ async fn answer(
             let paths = crate::project::search_files(&path, &query, limit, cx);
             Ok(Response::Files { paths })
         }),
+        Request::PaneResult { op, result } => {
+            cx.update(|cx| hal::pane_result(conn, &op, result, cx));
+            Ok(Response::Done)
+        }
         Request::ThreadMessageResult { op, error } => {
             cx.update(|cx| hal::result(conn, &op, error, cx));
             Ok(Response::Done)

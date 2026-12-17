@@ -950,6 +950,8 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cwd: Option<String>,
     },
+    /// The desktop's answer to an agent's pane request.
+    PaneResult { op: String, result: Result<String, String> },
     /// What became of [`Event::ThreadMessage`] `op`: delivered (`error`
     /// none), or why not. Answered with [`Response::Done`].
     ThreadMessageResult {
@@ -1761,6 +1763,15 @@ pub enum Event {
     /// host's run, random, the same across its restarts in place and new
     /// when it starts cold. [`Request::TerminalCreate`] names it.
     TerminalBoot { boot: String },
+    /// Only with [`Feature::AgentPanes`]. Empty arguments list workspaces. Otherwise
+    /// the arguments are those of open, with the host's own references.
+    AgentPane {
+        op: String,
+        thread: String,
+        project: Option<String>,
+        args: Vec<String>,
+        check: bool,
+    },
     /// Only with [`Feature::HalCommands`]: thread `from` here sends `text`
     /// to the client's thread `thread`, which wrote to this host before.
     /// `queue`: hold it until that thread's turn ends. The client answers

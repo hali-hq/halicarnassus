@@ -729,6 +729,27 @@ impl Workspaces {
         (0..).find(|id| self.index_of(*id).is_none()).unwrap_or(0)
     }
 
+    /// Only expose references that the asking computer can reuse. A
+    /// workspace's automatic title may be a private tab or file name.
+    pub fn for_agent(&self, server: &str) -> String {
+        let mut out = vec!["Workspaces (* on screen)".to_owned()];
+        for (ix, ws) in self.list.iter().enumerate() {
+            let mark = if ix == self.active { '*' } else { ' ' };
+            out.push(format!("{mark} {}  {}", ix + 1, ws.name.as_deref().unwrap_or_default()));
+            let visible = ws.tiling.panes().into_iter().map(|p| (p, ""));
+            let tucked = ws.tiling.minimised_panes().iter().map(|m| (&m.pane, " (minimised)"));
+            for (pane, state) in visible.chain(tucked) {
+                let refs = pane
+                    .tab_shows()
+                    .into_iter()
+                    .filter_map(|s| agent_reference(server, s))
+                    .collect::<Vec<_>>();
+                out.push(format!("  pane-{}{state}  {}", pane.id, refs.join("  ")));
+            }
+        }
+        out.join("\n")
+    }
+
     /// Every workspace, its panes and what their tabs show, for `hal views`:
     /// what `hal open --workspace/--pane` can aim at.
     pub fn describe(&self) -> String {
@@ -1600,6 +1621,15 @@ fn tag_mark(tag: &remote::RemoteTag, places: &Places, active: bool) -> El {
     }
 }
 
+fn agent_reference(server: &str, show: &str) -> Option<String> {
+    if let Some(rest) = show.strip_prefix("thread:remote:") {
+        let (origin, thread) = rest.split_once(':')?;
+        return (server == origin).then(|| format!("thread:{thread}"));
+    }
+    let (origin, reference) = hal_sdk::remote::computer_reference(show)?;
+    (server == origin).then(|| reference.to_owned())
+}
+
 /// What a pane's tab shows, for `hal views`: the reference, and its title
 /// when something names it.
 fn shown_as(catalog: &[CatalogItem], show: &str) -> String {
@@ -1616,6 +1646,23 @@ fn shown_as(catalog: &[CatalogItem], show: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn discovery_hides_local_and_other_computers_tabs() {
+        assert_eq!(agent_reference("a", "file:/app/main.rs"), None);
+        assert_eq!(agent_reference("a", "remote:b:file:/app/main.rs"), None);
+        assert_eq!(agent_reference("a", "thread:remote:b:t"), None);
+        assert_eq!(agent_reference("a", "thread:remote:a:t").as_deref(), Some("thread:t"));
+        assert_eq!(
+            agent_reference("a", "remote:a:file:/app/main.rs#ctx={}").as_deref(),
+            Some("file:/app/main.rs")
+        );
+        let mut w = three();
+        w.list[0].name = Some("Demo".into());
+        let views = w.for_agent("a");
+        assert!(views.contains("Demo") && views.contains("pane-"));
+        assert!(!views.contains("thread:"));
+    }
 
     fn three() -> Workspaces {
         let mut w = Workspaces::default();

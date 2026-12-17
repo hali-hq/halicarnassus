@@ -28,6 +28,8 @@ pub(super) struct Hal {
     /// sender's drop (the connection closing) ends a command's wait.
     running: HashMap<u64, HashMap<u64, oneshot::Sender<()>>>,
     next: u64,
+    /// Desktop pane requests waiting for a result on their own connection.
+    panes: HashMap<String, (u64, oneshot::Sender<Result<String, String>>)>,
     /// Messages sent back and not answered yet, by op: their connection,
     /// and who waits for the answer.
     replies: HashMap<String, (u64, oneshot::Sender<Option<String>>)>,
@@ -38,6 +40,7 @@ impl Hal {
     /// their way have no answer coming.
     pub(super) fn closed(&mut self, conn: u64) {
         self.running.remove(&conn);
+        self.panes.retain(|_, (c, _)| *c != conn);
         self.replies.retain(|_, (c, _)| *c != conn);
     }
 }
@@ -159,6 +162,77 @@ pub fn thread_message(
     let (answer, answered) = oneshot::channel();
     remote.hal.replies.insert(op, (conn, answer));
     Ok(answered)
+}
+
+pub(super) fn pane_result(conn: u64, op: &str, result: Result<String, String>, cx: &mut App) {
+    let panes = &mut cx.global_mut::<Remote>().hal.panes;
+    if let Some((key, (c, tx))) = panes.remove_entry(op) {
+        if c == conn {
+            tx.send(result).ok();
+        } else {
+            panes.insert(key, (c, tx));
+        }
+    }
+}
+
+/// One attempt on the latest connection. Never replay a placement on reconnect.
+pub async fn pane_request(
+    device: &str,
+    thread: &str,
+    args: Vec<String>,
+    check: bool,
+    cx: &mut AsyncApp,
+) -> Result<String, String> {
+    let name = device_name(device);
+    let op = devices::random_hex(16);
+    let rx = cx.update(|cx| {
+        let remote = cx.try_global::<Remote>().ok_or_else(|| format!("{name} isn't connected."))?;
+        let (&conn, found) = remote
+            .conns
+            .iter()
+            .filter(|(_, c)| c.device == device && c.mode == Mode::Full)
+            .max_by_key(|(id, _)| *id)
+            .ok_or_else(|| format!("{name} isn't connected."))?;
+        if !found.granted.panes {
+            return Err(format!("Update {name} to support remote pane requests."));
+        }
+        let project = remote.sent_threads.get(thread).map(|s| s.project.clone());
+        if !check && let Some(reference) = args.first() {
+            // Creation and placement can precede the next batch of thread
+            // summaries. The desktop would repair an unknown tab away.
+            if let Some(id) = reference.strip_prefix("thread:")
+                && !remote.sent_threads.contains_key(id)
+            {
+                let summary =
+                    super::convert::thread_summary(id, &crate::agent::plugins::catalog(), cx)
+                        .ok_or("That thread is no longer available.")?;
+                found.out.send(&ServerMessage::Event(proto::Event::Thread(summary)));
+            }
+            super::views::check_pane(thread, project.clone(), reference, cx)?;
+        }
+        found.out.send(&ServerMessage::Event(proto::Event::AgentPane {
+            op: op.clone(),
+            thread: thread.to_owned(),
+            project,
+            args,
+            check,
+        }));
+        let (tx, rx) = oneshot::channel();
+        cx.global_mut::<Remote>().hal.panes.insert(op.clone(), (conn, tx));
+        Ok(rx)
+    })?;
+    let timer = cx.background_executor().timer(std::time::Duration::from_secs(10));
+    match future::select(rx, timer).await {
+        Either::Left((Ok(result), _)) => {
+            result.map(|s| format!("{name}: {s}")).map_err(|e| format!("{name}: {e}"))
+        }
+        _ => {
+            cx.update(|cx| {
+                cx.global_mut::<Remote>().hal.panes.remove(&op);
+            });
+            Err(format!("No answer from {name}. The outcome is unknown."))
+        }
+    }
 }
 
 #[cfg(test)]

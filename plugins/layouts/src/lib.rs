@@ -1109,6 +1109,10 @@ impl Plugin for Layouts {
                 self.load();
                 Ok(self.ws.describe())
             }
+            ("agent-workspaces", [server]) if Self::showing() => {
+                self.load();
+                Ok(self.ws.for_agent(server))
+            }
             // Another layout is shown: the host uses the fallback placement.
             ("open-choosing" | "open-in-tab" | "open-navigate", [_])
             | ("show-instead", [_, _])

@@ -37,6 +37,49 @@ fn app() -> (gpui::TestAppContext, std::sync::mpsc::Receiver<Out>) {
     (app, rx)
 }
 
+#[test]
+fn agent_panes_only_reach_the_newest_desktop_and_wait_for_its_result() {
+    let (app, old) = app();
+    let ask = |device: &'static str| {
+        let (tx, rx) = futures::channel::oneshot::channel();
+        app.to_async()
+            .spawn(async move |cx| {
+                let reply = crate::remote::pane_request(device, "t", vec![], false, cx).await;
+                tx.send(reply).unwrap();
+            })
+            .detach();
+        app.run_until_parked();
+        rx
+    };
+    assert!(ask("offline").try_recv().unwrap().unwrap().unwrap_err().contains("connected"));
+    assert!(ask("d1").try_recv().unwrap().unwrap().unwrap_err().contains("Update"));
+    let (out, rx, _) = Outbox::detached();
+    app.update(|cx| {
+        let remote = cx.global_mut::<Remote>();
+        remote.conns.get_mut(&1).unwrap().granted.panes = true;
+        let granted = remote.conns[&1].granted;
+        remote.conns.insert(
+            2,
+            Conn::new(super::super::server::Via::Lan, "d1".into(), proto::Mode::Full, granted, out),
+        );
+    });
+    let mut reply = ask("d1");
+    assert!(sent(&old).is_empty());
+    let messages = sent(&rx);
+    assert_eq!(messages.len(), 1);
+    let op = messages[0]["op"].as_str().unwrap();
+    app.update(|cx| super::super::hal::pane_result(1, op, Ok("wrong".into()), cx));
+    app.run_until_parked();
+    assert_eq!(reply.try_recv().unwrap(), None);
+    app.update(|cx| super::super::hal::pane_result(2, op, Ok("pane-2".into()), cx));
+    app.run_until_parked();
+    assert!(reply.try_recv().unwrap().unwrap().unwrap().ends_with("pane-2"));
+    let mut reply = ask("d1");
+    app.update(|cx| cx.global_mut::<Remote>().hal.closed(2));
+    app.run_until_parked();
+    assert!(reply.try_recv().unwrap().unwrap().unwrap_err().contains("unknown"));
+}
+
 /// The messages queued for the connection, as JSON.
 fn sent(rx: &std::sync::mpsc::Receiver<Out>) -> Vec<serde_json::Value> {
     rx.try_iter()
@@ -2586,6 +2629,10 @@ fn no_panel_mounts_for_the_no_project_group() {
         let remote = cx.global_mut::<Remote>();
         remote.sent_projects.push(group);
         remote.sent_threads.insert("t-2".into(), chat);
+        assert_eq!(
+            check_pane("t-2", Some(proto::PROJECTLESS_KEY.into()), "file:/demo", cx).unwrap_err(),
+            NO_PROJECT_PANELS
+        );
         let hard = |r: Result<(), Refused>| match r {
             Err(Refused::Error(e)) => e,
             other => panic!("{other:?}"),

@@ -509,6 +509,32 @@ pub(super) fn mount(conn: u64, handle: u64, mut m: Mount, cx: &mut App) -> Resul
     Ok(())
 }
 
+pub(super) fn check_pane(
+    thread: &str,
+    project: Option<String>,
+    reference: &str,
+    cx: &App,
+) -> Result<(), String> {
+    if reference.starts_with("thread:")
+        || reference.starts_with("https://")
+        || reference.starts_with("http://")
+    {
+        return Ok(());
+    }
+    let mut mount = Mount {
+        show: reference.to_owned(),
+        props: String::new(),
+        size: (0., 0.),
+        form_factor: proto::FormFactor::Desktop,
+        project,
+        thread: Some(thread.to_owned()),
+        slot: None,
+    };
+    resolve_root(&mut mount, cx).map(std::mem::drop).map_err(|e| match e {
+        Refused::NotOffered(s) | Refused::Error(s) => s,
+    })
+}
+
 /// What a root mount (not in a slot) of `m` shows, by the same checks a
 /// mount goes by: the project and thread sent to this connection, the
 /// catalog that offers it, and for a desktop view the computer catalog,
