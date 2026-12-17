@@ -906,9 +906,29 @@ pub enum Style {
     Nowrap,
     Underline,
     Strikethrough,
+    // Pointer
+    /// The pointer's shape over it. Only to a connection granted
+    /// [`crate::Feature::DesktopViews`]: a phone's trees never have it.
+    Cursor(CursorStyle),
     /// One this app doesn't know: skip it.
     #[serde(untagged)]
     Unknown(Other),
+}
+
+/// The pointer's shape over a node ([`Style::Cursor`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CursorStyle {
+    Arrow,
+    /// The pointing hand.
+    Pointer,
+    /// The text I-beam.
+    Text,
+    ResizeCol,
+    ResizeRow,
+    /// One this app doesn't know: the cursor style is skipped.
+    #[serde(other)]
+    Unknown,
 }
 
 // ---------------------------------------------------------------------------

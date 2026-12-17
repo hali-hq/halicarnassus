@@ -2022,6 +2022,43 @@ fn a_file_view_scroll_is_skipped_by_an_older_client() {
 }
 
 #[test]
+fn cursor_styles_round_trip_and_an_unknown_one_reads_as_such() {
+    use view::{CursorStyle as C, Style};
+    let all = [
+        (C::Arrow, "arrow"),
+        (C::Pointer, "pointer"),
+        (C::Text, "text"),
+        (C::ResizeCol, "resize_col"),
+        (C::ResizeRow, "resize_row"),
+    ];
+    for (cursor, name) in all {
+        let node = ViewNode {
+            style: vec![Style::Cursor(cursor)],
+            hover: vec![Style::Cursor(cursor)],
+            ..ViewNode::new(view::NodeKind::Container)
+        };
+        let wire = round_trip(&node);
+        assert_eq!(wire["style"], json!([{"t": "cursor", "v": name}]));
+        assert_eq!(wire["hover"], json!([{"t": "cursor", "v": name}]));
+    }
+    // A newer Mac's cursor reads as unknown, not a refused tree.
+    let newer: Style = serde_json::from_value(json!({"t": "cursor", "v": "grab"})).unwrap();
+    assert_eq!(newer, Style::Cursor(C::Unknown));
+    // An older app, which has no cursor style, skips the whole style.
+    #[derive(Debug, PartialEq, Deserialize)]
+    #[serde(tag = "t", content = "v", rename_all = "snake_case")]
+    enum Older {
+        Underline,
+        #[serde(untagged)]
+        Unknown(view::Other),
+    }
+    let old: Vec<Older> =
+        serde_json::from_value(json!([{"t": "cursor", "v": "pointer"}, {"t": "underline"}]))
+            .unwrap();
+    assert_eq!(old, [Older::Unknown(view::Other), Older::Underline]);
+}
+
+#[test]
 fn hover_styles_and_default_keys_are_left_out_when_empty() {
     // A phone's tree and commands read exactly as before.
     let node = ViewNode::new(view::NodeKind::Container);

@@ -293,12 +293,16 @@ pub struct SlotOf {
     pub id: String,
 }
 
-/// The largest view tree the Mac sends, as the JSON of the [`Event::View`]
-/// message: a bigger one ends the view with [`Event::ViewGone`].
+/// The largest view tree the Mac sends a phone, as the JSON of the
+/// [`Event::View`] message: a bigger one ends the view with
+/// [`Event::ViewGone`]. A paired computer's desktop view goes up to the
+/// channel's own ceiling ([`secure::MAX_MESSAGE`]). Also the size of each
+/// [`Event::ListRows`] batch, for both.
 pub const MAX_TREE_BYTES: usize = 1 << 20;
 
-/// The largest vector scene the Mac sends, as the JSON of the
-/// [`Event::Scene`] message: a bigger one ends the view too.
+/// The largest vector scene the Mac sends a phone, as the JSON of the
+/// [`Event::Scene`] message: a bigger one ends the view too. A desktop
+/// view's go up to [`secure::MAX_MESSAGE`].
 pub const MAX_SCENE_BYTES: usize = 4 << 20;
 
 /// The most rows one [`Request::ListRows`] asks for.

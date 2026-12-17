@@ -97,6 +97,22 @@ fn styles_fold_in_order_later_winning() {
 }
 
 #[test]
+fn a_cursor_style_changes_nothing_on_a_phone() {
+    use hal_remote_proto::view::CursorStyle;
+    let plain = build(&[node(NodeKind::Container, vec![Style::Gap(2.0)], vec![])]);
+    let pointed = build(&[node(
+        NodeKind::Container,
+        vec![
+            Style::Cursor(CursorStyle::Pointer),
+            Style::Gap(2.0),
+            Style::Cursor(CursorStyle::Unknown),
+        ],
+        vec![],
+    )]);
+    assert_eq!(at(&pointed, &[]).style, at(&plain, &[]).style);
+}
+
+#[test]
 fn text_styles_are_inherited_and_colors_resolved() {
     let leaf = node(text("hi"), vec![Style::FontWeight(Weight::Bold)], vec![]);
     let inner = node(

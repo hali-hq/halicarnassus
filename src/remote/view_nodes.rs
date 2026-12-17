@@ -91,9 +91,9 @@ pub fn tree(
             wire::ViewNode {
                 kind,
                 id: node.id.clone(),
-                style: node.style.iter().filter_map(style).collect(),
+                style: node.style.iter().filter_map(|s| style(s, detail.desktop)).collect(),
                 hover: if detail.desktop {
-                    node.hover.iter().filter_map(style).collect()
+                    node.hover.iter().filter_map(|s| style(s, true)).collect()
                 } else {
                     Vec::new()
                 },
@@ -236,9 +236,9 @@ pub fn weight(weight: t::Weight) -> wire::Weight {
     }
 }
 
-/// `None` for what a phone has no use for (cursors, window dragging, font
-/// families, halos).
-fn style(style: &t::Style) -> Option<wire::Style> {
+/// `None` for what a phone has no use for (window dragging, font families,
+/// halos), and cursors unless it's a `desktop` view.
+fn style(style: &t::Style, desktop: bool) -> Option<wire::Style> {
     use t::Style as S;
     use wire::Style as W;
     Some(match style {
@@ -320,6 +320,13 @@ fn style(style: &t::Style) -> Option<wire::Style> {
         S::Nowrap => W::Nowrap,
         S::Underline => W::Underline,
         S::Strikethrough => W::Strikethrough,
+        S::Cursor(c) if desktop => W::Cursor(match c {
+            t::CursorStyle::Arrow => wire::CursorStyle::Arrow,
+            t::CursorStyle::Pointer => wire::CursorStyle::Pointer,
+            t::CursorStyle::Text => wire::CursorStyle::Text,
+            t::CursorStyle::ResizeCol => wire::CursorStyle::ResizeCol,
+            t::CursorStyle::ResizeRow => wire::CursorStyle::ResizeRow,
+        }),
         // Not on the wire yet: a phone, or a paired computer showing this
         // computer's desktop views, wraps the text in full.
         S::Cursor(_) | S::WindowDrag | S::Halo(_) | S::FontFamily(_) | S::LineClamp(_) => {
@@ -567,6 +574,38 @@ mod tests {
             kinds(&new[1]),
             [W::Click, W::Hover, W::Drag, W::Drop, W::DragReference, W::DropReference]
         );
+    }
+
+    #[test]
+    fn cursors_go_to_desktop_views_alone_in_style_and_hover() {
+        use t::CursorStyle as T;
+        use wire::CursorStyle as W;
+        let all = [
+            (T::Arrow, W::Arrow),
+            (T::Pointer, W::Pointer),
+            (T::Text, W::Text),
+            (T::ResizeCol, W::ResizeCol),
+            (T::ResizeRow, W::ResizeRow),
+        ];
+        for (plugin, wire_cursor) in all {
+            let mut tab = node(t::NodeKind::Container);
+            tab.style = vec![t::Style::Gap(2.), t::Style::Cursor(plugin)];
+            tab.hover = vec![t::Style::Cursor(plugin), t::Style::Underline];
+            let nodes = [tab];
+            let detail = Detail { desktop: true, events: false };
+            let desktop = tree(&nodes, &mut Images::default(), detail, &[]);
+            assert_eq!(
+                desktop.nodes[0].style,
+                [wire::Style::Gap(2.), wire::Style::Cursor(wire_cursor)]
+            );
+            assert_eq!(
+                desktop.nodes[0].hover,
+                [wire::Style::Cursor(wire_cursor), wire::Style::Underline]
+            );
+            let phone = tree(&nodes, &mut Images::default(), Detail::default(), &[]);
+            assert_eq!(phone.nodes[0].style, [wire::Style::Gap(2.)], "a phone has no pointer");
+            assert!(phone.nodes[0].hover.is_empty());
+        }
     }
 
     #[test]

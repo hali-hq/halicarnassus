@@ -249,6 +249,14 @@ fn style(style: &wire::Style) -> Option<t::Style> {
         W::Nowrap => S::Nowrap,
         W::Underline => S::Underline,
         W::Strikethrough => S::Strikethrough,
+        W::Cursor(c) => S::Cursor(match c {
+            wire::CursorStyle::Arrow => t::CursorStyle::Arrow,
+            wire::CursorStyle::Pointer => t::CursorStyle::Pointer,
+            wire::CursorStyle::Text => t::CursorStyle::Text,
+            wire::CursorStyle::ResizeCol => t::CursorStyle::ResizeCol,
+            wire::CursorStyle::ResizeRow => t::CursorStyle::ResizeRow,
+            wire::CursorStyle::Unknown => return None,
+        }),
         W::Unknown(_) => return None,
     })
 }
@@ -395,6 +403,50 @@ mod tests {
             kinds(&new[1]),
             [T::Click, T::Hover, T::Drag, T::Drop, T::DragReference, T::DropReference]
         );
+    }
+
+    #[test]
+    fn cursors_come_back_in_style_and_hover_and_unknown_ones_are_skipped() {
+        use t::CursorStyle as T;
+        use wire::CursorStyle as W;
+        let all = [
+            (W::Arrow, T::Arrow),
+            (W::Pointer, T::Pointer),
+            (W::Text, T::Text),
+            (W::ResizeCol, T::ResizeCol),
+            (W::ResizeRow, T::ResizeRow),
+        ];
+        for (wire_cursor, plugin) in all {
+            let mut tab = wire::ViewNode::new(wire::NodeKind::Container);
+            tab.style = vec![wire::Style::Cursor(wire_cursor), wire::Style::Gap(2.)];
+            tab.hover = vec![wire::Style::Cursor(wire_cursor)];
+            let nodes = tree(S, &[tab], false);
+            assert!(
+                matches!(&nodes[0].style[..], [t::Style::Cursor(c), t::Style::Gap(_)] if *c == plugin),
+                "{:?}",
+                nodes[0].style
+            );
+            assert!(
+                matches!(&nodes[0].hover[..], [t::Style::Cursor(c)] if *c == plugin),
+                "{:?}",
+                nodes[0].hover
+            );
+        }
+        // A newer computer's cursor, or style, is skipped; the rest stays.
+        let node: wire::ViewNode = serde_json::from_value(serde_json::json!({
+            "kind": {"t": "container"},
+            "style": [{"t": "cursor", "v": "grab"}, {"t": "blur", "v": 4}, {"t": "gap", "v": 2}],
+            "hover": [{"t": "cursor", "v": "grab"}],
+        }))
+        .unwrap();
+        let nodes = tree(S, &[node], false);
+        assert!(matches!(&nodes[0].style[..], [t::Style::Gap(_)]), "{:?}", nodes[0].style);
+        assert!(nodes[0].hover.is_empty());
+        // An older computer's tree has no cursor: none, as before.
+        let old: wire::ViewNode =
+            serde_json::from_value(serde_json::json!({"kind": {"t": "container"}})).unwrap();
+        let nodes = tree(S, &[old], false);
+        assert!(nodes[0].style.is_empty() && nodes[0].hover.is_empty());
     }
 
     #[test]

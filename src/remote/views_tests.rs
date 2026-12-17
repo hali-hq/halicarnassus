@@ -205,6 +205,53 @@ fn a_failing_broken_or_huge_view_is_gone() {
 }
 
 #[test]
+fn a_desktop_view_takes_a_long_timeline_a_phone_refuses() {
+    let none = |_: &str| None;
+    // A timeline of many turns, past the phone's 1 MiB in all.
+    let turn = |i: usize| {
+        let text = format!("Turn {i}: {}", "tokens used and the reply ".repeat(40));
+        node(t::NodeKind::Text(t::TextSpec { content: text, selectable: false }), vec![], vec![])
+    };
+    let mut timeline: Vec<t::Node> = (0..1200).map(turn).collect();
+    timeline.push(node(t::NodeKind::Container, (0..1200).collect(), vec![]));
+    let mut phone = view("p");
+    let err = apply(&mut phone, 1, nodes(timeline.clone()), &none, &mut Images::default());
+    assert_eq!(err.unwrap_err(), "It drew more than the phone takes.");
+    let mut desktop = view("p");
+    desktop.form_factor = t::FormFactor::Desktop;
+    let out = apply(&mut desktop, 1, nodes(timeline), &none, &mut Images::default()).unwrap();
+    assert_eq!(kinds(&out), ["view"]);
+    assert!(out[0].len() > proto::MAX_TREE_BYTES, "{}", out[0].len());
+
+    // A scene past the phone's 4 MiB: the same.
+    let big = |_: &str| Some(stored(1, &"x".repeat(proto::MAX_SCENE_BYTES)));
+    let mut phone = view("p");
+    let err = apply(&mut phone, 1, nodes(tree("copy")), &big, &mut Images::default());
+    assert_eq!(err.unwrap_err(), "Its picture “d” is too big to send to the phone.");
+    let mut desktop = view("p");
+    desktop.form_factor = t::FormFactor::Desktop;
+    let out = apply(&mut desktop, 1, nodes(tree("copy")), &big, &mut Images::default()).unwrap();
+    assert_eq!(kinds(&out), ["scene", "view"]);
+}
+
+#[test]
+fn a_desktop_view_stops_at_the_channels_ceiling() {
+    use proto::secure::MAX_MESSAGE;
+    assert!(!too_big(proto::MAX_TREE_BYTES, proto::MAX_TREE_BYTES, false));
+    assert!(too_big(proto::MAX_TREE_BYTES + 1, proto::MAX_TREE_BYTES, false));
+    assert!(!too_big(MAX_MESSAGE, proto::MAX_TREE_BYTES, true), "what the channel seals");
+    assert!(too_big(MAX_MESSAGE + 1, proto::MAX_TREE_BYTES, true));
+    assert!(too_big(MAX_MESSAGE + 1, proto::MAX_SCENE_BYTES, true));
+    // Past it, the desktop view ends saying so.
+    let mut desktop = view("p");
+    desktop.form_factor = t::FormFactor::Desktop;
+    let huge = "x".repeat(MAX_MESSAGE);
+    let big = vec![node(t::NodeKind::Markdown(huge), vec![], vec![])];
+    let err = apply(&mut desktop, 1, nodes(big), &|_: &str| None, &mut Images::default());
+    assert_eq!(err.unwrap_err(), "This pane exceeds the 32 MiB limit for remote panes.");
+}
+
+#[test]
 fn a_view_whose_plugin_isnt_running_goes() {
     let (app, rx) = app();
     app.update(|cx| {

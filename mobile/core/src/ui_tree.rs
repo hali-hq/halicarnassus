@@ -1022,7 +1022,8 @@ fn fold(styles: &[wire::Style], inherited: &UiText, theme: &Theme) -> UiStyle {
             S::Nowrap => s.text.nowrap = true,
             S::Underline => s.text.underline = true,
             S::Strikethrough => s.text.strikethrough = true,
-            S::Unknown(_) => {}
+            // A desktop view's alone: a phone has no pointer.
+            S::Cursor(_) | S::Unknown(_) => {}
         }
     }
     s

@@ -196,6 +196,11 @@ struct SentRow {
 }
 
 impl RemoteView {
+    /// Whether a paired computer shows it in a pane (not a phone).
+    fn is_desktop(&self) -> bool {
+        self.form_factor == t::FormFactor::Desktop
+    }
+
     /// Whether its tree, the one before or a row it was sent has slot `id`
     /// showing `show` with `props`.
     fn shows_slot(&self, id: &str, show: &str, props: &str) -> bool {
@@ -1888,8 +1893,12 @@ fn apply(
         let event =
             proto::Event::View { view: handle, rev: view.rev, plugin: view.plugin.clone(), nodes };
         let message = encode(&ServerMessage::Event(event))?;
-        if message.len() > proto::MAX_TREE_BYTES {
-            return Err("It drew more than the phone takes.".into());
+        if too_big(message.len(), proto::MAX_TREE_BYTES, view.is_desktop()) {
+            return Err(if view.is_desktop() {
+                format!("This pane exceeds the {MIB_LIMIT} MiB limit for remote panes.")
+            } else {
+                "It drew more than the phone takes.".into()
+            });
         }
         view.named_before = std::mem::replace(&mut view.named, named);
         // What neither tree has any more is forgotten: rows of keys their
@@ -1907,6 +1916,17 @@ fn apply(
     }
     Ok(messages)
 }
+
+/// Whether a whole tree or scene message of `bytes` is more than its client
+/// takes: `phone` for a phone, the channel's own ceiling
+/// ([`proto::secure::MAX_MESSAGE`]) for a paired computer's desktop view,
+/// which draws a long timeline whole.
+fn too_big(bytes: usize, phone: usize, desktop: bool) -> bool {
+    bytes > if desktop { proto::secure::MAX_MESSAGE } else { phone }
+}
+
+/// [`proto::secure::MAX_MESSAGE`] in MiB, for a desktop view's error.
+const MIB_LIMIT: usize = proto::secure::MAX_MESSAGE >> 20;
 
 /// The view's text inputs with its own text for each: what the phone draws.
 fn stamp_inputs(nodes: &mut [wire::ViewNode], inputs: &HashMap<String, PhoneInput>) {
@@ -1945,8 +1965,12 @@ fn scene_messages(
             version: stored.version,
             scene: converted,
         }))?;
-        if message.len() > proto::MAX_SCENE_BYTES {
-            return Err(format!("Its picture “{name}” is too big to send to the phone."));
+        if too_big(message.len(), proto::MAX_SCENE_BYTES, view.is_desktop()) {
+            return Err(if view.is_desktop() {
+                format!("Its picture “{name}” exceeds the {MIB_LIMIT} MiB limit for remote panes.")
+            } else {
+                format!("Its picture “{name}” is too big to send to the phone.")
+            });
         }
         messages.push(message);
     }
