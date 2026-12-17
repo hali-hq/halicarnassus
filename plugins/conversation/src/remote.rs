@@ -789,19 +789,11 @@ mod tests {
         let items: Vec<ItemKey> = (100..204).map(|id| ItemKey { id, rev: 1 }).collect();
         let all: Vec<Row> = (0..items.len()).map(Row::Item).collect();
         assert!(!near_top(crate::unread::END, &all, &items));
-        let turns = (0..13).map(|turn| quiet::Turn {
-            items: turn * 8..(turn + 1) * 8,
-            prompt: Some(turn * 8),
-            calls: 0,
-            failed: false,
-            waiting: false,
-        });
-        let line =
-            quiet::TurnLine::new(&turns.clone().nth(3).expect("thirteen turns"), true, &items)
-                .key();
-        let rows = quiet::rows(all, turns, 96, |_| false);
+        let turns: Vec<_> = (0..13).map(|turn| quiet::Turn::of(turn * 8..(turn + 1) * 8)).collect();
+        let line = quiet::TurnLine::new(&turns[3], true, &items).key();
+        let rows = quiet::rows(all, turns, 96, None, |_| false);
         assert_eq!(rows.len(), 12 + 1 + 8);
-        let earlier = quiet::earlier_key(items[95].id, 12);
+        let earlier = quiet::earlier_key(items[96].id, Some(12), 0);
         for key in [crate::unread::END, "200@1", &line, &earlier] {
             assert!(near_top(key, &rows, &items), "{key}");
         }

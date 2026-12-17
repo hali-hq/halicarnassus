@@ -8,7 +8,7 @@
 //! move under the user's eyes, and holds back marking anything read until
 //! the user scrolls down or clicks the pill.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use hal_sdk::ItemKey;
 
@@ -56,8 +56,20 @@ pub struct Visit {
     /// The user sent a message, when the thread's next item id was this, and
     /// the list went to its end, where it still is.
     sent: Option<u64>,
-    /// Scroll up to quiet mode's lines as this view next renders.
-    pub to_lines: bool,
+    /// Quiet mode: the first of the turns that came since the user last read,
+    /// by its first item. They stay marked until the user sends a message or
+    /// leaves, though the thread counts as read once its end shows.
+    pub new: Option<u64>,
+    /// Those the user opened or saw whole, by first item.
+    pub looked: HashSet<u64>,
+    /// As this view next renders, scroll to this many rows above the one
+    /// quiet mode's page starts with.
+    pub above_page: Option<u32>,
+    /// As this view next renders, put this turn's line at the top.
+    pub opened_line: Option<u64>,
+    /// Turns came since the window went to the background: back, the list
+    /// goes to their lines, which following its end may have left above.
+    came: bool,
 }
 
 /// Every view's visit, by view id.
@@ -95,11 +107,24 @@ impl Visits {
     /// comes stays unread, as nothing is reported while the window is in
     /// the background.
     pub fn unseen(&mut self, view: u64, next: u64) {
-        if let Some(visit) = self.0.get_mut(&view)
-            && visit.at_end != Some(true)
-        {
+        let Some(visit) = self.0.get_mut(&view) else { return };
+        visit.came = false;
+        if visit.at_end != Some(true) {
             visit.away.get_or_insert(next);
         }
+    }
+
+    /// The window is active again: views that turns came to while it wasn't
+    /// go to their lines. Whether any does.
+    pub fn back(&mut self) -> bool {
+        let mut any = false;
+        for visit in self.0.values_mut() {
+            if std::mem::take(&mut visit.came) {
+                visit.above_page = Some(0);
+                any = true;
+            }
+        }
+        any
     }
 
     /// Since when `view`'s visit has been away (the first item id that
@@ -131,6 +156,13 @@ impl Visits {
         gone
     }
 
+    /// The user opened the turn of `thread` that starts at item `first`.
+    pub fn looked_at(&mut self, thread: &str, first: u64) {
+        for visit in self.0.values_mut().filter(|v| v.thread == thread) {
+            visit.looked.insert(first);
+        }
+    }
+
     /// The visits showing `thread`.
     pub fn of<'a>(&'a mut self, thread: &'a str) -> impl Iterator<Item = &'a mut Visit> + 'a {
         self.0.values_mut().filter(move |v| v.thread == thread)
@@ -154,7 +186,11 @@ impl Visit {
             away: None,
             whole: None,
             sent: None,
-            to_lines: false,
+            new: None,
+            looked: HashSet::new(),
+            above_page: None,
+            opened_line: None,
+            came: false,
         }
     }
 
@@ -204,6 +240,10 @@ impl Visit {
     /// the list goes to its end.
     pub fn sent(&mut self, next: u64) {
         self.sent = Some(next);
+        // They read the turns that came, or don't care to.
+        if self.new.take().is_some() {
+            self.divider = None;
+        }
     }
 
     /// Quiet mode shows the last turn whole and no other.
@@ -211,16 +251,32 @@ impl Visit {
         self.whole.is_some_and(|(last, from)| last == from)
     }
 
-    /// Show a new visit's last turn at its end, as quiet mode does even
-    /// with a divider in it: what it shows counts as read.
-    pub fn open_at_end(&mut self) {
+    /// Where a new visit opens in quiet mode: at the lines of the turns that
+    /// came, else at the last turn's end, even with a divider in it. What
+    /// shows counts as read.
+    pub fn open_page(&mut self) {
         self.held = false;
-        self.scroll = self.divider.map(|_| u32::MAX);
+        self.above_page = self.new.map(|_| 0);
+        self.scroll = self.divider.filter(|_| self.new.is_none()).map(|_| u32::MAX);
+    }
+
+    /// The user opened the line of the turn that starts at item `first` in
+    /// this view. A list at its end stays there as rows grow, so there the
+    /// line goes to the top, for its turn to open under it.
+    pub fn open_line(&mut self, first: u64) {
+        self.opened_line = (self.at_end != Some(false)).then_some(first);
+    }
+
+    /// The divider, unless the lines of the turns that came say it.
+    pub fn shown_divider(&self) -> Option<u64> {
+        self.divider.filter(|_| self.new.is_none())
     }
 
     /// Quiet mode was turned on or off: start over, at the end.
     pub fn requiet(&mut self) {
         self.whole = None;
+        self.new = None;
+        self.looked.clear();
         self.scroll = Some(u32::MAX);
     }
 
@@ -229,8 +285,9 @@ impl Visit {
     /// message, and `turn_of` gives an item's turn.
     ///
     /// A new turn takes over only while the user is at the end, so what
-    /// they read further up doesn't fold away under their eyes, and not
-    /// past a message they haven't seen, unless they answered it.
+    /// they read further up doesn't fold away under their eyes. Turns with
+    /// messages they haven't seen are `new` from then on, unless they
+    /// answered them.
     pub fn whole_from(
         &mut self,
         last: u64,
@@ -239,13 +296,31 @@ impl Visit {
     ) -> u64 {
         let from = match self.whole {
             Some((was, from)) if was == last => from,
-            _ if self.sent.is_some_and(|next| unread.is_none_or(|id| id < next)) => last,
-            Some((_, from)) if self.at_end != Some(true) => from,
-            _ => unread.map_or(last, |unread| unread.min(last)),
+            whole => {
+                let sent = self.sent.take();
+                // Those that were whole are read up to the first unread message.
+                let unread_turn = unread.map(|id| turn_of(id).unwrap_or(0));
+                let mut turn = whole.map(|(was, _)| was);
+                while let Some(first) = turn.filter(|&t| whole.is_some_and(|(_, from)| t >= from)) {
+                    if unread_turn.is_none_or(|unread| first < unread) {
+                        self.looked.insert(first);
+                    }
+                    turn = first.checked_sub(1).and_then(&turn_of);
+                }
+                if sent.is_some_and(|next| unread.is_none_or(|id| id < next)) {
+                    last
+                } else if let Some((_, from)) = whole
+                    && self.at_end != Some(true)
+                {
+                    from
+                } else {
+                    let came = unread.filter(|&id| id < last).and_then(&turn_of);
+                    self.new = self.new.or(came);
+                    self.came |= came.is_some();
+                    last
+                }
+            }
         };
-        if self.whole.is_some_and(|(was, _)| was != last) {
-            self.sent = None;
-        }
         // Its turn may start earlier now (a remote thread's earlier items).
         let from = turn_of(from).unwrap_or(last);
         self.whole = Some((last, from));
@@ -274,8 +349,8 @@ pub fn divider_row(rows: &[Row], items: &[ItemKey], divider: u64) -> Option<usiz
 }
 
 /// Result of [`read_through_fast`]: either the read cursor was resolved
-/// directly from the row key (`end@<id>`, `unread*` or a row of quiet mode's), or full `items`/`rows`
-/// are needed (bare `end`, group headers, or normal item keys).
+/// directly from the row key (`end@<id>`, `unread*` or a row of quiet mode's),
+/// or full `items`/`rows` are needed (bare `end`, group headers, or normal item keys).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FastReadThrough {
     Resolved(Option<u64>),
@@ -629,18 +704,93 @@ mod tests {
     }
 
     #[test]
-    fn quiet_mode_opens_on_the_last_turn_or_the_first_unread_one() {
+    fn quiet_mode_opens_on_the_last_turn() {
         let mut visit = Visit::start("t", u64::MAX, 0);
         assert_eq!(visit.whole_from(20, None, tens), 20);
         assert!(visit.only_last_turn());
         // Unread in the last turn: still only that one.
         assert_eq!(Visit::start("t", 23, 1).whole_from(20, Some(23), tens), 20);
-        // Two turns came while the user was away.
+        assert_eq!(visit.new, None);
+    }
+
+    #[test]
+    fn turns_that_came_are_new_until_the_user_sends_or_leaves() {
+        // Two turns came while the user was away: the last one shows whole.
         let mut visit = Visit::start("t", 13, 2);
-        assert_eq!(visit.whole_from(20, Some(13), tens), 10);
-        assert!(!visit.only_last_turn());
-        // Read now: it stays as the user reads it.
-        assert_eq!(visit.whole_from(20, None, tens), 10);
+        assert_eq!((visit.whole_from(20, Some(13), tens), visit.new), (20, Some(10)));
+        visit.open_page();
+        assert_eq!((visit.held, visit.above_page, visit.scroll), (false, Some(0), None));
+        // Read now, and another comes while they look: the group goes on, and
+        // the turn they saw whole isn't marked.
+        visit.seen(Some(25), false, true, false);
+        assert_eq!((visit.whole_from(30, None, tens), visit.new), (30, Some(10)));
+        assert!(visit.looked.contains(&20) && !visit.looked.contains(&10));
+        assert_eq!(visit.shown_divider(), None);
+        // They answer, into the turn under way: a clean page at once.
+        visit.sent(35);
+        assert_eq!((visit.whole_from(30, None, tens), visit.new), (30, None));
+        assert_eq!(visit.shown_divider(), None);
+    }
+
+    #[test]
+    fn a_line_opened_at_the_end_goes_to_the_top() {
+        let mut visit = Visit::start("t", 13, 2);
+        visit.seen(Some(25), false, true, false);
+        visit.open_line(10);
+        assert_eq!(visit.opened_line.take(), Some(10));
+        // Further up, nothing moves.
+        visit.seen(Some(12), true, false, false);
+        visit.open_line(10);
+        assert_eq!(visit.opened_line, None);
+    }
+
+    #[test]
+    fn turns_read_whole_dont_come_back_as_new() {
+        // A group, and a last turn (20) taller than the pane.
+        let mut visit = Visit::start("t", 13, 2);
+        visit.whole_from(20, Some(13), tens);
+        visit.open_page();
+        visit.seen(Some(20), false, false, false);
+        // Another comes, and they read both to the end.
+        assert_eq!(visit.whole_from(30, Some(23), tens), 20);
+        visit.seen(Some(35), true, true, false);
+        assert_eq!(visit.whole_from(40, None, tens), 40);
+        assert!(visit.looked.contains(&20) && visit.looked.contains(&30));
+        // Two more, the first of them read.
+        visit.seen(Some(45), false, false, false);
+        visit.whole_from(50, None, tens);
+        visit.seen(Some(55), true, true, false);
+        visit.whole_from(60, Some(53), tens);
+        assert!(visit.looked.contains(&40) && !visit.looked.contains(&50));
+    }
+
+    #[test]
+    fn turns_that_came_to_a_window_in_the_background_are_in_view_once_its_back() {
+        let mut visits = Visits::default();
+        let visit = visits.visit(1, "t", u64::MAX, 0, false);
+        visit.whole_from(10, None, tens);
+        visit.seen(Some(15), false, true, false);
+        // Back with nothing new: the list stays where it is.
+        visits.unseen(1, 16);
+        assert!(!visits.back());
+        // Two turns come to the list at its end, which follows it.
+        visits.unseen(1, 16);
+        let visit = visits.get_mut(1).unwrap();
+        visit.whole_from(20, None, tens);
+        assert_eq!(visit.whole_from(30, Some(25), tens), 30);
+        assert_eq!((visit.new, visit.above_page), (Some(20), None));
+        assert!(visits.back());
+        assert_eq!(visits.get_mut(1).unwrap().above_page, Some(0));
+        // That was once.
+        assert!(!visits.back());
+    }
+
+    #[test]
+    fn an_unread_message_in_the_last_turn_opens_at_its_end() {
+        let mut visit = Visit::start("t", 23, 1);
+        visit.whole_from(20, Some(23), tens);
+        visit.open_page();
+        assert_eq!((visit.above_page, visit.scroll), (None, Some(u32::MAX)));
     }
 
     #[test]
@@ -654,8 +804,9 @@ mod tests {
         assert_eq!(visit.whole_from(20, None, tens), 10);
         // The next one does.
         assert_eq!(visit.whole_from(30, None, tens), 30);
-        // Not over a reply that came unseen.
-        assert_eq!(visit.whole_from(40, Some(35), tens), 30);
+        // Over a reply that came unseen, which is marked.
+        assert_eq!((visit.whole_from(40, Some(35), tens), visit.new), (40, Some(30)));
+        assert!(!visit.looked.contains(&30));
     }
 
     #[test]
@@ -677,14 +828,15 @@ mod tests {
     }
 
     #[test]
-    fn a_reply_to_a_message_sent_mid_turn_stays_open_until_its_read() {
+    fn a_reply_to_a_message_sent_mid_turn_is_marked_until_its_read() {
         let mut visit = Visit::start("t", u64::MAX, 0);
         assert_eq!(visit.whole_from(10, None, tens), 10);
+        visit.seen(Some(12), false, true, false);
         // Into the turn under way, whose reply comes with the user away.
         visit.sent(13);
         assert_eq!(visit.whole_from(10, Some(15), tens), 10);
-        // Another turn starts by itself.
-        assert_eq!(visit.whole_from(20, Some(15), tens), 10);
+        // Another turn starts by itself: the reply's has a marked line.
+        assert_eq!((visit.whole_from(20, Some(15), tens), visit.new), (20, Some(10)));
     }
 
     #[test]

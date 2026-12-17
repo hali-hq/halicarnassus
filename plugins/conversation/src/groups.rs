@@ -84,9 +84,10 @@ pub enum Row {
     /// An earlier turn's line in quiet mode, folded (its items aren't rows)
     /// or not.
     Turn { turn: Turn, folded: bool },
-    /// How many turns have lines above, in quiet mode (0: not known), and
-    /// the item right above.
-    Earlier { turns: usize, above: usize },
+    /// How many turns have lines above, in quiet mode (none: not known), how
+    /// many below came since the user last read (the last one included), and
+    /// the item right below.
+    Earlier { turns: Option<usize>, new: usize, below: usize },
 }
 
 impl Row {

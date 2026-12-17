@@ -1,8 +1,9 @@
 //! Quiet mode: the transcript shows its last turn, with a line for each
 //! earlier turn above it, out of view until the user scrolls up. A line opens
-//! its turn in place.
+//! its turn in place. Turns that came since the user last read have their
+//! lines in view, right above the last turn, with how each reply starts.
 //!
-//! On or off for every thread (Settings › Layout › Conversation), and for one
+//! On (the default) or off for every thread (Settings › Layout › Conversation), and for one
 //! thread with its header's button, which wins until it's changed back. This
 //! only picks the transcript's rows. The host is asked for one thing: that the
 //! rows from the last turn on fill the pane (`host::set_list_fill`).
@@ -22,13 +23,13 @@ const THREADS: &str = "quiet-mode-threads";
 pub const ALL: &str = "quiet-all";
 /// The command, and `quiet:<thread>` from the thread's header.
 pub const THREAD: &str = "quiet";
-/// `quiet-turn:<thread>|<the turn's first item>`: open or close its line.
+/// `quiet-turn:<thread>|<the turn's first item>|<view>`: open or close its line.
 pub const TURN: &str = "quiet-turn";
 /// `quiet-earlier:<view>`: scroll up to the lines.
 pub const EARLIER: &str = "quiet-earlier";
 /// A turn's line, after `<thread>|`: see [`TurnLine`].
 const TURN_KEY: &str = "t:";
-/// The "N earlier turns" row, after `<thread>|`: `q:<last item above>:<N>`.
+/// The "N earlier turns" row, after `<thread>|`: see [`earlier_key`].
 const EARLIER_KEY: &str = "q:";
 /// How many lines [`EARLIER`] scrolls up to at most.
 pub const LINES_SHOWN: u32 = 12;
@@ -51,7 +52,7 @@ impl Quiet {
             host::log(&format!("quiet icon: {err}"));
         }
         Quiet {
-            all: host::kv_get(SETTING).as_deref() == Some("on"),
+            all: host::kv_get(SETTING).as_deref() != Some("off"),
             threads: parse_threads(&host::kv_get(THREADS).unwrap_or_default()),
         }
     }
@@ -127,6 +128,11 @@ pub enum Part {
     Message,
     /// A turn's end.
     End,
+    /// An error: it ends a turn that has no end of its own (one that never
+    /// started, or whose process died), unless the agent works on after it.
+    Error,
+    /// What the agent does: replies, thoughts and calls.
+    Work,
     Other,
 }
 
@@ -135,16 +141,21 @@ pub enum Part {
 /// while the agent works is part of the turn under way.
 pub fn turns(parts: impl IntoIterator<Item = Part>) -> Vec<Range<usize>> {
     let mut turns: Vec<Range<usize>> = Vec::new();
-    let mut ended = false;
+    let (mut ended, mut broke) = (false, false);
     for (ix, part) in parts.into_iter().enumerate() {
         match turns.last_mut() {
-            Some(turn) if !(ended && part == Part::Message) => turn.end = ix + 1,
+            Some(turn) if !((ended || broke) && part == Part::Message) => turn.end = ix + 1,
             _ => {
                 turns.push(ix..ix + 1);
-                ended = false;
+                (ended, broke) = (false, false);
             }
         }
-        ended |= part == Part::End;
+        match part {
+            Part::End => ended = true,
+            Part::Error => broke = true,
+            Part::Work => broke = false,
+            Part::Message | Part::Other => {}
+        }
     }
     turns
 }
@@ -161,6 +172,27 @@ pub struct Turn {
     pub failed: bool,
     /// Something in it waits for the user, so its rows show.
     pub waiting: bool,
+    /// Its last reply: how it starts goes under its line, for a turn that
+    /// came since the user last read.
+    pub reply: Option<usize>,
+    /// It came since the user last read, and they haven't opened it.
+    pub new: bool,
+}
+
+#[cfg(test)]
+impl Turn {
+    /// A plain turn of `items`, the first one its message.
+    pub fn of(items: Range<usize>) -> Self {
+        Turn {
+            prompt: Some(items.start),
+            items,
+            calls: 0,
+            failed: false,
+            waiting: false,
+            reply: None,
+            new: false,
+        }
+    }
 }
 
 /// The turn that holds item `at`, if it can be a line: not the last one.
@@ -170,19 +202,33 @@ pub fn earlier_turn(turns: &[Turn], at: usize) -> Option<&Turn> {
 }
 
 /// `rows` with the turns before item `whole` as lines, the rows of those that
-/// are `open` or waiting under theirs, then how many there are. As they are
-/// when no turn comes before.
+/// are `open` or waiting under theirs. How many there are goes after them,
+/// but above those from item `new` on, which came since the user last read.
+/// As they are when no turn comes before.
 pub fn rows(
     rows: Vec<Row>,
-    turns: impl IntoIterator<Item = Turn>,
+    turns: Vec<Turn>,
     whole: usize,
+    new: Option<usize>,
     open: impl Fn(&Turn) -> bool,
 ) -> Vec<Row> {
+    let before = |at: usize| turns.iter().take_while(|t| t.items.start < at).count();
+    let lines = before(whole);
+    if lines == 0 {
+        return rows;
+    }
+    let read = new.map_or(lines, before).min(lines);
+    let earlier = Row::Earlier {
+        turns: Some(read),
+        new: if read < lines { turns.len() - read } else { 0 },
+        below: turns.get(read).map_or(whole, |t| t.items.start),
+    };
     let mut left = rows.into_iter().peekable();
     let mut out = Vec::new();
-    let mut count = 0;
-    for turn in turns.into_iter().take_while(|t| t.items.start < whole) {
-        count += 1;
+    for (ix, turn) in turns.into_iter().take(lines).enumerate() {
+        if ix == read {
+            out.push(earlier.clone());
+        }
         let (end, folded) = (turn.items.end, !turn.waiting && !open(&turn));
         out.push(Row::Turn { turn, folded });
         while let Some(row) = left.next_if(|row| row.first_item().is_some_and(|ix| ix < end)) {
@@ -191,8 +237,8 @@ pub fn rows(
             }
         }
     }
-    if count > 0 {
-        out.push(Row::Earlier { turns: count, above: whole - 1 });
+    if read == lines {
+        out.push(earlier);
     }
     out.extend(left);
     out
@@ -208,6 +254,8 @@ pub struct TurnLine {
     calls: usize,
     failed: bool,
     pub folded: bool,
+    reply: Option<u64>,
+    new: bool,
 }
 
 impl TurnLine {
@@ -219,14 +267,17 @@ impl TurnLine {
             calls: turn.calls,
             failed: turn.failed,
             folded,
+            reply: turn.reply.filter(|_| folded).map(|ix| items[ix].id),
+            new: turn.new,
         }
     }
 
     pub fn key(&self) -> String {
-        let TurnLine { first, last, prompt, calls, failed, folded } = *self;
-        let prompt = prompt.map(|id| id.to_string()).unwrap_or_default();
-        let (failed, folded) = (u8::from(failed), u8::from(folded));
-        format!("{TURN_KEY}{first}:{last}:{prompt}:{calls}:{failed}:{folded}")
+        let TurnLine { first, last, prompt, calls, failed, folded, reply, new } = *self;
+        let [prompt, reply] =
+            [prompt, reply].map(|id| id.map(|id| id.to_string()).unwrap_or_default());
+        let [failed, folded, new] = [failed, folded, new].map(u8::from);
+        format!("{TURN_KEY}{first}:{last}:{prompt}:{calls}:{failed}:{folded}:{reply}:{new}")
     }
 
     pub fn parse(key: &str) -> Option<Self> {
@@ -239,19 +290,22 @@ impl TurnLine {
             calls: fields.next()?.parse().ok()?,
             failed: fields.next()? == "1",
             folded: fields.next()? == "1",
+            reply: fields.next()?.parse().ok(),
+            new: fields.next()? == "1",
         })
     }
 }
 
-/// The key of the "N earlier turns" row, after `<thread>|`, under the item
-/// `last`. 0 when how many isn't known yet.
-pub fn earlier_key(last: u64, turns: usize) -> String {
-    format!("{EARLIER_KEY}{last}:{turns}")
+/// The key of the "N earlier turns" row, after `<thread>|`, above the item
+/// `below`: `q:<below>:<turns>:<new>`, as [`Row::Earlier`] has them.
+pub fn earlier_key(below: u64, turns: Option<usize>, new: usize) -> String {
+    let turns = turns.map(|n| n.to_string()).unwrap_or_default();
+    format!("{EARLIER_KEY}{below}:{turns}:{new}")
 }
 
-fn parse_earlier(key: &str) -> Option<(u64, usize)> {
-    let (last, turns) = key.strip_prefix(EARLIER_KEY)?.split('#').next()?.split_once(':')?;
-    Some((last.parse().ok()?, turns.parse().ok()?))
+fn parse_earlier(key: &str) -> Option<(u64, Option<usize>, usize)> {
+    let mut fields = key.strip_prefix(EARLIER_KEY)?.split('#').next()?.split(':');
+    Some((fields.next()?.parse().ok()?, fields.next()?.parse().ok(), fields.next()?.parse().ok()?))
 }
 
 /// The items before this one are read once the row keyed `key` was seen, if
@@ -260,23 +314,27 @@ pub fn read_before(key: &str) -> Option<u64> {
     if let Some(line) = TurnLine::parse(key) {
         return Some(if line.folded { line.last + 1 } else { line.first });
     }
-    parse_earlier(key).map(|(last, _)| last + 1)
+    parse_earlier(key).map(|(below, ..)| below)
 }
 
 /// The row keyed `key` (after `<thread>|`), if it's one of quiet mode's.
 pub fn row(view: u64, thread: &str, key: &str) -> Option<El> {
     if let Some(line) = TurnLine::parse(key) {
-        return Some(turn_line(thread, line));
+        return Some(turn_line(view, thread, line));
     }
-    parse_earlier(key).map(|(_, turns)| earlier_row(view, turns))
+    parse_earlier(key).map(|(_, turns, new)| earlier_row(view, turns, new))
 }
 
-fn turn_line(thread: &str, line: TurnLine) -> El {
-    let TurnLine { first, prompt, calls, failed, folded, .. } = line;
+fn turn_line(view: u64, thread: &str, line: TurnLine) -> El {
+    let TurnLine { first, prompt, calls, failed, folded, reply, new, .. } = line;
     let sender = prompt.and_then(|id| host::item_sender(thread, id));
     let text_of = prompt.map(|id| match host::thread_item(thread, id) {
         Some(Item::User((message, files))) => title(&message, files.len()),
         _ => String::new(),
+    });
+    let reply = reply.and_then(|id| match host::thread_item(thread, id) {
+        Some(Item::Assistant((text, _))) => Some(opening(&text)),
+        _ => None,
     });
     let at = prompt.and_then(|id| host::item_time(thread, id));
     let glyph = if folded { "chevron-right" } else { "chevron-down" };
@@ -292,8 +350,9 @@ fn turn_line(thread: &str, line: TurnLine) -> El {
         .text_sm()
         .text_color("text-muted")
         .hover(|s| s.bg("surface").text_color("text"))
-        .on_click(action(TURN, format!("{thread}|{first}")))
+        .on_click(action(TURN, format!("{thread}|{first}|{view}")))
         .child(icon(glyph).size(14.).flex_none().text_color("text-faint"))
+        .when(new, |d| d.child(div().flex_none().size(6.).rounded_full().bg("accent")))
         .when_some(from, |d, from| {
             d.child(
                 div()
@@ -306,8 +365,14 @@ fn turn_line(thread: &str, line: TurnLine) -> El {
             div()
                 .flex_1()
                 .min_w_0()
-                .truncate()
-                .child(text_of.unwrap_or_else(|| "Earlier messages".to_owned())),
+                .flex_col()
+                .child(
+                    div()
+                        .truncate()
+                        .when(new, |d| d.medium().text_color("text"))
+                        .child(text_of.unwrap_or_else(|| "Earlier messages".to_owned())),
+                )
+                .when_some(reply, |d, reply| d.child(div().truncate().child(reply))),
         )
         .when(failed, |d| d.child(icon("x").size(14.).flex_none().text_color("danger")))
         .when(calls > 0, |d| d.child(faint(format!("{calls} call{}", crate::plural(calls)))))
@@ -333,10 +398,23 @@ fn title(message: &str, files: usize) -> String {
     }
 }
 
-fn earlier_row(view: u64, turns: usize) -> El {
+/// How a reply starts, on one line, without its Markdown marks.
+fn opening(reply: &str) -> String {
+    let text = reply.replace("**", "").replace('`', "");
+    crate::landmarks::snippet(text.trim_start_matches(['#', ' ', '\n']))
+}
+
+fn earlier_row(view: u64, turns: Option<usize>, new: usize) -> El {
+    div()
+        .flex_col()
+        .when(turns != Some(0), |d| d.child(earlier_button(view, turns)))
+        .when(new > 0, |d| d.child(crate::unread_rule(format!("{new} new turns"))))
+}
+
+fn earlier_button(view: u64, turns: Option<usize>) -> El {
     let label = match turns {
-        0 => "Earlier turns".to_owned(),
-        n => format!("{n} earlier turn{}", crate::plural(n)),
+        None => "Earlier turns".to_owned(),
+        Some(n) => format!("{n} earlier turn{}", crate::plural(n)),
     };
     div().flex_row().justify_center().child(
         div()
@@ -378,9 +456,10 @@ pub fn settings(on: bool, highlighted: bool) -> El {
         .child(settings_heading("Quiet mode", highlighted))
         .child(
             text(
-                "Conversations show only their last turn. Scroll up for a line per earlier turn, \
-                 and click one to open it. The button in a thread's header turns this on or off \
-                 for that thread alone.",
+                "Conversations show only their last turn, with a line above it for each one that \
+                 came while you were away. Scroll up for the earlier turns, and click a line to \
+                 open it. The button in a thread's header turns this on or off for that thread \
+                 alone.",
             )
             .text_xs()
             .text_color("text-muted"),
@@ -391,10 +470,15 @@ pub fn settings(on: bool, highlighted: bool) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use Part::{End, Message, Other};
+    use Part::{End, Error, Message, Other, Work};
 
     fn turn(items: Range<usize>) -> Turn {
-        Turn { prompt: Some(items.start), items, calls: 0, failed: false, waiting: false }
+        Turn::of(items)
+    }
+
+    /// The "N earlier turns" row over item `below`, with nothing unread.
+    fn earlier(turns: usize, below: usize) -> Row {
+        Row::Earlier { turns: Some(turns), new: 0, below }
     }
 
     #[test]
@@ -415,29 +499,63 @@ mod tests {
     }
 
     #[test]
+    fn an_error_ends_a_turn_unless_work_goes_on() {
+        assert_eq!(turns([Message, Error, Message, Work, End]), [0..2, 2..5]);
+        // What the app says about it after that changes nothing.
+        assert_eq!(turns([Message, Work, Error, Other, Message]), [0..4, 4..5]);
+        // "Couldn't switch model", say, while the agent works.
+        assert_eq!(turns([Message, Work, Error, Work, Message, End, Message]), [0..6, 6..7]);
+        // The turn had ended already.
+        assert_eq!(turns([Message, End, Error, Work, Message]), [0..4, 4..5]);
+    }
+
+    #[test]
     fn earlier_turns_are_lines_and_open_ones_keep_their_rows() {
         let all = || (0..6).map(Row::Item).collect::<Vec<_>>();
-        let turns = || [turn(0..2), turn(2..4), turn(4..6)];
+        let turns = || vec![turn(0..2), turn(2..4), turn(4..6)];
         let line = |ix: Range<usize>, folded| Row::Turn { turn: turn(ix), folded };
         assert_eq!(
-            rows(all(), turns(), 4, |t| t.items.start == 2),
+            rows(all(), turns(), 4, None, |t| t.items.start == 2),
             [
                 line(0..2, true),
                 line(2..4, false),
                 Row::Item(2),
                 Row::Item(3),
-                Row::Earlier { turns: 2, above: 3 },
+                earlier(2, 4),
                 Row::Item(4),
                 Row::Item(5),
             ]
         );
         // From the first turn on, there's nothing to hide.
-        assert_eq!(rows(all(), turns(), 0, |_| false), all());
+        assert_eq!(rows(all(), turns(), 0, None, |_| false), all());
         // What waits for the user is never hidden.
         let waits = Turn { waiting: true, ..turn(0..2) };
-        let shown = rows(all(), [waits], 2, |_| false);
+        let shown = rows(all(), vec![waits], 2, None, |_| false);
         assert!(shown.contains(&Row::Item(0)) && shown.contains(&Row::Item(1)));
-        assert_eq!(rows(Vec::new(), [], 0, |_| false), []);
+        assert_eq!(rows(Vec::new(), Vec::new(), 0, None, |_| false), []);
+    }
+
+    #[test]
+    fn lines_of_turns_that_came_go_under_the_count() {
+        let all = || (0..8).map(Row::Item).collect::<Vec<_>>();
+        let turns = || vec![turn(0..2), turn(2..4), turn(4..6), turn(6..8)];
+        let line = |ix: Range<usize>| Row::Turn { turn: turn(ix), folded: true };
+        // Two lines and the last turn came.
+        let count = |turns, new, below| Row::Earlier { turns: Some(turns), new, below };
+        assert_eq!(
+            rows(all(), turns(), 6, Some(2), |_| false),
+            [line(0..2), count(1, 3, 2), line(2..4), line(4..6), Row::Item(6), Row::Item(7)]
+        );
+        // All of them.
+        assert_eq!(rows(all(), turns(), 6, Some(0), |_| false)[0], count(0, 4, 0));
+        // None that has a line.
+        assert_eq!(rows(all(), turns(), 6, Some(6), |_| false)[3], count(3, 0, 6));
+    }
+
+    #[test]
+    fn a_replys_opening_is_one_plain_line() {
+        assert_eq!(opening("## **Done**\n\nThe `refill` is\nfixed."), "Done The refill is fixed.");
+        assert_eq!(opening(""), "");
     }
 
     #[test]
@@ -450,12 +568,8 @@ mod tests {
         };
         let all = vec![Row::Item(0), Row::Header { group, folded: true }, Row::Item(3)];
         assert_eq!(
-            rows(all, [turn(0..3), turn(3..4)], 3, |_| false),
-            [
-                Row::Turn { turn: turn(0..3), folded: true },
-                Row::Earlier { turns: 1, above: 2 },
-                Row::Item(3)
-            ]
+            rows(all, vec![turn(0..3), turn(3..4)], 3, None, |_| false),
+            [Row::Turn { turn: turn(0..3), folded: true }, earlier(1, 3), Row::Item(3)]
         );
     }
 
@@ -470,16 +584,20 @@ mod tests {
     #[test]
     fn line_keys_round_trip_and_say_what_was_read() {
         let items: Vec<ItemKey> = [3, 5, 9].map(|id| ItemKey { id, rev: 0 }).into();
-        let one = Turn { items: 0..3, prompt: None, calls: 4, failed: true, waiting: false };
-        for folded in [true, false] {
-            let line = TurnLine::new(&one, folded, &items);
+        let one = Turn { prompt: None, calls: 4, failed: true, ..turn(0..3) };
+        let came = Turn { reply: Some(2), new: true, ..turn(0..3) };
+        for (turn, folded) in [(&one, true), (&one, false), (&came, true), (&came, false)] {
+            let line = TurnLine::new(turn, folded, &items);
             assert_eq!(TurnLine::parse(&line.key()), Some(line));
             // With the column's width after it.
             assert_eq!(TurnLine::parse(&format!("{}#w2", line.key())), Some(line));
             assert_eq!(read_before(&line.key()), Some(if folded { 10 } else { 3 }));
         }
-        assert_eq!(parse_earlier(&format!("{}#w1", earlier_key(9, 2))), Some((9, 2)));
-        assert_eq!(read_before(&earlier_key(9, 2)), Some(10));
+        for (turns, new) in [(Some(2), 0), (Some(0), 3), (None, 0)] {
+            let key = earlier_key(10, turns, new);
+            assert_eq!(parse_earlier(&format!("{key}#w1")), Some((10, turns, new)));
+            assert_eq!(read_before(&key), Some(10));
+        }
         for other in ["9@1", "g:1:2:2:ok:f", "end@9", "unread", "t:", "q:x"] {
             assert_eq!(read_before(other), None, "{other}");
         }

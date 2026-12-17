@@ -229,15 +229,9 @@ mod tests {
         let prompt = || Some(mark(What::Prompt, "You"));
         // A turn with two messages, then one with one.
         let items = [prompt(), prompt(), None, prompt()];
-        let turn = crate::quiet::Turn {
-            items: 0..3,
-            prompt: Some(0),
-            calls: 0,
-            failed: false,
-            waiting: false,
-        };
-        let rows =
-            [Row::Turn { turn, folded: true }, Row::Earlier { turns: 1, above: 2 }, Row::Item(3)];
+        let turn = crate::quiet::Turn::of(0..3);
+        let earlier = Row::Earlier { turns: Some(1), new: 0, below: 3 };
+        let rows = [Row::Turn { turn, folded: true }, earlier, Row::Item(3)];
         let marks = marks(&rows, 0, true, |ix| items[ix].as_ref());
         let got: Vec<_> = marks.iter().map(|m| (m.row, m.title.as_str())).collect();
         assert_eq!(got, [(0, "You · Turn 1"), (2, "You · Turn 3")]);
