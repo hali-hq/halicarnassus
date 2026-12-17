@@ -145,6 +145,10 @@ const SUB_HEADER_H: f32 = 32.;
 /// The title truncates first.
 const CONVERSATION_CONTROLS_MIN_W: f32 = 64.;
 
+/// More room (px) it keeps in a pane that isn't cramped: enough for quiet
+/// mode's button.
+const QUIET_BUTTON_W: f32 = 34.;
+
 /// A pane's tab strip: always as tall as the title bar so tabs sit at the
 /// same vertical inset as single-tab headers and adjacent panes' titles.
 const TAB_STRIP_H: f32 = TITLEBAR_H;

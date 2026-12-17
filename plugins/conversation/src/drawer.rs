@@ -119,9 +119,18 @@ fn thread_props(thread: &str) -> String {
 }
 
 /// The header's part: each section's summary (a click opens the drawer at
-/// it, or closes the drawer when it's showing it already; left out without `summaries`, when there's little room), then the
-/// button that opens and closes the drawer.
-pub fn header_controls(thread: &str, open: bool, line: f32, summaries: bool) -> El {
+/// it, or closes the drawer when it's showing it already; left out without
+/// `summaries`, when there's little room), then quiet mode's button
+/// (`quiet`: whether it's on; `None` when there's no room for it) and the
+/// one that opens and closes the drawer.
+pub fn header_controls(
+    thread: &str,
+    open: bool,
+    line: f32,
+    summaries: bool,
+    quiet: Option<bool>,
+) -> El {
+    let toggle = quiet.map(|on| crate::quiet::button(thread, on));
     let sections = if summaries { sections(thread) } else { Vec::new() };
     let summaries = sections.iter().filter(|s| !s.summary.is_empty()).map(|s| {
         div()
@@ -144,7 +153,7 @@ pub fn header_controls(thread: &str, open: bool, line: f32, summaries: bool) -> 
         Some(key) => format!("Drawer ({key})"),
         None => "Drawer".to_owned(),
     };
-    div().flex_none().flex_row().items_center().gap(6.).children(summaries).child(
+    div().flex_none().flex_row().items_center().gap(6.).children(summaries).children(toggle).child(
         icon_button("details")
             .tooltip(tip)
             .on_click(action("drawer", thread))

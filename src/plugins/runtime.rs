@@ -503,6 +503,8 @@ pub struct HostState {
     /// `set-list-marks` calls of the render under way: (list id, marks).
     /// The view takes them with the nodes they go with.
     pub list_marks: Vec<(String, Vec<t::ListMark>)>,
+    /// `set-list-fill` calls of the render under way: list id → first row.
+    pub list_fills: std::collections::HashMap<String, usize>,
     /// `render_check` is that view's own declaration, not its plugin's.
     pub render_own: bool,
     /// The reads it was told about already (see `HostState::reads`).
@@ -610,6 +612,7 @@ impl HostState {
             last_declared_views: Default::default(),
             render_view: None,
             list_marks: Vec::new(),
+            list_fills: std::collections::HashMap::new(),
             render_own: false,
             warned_reads: Default::default(),
             vector_scenes: Default::default(),

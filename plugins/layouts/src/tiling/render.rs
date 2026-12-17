@@ -1058,14 +1058,15 @@ impl Tiling {
                             0.
                         } else {
                             let mark = cx.mark(&pane.show);
-                            let tools_w = if cx.cramped(id) {
-                                36.
+                            let (tools_w, quiet_w) = if cx.cramped(id) {
+                                (36., 0.)
                             } else if self.can_minimise(id) {
-                                142.
+                                (142., QUIET_BUTTON_W)
                             } else {
-                                116.
+                                (116., QUIET_BUTTON_W)
                             };
-                            header_controls_min_w(mark, cx, cx.width(id), tools_w, finished)
+                            let width = cx.width(id).map(|w| w - quiet_w);
+                            quiet_w + header_controls_min_w(mark, cx, width, tools_w, finished)
                         })
                         .min_h(height)
                         .flex_row()

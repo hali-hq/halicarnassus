@@ -25,6 +25,7 @@ mod hal_call;
 mod images;
 mod landmarks;
 mod preview_card;
+mod quiet;
 mod remote;
 mod secret;
 mod subthreads;
@@ -58,6 +59,19 @@ const FOLDED_FADE_H: f32 = 44.;
 /// before evicting the least-recently-used off-screen caches.
 const MAX_OFFSCREEN_CACHES: usize = 16;
 
+/// What the transcript works out from an item, kept until it changes.
+#[derive(Clone, Copy, Debug)]
+struct Info {
+    /// What else its row depends on.
+    follows: Follows,
+    /// What it is to `groups`.
+    kind: Kind,
+    /// Whether the unread pill counts it.
+    counts: bool,
+    /// What it is to quiet mode's turns.
+    part: quiet::Part,
+}
+
 /// Per-thread rebuildable item caches, keyed by `u64` item id. Dropped on
 /// `ThreadDeleted` and bounded for off-screen threads by
 /// [`MAX_OFFSCREEN_CACHES`]. User UI choices (`thread_ui`, `drawers`,
@@ -67,10 +81,9 @@ struct ThreadCache {
     /// Monotonic counter when this thread's cache was last touched, for LRU
     /// eviction of off-screen threads.
     last_used: u64,
-    /// Per item id: (rev, what else the row depends on, what it is to
-    /// `groups`, whether the unread pill counts it). Saves refetching
-    /// unchanged items on every render.
-    live: HashMap<u64, (u64, Follows, Kind, bool)>,
+    /// Per item id: its revision, and what's worked out from it. Saves
+    /// refetching unchanged items on every render.
+    live: HashMap<u64, (u64, Info)>,
     /// Local transcript still growing upward on its first draws: the id of
     /// the oldest item drawn so far (`shown_from`).
     growing: Option<u64>,
@@ -100,6 +113,8 @@ struct ThreadUi {
     /// Groups of tool calls the user folded (true) or unfolded (false), by
     /// first item id. Others fold as `groups` says.
     folded_groups: HashMap<u64, bool>,
+    /// Earlier turns the user opened in quiet mode, by first item id.
+    open_turns: HashSet<u64>,
 }
 
 #[derive(Default)]
@@ -164,6 +179,8 @@ struct Conversation {
     left: HashSet<u64>,
     /// How wide the column is: kept in the plugin's store, not its state.
     width: width::Width,
+    /// Which threads show only their last turn: in the plugin's store too.
+    quiet: quiet::Quiet,
 }
 persist!(Conversation { drafts, counter, drawers, mentions_rev, worktree_default });
 
@@ -264,8 +281,14 @@ impl Plugin for Conversation {
             .command("drawer", "Open or close the thread's drawer", Some("cmd-alt-b"))
             .command(width::WIDER, "Conversation width: Wider", None)
             .command(width::NARROWER, "Conversation width: Narrower", None)
+            .command(quiet::THREAD, "Quiet mode: turn on or off in this thread", None)
             .settings(width::SETTINGS, "Conversation", "message")
             .setting(width::SETTING, "Conversation width", "wide narrow full column messages")
+            .setting(
+                quiet::SETTING,
+                "Quiet mode",
+                "calm focus last turn hide earlier turns history",
+            )
             // Each computer's own: Settings there shows its sections.
             .not_on_computers(width::SETTINGS);
         let built = QUESTION_KEYS
@@ -290,9 +313,12 @@ impl Plugin for Conversation {
         self.drafts.retain(|slot, _| keep_on_load(slot));
         self.width = width::Width::load();
         self.width.publish();
+        self.quiet = quiet::Quiet::load();
         // A file or terminal tab can have focus while the last conversation
         // is still the active thread. Its shortcuts belong to its views.
-        host::scope_commands(&["interrupt", "drawer", "fork", "fork-last-turn"].map(str::to_owned));
+        host::scope_commands(
+            &["interrupt", "drawer", "fork", "fork-last-turn", quiet::THREAD].map(str::to_owned),
+        );
         drawer::extend();
         self.note_views(&host::views());
         self.subscribe(None);
@@ -304,8 +330,16 @@ impl Plugin for Conversation {
 
     fn render(&mut self, view: &ViewInfo) -> El {
         if view.surface == width::SETTINGS {
-            let highlighted = highlighted_setting(view).as_deref() == Some(width::SETTING);
-            return width::settings(self.width, highlighted);
+            let picked = highlighted_setting(view);
+            let highlighted = |setting| picked.as_deref() == Some(setting);
+            return div()
+                .size_full()
+                .scroll_y()
+                .p(18.)
+                .flex_col()
+                .gap(24.)
+                .child(width::settings(self.width, highlighted(width::SETTING)))
+                .child(quiet::settings(self.quiet.all(), highlighted(quiet::SETTING)));
         }
         self.list_marks.start(view.id);
         // A phone's Subthreads tab: its own thread (never the Mac's active
@@ -504,7 +538,7 @@ impl Plugin for Conversation {
         }
     }
 
-    fn render_item(&mut self, _view: &ViewInfo, _list: &str, key: &str) -> El {
+    fn render_item(&mut self, view: &ViewInfo, _list: &str, key: &str) -> El {
         let Some((thread, rest)) = key.split_once('|') else {
             return div();
         };
@@ -518,6 +552,14 @@ impl Plugin for Conversation {
         }
         if let Some(earlier) = remote::parse_earlier_key(rest) {
             return remote::earlier_row(earlier);
+        }
+        if let Some(row) = quiet::row(view.id, thread, rest) {
+            return div()
+                .w_full()
+                .flex_row()
+                .justify_center()
+                .px(24.)
+                .child(div().w_full().max_w(self.width.max_w()).min_w_0().child(row));
         }
         if let Some(header) = GroupHeader::parse(rest) {
             return div().w_full().flex_row().justify_center().px(24.).child(
@@ -637,6 +679,11 @@ impl Plugin for Conversation {
             UiEvent::Command(c) if c == width::WIDER || c == width::NARROWER => {
                 if let Some(next) = self.width.step(c == width::WIDER) {
                     self.set_width(next);
+                }
+            }
+            UiEvent::Command(c) if c == quiet::THREAD => {
+                if let Some(thread) = command_thread(view) {
+                    self.toggle_quiet(&thread);
                 }
             }
             UiEvent::Command(c) if c == "drawer" => {
@@ -827,6 +874,8 @@ impl Plugin for Conversation {
                 let [thread] = args.as_slice() else {
                     return Err("Usage: follow <thread>".into());
                 };
+                let next = loaded_keys(thread).last().map_or(0, |k| k.id + 1);
+                self.visits.of(thread).for_each(|visit| visit.sent(next));
                 host::scroll_to_child(&transcript_list(thread), u32::MAX);
                 Ok(String::new())
             }
@@ -1188,11 +1237,11 @@ impl ThreadCache {
             reason = "fast-path get avoids entry overhead on warm cache hits; insert only runs on miss"
         )
     )]
-    fn item_info(&mut self, thread: &str, key: &ItemKey) -> (Follows, Kind, bool) {
-        if let Some(&(rev, follows, kind, counts)) = self.live.get(&key.id)
+    fn item_info(&mut self, thread: &str, key: &ItemKey) -> Info {
+        if let Some(&(rev, info)) = self.live.get(&key.id)
             && rev == key.rev
         {
-            return (follows, kind, counts);
+            return info;
         }
         let item = host::thread_item(thread, key.id);
         // A message's sender, and whether it's an automatic compact: read
@@ -1241,8 +1290,14 @@ impl ThreadCache {
             Some(Item::User(_)) => !auto_compact && sender.as_ref().is_some_and(incoming),
             _ => false,
         };
-        self.live.insert(key.id, (key.rev, follows, kind, counts));
-        (follows, kind, counts)
+        let part = match &item {
+            Some(Item::User(_)) if !auto_compact => quiet::Part::Message,
+            Some(Item::TurnEnd(_)) => quiet::Part::End,
+            _ => quiet::Part::Other,
+        };
+        let info = Info { follows, kind, counts, part };
+        self.live.insert(key.id, (key.rev, info));
+        info
     }
 
     /// The transcript's rows and per-item info, computed in one pass over
@@ -1252,12 +1307,12 @@ impl ThreadCache {
         thread: &str,
         items: &[ItemKey],
         folded_groups: Option<&HashMap<u64, bool>>,
-    ) -> (Vec<Row>, Vec<(Follows, Kind, bool)>) {
+    ) -> (Vec<Row>, Vec<Info>) {
         let mut infos = Vec::with_capacity(items.len());
         let mut kinds = Vec::with_capacity(items.len());
         for key in items {
             let info = self.item_info(thread, key);
-            kinds.push(info.1);
+            kinds.push(info.kind);
             infos.push(info);
         }
         let groups = groups::find(&kinds);
@@ -1265,6 +1320,27 @@ impl ThreadCache {
             folded_groups.and_then(|map| map.get(&items[first].id)).copied().unwrap_or(foldable)
         });
         (rows, infos)
+    }
+
+    /// The thread's turns, for quiet mode.
+    fn turns(&self, items: &[ItemKey], infos: &[Info]) -> Vec<quiet::Turn> {
+        let turn = |range: std::ops::Range<usize>| {
+            let infos = &infos[range.clone()];
+            let item = |at: Option<usize>| at.map(|at| range.start + at);
+            let end = item(infos.iter().rposition(|i| i.part == quiet::Part::End));
+            quiet::Turn {
+                prompt: item(infos.iter().position(|i| i.part == quiet::Part::Message)),
+                calls: infos.iter().filter(|i| matches!(i.kind, Kind::Call(_))).count(),
+                failed: end
+                    .and_then(|ix| self.landmarks.get(&items[ix].id))
+                    .is_some_and(|l| l.what == landmarks::What::Failed),
+                waiting: infos
+                    .iter()
+                    .any(|i| i.follows == Follows::Keyboard || i.kind == Kind::Call(Call::Pending)),
+                items: range,
+            }
+        };
+        quiet::turns(infos.iter().map(|i| i.part)).into_iter().map(turn).collect()
     }
 }
 
@@ -1296,6 +1372,7 @@ impl Conversation {
         self.lowest_seen.remove(thread);
         self.loading_earlier.remove(thread);
         self.subthreads.on_thread_deleted(thread);
+        self.quiet.forget(thread);
     }
 
     fn active_cache_threads(&self, current: Option<&str>) -> HashSet<String> {
@@ -1362,7 +1439,9 @@ impl Conversation {
             return;
         }
         let items = host::thread_items(thread);
-        let rows = self.rows(thread, &items);
+        let (rows, infos) = self.rows_with_info(thread, &items);
+        // As they show: in quiet mode a few lines stand for many rows.
+        let rows = self.quiet_rows(None, thread, &items, rows, &infos, None);
         if remote::near_top(key, &rows, &items) {
             self.loading_earlier.insert(thread.to_owned());
             host::load_earlier(thread);
@@ -1400,6 +1479,9 @@ impl Conversation {
             return true;
         };
         self.lowest_seen.insert(thread.clone(), key.to_owned());
+        if let Some(visit) = self.visits.get_mut(seen.view) {
+            visit.note_end(key.split('@').next() == Some(unread::END));
+        }
         // Only once the user scrolls: opening a long thread to read its end
         // doesn't fetch what's above.
         if seen.scrolled {
@@ -1533,7 +1615,19 @@ impl Conversation {
             // Turns count from the thread's start, which may not be here yet.
             let from_start = ts.as_ref().is_none_or(|ts| ts.earlier == 0);
             let loading_earlier = ts.as_ref().is_some_and(|ts| ts.loading_earlier);
-            self.set_marks(view, thread, &items, &rows, keys.len(), from_start, None);
+            let mut rows = self.quiet_rows(Some(view), thread, &items, rows, &infos, None);
+            for row in &mut rows {
+                if let Row::Earlier { turns, .. } = row
+                    && !from_start
+                {
+                    // There are more than the ones held.
+                    *turns = 0;
+                }
+            }
+            let first_row = keys.len();
+            self.set_marks(view, thread, &items, &rows, first_row, from_start, None);
+            let last_turn = self.fill_with_last_turn(thread, &rows, first_row, None);
+            self.scroll_as_asked(view, thread, first_row, last_turn);
             keys.extend(self.row_keys_with_info(thread, &items, &rows, &infos, running));
             keys.push(format!("{thread}|end"));
             let max_w = self.width.max_w();
@@ -1595,14 +1689,13 @@ impl Conversation {
         let running = info.as_ref().is_some_and(|t| t.status == ThreadStatus::Running);
         let unread_from = info.as_ref().map_or(u64::MAX, |t| t.unread_from);
         let (rows, infos) = self.rows_with_info(thread, &items);
-        let mut keys = self.row_keys_with_info(thread, &items, &rows, &infos, running);
         // Only the unread items are looked at: usually a few.
-        let new = unread::count(&items, |ix| infos[ix].2, unread_from);
+        let new = unread::count(&items, |ix| infos[ix].counts, unread_from);
         // Messages that came while the window was in the background start a
         // new visit; the rows the user had in view stay put otherwise.
         let came_away = self.visits.away(view).is_some_and(|since| {
             let since = since.max(unread_from);
-            unread::count(&items, |ix| infos[ix].2, since) > 0
+            unread::count(&items, |ix| infos[ix].counts, since) > 0
         });
         // A new visit's divider skips the turn's end of a reply already read.
         let from = if new > 0 && self.visits.starts(view, thread, came_away) {
@@ -1613,21 +1706,24 @@ impl Conversation {
         } else {
             unread_from
         };
-        let visit = self.visits.visit(view, thread, from, new, came_away);
+        self.visits.visit(view, thread, from, new, came_away);
+        let first_unread = items.partition_point(|k| k.id < unread_from);
+        let unread = (first_unread..items.len()).find(|&ix| infos[ix].counts);
+        let unread = unread.map(|ix| items[ix].id);
+        let rows = self.quiet_rows(Some(view), thread, &items, rows, &infos, unread);
+        let visit = self.visits.visit(view, thread, from, new, false);
         let divider = visit.divider.and_then(|d| unread::divider_row(&rows, &items, d));
         // Open at the divider, not the end.
         if std::mem::take(&mut visit.fresh) {
             visit.since = items.last().map_or(0, |k| k.id + 1);
             visit.scroll = divider.and_then(|row| u32::try_from(row).ok());
+            if visit.only_last_turn() {
+                visit.open_at_end();
+            }
         }
-        // From this render, so it's this view's list that scrolls.
-        // The divider goes at the bottom, under what was read, as the user
-        // left it; the pill goes to the end.
-        match visit.scroll.take() {
-            Some(u32::MAX) => host::scroll_to_child(&transcript_list(thread), u32::MAX),
-            Some(row) => host::scroll_child_to_bottom(&transcript_list(thread), row),
-            None => {}
-        }
+        let last_turn = self.fill_with_last_turn(thread, &rows, 0, divider);
+        self.scroll_as_asked(view, thread, 0, last_turn);
+        let mut keys = self.row_keys_with_info(thread, &items, &rows, &infos, running);
         if let Some(row) = divider {
             let tag = self.width.key_tag();
             keys.insert(row, format!("{thread}|{}{tag}", unread::DIVIDER));
@@ -1642,6 +1738,116 @@ impl Conversation {
             .relative()
             .child(list(transcript_list(thread), keys, true).report_seen())
             .when(new > 0, |d| d.child(unread_pill(view, new)))
+    }
+
+    /// `rows` as `view` shows them: in quiet mode, a line for each turn
+    /// before the last one, or before the first of the turns `view`'s visit
+    /// keeps whole (`unread`: the first unread message). Without a view, as
+    /// one that starts to show the thread would.
+    fn quiet_rows(
+        &mut self,
+        view: Option<u64>,
+        thread: &str,
+        items: &[ItemKey],
+        rows: Vec<Row>,
+        infos: &[Info],
+        unread: Option<u64>,
+    ) -> Vec<Row> {
+        if !self.quiet.is_on(thread) {
+            return rows;
+        }
+        let Some(cache) = self.thread_caches.get(thread) else { return rows };
+        let turns = cache.turns(items, infos);
+        let first = |turn: &quiet::Turn| items[turn.items.start].id;
+        let Some(last) = turns.last().map(first) else { return rows };
+        let turn_of = |item| turns.iter().rev().map(first).find(|&first| first <= item);
+        let whole = match view.and_then(|view| self.visits.get_mut(view)) {
+            Some(visit) => visit.whole_from(last, unread, turn_of),
+            None => last,
+        };
+        let whole = items.partition_point(|k| k.id < whole);
+        let opened = self.thread_ui.get(thread).map(|ui| &ui.open_turns);
+        quiet::rows(rows, turns, whole, |turn| {
+            opened.is_some_and(|opened| opened.contains(&items[turn.items.start].id))
+        })
+    }
+
+    /// In quiet mode, have the list's rows from the last turn on fill it, so
+    /// the lines above are out of view until the user scrolls up. `rows`
+    /// start `first_row` rows down the list, with the unread divider going
+    /// in at row `divider` of `rows`. The row of the list it fills from.
+    fn fill_with_last_turn(
+        &self,
+        thread: &str,
+        rows: &[Row],
+        first_row: usize,
+        divider: Option<usize>,
+    ) -> Option<u32> {
+        if !self.quiet.is_on(thread) {
+            return None;
+        }
+        let at = rows.iter().position(|row| matches!(row, Row::Earlier { .. })).unwrap_or(0);
+        let at = first_row + at + usize::from(divider.is_some_and(|d| d < at));
+        let at = u32::try_from(at).ok()?;
+        host::set_list_fill(&transcript_list(thread), at);
+        Some(at)
+    }
+
+    /// Scroll `view`'s list where its visit asks, from its render, so it's
+    /// this view's list that scrolls. Its rows start `first_row` rows down,
+    /// and quiet mode fills it from `last_turn`.
+    fn scroll_as_asked(
+        &mut self,
+        view: u64,
+        thread: &str,
+        first_row: usize,
+        last_turn: Option<u32>,
+    ) {
+        let Some(visit) = self.visits.get_mut(view) else { return };
+        let list = transcript_list(thread);
+        let first_row = u32::try_from(first_row).unwrap_or(0);
+        if std::mem::take(&mut visit.to_lines)
+            && let Some(last_turn) = last_turn
+        {
+            host::scroll_to_child(&list, last_turn.saturating_sub(quiet::LINES_SHOWN));
+        }
+        // The divider goes at the bottom, under what was read, as the user
+        // left it; the pill goes to the end.
+        match visit.scroll.take() {
+            Some(u32::MAX) => host::scroll_to_child(&list, u32::MAX),
+            Some(row) => host::scroll_child_to_bottom(&list, row + first_row),
+            None => {}
+        }
+    }
+
+    /// Turn quiet mode on or off in `thread`.
+    fn toggle_quiet(&mut self, thread: &str) {
+        self.quiet.toggle(thread);
+        self.requiet(|_, t| t == thread);
+    }
+
+    /// Quiet mode changed in the threads `concerned`: they go to their end,
+    /// with no earlier turn open.
+    fn requiet(&mut self, concerned: impl Fn(&quiet::Quiet, &str) -> bool) {
+        for (thread, ui) in &mut self.thread_ui {
+            if concerned(&self.quiet, thread) {
+                ui.open_turns.clear();
+            }
+        }
+        for visit in self.visits.all() {
+            if concerned(&self.quiet, &visit.thread) {
+                visit.requiet();
+            }
+        }
+        host::request_render();
+    }
+
+    /// Scroll `view` up to the lines of the turns right above its last one.
+    fn show_earlier_turns(&mut self, view: u64) {
+        if let Some(visit) = self.visits.get_mut(view) {
+            visit.to_lines = true;
+            host::request_render();
+        }
     }
 
     /// Put the landmarks of `rows` (`first_row` rows down the list) on the
@@ -1684,7 +1890,7 @@ impl Conversation {
         let cache = self.cache_mut(thread);
         let drawn_from = cache.growing.map(|oldest| items.partition_point(|k| k.id < oldest));
         let start = grow_from(items.len(), drawn_from, |ix| {
-            cache.item_info(thread, &items[ix]).1 == Kind::Other
+            cache.item_info(thread, &items[ix]).kind == Kind::Other
         });
         if start == 0 {
             cache.growing = None;
@@ -1707,8 +1913,9 @@ impl Conversation {
         // drawn has the item before it (a turn's end looks at it).
         let whole = usize::try_from(host::thread_item_count(thread)).unwrap_or(usize::MAX);
         let cache = self.cache_mut(thread);
-        let mut start =
-            grow_from(held.len(), None, |ix| cache.item_info(thread, &held[ix]).1 == Kind::Other);
+        let mut start = grow_from(held.len(), None, |ix| {
+            cache.item_info(thread, &held[ix]).kind == Kind::Other
+        });
         if held.len() < whole {
             start = start.max(1);
         }
@@ -1726,7 +1933,19 @@ impl Conversation {
     /// older unread reply isn't passed over.
     fn growing_transcript(&mut self, thread: &str, shown: &[ItemKey]) -> El {
         let running = host::thread(thread).is_some_and(|t| t.status == ThreadStatus::Running);
-        let (rows, infos) = self.rows_with_info(thread, shown);
+        let (mut rows, infos) = self.rows_with_info(thread, shown);
+        if self.quiet.is_on(thread) {
+            // Only the last turn, if it's all here: the lines above it come
+            // with the rest.
+            rows = self.quiet_rows(None, thread, shown, rows, &infos, None);
+            if let Some(at) = rows.iter().position(|row| matches!(row, Row::Earlier { .. })) {
+                rows.drain(..at);
+                if let Some(Row::Earlier { turns, .. }) = rows.first_mut() {
+                    *turns = 0;
+                }
+            }
+            self.fill_with_last_turn(thread, &rows, 0, None);
+        }
         let mut keys = self.row_keys_with_info(thread, shown, &rows, &infos, running);
         let last = shown.last().map_or(0, |k| k.id);
         keys.push(format!("{thread}|{}@{last}", unread::END));
@@ -1754,7 +1973,7 @@ impl Conversation {
         thread: &str,
         items: &[ItemKey],
         rows: &[Row],
-        infos: &[(Follows, Kind, bool)],
+        infos: &[Info],
         running: bool,
     ) -> Vec<String> {
         let ui = self.thread_ui.get(thread);
@@ -1767,11 +1986,12 @@ impl Conversation {
         let unfolded = ui.filter(|u| !u.unfolded.is_empty()).map(|u| &u.unfolded);
         let folder_errors = ui.filter(|u| !u.folder_errors.is_empty()).map(|u| &u.folder_errors);
         let mut draft_slot = String::new();
+        let tagged = |tag: &str| if tag.is_empty() { String::new() } else { format!("#{tag}") };
         rows.iter()
             .map(|row| match row {
                 &Row::Item(ix) => {
                     let key = &items[ix];
-                    let follows = infos[ix].0;
+                    let follows = infos[ix].follows;
                     let mut out = String::with_capacity(thread.len() + 24);
                     write!(out, "{thread}|{}@{}", key.id, key.rev).ok();
                     match follows {
@@ -1814,17 +2034,21 @@ impl Conversation {
                 Row::Header { group, folded } => {
                     group_key(thread, items, group, *folded, running, width)
                 }
+                Row::Turn { turn, folded } => {
+                    let line = quiet::TurnLine::new(turn, *folded, items);
+                    format!("{thread}|{}{}", line.key(), tagged(width_tag))
+                }
+                &Row::Earlier { turns, above } => {
+                    let key = quiet::earlier_key(items[above].id, turns);
+                    format!("{thread}|{key}{}", tagged(width_tag))
+                }
             })
             .collect()
     }
 
     /// The transcript's rows and per-item info: its items, with groups of tool
     /// calls folded.
-    fn rows_with_info(
-        &mut self,
-        thread: &str,
-        items: &[ItemKey],
-    ) -> (Vec<Row>, Vec<(Follows, Kind, bool)>) {
+    fn rows_with_info(&mut self, thread: &str, items: &[ItemKey]) -> (Vec<Row>, Vec<Info>) {
         self.cache_clock += 1;
         let clock = self.cache_clock;
         let cache = self.thread_caches.entry(thread.to_owned()).or_default();
@@ -1850,6 +2074,18 @@ impl Conversation {
             return;
         }
         match name {
+            quiet::THREAD => return self.toggle_quiet(arg),
+            quiet::ALL => {
+                self.quiet.toggle_all();
+                self.requiet(quiet::Quiet::follows_setting);
+                return;
+            }
+            quiet::EARLIER => {
+                if let Ok(view) = arg.parse() {
+                    self.show_earlier_turns(view);
+                }
+                return;
+            }
             // The greeting's project name: the composer's menu picks another.
             "project-menu" => {
                 host::call_plugin("hal.composer", "project-menu", &[arg.to_owned()]);
@@ -1942,6 +2178,12 @@ impl Conversation {
                     .or_default()
                     .folded_groups
                     .insert(id, parts.next() != Some("1"));
+            }
+            quiet::TURN => {
+                let open = &mut self.thread_ui.entry(thread.to_owned()).or_default().open_turns;
+                if !open.remove(&id) {
+                    open.insert(id);
+                }
             }
             "fold" => {
                 let unfolded = &mut self.thread_ui.entry(thread.to_owned()).or_default().unfolded;
@@ -4136,12 +4378,11 @@ impl Conversation {
         // room for the drawer's button.
         let tiny = titled && width > 0. && width < TINY_HEADER_BELOW;
         let mark = mark();
-        let summaries_min = if mark.is_some() {
-            SUMMARIES_BELOW + hal_sdk::remote::COMPUTER_MARK_SIZE + 8.
-        } else {
-            SUMMARIES_BELOW
-        };
-        let summaries = width <= 0. || width >= summaries_min;
+        let mark_w = if mark.is_some() { hal_sdk::remote::COMPUTER_MARK_SIZE + 8. } else { 0. };
+        let summaries = width <= 0. || width >= SUMMARIES_BELOW + mark_w;
+        // Quiet mode's button gives way later, so split panes keep it.
+        let quiet = (summaries || (!titled && width >= QUIET_BELOW + mark_w))
+            .then(|| self.quiet.is_on(&info.id));
         let (bg_agents, bg_commands) = if running || need.is_some() || summaries {
             (0, 0)
         } else {
@@ -4224,7 +4465,7 @@ impl Conversation {
             .items_center()
             .gap(6.)
             .when_some(narrow_sub, |d, chip| d.child(chip))
-            .child(drawer::header_controls(&info.id, drawer_open.is_some(), line, summaries))
+            .child(drawer::header_controls(&info.id, drawer_open.is_some(), line, summaries, quiet))
             .when_some(floating, |d, floating| d.child(floating));
         row.child(controls)
     }
@@ -4531,9 +4772,18 @@ impl Conversation {
             rows.iter().position(|row| match row {
                 Row::Item(ix) => *ix == at,
                 Row::Header { group, folded } => *folded && group.items.contains(&at),
+                Row::Turn { .. } | Row::Earlier { .. } => false,
             })
         };
-        let mut rows = self.rows(thread, &items);
+        let (mut rows, infos) = self.rows_with_info(thread, &items);
+        // In quiet mode its turn may be a line: open it.
+        if self.quiet.is_on(thread) {
+            let turns = self.thread_caches.get(thread).map(|c| c.turns(&items, &infos));
+            if let Some(turn) = turns.as_deref().and_then(|t| quiet::earlier_turn(t, at)) {
+                let ui = self.thread_ui.entry(thread.clone()).or_default();
+                ui.open_turns.insert(items[turn.items.start].id);
+            }
+        }
         // Every item is worked out now: draw it whole, so the row found here
         // is the row the next render draws (also for a thread not drawn yet).
         {
@@ -4554,20 +4804,26 @@ impl Conversation {
             rows = self.rows(thread, &items);
             row = find(&rows).ok_or_else(|| format!("Item {item} isn't in the transcript."))?;
         }
-        // Each view showing it, past its own divider.
-        let mut visits = self.visits.of(thread).peekable();
-        if visits.peek().is_some() {
-            for visit in visits {
-                let divider = visit.divider.and_then(|d| unread::divider_row(&rows, &items, d));
-                let row = row + usize::from(divider.is_some_and(|d| d <= row));
-                let Ok(row) = u32::try_from(row) else {
-                    return Err("The transcript is too long.".into());
-                };
-                visit.scroll = Some(row);
-            }
+        // Each view showing it, past its own divider and the lines quiet
+        // mode has there.
+        let views = self.visits.views_of(thread);
+        for &view in &views {
+            let shown = self.quiet_rows(Some(view), thread, &items, rows.clone(), &infos, None);
+            let Some(visit) = self.visits.get_mut(view) else { continue };
+            let row = find(&shown).unwrap_or(row);
+            let divider = visit.divider.and_then(|d| unread::divider_row(&shown, &items, d));
+            let row = row + usize::from(divider.is_some_and(|d| d <= row));
+            let Ok(row) = u32::try_from(row) else {
+                return Err("The transcript is too long.".into());
+            };
+            visit.scroll = Some(row);
+        }
+        if !views.is_empty() {
             host::request_render();
             return Ok(format!("Scrolled to item {item}."));
         }
+        let shown = self.quiet_rows(None, thread, &items, rows, &infos, None);
+        let row = find(&shown).unwrap_or(row);
         let has_earlier = remote::has_earlier_row(
             thread,
             host::remote_transcript(thread).as_ref(),
@@ -4655,6 +4911,10 @@ const TINY_HEADER_BELOW: f32 = 140.;
 /// Below this width (px) the header leaves out the drawer sections'
 /// summaries ("3 files +12 −4"), keeping the drawer's button.
 const SUMMARIES_BELOW: f32 = 220.;
+
+/// Below this width (px) a header whose title the layout shows leaves out
+/// quiet mode's button. The layout keeps this much unless the pane is cramped.
+const QUIET_BELOW: f32 = 96.;
 
 /// Where the thread works, under the composer: the project and the branch,
 /// in the accent color in a linked worktree, so it's plain which checkout
@@ -4952,6 +5212,10 @@ export_plugin!(Conversation);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn info(follows: Follows, kind: Kind) -> Info {
+        Info { follows, kind, counts: false, part: quiet::Part::Other }
+    }
 
     /// A short transcript is whole on its first draw; a long one starts
     /// `FIRST_ITEMS` from the end and grows a batch a frame down to 0.
@@ -5444,7 +5708,7 @@ mod tests {
             for &k in &items {
                 let kind =
                     if (10..15).contains(&k.id) { Kind::Call(Call::Ok) } else { Kind::Other };
-                cache.live.insert(k.id, (k.rev, Follows::Nothing, kind, false));
+                cache.live.insert(k.id, (k.rev, info(Follows::Nothing, kind)));
             }
         }
         // Unheld visit: 100 `end@{id}` calls do 0 full `thread_items` fetches.
@@ -5529,7 +5793,7 @@ mod tests {
             for &k in &items {
                 let kind =
                     if (10..15).contains(&k.id) { Kind::Call(Call::Ok) } else { Kind::Other };
-                cache.live.insert(k.id, (k.rev, Follows::Nothing, kind, false));
+                cache.live.insert(k.id, (k.rev, info(Follows::Nothing, kind)));
             }
         }
         // Held visit where the user sent a reply after `since`: fetches items
@@ -5581,7 +5845,7 @@ mod tests {
             let id = format!("t-{i}");
             {
                 let cache = conv.cache_mut(&id);
-                cache.live.insert(1, (1, Follows::Nothing, Kind::Other, false));
+                cache.live.insert(1, (1, info(Follows::Nothing, Kind::Other)));
                 cache.whole = true;
             }
             {
@@ -5653,9 +5917,9 @@ mod tests {
         conv.drafts.insert(format!("{thread}|2"), Draft { rev: 9, ..Draft::default() });
         {
             let cache = conv.cache_mut(thread);
-            cache.live.insert(1, (2, Follows::Nothing, Kind::Other, false));
-            cache.live.insert(2, (5, Follows::Keyboard, Kind::Other, false));
-            cache.live.insert(3, (1, Follows::Running, Kind::Other, false));
+            cache.live.insert(1, (2, info(Follows::Nothing, Kind::Other)));
+            cache.live.insert(2, (5, info(Follows::Keyboard, Kind::Other)));
+            cache.live.insert(3, (1, info(Follows::Running, Kind::Other)));
         }
         {
             let ui = conv.thread_ui.entry(thread.to_owned()).or_default();
@@ -5673,5 +5937,58 @@ mod tests {
                 format!("{thread}|3@1~r#f4#{tag}"),
             ]
         );
+    }
+
+    /// A thread of three turns, two items and an end each.
+    fn three_turns(thread: &str) -> (Conversation, Vec<ItemKey>) {
+        use quiet::Part;
+        let items: Vec<ItemKey> = (0..9).map(|id| ItemKey { id, rev: 1 }).collect();
+        let mut conv = Conversation::default();
+        let cache = conv.cache_mut(thread);
+        for key in &items {
+            let part = [Part::Message, Part::Other, Part::End][(key.id % 3) as usize];
+            let info = Info { part, ..info(Follows::Nothing, Kind::Other) };
+            cache.live.insert(key.id, (key.rev, info));
+        }
+        (conv, items)
+    }
+
+    #[test]
+    fn quiet_mode_shows_lines_and_the_last_turn() {
+        let thread = "t-quiet";
+        let (mut conv, items) = three_turns(thread);
+        let shown = |conv: &mut Conversation| {
+            let (rows, infos) = conv.rows_with_info(thread, &items);
+            let rows = conv.quiet_rows(None, thread, &items, rows, &infos, None);
+            conv.row_keys_with_info(thread, &items, &rows, &infos, false)
+        };
+        // Off, as it is by default: every row.
+        assert_eq!(shown(&mut conv).len(), 9);
+        conv.quiet = quiet::Quiet::everywhere();
+        let key = |rest: &str| format!("{thread}|{rest}");
+        assert_eq!(
+            shown(&mut conv),
+            ["t:0:2:0:0:0:1", "t:3:5:3:0:0:1", "q:5:2", "6@1", "7@1", "8@1"].map(key)
+        );
+        // An opened turn has its rows under its line.
+        conv.thread_ui.entry(thread.to_owned()).or_default().open_turns.insert(3);
+        assert_eq!(
+            shown(&mut conv)[1..6],
+            ["t:3:5:3:0:0:0", "3@1", "4@1", "5@1", "q:5:2"].map(key)
+        );
+        // A thread with nothing worked out yet.
+        assert_eq!(conv.quiet_rows(None, "other", &[], Vec::new(), &[], None), []);
+    }
+
+    #[test]
+    fn a_question_in_an_earlier_turn_keeps_it_open() {
+        let thread = "t-waits";
+        let (mut conv, items) = three_turns(thread);
+        conv.quiet = quiet::Quiet::everywhere();
+        let waits = Info { part: quiet::Part::Other, ..info(Follows::Keyboard, Kind::Other) };
+        conv.cache_mut(thread).live.insert(1, (1, waits));
+        let (rows, infos) = conv.rows_with_info(thread, &items);
+        let rows = conv.quiet_rows(None, thread, &items, rows, &infos, None);
+        assert!(rows.contains(&Row::Item(1)) && !rows.contains(&Row::Item(4)));
     }
 }

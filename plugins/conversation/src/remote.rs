@@ -661,6 +661,8 @@ pub fn near_top(key: &str, rows: &[Row], items: &[ItemKey]) -> bool {
         .position(|row| match row {
             Row::Item(ix) => *ix == at,
             Row::Header { group, .. } => group.items.contains(&at),
+            Row::Turn { turn, folded } => *folded && turn.items.contains(&at),
+            Row::Earlier { .. } => false,
         })
         .is_some_and(|row| row < PRELOAD_ROWS)
 }
@@ -777,6 +779,32 @@ mod tests {
         // Its key says how many.
         assert_eq!(parse_earlier_key(&format!("{EARLIER}42")), Some(42));
         assert_eq!(parse_earlier_key("15@1"), None);
+    }
+
+    /// Thirteen turns of eight items are 21 rows in quiet mode: whatever
+    /// the lowest one on screen is, the top is near.
+    #[test]
+    fn earlier_items_load_past_a_page_of_quiet_mode_lines() {
+        use crate::quiet;
+        let items: Vec<ItemKey> = (100..204).map(|id| ItemKey { id, rev: 1 }).collect();
+        let all: Vec<Row> = (0..items.len()).map(Row::Item).collect();
+        assert!(!near_top(crate::unread::END, &all, &items));
+        let turns = (0..13).map(|turn| quiet::Turn {
+            items: turn * 8..(turn + 1) * 8,
+            prompt: Some(turn * 8),
+            calls: 0,
+            failed: false,
+            waiting: false,
+        });
+        let line =
+            quiet::TurnLine::new(&turns.clone().nth(3).expect("thirteen turns"), true, &items)
+                .key();
+        let rows = quiet::rows(all, turns, 96, |_| false);
+        assert_eq!(rows.len(), 12 + 1 + 8);
+        let earlier = quiet::earlier_key(items[95].id, 12);
+        for key in [crate::unread::END, "200@1", &line, &earlier] {
+            assert!(near_top(key, &rows, &items), "{key}");
+        }
     }
 
     #[test]

@@ -118,9 +118,6 @@ pub fn settings(selected: Width, highlighted: bool) -> El {
             .child(text(w.label()).text_sm())
     };
     div()
-        .size_full()
-        .scroll_y()
-        .p(18.)
         .flex_col()
         .gap(10.)
         .child(settings_heading("Conversation width", highlighted))

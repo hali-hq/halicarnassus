@@ -2737,6 +2737,12 @@ impl Host for HostState {
             self.list_marks.push((id, marks));
         }
     }
+    // Kept with the render, as the marks are.
+    fn set_list_fill(&mut self, id: String, first: u32) {
+        if self.render_view.is_some() {
+            self.list_fills.insert(id, first as usize);
+        }
+    }
     fn file_close(&mut self, handle: u32) {
         crate::textfiles::close(self, handle)
     }
@@ -4153,6 +4159,20 @@ mod tests {
             host.render_view = Some(1);
             Host::set_list_marks(&mut host, "rows".into(), vec![mark()]);
             assert_eq!(host.list_marks.len(), 1);
+            assert!(host.effects.is_empty(), "no render of its own");
+        });
+    }
+
+    #[test]
+    fn a_list_fill_is_kept_only_from_render() {
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            let mut host = HostState::new(Default::default(), cx as *mut App, None);
+            Host::set_list_fill(&mut host, "rows".into(), 3);
+            assert!(host.list_fills.is_empty());
+            host.render_view = Some(1);
+            Host::set_list_fill(&mut host, "rows".into(), 3);
+            assert_eq!(host.list_fills.get("rows"), Some(&3));
             assert!(host.effects.is_empty(), "no render of its own");
         });
     }

@@ -3849,6 +3849,14 @@ interface host {
     /// the list or closes, or the plugin reloads, so call it only when they
     /// change. A phone's or another computer's copy of the view shows none.
     set-list-marks: func(id: string, marks: list<list-mark>);
+    /// Make the rows of your `list` `id` from row `first` to its last fill
+    /// at least the list's height: the last row gets taller by what's
+    /// missing, so at its end the list shows nothing above `first`, and
+    /// scrolling up brings in the rows before it. Rows that are taller
+    /// together change nothing. Only from `render`, for the list it returns,
+    /// and on every render that wants it; ignored otherwise. A phone's or
+    /// another computer's copy of the view doesn't fill.
+    set-list-fill: func(id: string, first: u32);
     /// Blur what the window shows behind your node `id` (a box with that id),
     /// like frosted glass, whenever it's on screen; `none` stops. Anything
     /// drawn inside the node is blurred too, except the `cutout`. The glass

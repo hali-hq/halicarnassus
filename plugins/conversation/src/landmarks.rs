@@ -60,6 +60,8 @@ pub fn marks<'a>(
     let mut turn = 0;
     for (at, row) in rows.iter().enumerate() {
         let Ok(row_ix) = u32::try_from(first_row + at) else { break };
+        // Prompts in the row past the one it marks.
+        let mut after = 0;
         let found = match row {
             &Row::Item(ix) => landmark(ix),
             // A folded group marks its header with its most urgent call; an
@@ -74,7 +76,18 @@ pub fn marks<'a>(
                     Some(best) if best.what >= l.what => Some(best),
                     _ => Some(l),
                 }),
-            Row::Header { folded: false, .. } => None,
+            // A turn's line marks its message, and counts those in it.
+            Row::Turn { turn: earlier, folded: true } => {
+                let mut prompts = (earlier.items.clone())
+                    .filter_map(&mut landmark)
+                    .filter(|l| l.what == What::Prompt);
+                let first = prompts.next();
+                after = prompts.count();
+                first
+            }
+            Row::Header { folded: false, .. }
+            | Row::Turn { folded: false, .. }
+            | Row::Earlier { .. } => None,
         };
         let Some(found) = found else { continue };
         let mut title = found.title.clone();
@@ -84,6 +97,7 @@ pub fn marks<'a>(
                 title = format!("{title} · Turn {turn}");
             }
         }
+        turn += after;
         out.push(Mark {
             row: row_ix,
             emphasis: match found.what {
@@ -208,5 +222,24 @@ mod tests {
     fn snippets_are_one_line_and_short() {
         assert_eq!(snippet("  Fix the\n\nbuild,  please "), "Fix the build, please");
         assert_eq!(snippet(&"word ".repeat(200)).chars().count(), SNIPPET);
+    }
+
+    #[test]
+    fn a_turns_line_marks_its_message_and_keeps_the_count() {
+        let prompt = || Some(mark(What::Prompt, "You"));
+        // A turn with two messages, then one with one.
+        let items = [prompt(), prompt(), None, prompt()];
+        let turn = crate::quiet::Turn {
+            items: 0..3,
+            prompt: Some(0),
+            calls: 0,
+            failed: false,
+            waiting: false,
+        };
+        let rows =
+            [Row::Turn { turn, folded: true }, Row::Earlier { turns: 1, above: 2 }, Row::Item(3)];
+        let marks = marks(&rows, 0, true, |ix| items[ix].as_ref());
+        let got: Vec<_> = marks.iter().map(|m| (m.row, m.title.as_str())).collect();
+        assert_eq!(got, [(0, "You · Turn 1"), (2, "You · Turn 3")]);
     }
 }

@@ -24,7 +24,9 @@ use gpui::{
 
 use super::{
     by_node::ByNode,
-    dividers, glide, halo, inputs, interests, list_marks,
+    dividers, glide, halo, inputs, interests,
+    list_fill::Fill,
+    list_marks,
     registry::{self, RenderEpoch},
     runtime::{HostState, t},
     screen::{self, ViewRecord},
@@ -418,6 +420,8 @@ struct ListEntry {
     /// A row asked to go at the bottom (`scroll-child-to-bottom`), until
     /// it's laid out ([`at_bottom`]).
     bottom: Rc<std::cell::Cell<Option<usize>>>,
+    /// Rows that fill it (`set-list-fill`), as last drawn.
+    fill: Option<Rc<Fill>>,
 }
 
 impl ListEntry {
@@ -806,6 +810,9 @@ pub struct PluginView {
     lists: HashMap<String, ListEntry>,
     /// The marks on its lists' scrollbars, by list id (`set-list-marks`).
     list_marks: HashMap<String, list_marks::Marks>,
+    /// The rows its last render had fill its lists (`set-list-fill`): list
+    /// id → the first of them.
+    list_fills: HashMap<String, usize>,
     /// The next list's selection-key base, in `LIST_KEY_STRIDE`s: counted,
     /// so a list made after one was dropped never shares another's.
     next_list_base: usize,
@@ -1178,6 +1185,7 @@ impl PluginView {
             error: None,
             lists: HashMap::new(),
             list_marks: HashMap::new(),
+            list_fills: HashMap::new(),
             next_list_base: 1,
             list_generation: 0,
             local_rows_flush: false,
@@ -1344,10 +1352,10 @@ impl PluginView {
         let (view, size) = (self.view_id, self.size);
         let record = &self.record;
         let info = || screen::DrawnView { record: record.clone(), size }.info();
-        let (nodes, rebuilt, marks) =
+        let (nodes, rebuilt, marks, fills) =
             match render_view(&self.plugin, view, size, info, &mut self.rendered, cx) {
                 Rendered::Skipped => return false,
-                Rendered::Nodes { nodes, rebuilt, marks } => (nodes, rebuilt, marks),
+                Rendered::Nodes { nodes, rebuilt, marks, fills } => (nodes, rebuilt, marks, fills),
             };
         if rebuilt {
             // A new build of the plugin: rows may render differently now.
@@ -1360,7 +1368,9 @@ impl PluginView {
             // Its marks went with the build it came from.
             self.list_marks.clear();
         }
-        let marked = self.set_list_marks(marks);
+        let filled = self.list_fills != fills;
+        self.list_fills = fills;
+        let marked = self.set_list_marks(marks) || filled;
         let nodes = match nodes {
             Ok(nodes) => nodes,
             Err(err) => {
@@ -1871,6 +1881,12 @@ impl PluginView {
                         }
                     }
                     None => {}
+                }
+                let first = self.list_fills.get(&spec.id).copied();
+                if let Some(entry) = self.lists.get_mut(&spec.id) {
+                    entry.fill = first.and_then(|first| {
+                        Fill::new(first, spec.items.len(), &state, entry.fill.as_deref())
+                    });
                 }
                 let list_id = spec.id.clone();
                 let rows = list(
@@ -3788,6 +3804,7 @@ impl PluginView {
                     fonts_at: fonts::generation(),
                     seen,
                     bottom: Rc::default(),
+                    fill: None,
                 };
                 self.lists.entry(spec.id.clone()).or_insert(entry)
             }
@@ -3928,12 +3945,20 @@ impl PluginView {
         let element =
             self.build(&tree, tree.root(), row, &mut sel, &Inherited::default(), window, cx);
         self.scroller = outer;
-        match self.lists.get(list_id) {
-            Some(entry) if entry.bottom.get() == Some(row) => {
-                at_bottom(element, entry.bottom.clone())
+        let Some(entry) = self.lists.get(list_id) else { return element };
+        let element = match &entry.fill {
+            Some(fill) => {
+                let view = cx.entity().downgrade();
+                fill.row(row, element, move |cx| {
+                    view.update(cx, |_, cx| cx.notify()).ok();
+                })
             }
-            _ => element,
+            None => element,
+        };
+        if entry.bottom.get() == Some(row) {
+            return at_bottom(element, entry.bottom.clone());
         }
+        element
     }
 
     // ---- Selection & keys ------------------------------------------------------------
@@ -4354,6 +4379,8 @@ pub(crate) enum Rendered {
         nodes: Result<Vec<t::Node>, String>,
         rebuilt: bool,
         marks: Vec<(String, Vec<t::ListMark>)>,
+        /// `set-list-fill`: list id → the first row that fills it.
+        fills: HashMap<String, usize>,
     },
 }
 
@@ -4394,15 +4421,17 @@ pub(crate) fn render_view(
     let rendered = registry::call(plugin, cx, |p, s| {
         // Only this render's: a row's render may have called it too.
         s.data_mut().list_marks.clear();
+        s.data_mut().list_fills.clear();
         let nodes = with_read_check(s, check, info.id, |s| p.call_render(s, &info));
         let marks = std::mem::take(&mut s.data_mut().list_marks);
-        nodes.map(|nodes| (nodes, marks))
+        let fills = std::mem::take(&mut s.data_mut().list_fills);
+        nodes.map(|nodes| (nodes, marks, fills))
     });
-    let (nodes, marks) = match rendered {
-        Ok((nodes, marks)) => (Ok(nodes), marks),
-        Err(err) => (Err(err), Vec::new()),
+    let (nodes, marks, fills) = match rendered {
+        Ok((nodes, marks, fills)) => (Ok(nodes), marks, fills),
+        Err(err) => (Err(err), Vec::new(), HashMap::new()),
     };
-    Rendered::Nodes { nodes, rebuilt, marks }
+    Rendered::Nodes { nodes, rebuilt, marks, fills }
 }
 
 /// View `info`'s row `key` of its list `list` (`render-item`), as the
@@ -6368,6 +6397,7 @@ mod tests {
             fonts_at: 0,
             seen: None,
             bottom: Rc::default(),
+            fill: None,
         }
     }
 

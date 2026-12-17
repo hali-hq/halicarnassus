@@ -1420,12 +1420,15 @@ fn render(view: &mut RemoteView, key: (u64, u64), cx: &mut App) -> Result<Vec<St
         view.sliders = sliders;
         match rendered {
             Rendered::Nodes { nodes, .. } => {
-                Rendered::Nodes { nodes, rebuilt: true, marks: Vec::new() }
+                Rendered::Nodes { nodes, rebuilt: true, marks: Vec::new(), fills: HashMap::new() }
             }
             Rendered::Skipped => match view.nodes.clone() {
-                Some(nodes) => {
-                    Rendered::Nodes { nodes: Ok(nodes), rebuilt: true, marks: Vec::new() }
-                }
+                Some(nodes) => Rendered::Nodes {
+                    nodes: Ok(nodes),
+                    rebuilt: true,
+                    marks: Vec::new(),
+                    fills: HashMap::new(),
+                },
                 None => Rendered::Skipped,
             },
         }

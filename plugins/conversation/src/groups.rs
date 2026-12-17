@@ -10,6 +10,8 @@
 
 use std::ops::Range;
 
+use crate::quiet::Turn;
+
 /// The fewest calls that make a group.
 pub const MIN_CALLS: usize = 2;
 
@@ -79,6 +81,24 @@ pub enum Row {
     Item(usize),
     /// A group's header, folded (its items aren't rows) or not.
     Header { group: Group, folded: bool },
+    /// An earlier turn's line in quiet mode, folded (its items aren't rows)
+    /// or not.
+    Turn { turn: Turn, folded: bool },
+    /// How many turns have lines above, in quiet mode (0: not known), and
+    /// the item right above.
+    Earlier { turns: usize, above: usize },
+}
+
+impl Row {
+    /// The first item it shows, if it stands for any.
+    pub fn first_item(&self) -> Option<usize> {
+        match self {
+            Row::Item(ix) => Some(*ix),
+            Row::Header { group, .. } => Some(group.items.start),
+            Row::Turn { turn, .. } => Some(turn.items.start),
+            Row::Earlier { .. } => None,
+        }
+    }
 }
 
 /// The transcript's rows, for `len` items with these groups. `folded`
