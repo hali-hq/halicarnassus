@@ -131,6 +131,8 @@ pub struct Screen {
     /// Set by the views under a mouse press, outermost first, so the
     /// innermost one wins; committed once the press has been dispatched.
     pending_focus: Option<u64>,
+    /// This device's dismissed final questions, by qualified thread id.
+    dismissed_questions: HashMap<String, u64>,
     /// Entries plugins published, by plugin id.
     pub catalogs: BTreeMap<String, Vec<t::CatalogEntry>>,
     /// References each layout plugin keeps shown off screen (`set-offscreen`):
@@ -883,6 +885,31 @@ fn same_status(a: Option<&t::EntryStatus>, b: Option<&t::EntryStatus>) -> bool {
 
 // ---- Every thread's activity: one forest ------------------------------------------------
 
+/// Keep the sidebar's per-device dismissals with the other inputs to status.
+pub fn set_dismissed_questions(questions: Vec<(String, u64)>, cx: &mut App) {
+    use super::interests::{self, Change, Topics};
+    let next: HashMap<_, _> = questions.into_iter().collect();
+    let old = std::mem::replace(&mut cx.default_global::<Screen>().dismissed_questions, next);
+    let next = &cx.global::<Screen>().dismissed_questions;
+    let mut changed = old
+        .keys()
+        .filter(|id| old.get(*id) != next.get(*id))
+        .chain(next.keys().filter(|id| !old.contains_key(*id)));
+    let Some(first) = changed.next() else { return };
+    // Dismissing or restoring a question affects one thread. At startup
+    // the sidebar can restore many dismissals at once.
+    let thread = changed.next().is_none().then(|| first.clone());
+    let topics = Topics::of(h::Topic::Threads).with(h::Topic::Catalog);
+    interests::bump(Change { topics, thread, ..Change::default() }, cx);
+}
+
+/// A later question in the same thread has its own item id.
+pub fn question_visible(id: &str, question: Option<u64>, cx: &App) -> bool {
+    question.is_some_and(|q| {
+        cx.try_global::<Screen>().and_then(|s| s.dismissed_questions.get(id)) != Some(&q)
+    })
+}
+
 /// A thread in the [`Forest`]: its id as plugins name it (a paired
 /// computer's qualified), its parent's, and its own [`ThreadState`]. The
 /// subthread fields are filled in by [`roll_up`].
@@ -903,6 +930,7 @@ impl<'a> Node<'a> {
             waiting: waiting_of(thread),
             running: thread.is_running(),
             unseen: thread.finished_unseen(),
+            asked: thread.asked(),
             bg_agents: thread.background_agent_count(),
             bg_commands: thread.background_command_count(),
             ..ThreadState::default()
@@ -932,6 +960,7 @@ impl<'a> Node<'a> {
             running: s.status == proto::ThreadStatus::Running,
             // Background threads are never marked unseen here either.
             unseen: s.unseen && !s.background,
+            asked: s.asked.filter(|_| !s.background),
             bg_agents: s.bg_agents,
             bg_commands: s.bg_commands,
             ..ThreadState::default()
@@ -1012,6 +1041,11 @@ impl<'a> Forest<'a> {
         let mut nodes: Vec<_> = local.iter().map(|(_, t)| Node::local(t)).collect();
         if let Some(mirror) = crate::computers::mirror(cx) {
             nodes.extend(remote_nodes_of(mirror, |server| all || reports_here(server)));
+        }
+        for node in &mut nodes {
+            if !question_visible(&node.id, node.state.asked, cx) {
+                node.state.asked = None;
+            }
         }
         roll_up(&mut nodes);
         Forest { local, nodes }
@@ -1120,6 +1154,8 @@ struct ThreadState {
     running: bool,
     /// A finished turn the user hasn't looked at.
     unseen: bool,
+    /// The final question, if still visible on this device.
+    asked: Option<u64>,
     /// The most pressing wait among its live descendants.
     subthread_waiting: Waiting,
     /// Its live descendants that run a turn.
@@ -1131,7 +1167,8 @@ struct ThreadState {
 }
 
 /// A thread's status in lists: waiting for you beats active work, which beats
-/// a subthread waiting for you, then a finished turn you haven't looked at,
+/// an unanswered final question, then a subthread waiting for you, then
+/// a finished turn you haven't looked at,
 /// then subthreads at work, then idle background work (subagents, then
 /// shell/monitor processes).
 fn status_of(state: ThreadState) -> Option<t::EntryStatus> {
@@ -1140,6 +1177,7 @@ fn status_of(state: ThreadState) -> Option<t::EntryStatus> {
         Waiting::Permission => (t::StatusKind::Attention, "Waiting for permission".into()),
         Waiting::Unconfirmed => (t::StatusKind::Decision, "May have been delivered".into()),
         Waiting::None if state.running => (t::StatusKind::Working, "Working".into()),
+        Waiting::None if state.asked.is_some() => (t::StatusKind::Done, "Asked you".into()),
         Waiting::None => match state.subthread_waiting {
             Waiting::Question => {
                 (t::StatusKind::Question, "Subthread waiting for your answer".into())
@@ -1461,8 +1499,16 @@ mod tests {
         let unseen = ThreadState { unseen: true, ..bg_agent };
         assert_eq!(kind(unseen), Some((t::StatusKind::Done, "Finished".into())));
 
-        // Active turn beats Done and background work.
-        let running = ThreadState { running: true, ..unseen };
+        // A question survives reading. A prompt or a running turn wins.
+        let asked = ThreadState { asked: Some(0), ..unseen };
+        assert_eq!(kind(asked), Some((t::StatusKind::Done, "Asked you".into())));
+        assert_eq!(kind(ThreadState { unseen: false, ..asked }), kind(asked));
+        assert_eq!(
+            kind(ThreadState { waiting: Waiting::Question, ..asked }).unwrap().0,
+            t::StatusKind::Question
+        );
+
+        let running = ThreadState { running: true, ..asked };
         assert_eq!(kind(running), Some((t::StatusKind::Working, "Working".into())));
 
         // Permission and question prompts beat everything; question has its own kind.

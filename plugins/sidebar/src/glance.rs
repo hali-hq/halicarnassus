@@ -496,7 +496,6 @@ impl super::Sidebar {
                 let question = self.glance.questions.get(&id).copied();
                 if self.asks.set_dismissed(&id, question, true) {
                     self.save_asks();
-                    self.glance.invalidate();
                 }
             }
             Act::Clear(id, Bucket::Finished) => host::mark_seen(&id),
@@ -552,7 +551,7 @@ impl super::Sidebar {
                 let counts: Option<&dyn Fn() -> (usize, usize)> =
                     (!hal_sdk::is_remote(id)).then_some(&count);
                 Candidate {
-                    asked: self.asks.asked(id, self.glance.questions.get(id).copied()),
+                    asked: activity.get(id).is_some_and(host::ThreadState::asked),
                     tasks: super::now::Tasks::of(activity.get(id), counts),
                     ..c
                 }

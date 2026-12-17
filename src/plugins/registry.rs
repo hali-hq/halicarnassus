@@ -3155,7 +3155,8 @@ fn reach(effect: &Effect) -> Reach<'_> {
         | Effect::SyncProjectName(..)
         // `Thread::set_background` notifies `AppState` (`Topic::Threads` for
         // that thread) only when the flag actually changes.
-        | Effect::SetThreadBackground(..) => Reach::Nothing,
+        | Effect::SetThreadBackground(..)
+        | Effect::SetDismissedQuestions(..) => Reach::Nothing,
         Effect::RequestRender
         | Effect::SetInputText(..)
         | Effect::ReplaceInputRange(..)
@@ -3371,6 +3372,9 @@ fn apply_effects_for(plugin_id: &str, effects: Vec<Effect>, thread: Option<&str>
             }
             Effect::EnsureProject(path) => crate::project::ensure(&path, cx),
             Effect::Watch(path, on) => super::fs::set_watch(plugin_id, path, on, cx),
+            Effect::SetDismissedQuestions(questions) => {
+                super::screen::set_dismissed_questions(questions, cx);
+            }
             // A plugin goes to a thread when the user does (a sidebar row, a
             // pane's header, opening it): they see how it ended.
             Effect::MarkSeen(id) => state.update(cx, |s, cx| s.mark_seen(&id, cx)),

@@ -331,6 +331,7 @@ impl Plugin for Sidebar {
             .unwrap_or_default();
         self.scope.load();
         self.asks = asks::Asks::load(host::kv_get(DISMISSED_KEY).as_deref());
+        self.asks.publish();
         self.show_workers = workers_shown(host::kv_get(WORKERS_KEY).as_deref());
         if host::kv_get(OLD_ASKED_KEY).is_some() {
             host::kv_set(OLD_ASKED_KEY, None);
@@ -1003,7 +1004,7 @@ impl Plugin for Sidebar {
                         let counts: Option<&dyn Fn() -> (usize, usize)> =
                             (!hal_sdk::is_remote(id)).then_some(&count);
                         now::Candidate {
-                            asked: self.asked(id),
+                            asked: activity.get(id).is_some_and(host::ThreadState::asked),
                             tasks: now::Tasks::of(activity.get(id), counts),
                             ..c
                         }
@@ -2691,7 +2692,7 @@ impl Sidebar {
                 thread_need_mark(need)
             } else if running {
                 thread_working_mark()
-            } else if !hovered && self.asked(&thread.id) {
+            } else if !hovered && place.activity.is_some_and(host::ThreadState::asked) {
                 asks::asked_mark()
             } else if !hovered && let Some(mark) = idle_mark(place.unseen(), place.subthreads()) {
                 mark
@@ -2798,6 +2799,8 @@ impl Sidebar {
             )
         };
         host::kv_set(DISMISSED_KEY, self.asks.saved(&gone).as_deref());
+        self.asks.publish();
+        self.glance.invalidate();
     }
 
     /// Show the background workers in Now and At a glance, or hide them,
@@ -2973,7 +2976,7 @@ impl Sidebar {
                 thread_need_mark(need)
             } else if place.running() {
                 thread_working_mark()
-            } else if self.asked(&thread.id) {
+            } else if place.activity.is_some_and(host::ThreadState::asked) {
                 asks::asked_mark()
             } else if let Some(mark) = idle_mark(place.unseen(), place.subthreads()) {
                 mark

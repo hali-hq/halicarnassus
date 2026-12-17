@@ -34,6 +34,13 @@ impl Asks {
         Self { dismissed }
     }
 
+    /// Share the same dismissals with the host's thread status.
+    pub fn publish(&self) {
+        let questions: Vec<_> =
+            self.dismissed.iter().map(|(id, item)| (id.clone(), *item)).collect();
+        host::set_dismissed_questions(&questions);
+    }
+
     /// The dismissals to save, dropping those of threads that are `gone`
     /// (removed or forgotten, never only offline).
     pub fn saved(&mut self, gone: &dyn Fn(&str) -> bool) -> Option<String> {
@@ -69,7 +76,7 @@ impl Asks {
 
 /// An asked thread's mark: a speech bubble.
 pub(super) fn asked_mark() -> El {
-    icon("message").size(12.).text_color(COLOR).tooltip("Asked you a question")
+    thread_asked_mark()
 }
 
 #[cfg(test)]

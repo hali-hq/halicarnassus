@@ -525,6 +525,19 @@ pub fn ghost_button(label: impl Into<String>) -> El {
         .child(text(label))
 }
 
+impl crate::EntryStatus {
+    /// The reserved completion label from the host. Adding a new status kind
+    /// instead would prevent already compiled catalog plugins from loading.
+    pub fn asked(&self) -> bool {
+        self.kind == crate::StatusKind::Done && self.label == "Asked you"
+    }
+
+    /// The theme token for the mark and its label.
+    pub fn color(&self) -> &'static str {
+        if self.asked() { "series-6" } else { status_color(self.kind) }
+    }
+}
+
 /// A catalog entry's status (`CatalogEntry::status`) as a small static mark:
 /// blue dotted circle while working (a faint one round a blue dot while only
 /// subthreads work), amber shield/question when waiting on
@@ -543,6 +556,9 @@ pub fn status_mark(status: &crate::EntryStatus) -> El {
         crate::StatusKind::Decision => icon("alert").size(12.).text_color("warning"),
         crate::StatusKind::Waiting => icon("bot").size(12.).text_color("series-3"),
         crate::StatusKind::Background => icon("terminal").size(11.5).text_color("text-muted"),
+        crate::StatusKind::Done if status.asked() => {
+            icon("message").size(12.).text_color(status.color())
+        }
         crate::StatusKind::Done => icon("circle-check").size(12.5).text_color("success"),
         crate::StatusKind::Failed | crate::StatusKind::Info => {
             div().size(7.).rounded_full().bg(status_color(status.kind))
@@ -713,6 +729,11 @@ impl From<crate::host::ThreadWait> for InputNeed {
 }
 
 impl crate::host::ThreadState {
+    /// Its turn ended on a question still visible on this device.
+    pub fn asked(&self) -> bool {
+        self.status.as_ref().is_some_and(crate::EntryStatus::asked)
+    }
+
     /// What it waits on the user for itself.
     pub fn need(&self) -> Option<InputNeed> {
         self.waiting.map(InputNeed::from)
@@ -793,6 +814,11 @@ pub fn rollup_subthreads_with<'a>(
         }
     }
     out
+}
+
+/// A final question that still awaits a reply or dismissal.
+pub fn thread_asked_mark() -> El {
+    icon("message").size(12.).text_color("series-6").tooltip("Asked you a question")
 }
 
 /// Finished-unseen thread status mark: green circled check.

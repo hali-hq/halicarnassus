@@ -464,6 +464,52 @@ fn tips((el, n): (El, usize)) -> (Vec<String>, usize) {
 const REMOTE: &str = "remote:0123456789abcdef:t1";
 
 #[test]
+fn header_keeps_asked_after_reading_and_only_shows_finished_for_ordinary_completions() {
+    let mut t = Tiling::default();
+    let pane = t.root.pane_mut(3).unwrap();
+    pane.show = "thread:q".into();
+    let labels = |kind, label: &str, unseen| {
+        let mut cx = empty_ctx(Vec::new());
+        let (id, mut state) = activity("q", 0, unseen);
+        state.status = Some(EntryStatus { kind, label: label.into() });
+        cx.activity = OnceCell::from(HashMap::from([(id, state)]));
+        let nodes = t.header(t.root.pane(3).unwrap(), false, false, &cx).into_nodes();
+        let has = |label: &str| {
+            nodes.iter().any(|n| matches!(&n.kind, NodeKind::Text(t) if t.content == label))
+        };
+        (has("Asked you"), has("Finished"))
+    };
+    assert_eq!(labels(StatusKind::Done, "Asked you", true), (true, false));
+    assert_eq!(labels(StatusKind::Done, "Asked you", false), (true, false));
+    assert_eq!(labels(StatusKind::Done, "Finished", true), (false, true));
+    assert_eq!(labels(StatusKind::Question, "Waiting for your answer", false), (false, false));
+}
+
+#[test]
+fn cramped_headers_keep_the_completion_icon_until_only_a_sliver_remains() {
+    let mut t = Tiling::default();
+    t.root.pane_mut(3).unwrap().show = "thread:q".into();
+    for label in ["Asked you", "Finished"] {
+        for (width, show_icon) in [(200., true), (70., false)] {
+            let mut cx = empty_ctx(vec![(3, width)]);
+            let (id, mut state) = activity("q", 0, true);
+            state.status = Some(EntryStatus { kind: StatusKind::Done, label: label.into() });
+            cx.activity = OnceCell::from(HashMap::from([(id, state)]));
+            let nodes = t.header(t.root.pane(3).unwrap(), false, false, &cx).into_nodes();
+            assert!(
+                !nodes.iter().any(|n| matches!(&n.kind, NodeKind::Text(t) if t.content == label))
+            );
+            assert_eq!(
+                nodes
+                    .iter()
+                    .any(|n| n.tooltip.as_deref().is_some_and(|tip| tip.contains("dismiss"))),
+                show_icon
+            );
+        }
+    }
+}
+
+#[test]
 fn a_finished_thread_with_working_subthreads_shows_both_marks_on_its_tab() {
     let status = |kind, label: &str| EntryStatus { kind, label: label.into() };
     let mut cx = empty_ctx(Vec::new());
@@ -472,6 +518,12 @@ fn a_finished_thread_with_working_subthreads_shows_both_marks_on_its_tab() {
         activity("q", 0, true),
         activity(REMOTE, 1, true),
     ]));
+    let asked = status(StatusKind::Done, "Asked you");
+    assert_eq!(tips(cx.tab_marks("thread:q", &asked)), (vec!["Asked you".to_owned()], 1));
+    assert_eq!(
+        tips(cx.tab_marks(&format!("thread:{REMOTE}"), &asked)),
+        (vec!["1 subthread working".to_owned(), "Asked you".to_owned()], 2)
+    );
     let done = status(StatusKind::Done, "Finished");
     assert_eq!(
         tips(cx.tab_marks("thread:p", &done)),

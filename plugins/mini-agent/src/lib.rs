@@ -1417,6 +1417,8 @@ answers about the user's threads.{earlier}",
                     Some(thread_need_mark(input_need(&thread.id, thread.pending_question)))
                 } else if thread.status == ThreadStatus::Running {
                     Some(thread_working_mark())
+                } else if host::thread_question_visible(&thread.id) {
+                    Some(thread_asked_mark())
                 } else if host::thread_finished_unseen(&thread.id) {
                     Some(thread_done_mark())
                 } else {

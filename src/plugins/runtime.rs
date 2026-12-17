@@ -102,6 +102,8 @@ pub enum Effect {
     SelectThread(String),
     /// `mark-seen`: the user saw how this thread's turn ended.
     MarkSeen(String),
+    /// `set-dismissed-questions`: this device's dismissed final questions.
+    SetDismissedQuestions(Vec<(String, u64)>),
     NewThread(Option<String>),
     /// A new thread for a pane of its own (never one already on screen).
     NewPaneThread(Option<String>),

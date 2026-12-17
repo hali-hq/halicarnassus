@@ -1647,7 +1647,7 @@ fn row(ix: usize, entry: &Look, selected: bool, opens: bool, computers: Option<&
                     .items_center()
                     .gap(5.)
                     .text_xs()
-                    .text_color(status_color(status.kind))
+                    .text_color(status.color())
                     .child(status_mark(status))
                     .child(status.label.clone()),
             )

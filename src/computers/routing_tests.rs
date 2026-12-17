@@ -796,10 +796,33 @@ fn thread_asked_answers_here_and_for_a_synced_computer_only() {
             "remote:bad".into(),
             "no-such-local".into(),
         ];
-        assert_eq!(host.thread_asked(ids), [Some(4), Some(9), None, None, None]);
+        assert_eq!(host.thread_asked(ids.clone()), [Some(4), Some(9), None, None, None]);
+        let kinds = |host: &mut HostState| {
+            host.thread_activity(ids.clone())
+                .into_iter()
+                .map(|s| s?.status.map(|v| (v.kind, v.label)))
+                .collect::<Vec<_>>()
+        };
+        let asked = || Some((t::StatusKind::Done, "Asked you".to_string()));
+        assert_eq!(kinds(&mut host), [asked(), asked(), None, None, None]);
+        assert!(host.thread_question_visible(remote_id()));
+        host.set_dismissed_questions(vec![(remote_id(), 9)]);
+        registry::apply_effects("hal.sidebar", std::mem::take(&mut host.effects), cx);
+        assert_eq!(kinds(&mut host), [asked(), None, None, None, None]);
+        assert!(!host.thread_question_visible(remote_id()));
+        assert_eq!(host.thread_asked(vec![remote_id()]), [Some(9)]);
+        host.set_dismissed_questions(vec![(SHARED_ID.into(), 4)]);
+        registry::apply_effects("hal.sidebar", std::mem::take(&mut host.effects), cx);
+        assert_eq!(kinds(&mut host), [None, asked(), None, None, None]);
+        local.update(cx, |t, _| t.set_asked_for_test(Some(0)));
+        assert_eq!(kinds(&mut host), [asked(), asked(), None, None, None]);
+        local.update(cx, |t, _| t.set_asked_for_test(None));
+        assert_eq!(kinds(&mut host), [None, asked(), None, None, None]);
         // Its computer offline: not known, so none.
         cx.global_mut::<Remotes>().mirror.set_servers(vec![info(A, ServerState::Offline)]);
         assert_eq!(host.thread_asked(vec![remote_id()]), [None]);
+        assert!(!host.thread_question_visible(remote_id()));
+        assert_eq!(kinds(&mut host), [None, None, None, None, None]);
     });
 }
 

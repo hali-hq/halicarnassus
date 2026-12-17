@@ -1188,22 +1188,12 @@ impl Workspaces {
     }
 
     /// The most pressing status among what workspace `ix`'s panes show:
-    /// waiting for you, then failed, working, done, subthreads working,
+    /// waiting for you, then failed, asked, working, done, subthreads working,
     /// waiting on subagents, background processes.
     fn badge(&self, ix: usize, statuses: &Statuses) -> Option<EntryStatus> {
-        let rank = |kind: StatusKind| match kind {
-            StatusKind::Attention | StatusKind::Question | StatusKind::Decision => 0,
-            StatusKind::Failed => 1,
-            StatusKind::Working => 2,
-            StatusKind::Done => 3,
-            StatusKind::SubthreadsWorking => 4,
-            StatusKind::Waiting => 5,
-            StatusKind::Background => 6,
-            StatusKind::Info => 7,
-        };
         (self.list[ix].tiling.references().iter())
             .filter_map(|r| statuses.status(r))
-            .min_by_key(|s| rank(s.kind))
+            .min_by_key(crate::tiling::status_rank)
     }
 
     /// Whether `render_bar` needs `Places::read()` and `all_project_settings()`.
@@ -1323,7 +1313,7 @@ impl Workspaces {
             .draggable(format!("ws:{}", ws.id))
             .drop_target(action("ws-drop", ws.id))
             .when_some(badge, |d, status| {
-                d.child(div().text_color(status_color(status.kind)).child(status_mark(&status)))
+                d.child(div().text_color(status.color()).child(status_mark(&status)))
             })
             .when_some(remote.as_ref(), |d, tag| {
                 // B's project icon file is on B: its initials.
@@ -1737,6 +1727,9 @@ mod tests {
         assert_eq!(badge(&states), Some(StatusKind::SubthreadsWorking));
         states[0].1 = StatusKind::Done;
         assert_eq!(badge(&states), Some(StatusKind::Done));
+        let asked = EntryStatus { kind: StatusKind::Done, label: "Asked you".into() };
+        let working = EntryStatus { kind: StatusKind::Working, label: "Working".into() };
+        assert!(crate::tiling::status_rank(&asked) < crate::tiling::status_rank(&working));
         // A paired computer's thread counts like this Mac's.
         let with_remote = [states[0], ("remote:0123456789abcdef:r", StatusKind::Question)];
         assert_eq!(badge(&with_remote), Some(StatusKind::Question));

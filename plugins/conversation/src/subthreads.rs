@@ -89,6 +89,7 @@ pub struct State {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
     NeedsInput { need: InputNeed },
+    Asked,
     Working,
     UnseenDone,
     Idle,
@@ -99,10 +100,11 @@ impl Status {
     fn rank(self) -> u8 {
         match self {
             Self::NeedsInput { .. } => 0,
-            Self::Working => 1,
-            Self::UnseenDone => 2,
-            Self::Idle => 3,
-            Self::Archived => 4,
+            Self::Asked => 1,
+            Self::Working => 2,
+            Self::UnseenDone => 3,
+            Self::Idle => 4,
+            Self::Archived => 5,
         }
     }
 
@@ -119,6 +121,7 @@ impl Status {
             Self::NeedsInput { need: InputNeed::Question } => "Needs answer",
             Self::NeedsInput { need: InputNeed::Permission } => "Needs permission",
             Self::NeedsInput { need: InputNeed::Decision } => "Needs a decision",
+            Self::Asked => "Asked you",
             Self::Working => "Working",
             Self::UnseenDone => "Finished",
             Self::Idle => "Idle",
@@ -153,6 +156,7 @@ pub struct Counts {
     /// One waits for a tool permission.
     pub has_permission: bool,
     pub working: usize,
+    pub asked: usize,
     pub unseen: usize,
     pub archived: usize,
 }
@@ -217,6 +221,20 @@ fn parent_thread_id(parent: &Option<ThreadParent>) -> Option<String> {
 
 fn display_title(title: Option<&str>) -> String {
     title.filter(|t| !t.trim().is_empty()).unwrap_or("New thread").to_owned()
+}
+
+/// An idle family member can have a question even after the user visited it.
+fn family_status(s: &ThreadSummary, unseen: bool, fresh: bool) -> Status {
+    let status = live_status(s, unseen, true, fresh);
+    if fresh
+        && !s.background
+        && matches!(status, Status::Idle | Status::UnseenDone)
+        && host::thread_question_visible(&s.id)
+    {
+        Status::Asked
+    } else {
+        status
+    }
 }
 
 /// `in_family`: whether `s` is in the family the view shows. Only those are
@@ -391,6 +409,10 @@ fn build_family(
             Status::Working => {
                 counts.live += 1;
                 counts.working += 1;
+            }
+            Status::Asked => {
+                counts.live += 1;
+                counts.asked += 1;
             }
             Status::UnseenDone => {
                 counts.live += 1;
@@ -628,7 +650,7 @@ fn load_family(thread_id: &str, include_archived: bool, need_archived_data: bool
                 id: rt.summary.id.clone(),
                 title: display_title(rt.summary.title.as_deref()),
                 parent_thread: parent_thread_id(&rt.summary.parent),
-                status: live_status(&rt.summary, rt.unseen, true, fresh),
+                status: family_status(&rt.summary, rt.unseen, fresh),
                 background: rt.summary.background,
                 updated_at: rt.summary.updated_at,
                 remote_branch: rt.branch.clone(),
@@ -668,7 +690,11 @@ fn load_family(thread_id: &str, include_archived: bool, need_archived_data: bool
                 id: t.id.clone(),
                 title: display_title(t.title.as_deref()),
                 parent_thread: parent_thread_id(&t.parent),
-                status: live_status(t, unseen, true, true),
+                status: if reachable.contains(t.id.as_str()) {
+                    family_status(t, unseen, true)
+                } else {
+                    live_status(t, unseen, true, true)
+                },
                 background: t.background,
                 updated_at: t.updated_at,
                 remote_branch: None,
@@ -766,6 +792,17 @@ fn summary_pill_el(family: &Family) -> El {
                     .child(c.needs_input.to_string()),
             )
         })
+        .when(c.asked > 0, |d| {
+            d.child(
+                div()
+                    .flex_row()
+                    .items_center()
+                    .gap(3.)
+                    .text_color("series-6")
+                    .child(thread_asked_mark())
+                    .child(c.asked.to_string()),
+            )
+        })
         .when(c.working > 0, |d| {
             d.child(
                 div()
@@ -806,6 +843,7 @@ fn status_mark_el(status: Status) -> El {
     match status {
         Status::NeedsInput { need } => thread_need_mark(need),
         Status::Working => thread_working_mark(),
+        Status::Asked => thread_asked_mark(),
         Status::UnseenDone => thread_done_mark(),
         Status::Idle => div()
             .flex_none()

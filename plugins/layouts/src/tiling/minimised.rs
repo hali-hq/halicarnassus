@@ -36,16 +36,17 @@ pub struct MinimisedPane {
 
 /// Priority order for picking one live status mark across a minimised pane's
 /// tabs (same urgency order as workspace tab badges).
-fn status_rank(kind: StatusKind) -> u8 {
-    match kind {
+pub(crate) fn status_rank(status: &EntryStatus) -> u8 {
+    match status.kind {
         StatusKind::Attention | StatusKind::Question | StatusKind::Decision => 0,
         StatusKind::Failed => 1,
-        StatusKind::Working => 2,
-        StatusKind::Done => 3,
-        StatusKind::SubthreadsWorking => 4,
-        StatusKind::Waiting => 5,
-        StatusKind::Background => 6,
-        StatusKind::Info => 7,
+        StatusKind::Done if status.asked() => 2,
+        StatusKind::Working => 3,
+        StatusKind::Done => 4,
+        StatusKind::SubthreadsWorking => 5,
+        StatusKind::Waiting => 6,
+        StatusKind::Background => 7,
+        StatusKind::Info => 8,
     }
 }
 
@@ -403,7 +404,7 @@ impl Tiling {
         let best_status = shows
             .iter()
             .filter_map(|&show| cx.status(show).map(|status| (show, status)))
-            .min_by_key(|(_, status)| status_rank(status.kind));
+            .min_by_key(|(_, status)| status_rank(status));
         let marks = best_status.map(|(show, status)| cx.tab_marks(show, &status).0);
         let dirty = shows.iter().any(|show| unsaved::has_draft(show));
 

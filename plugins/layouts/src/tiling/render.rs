@@ -152,7 +152,7 @@ impl Ctx<'_> {
     /// mark beside the check: working ones before a `Done` status, the
     /// check after a waiting subthread's. Returns how many marks it holds.
     pub(super) fn tab_marks(&self, show: &str, status: &EntryStatus) -> (El, usize) {
-        let mark = div().text_color(status_color(status.kind)).child(status_mark(status));
+        let mark = div().text_color(status.color()).child(status_mark(status));
         let Some(activity) = show.strip_prefix("thread:").and_then(|id| self.activity_of(id))
         else {
             return (mark, 1);
@@ -162,10 +162,10 @@ impl Ctx<'_> {
             (both.child(first).child(second), 2)
         };
         match status.kind {
-            StatusKind::Done if activity.subthreads_working > 0 => {
-                let n = activity.subthreads_working as usize;
-                pair(thread_subthreads_working_mark(n), mark)
-            }
+            StatusKind::Done => match activity.rollup().mark() {
+                Some(other) => pair(other, mark),
+                None => (mark, 1),
+            },
             kind if waits(kind) && activity.idle_unseen => pair(mark, thread_done_mark()),
             _ => (mark, 1),
         }
@@ -1001,14 +1001,27 @@ impl Tiling {
                 .draggable(action("pane", id))
                 .child(pane.shown_name().map_or_else(|| cx.title(&pane.show), str::to_owned))
         };
-        // A conversation that finished a turn you haven't looked at: the
-        // header says so until you click in the pane or go to it.
-        // A subthread waiting for you takes the catalog's status, but the
-        // thread's own finished turn still wants looking at.
-        let finished = thread.filter(|t| !t.is_empty()).is_some_and(|t| {
-            let kind = cx.status(&pane.show).map(|s| s.kind);
-            header_finished(kind, || cx.activity_of(t).is_some_and(|a| a.idle_unseen))
-        });
+        // Viewing a thread clears Finished. Only a reply or dismissal clears Asked you.
+        let status = thread.filter(|t| !t.is_empty()).and_then(|_| cx.status(&pane.show));
+        let badge = if status.as_ref().is_some_and(EntryStatus::asked) {
+            Some((
+                "Asked you",
+                "message",
+                "series-6",
+                "Reply here or dismiss the question in At a glance.",
+            ))
+        } else if header_finished(status.map(|s| s.kind), || {
+            thread.and_then(|t| cx.activity_of(t)).is_some_and(|a| a.idle_unseen)
+        }) {
+            Some((
+                "Finished",
+                "circle-check",
+                "success",
+                "The turn finished. Click in the pane to dismiss.",
+            ))
+        } else {
+            None
+        };
         let title = match thread {
             // A conversation's header: its title, then the conversation's
             // status and buttons.
@@ -1030,7 +1043,7 @@ impl Tiling {
                         .cursor(CursorStyle::Arrow);
                     d.child(div().h(height).min_w_0().flex_row().items_center().child(name))
                 })
-                .when(finished, |d| {
+                .when_some(badge.filter(|_| !cx.sliver(id)), |d, (label, icon_name, color, tip)| {
                     d.child(
                         div()
                             .h(height)
@@ -1040,10 +1053,10 @@ impl Tiling {
                             .gap(4.)
                             .text_xs()
                             .medium()
-                            .text_color("success")
-                            .tooltip("The turn finished. Click in the pane to dismiss.")
-                            .child(icon("circle-check").size(12.5))
-                            .child("Finished"),
+                            .text_color(color)
+                            .tooltip(tip)
+                            .child(icon(icon_name).size(12.5))
+                            .when(!cx.cramped(id), |d| d.child(label)),
                     )
                 })
                 .child(
@@ -1066,7 +1079,8 @@ impl Tiling {
                                 (116., QUIET_BUTTON_W)
                             };
                             let width = cx.width(id).map(|w| w - quiet_w);
-                            quiet_w + header_controls_min_w(mark, cx, width, tools_w, finished)
+                            quiet_w
+                                + header_controls_min_w(mark, cx, width, tools_w, badge.is_some())
                         })
                         .min_h(height)
                         .flex_row()
@@ -1182,7 +1196,7 @@ impl Tiling {
                 8.
             })
             .when(top, |d| d.window_drag())
-            .when(finished, |d| d.bg(faded("success", 0.06)))
+            .when_some(badge, |d, (_, _, color, _)| d.bg(faded(color, 0.06)))
             .child(title)
             // Always shown: appearing on hover squeezed the header, so
             // everything in it (the drawer's button…) jumped about.

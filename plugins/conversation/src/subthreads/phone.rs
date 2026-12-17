@@ -407,6 +407,7 @@ fn mark(status: Status) -> El {
         Status::NeedsInput { need: InputNeed::Decision } => {
             icon("alert").size(14.).text_color("warning")
         }
+        Status::Asked => icon("message").size(14.).text_color("series-6"),
         Status::Working => icon("circle-dashed").size(14.).text_color("info"),
         Status::UnseenDone => icon("circle-check").size(14.).text_color("success"),
         Status::Idle => div().size(6.).rounded_full().bg("text-faint").opacity(0.6),
@@ -418,6 +419,7 @@ fn mark(status: Status) -> El {
 fn meta_line(entry: &Entry, meta: &RowMeta, now: u64) -> El {
     let status = match entry.status {
         Status::NeedsInput { .. } => Some("warning"),
+        Status::Asked => Some("series-6"),
         Status::Working => Some("accent"),
         Status::UnseenDone => Some("success"),
         Status::Idle | Status::Archived => None,
@@ -516,6 +518,10 @@ mod tests {
                 Status::Working => {
                     counts.live += 1;
                     counts.working += 1;
+                }
+                Status::Asked => {
+                    counts.live += 1;
+                    counts.asked += 1;
                 }
                 Status::UnseenDone => {
                     counts.live += 1;

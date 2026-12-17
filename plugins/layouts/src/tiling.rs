@@ -47,6 +47,7 @@ pub(crate) use focus_mode::{CONVERSATION_WIDTH, read_conversation_width};
 mod ghost;
 mod hand_over;
 mod minimised;
+pub(crate) use minimised::status_rank;
 mod open;
 mod persist;
 mod picker;

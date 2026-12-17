@@ -30,6 +30,15 @@ use crate::{
 
 impl t::Host for HostState {}
 
+/// Raw final-question id, including a dismissed question the user can restore.
+fn final_question(id: &str, state: &app_state::AppState, cx: &App) -> Option<u64> {
+    match ids::remote(id) {
+        Some(remote) => routing::asked(remote, cx),
+        None if ids::is_remote(id) => None,
+        None => state.thread(id, cx).and_then(|t| t.read(cx).asked()),
+    }
+}
+
 impl HostState {
     /// The calling plugin declared the `agent-provider` capability. It needs
     /// no approval: what a provider can do to the system, it does through
@@ -228,14 +237,18 @@ impl Host for HostState {
         self.reads("thread-asked", &[Topic::Threads], Read::EveryThread);
         let cx = self.app();
         let state = app_state::get(cx).read(cx);
-        threads
-            .iter()
-            .map(|id| match ids::remote(id) {
-                Some(remote) => routing::asked(remote, cx),
-                None if ids::is_remote(id) => None,
-                None => state.thread(id, cx).and_then(|t| t.read(cx).asked()),
-            })
-            .collect()
+        threads.iter().map(|id| final_question(id, state, cx)).collect()
+    }
+
+    fn set_dismissed_questions(&mut self, questions: Vec<(String, u64)>) {
+        self.effects.push(Effect::SetDismissedQuestions(questions));
+    }
+
+    fn thread_question_visible(&mut self, thread: String) -> bool {
+        self.reads("thread-question-visible", &[Topic::Threads], Read::Thread(&thread));
+        let cx = self.app();
+        let question = final_question(&thread, app_state::get(cx).read(cx), cx);
+        super::screen::question_visible(&thread, question, cx)
     }
 
     fn thread_lines(&mut self, threads: Vec<String>) -> Vec<Option<String>> {
@@ -3215,6 +3228,7 @@ pub fn thread_signature(thread: &Thread, cx: &App) -> u64 {
 
     thread.needs_user().hash(&mut hasher);
     thread.pending_question().hash(&mut hasher);
+    thread.asked().hash(&mut hasher);
     thread.plugin_source.as_deref().hash(&mut hasher);
     thread.session_id.as_deref().hash(&mut hasher);
 

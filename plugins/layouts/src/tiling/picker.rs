@@ -676,7 +676,7 @@ impl Tiling {
                                 .items_center()
                                 .gap(5.)
                                 .text_xs()
-                                .text_color(status_color(status.kind))
+                                .text_color(status.color())
                                 .child(status_mark(status))
                                 .when(fill, |d| d.child(status.label.clone())),
                         )

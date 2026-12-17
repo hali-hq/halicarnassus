@@ -859,6 +859,8 @@ interface types {
         /// Idle turn with background shell/monitor process(es): muted terminal.
         background,
         /// Finished, or something new to look at: green circled check.
+        /// The reserved label "Asked you" means the turn ended on an
+        /// undismissed question. Show a rose speech bubble instead.
         done,
         /// Failed: a red dot.
         failed,
@@ -2561,8 +2563,8 @@ interface host {
     /// Whether a thread finished a turn the user hasn't looked at yet: it
     /// ended while they weren't in the thread (the window in the
     /// background, or the focus elsewhere), and they haven't clicked in it
-    /// or gone to it since. Its next turn clears it too. Show it as done
-    /// (`status-kind::done`); `thread-status-changed` says when it changes.
+    /// or gone to it since. Its next turn clears it too. A visible final
+    /// question takes priority over the done mark, even after a visit.
     thread-finished-unseen: func(thread: string) -> bool;
     /// For each of `threads` (this app's ids or another computer's), the
     /// question its last turn ended on: the item id of the agent's final
@@ -2571,6 +2573,12 @@ interface host {
     /// turn, and for another computer's thread while that computer is
     /// offline, not synced yet, or too old to say. Read under `threads`.
     thread-asked: func(threads: list<string>) -> list<option<u64>>;
+    /// The sidebar supplies this device's dismissed (thread, item) pairs
+    /// at startup and on changes. Does not change the raw thread-asked ids.
+    set-dismissed-questions: func(questions: list<tuple<string, u64>>);
+    /// Whether a final question is still visible on this device. For views
+    /// subscribed to a single thread, without computing descendant activity.
+    thread-question-visible: func(thread: string) -> bool;
     /// For each of `threads` (this app's ids or another computer's), in
     /// input order, one line on what it's doing or waits on: the permission
     /// prompt or question ("Bash: cargo test"), a secret request, a message
