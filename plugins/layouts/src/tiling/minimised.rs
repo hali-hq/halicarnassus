@@ -378,19 +378,6 @@ impl Tiling {
             .pb(ISLAND_GAP / 2.)
             .flex_row()
             .items_center()
-            .gap(8.)
-            .child(
-                div()
-                    .flex_none()
-                    .flex_row()
-                    .items_center()
-                    .gap(4.)
-                    .pl(2.)
-                    .text_xs()
-                    .text_color("text-faint")
-                    .child(icon(MINIMISE_ICON).size(11.))
-                    .child("Minimised"),
-            )
             .child(chips)
     }
 

@@ -549,6 +549,7 @@ fn bottom_bar_header_button_and_menu_render_expected_controls_and_status() {
     let nodes = el_after.into_nodes();
     assert!(has_id(&nodes, "minimised-bar"));
     assert!(has_id(&nodes, "minimised-bar-scroll"));
+    assert!(!has_text(&nodes, "Minimised"));
     assert!(has_text(&nodes, "Alpha"));
     assert!(has_text(&nodes, "+2"));
     assert!(has_click(&nodes, "tile-restore:10"));
