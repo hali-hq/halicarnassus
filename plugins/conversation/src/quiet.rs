@@ -3,6 +3,12 @@
 //! its turn in place. Turns that came since the user last read have their
 //! lines in view, right above the last turn, with how each reply starts.
 //!
+//! The last turn is the last one the user started. A turn another thread
+//! starts (a subthread's report, say) never takes the page: it's a line under
+//! that one, so what the user reads stays put, and the back and forth between
+//! agents stays out of the way. It shows whole only when it asks the user
+//! something: a prompt, or a reply that ends on a question.
+//!
 //! On (the default) or off for every thread (Settings › Layout › Conversation), and for one
 //! thread with its header's button, which wins until it's changed back. This
 //! only picks the transcript's rows. The host is asked for one thing: that the
@@ -124,8 +130,12 @@ fn threads_text(threads: &BTreeMap<String, bool>) -> String {
 /// What an item is to the turns.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Part {
-    /// A message that can start a turn (an automatic compact doesn't).
+    /// A message of the user's own: it can start a turn (an automatic compact
+    /// doesn't).
     Message,
+    /// A message from another thread that this one doesn't work for: it can
+    /// start a turn too, which isn't the user's then.
+    Incoming,
     /// A turn's end.
     End,
     /// An error: it ends a turn that has no end of its own (one that never
@@ -143,8 +153,9 @@ pub fn turns(parts: impl IntoIterator<Item = Part>) -> Vec<Range<usize>> {
     let mut turns: Vec<Range<usize>> = Vec::new();
     let (mut ended, mut broke) = (false, false);
     for (ix, part) in parts.into_iter().enumerate() {
+        let starts = matches!(part, Part::Message | Part::Incoming);
         match turns.last_mut() {
-            Some(turn) if !((ended || broke) && part == Part::Message) => turn.end = ix + 1,
+            Some(turn) if !((ended || broke) && starts) => turn.end = ix + 1,
             _ => {
                 turns.push(ix..ix + 1);
                 (ended, broke) = (false, false);
@@ -154,14 +165,24 @@ pub fn turns(parts: impl IntoIterator<Item = Part>) -> Vec<Range<usize>> {
             Part::End => ended = true,
             Part::Error => broke = true,
             Part::Work => broke = false,
-            Part::Message | Part::Other => {}
+            Part::Message | Part::Incoming | Part::Other => {}
         }
     }
     turns
 }
 
+/// Whether `reply` ends on a question: its last line of text does, emphasis
+/// or a bracket after the "?" aside. The host says so of a thread's last turn
+/// ("Asked you"); this says it of any turn, so one that asked stays open when
+/// another comes after it.
+pub fn asks(reply: &str) -> bool {
+    let last = reply.lines().map(str::trim).rfind(|line| !line.is_empty());
+    last.is_some_and(|line| line.trim_end_matches(['*', '_', ')', ']']).ends_with('?'))
+}
+
 /// An earlier turn's line in the transcript.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[expect(clippy::struct_excessive_bools, reason = "separate facts about a turn, not a state")]
 pub struct Turn {
     pub items: Range<usize>,
     /// Its first message, if it has one.
@@ -177,6 +198,10 @@ pub struct Turn {
     pub reply: Option<usize>,
     /// It came since the user last read, and they haven't opened it.
     pub new: bool,
+    /// The user's: a message of theirs is in it, or none of another thread's.
+    pub own: bool,
+    /// It hasn't ended.
+    pub running: bool,
 }
 
 #[cfg(test)]
@@ -191,20 +216,27 @@ impl Turn {
             waiting: false,
             reply: None,
             new: false,
+            own: true,
+            running: false,
         }
     }
 }
 
-/// The turn that holds item `at`, if it can be a line: not the last one.
-pub fn earlier_turn(turns: &[Turn], at: usize) -> Option<&Turn> {
-    let (_, earlier) = turns.split_last()?;
-    earlier.iter().find(|turn| turn.items.contains(&at))
+/// The turn that shows whole when nothing else says which: the last one the
+/// user started, or the last one if none is theirs.
+pub fn page(turns: &[Turn]) -> Option<&Turn> {
+    turns.iter().rfind(|turn| turn.own).or_else(|| turns.last())
 }
 
-/// `rows` with the turns before item `whole` as lines, the rows of those that
-/// are `open` or waiting under theirs. How many there are goes after them,
-/// but above those from item `new` on, which came since the user last read.
-/// As they are when no turn comes before.
+/// The turn that holds item `at`.
+pub fn turn_at(turns: &[Turn], at: usize) -> Option<&Turn> {
+    turns.iter().find(|turn| turn.items.contains(&at))
+}
+
+/// `rows` with the turns before item `whole` as lines, and those after its
+/// turn that the user didn't start. The rows of the ones that are `open` or
+/// waiting go under theirs. How many lines come before goes after them, but
+/// above those from item `new` on, which came since the user last read.
 pub fn rows(
     rows: Vec<Row>,
     turns: Vec<Turn>,
@@ -214,31 +246,29 @@ pub fn rows(
 ) -> Vec<Row> {
     let before = |at: usize| turns.iter().take_while(|t| t.items.start < at).count();
     let lines = before(whole);
-    if lines == 0 {
-        return rows;
-    }
     let read = new.map_or(lines, before).min(lines);
-    let earlier = Row::Earlier {
+    let mut earlier = (lines > 0).then(|| Row::Earlier {
         turns: Some(read),
-        new: if read < lines { turns.len() - read } else { 0 },
+        // With the turn that shows whole.
+        new: if read < lines { lines - read + 1 } else { 0 },
         below: turns.get(read).map_or(whole, |t| t.items.start),
-    };
+    });
     let mut left = rows.into_iter().peekable();
     let mut out = Vec::new();
-    for (ix, turn) in turns.into_iter().take(lines).enumerate() {
+    for (ix, turn) in turns.into_iter().enumerate() {
         if ix == read {
-            out.push(earlier.clone());
+            out.extend(earlier.take());
         }
-        let (end, folded) = (turn.items.end, !turn.waiting && !open(&turn));
-        out.push(Row::Turn { turn, folded });
+        let line = ix < lines || (ix > lines && !turn.own);
+        let (end, folded) = (turn.items.end, line && !turn.waiting && !open(&turn));
+        if line {
+            out.push(Row::Turn { turn, folded });
+        }
         while let Some(row) = left.next_if(|row| row.first_item().is_some_and(|ix| ix < end)) {
             if !folded {
                 out.push(row);
             }
         }
-    }
-    if read == lines {
-        out.push(earlier);
     }
     out.extend(left);
     out
@@ -247,6 +277,10 @@ pub fn rows(
 /// The key of a turn's line, after `<thread>|`. Its first and last items say
 /// what it covers, for what's read.
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "the fields of a line's key, each drawn its own way"
+)]
 pub struct TurnLine {
     pub first: u64,
     last: u64,
@@ -256,6 +290,7 @@ pub struct TurnLine {
     pub folded: bool,
     reply: Option<u64>,
     new: bool,
+    running: bool,
 }
 
 impl TurnLine {
@@ -269,15 +304,18 @@ impl TurnLine {
             folded,
             reply: turn.reply.filter(|_| folded).map(|ix| items[ix].id),
             new: turn.new,
+            running: turn.running,
         }
     }
 
     pub fn key(&self) -> String {
-        let TurnLine { first, last, prompt, calls, failed, folded, reply, new } = *self;
+        let TurnLine { first, last, prompt, calls, failed, folded, reply, new, running } = *self;
         let [prompt, reply] =
             [prompt, reply].map(|id| id.map(|id| id.to_string()).unwrap_or_default());
-        let [failed, folded, new] = [failed, folded, new].map(u8::from);
-        format!("{TURN_KEY}{first}:{last}:{prompt}:{calls}:{failed}:{folded}:{reply}:{new}")
+        let [failed, folded, new, running] = [failed, folded, new, running].map(u8::from);
+        format!(
+            "{TURN_KEY}{first}:{last}:{prompt}:{calls}:{failed}:{folded}:{reply}:{new}:{running}"
+        )
     }
 
     pub fn parse(key: &str) -> Option<Self> {
@@ -292,6 +330,7 @@ impl TurnLine {
             folded: fields.next()? == "1",
             reply: fields.next()?.parse().ok(),
             new: fields.next()? == "1",
+            running: fields.next()? == "1",
         })
     }
 }
@@ -326,7 +365,9 @@ pub fn row(view: u64, thread: &str, key: &str) -> Option<El> {
 }
 
 fn turn_line(view: u64, thread: &str, line: TurnLine) -> El {
-    let TurnLine { first, prompt, calls, failed, folded, reply, new, .. } = line;
+    let TurnLine { first, prompt, calls, failed, folded, reply, new, running, .. } = line;
+    // Its reply isn't there yet.
+    let working = running && folded;
     let sender = prompt.and_then(|id| host::item_sender(thread, id));
     let text_of = prompt.map(|id| match host::thread_item(thread, id) {
         Some(Item::User((message, files))) => title(&message, files.len()),
@@ -336,6 +377,7 @@ fn turn_line(view: u64, thread: &str, line: TurnLine) -> El {
         Some(Item::Assistant((text, _))) => Some(opening(&text)),
         _ => None,
     });
+    let reply = if working { Some("Working…".to_owned()) } else { reply };
     let at = prompt.and_then(|id| host::item_time(thread, id));
     let glyph = if folded { "chevron-right" } else { "chevron-down" };
     let from = sender.filter(|s| !s.is_user());
@@ -352,7 +394,8 @@ fn turn_line(view: u64, thread: &str, line: TurnLine) -> El {
         .hover(|s| s.bg("surface").text_color("text"))
         .on_click(action(TURN, format!("{thread}|{first}|{view}")))
         .child(icon(glyph).size(14.).flex_none().text_color("text-faint"))
-        .when(new, |d| d.child(div().flex_none().size(6.).rounded_full().bg("accent")))
+        .when(working, |d| d.child(div().flex_none().child(spinner())))
+        .when(new && !working, |d| d.child(div().flex_none().size(6.).rounded_full().bg("accent")))
         .when_some(from, |d, from| {
             d.child(
                 div()
@@ -457,9 +500,10 @@ pub fn settings(on: bool, highlighted: bool) -> El {
         .child(
             text(
                 "Conversations show only their last turn, with a line above it for each one that \
-                 came while you were away. Scroll up for the earlier turns, and click a line to \
-                 open it. The button in a thread's header turns this on or off for that thread \
-                 alone.",
+                 came while you were away. A turn that another thread starts is a line under it, \
+                 unless it asks you something. Scroll up for the earlier turns, and click a line \
+                 to open it. The button in a thread's header turns this on or off for that \
+                 thread alone.",
             )
             .text_xs()
             .text_color("text-muted"),
@@ -470,7 +514,7 @@ pub fn settings(on: bool, highlighted: bool) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use Part::{End, Error, Message, Other, Work};
+    use Part::{End, Error, Incoming, Message, Other, Work};
 
     fn turn(items: Range<usize>) -> Turn {
         Turn::of(items)
@@ -574,11 +618,70 @@ mod tests {
     }
 
     #[test]
-    fn the_last_turn_is_never_one_to_open() {
+    fn an_item_is_in_one_turn() {
         let turns = [turn(0..3), turn(3..6)];
-        assert_eq!(earlier_turn(&turns, 2), Some(&turns[0]));
-        assert_eq!(earlier_turn(&turns, 4), None);
-        assert_eq!(earlier_turn(&[], 0), None);
+        assert_eq!(turn_at(&turns, 2), Some(&turns[0]));
+        assert_eq!(turn_at(&turns, 4), Some(&turns[1]));
+        assert_eq!(turn_at(&[], 0), None);
+    }
+
+    #[test]
+    fn the_page_is_the_last_turn_the_user_started() {
+        let theirs = |ix: Range<usize>| Turn { own: false, ..turn(ix) };
+        let turns = [turn(0..2), turn(2..4), theirs(4..6)];
+        assert_eq!(page(&turns), Some(&turns[1]));
+        // None is the user's: the last one.
+        let turns = [theirs(0..2), theirs(2..4)];
+        assert_eq!(page(&turns), Some(&turns[1]));
+        assert_eq!(page(&[]), None);
+    }
+
+    #[test]
+    fn a_reply_asks_when_its_last_line_ends_on_a_question() {
+        assert!(asks("Done.\n\n**Your decision:** shall I raise the burst to 240?"));
+        assert!(asks("Merge it now (or wait for the review)?\n\n"));
+        assert!(asks("**Shall I go on?**"));
+        assert!(!asks("Is it ready? Yes: all 12 tests pass."));
+        assert!(!asks("Why did it fail?\n\nThe clock jumped."));
+        assert!(!asks(""));
+    }
+
+    #[test]
+    fn someone_elses_message_starts_a_turn_too() {
+        assert_eq!(turns([Message, Work, End, Incoming, Work, End]), [0..3, 3..6]);
+        // While the agent works, it's part of the turn under way.
+        assert_eq!(turns([Message, Work, Incoming, Work, End, Message]), [0..5, 5..6]);
+    }
+
+    #[test]
+    fn turns_someone_else_started_are_lines_under_the_one_that_shows() {
+        let all = || (0..8).map(Row::Item).collect::<Vec<_>>();
+        let theirs = |ix: Range<usize>| Turn { own: false, ..turn(ix) };
+        let turns = || vec![turn(0..2), turn(2..4), theirs(4..6), theirs(6..8)];
+        let line = |turn: Turn, folded| Row::Turn { turn, folded };
+        assert_eq!(
+            rows(all(), turns(), 2, None, |t| t.items.start == 6),
+            [
+                line(turn(0..2), true),
+                earlier(1, 2),
+                Row::Item(2),
+                Row::Item(3),
+                line(theirs(4..6), true),
+                line(theirs(6..8), false),
+                Row::Item(6),
+                Row::Item(7),
+            ]
+        );
+        // One that waits for the user shows its rows.
+        let waits = Turn { waiting: true, ..theirs(2..4) };
+        let shown =
+            rows((0..4).map(Row::Item).collect(), vec![turn(0..2), waits], 0, None, |_| false);
+        assert_eq!(shown.len(), 5);
+        assert!(matches!(shown[2], Row::Turn { folded: false, .. }));
+        // One of the user's own that came further down shows whole, and so
+        // does one of someone else's that the page starts with.
+        let mixed = vec![theirs(0..2), turn(2..4)];
+        assert_eq!(rows((0..4).map(Row::Item).collect(), mixed, 0, None, |_| false).len(), 4);
     }
 
     #[test]

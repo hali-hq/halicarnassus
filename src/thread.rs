@@ -268,7 +268,7 @@ impl Outgoing {
     /// on its own.
     fn batches(&self) -> bool {
         self.envelope.sender.as_ref().is_some_and(|s| !s.is_user())
-            && !is_lone_command(&wire_text(&self.text, &self.envelope))
+            && !(self.envelope.trusted && is_lone_command(&self.text))
     }
 }
 
@@ -538,11 +538,26 @@ pub(crate) fn worker_note(coordinator: &str) -> String {
     note
 }
 
+/// Under the header of a message from another thread (a subthread's report,
+/// say) to one the user follows. The conversation shows the turn such a
+/// message starts as a line under the user's last turn, so the agent is told
+/// what the user sees of its reply.
+const UNREAD_REPLY_NOTE: &str = "[The user may not read your reply to this message: the app shows \
+     them only how it starts, unless they open it or it ends on a question for them. Start with \
+     what the user must know. If you need their answer, use your question tool if you have one, \
+     or end your reply on the question.]";
+
 /// What Claude reads for a message: its text, under its sender's header
-/// (left off a trusted sender's lone slash command).
-fn wire_text(text: &str, envelope: &Envelope) -> String {
+/// (left off a trusted sender's lone slash command). Another thread's message
+/// has [`UNREAD_REPLY_NOTE`] under its header, unless the reader is
+/// `delegated`: it works for a thread, and has [`worker_note`] for that.
+fn wire_text(text: &str, envelope: &Envelope, delegated: bool) -> String {
     match &envelope.sender {
         Some(_) if envelope.trusted && is_lone_command(text) => text.to_owned(),
+        Some(sender @ Sender::Thread { .. }) if !delegated => {
+            let header = format!("{}\n{UNREAD_REPLY_NOTE}", sender.header());
+            if text.is_empty() { header } else { format!("{header}\n\n{text}") }
+        }
         Some(sender) => sender.with_header(text),
         None => text.to_owned(),
     }
@@ -2759,7 +2774,7 @@ impl Thread {
         }
         let Some(messages) = self.not_yet(messages, place, foreground, cx) else { return };
         let alone = messages.len() == 1;
-        let Batch { content, sent, failed } = batch_content(messages);
+        let Batch { content, sent, failed } = batch_content(messages, self.reports_to.is_some());
         for (m, err) in failed {
             let err = match &m.envelope.sender {
                 _ if alone => err,
@@ -3071,7 +3086,7 @@ impl Thread {
         };
         let id = self.next_outgoing_id;
         let origin = protocol::DeliveryOrigin::Steer { outgoing_id: id };
-        let wire = wire_text(&message.text, &message.envelope);
+        let wire = wire_text(&message.text, &message.envelope, self.reports_to.is_some());
         let written = message_content(&wire, &message.attachments).and_then(|content| {
             session
                 .send_correlated(AgentCommand::Send { content }, origin)
@@ -6609,10 +6624,10 @@ struct Batch {
 /// One message's content for `messages` sent as one (see
 /// `Thread::dispatch_all`). One whose content can't be made is left out,
 /// not the rest with it.
-fn batch_content(messages: Vec<Message>) -> Batch {
+fn batch_content(messages: Vec<Message>, delegated: bool) -> Batch {
     let mut batch = Batch { content: Vec::new(), sent: Vec::new(), failed: Vec::new() };
     for m in messages {
-        let wire = wire_text(&m.text, &m.envelope);
+        let wire = wire_text(&m.text, &m.envelope, delegated);
         match message_content(&wire, &m.attachments) {
             Ok(blocks) => {
                 batch.content.extend(blocks);
@@ -7523,7 +7538,7 @@ mod tests {
         // Only a header of ours comes off.
         assert_eq!(Sender::strip_header("[From me]\n\nhi"), "[From me]\n\nhi");
         assert_eq!(Sender::strip_header("hi"), "hi");
-        assert_eq!(wire_text("hi", &Envelope::default()), "hi");
+        assert_eq!(wire_text("hi", &Envelope::default(), false), "hi");
         // From the phone: the user typed it, and the agent is told where.
         let phone = Envelope {
             sender: Some(Sender::Mobile {
@@ -7535,13 +7550,13 @@ mod tests {
             ..Envelope::default()
         };
         assert_eq!(
-            wire_text("Run the tests", &phone),
+            wire_text("Run the tests", &phone, false),
             "[Typed by the user in the Halicarnassus mobile app on “Pixel 9”, over a remote \
              connection]\n\nRun the tests"
         );
-        assert!(!wire_text("hi", &phone).contains("not typed"));
+        assert!(!wire_text("hi", &phone, false).contains("not typed"));
         // A slash command typed on the phone still runs, as it would here.
-        assert_eq!(wire_text("/compact", &phone), "/compact");
+        assert_eq!(wire_text("/compact", &phone, false), "/compact");
         let mobile = phone.sender.unwrap();
         assert_eq!(mobile.reference(), "mobile:d1");
         assert_eq!(mobile.name(), "the mobile app on “Pixel 9”");
@@ -7568,6 +7583,26 @@ mod tests {
     }
 
     #[test]
+    fn a_report_says_the_user_may_not_read_the_reply() {
+        let from = |id: &str| Envelope::from(Some(Sender::Thread { id: id.into(), title: None }));
+        // A subthread's report: the agent is told what the user sees of its reply.
+        assert_eq!(
+            wire_text("Done.", &from("w1"), false),
+            format!("[From thread w1, not typed by the user]\n{UNREAD_REPLY_NOTE}\n\nDone.")
+        );
+        assert!(wire_text("", &from("w1"), false).ends_with(UNREAD_REPLY_NOTE));
+        // To a thread that works for another, its worker note says where
+        // replies go.
+        assert_eq!(
+            wire_text("Go on.", &from("c1"), true),
+            "[From thread c1, not typed by the user]\n\nGo on."
+        );
+        // A plugin's message isn't a report.
+        let plugin = Sender::Plugin { id: "x.tasks".into(), name: "Tasks".into() };
+        assert!(!wire_text("hi", &Envelope::from(Some(plugin)), false).contains("may not read"));
+    }
+
+    #[test]
     fn only_a_trusted_lone_command_goes_without_a_header() {
         let plugin = Some(Sender::Plugin {
             id: "hal.idle-compact".into(),
@@ -7575,14 +7610,15 @@ mod tests {
         });
         let trusted = Envelope { sender: plugin.clone(), trusted: true, ..Envelope::default() };
         let untrusted = Envelope::from(plugin);
-        assert_eq!(wire_text("/compact", &trusted), "/compact");
-        assert_eq!(wire_text("/compact keep the plan", &trusted), "/compact keep the plan");
+        assert_eq!(wire_text("/compact", &trusted, false), "/compact");
+        assert_eq!(wire_text("/compact keep the plan", &trusted, false), "/compact keep the plan");
         assert!(
-            wire_text("/compact", &untrusted).starts_with("[From the “Compact when idle” plugin")
+            wire_text("/compact", &untrusted, false)
+                .starts_with("[From the “Compact when idle” plugin")
         );
         // Anything but a lone command still says who it's from.
-        assert!(wire_text("please /compact", &trusted).starts_with("[From "));
-        assert!(wire_text("/ not a command", &trusted).starts_with("[From "));
+        assert!(wire_text("please /compact", &trusted, false).starts_with("[From "));
+        assert!(wire_text("/ not a command", &trusted, false).starts_with("[From "));
     }
 
     #[test]
@@ -9065,11 +9101,14 @@ mod tests {
             media_type: "image/png".into(),
             name: "shot.png".into(),
         };
-        let batch = batch_content(vec![
-            report("w1", "Report A", Vec::new()),
-            report("w2", "Report B", vec![gone]),
-            report("w3", "Report C", Vec::new()),
-        ]);
+        let batch = batch_content(
+            vec![
+                report("w1", "Report A", Vec::new()),
+                report("w2", "Report B", vec![gone]),
+                report("w3", "Report C", Vec::new()),
+            ],
+            false,
+        );
         assert_eq!(batch.failed.len(), 1);
         assert_eq!(batch.failed[0].0.text, "Report B");
         assert!(batch.failed[0].1.contains("shot.png"));

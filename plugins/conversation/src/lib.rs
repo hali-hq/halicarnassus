@@ -70,6 +70,8 @@ struct Info {
     counts: bool,
     /// What it is to quiet mode's turns.
     part: quiet::Part,
+    /// A reply that ends on a question.
+    asks: bool,
 }
 
 /// Per-thread rebuildable item caches, keyed by `u64` item id. Dropped on
@@ -1293,13 +1295,21 @@ impl ThreadCache {
             _ => false,
         };
         let part = match &item {
-            Some(Item::User(_)) if !auto_compact => quiet::Part::Message,
+            Some(Item::User(_)) if !auto_compact => {
+                // Only another thread's message needs the thread's parent.
+                let parent = || host::thread(thread).and_then(|t| t.parent);
+                match sender.as_ref().filter(|s| s.reference.starts_with("thread:")) {
+                    Some(sender) if reports(parent().as_ref(), sender) => quiet::Part::Incoming,
+                    _ => quiet::Part::Message,
+                }
+            }
             Some(Item::TurnEnd(_)) => quiet::Part::End,
             Some(Item::Notice((_, true))) => quiet::Part::Error,
             Some(Item::Assistant(_) | Item::Thinking(_) | Item::Tool(_)) => quiet::Part::Work,
             _ => quiet::Part::Other,
         };
-        let info = Info { follows, kind, counts, part };
+        let asks = matches!(&item, Some(Item::Assistant((text, _))) if quiet::asks(text));
+        let info = Info { follows, kind, counts, part, asks };
         self.live.insert(key.id, (key.rev, info));
         info
     }
@@ -1334,9 +1344,19 @@ impl ThreadCache {
             let last = |part| item(infos.iter().rposition(|i| i.part == part));
             // An error after a turn's end says nothing about the turn.
             let end = last(quiet::Part::End).or_else(|| last(quiet::Part::Error));
+            // It's over at its end, or at an error the agent didn't work on after.
+            let done = last(quiet::Part::End).is_some()
+                || last(quiet::Part::Error) > last(quiet::Part::Work);
             let reply = |i: &Info| i.counts && i.part == quiet::Part::Work;
+            let message =
+                |i: &&Info| matches!(i.part, quiet::Part::Message | quiet::Part::Incoming);
             quiet::Turn {
-                prompt: item(infos.iter().position(|i| i.part == quiet::Part::Message)),
+                prompt: item(infos.iter().position(|i| message(&i))),
+                // A message the user sends while a report is worked on makes
+                // the turn theirs.
+                own: infos.iter().any(|i| i.part == quiet::Part::Message)
+                    || !infos.iter().any(|i| i.part == quiet::Part::Incoming),
+                running: !done,
                 calls: infos.iter().filter(|i| matches!(i.kind, Kind::Call(_))).count(),
                 failed: end
                     .and_then(|ix| self.landmarks.get(&items[ix].id))
@@ -1344,7 +1364,8 @@ impl ThreadCache {
                 waiting: infos
                     .iter()
                     .any(|i| i.follows == Follows::Keyboard || i.kind == Kind::Call(Call::Pending)),
-                reply: item(infos.iter().rposition(reply)),
+                // Not while it's written.
+                reply: item(infos.iter().rposition(reply)).filter(|_| done),
                 new: false,
                 items: range,
             }
@@ -1748,9 +1769,11 @@ impl Conversation {
     }
 
     /// `rows` as `view` shows them: in quiet mode, a line for each turn
-    /// before the last one, or before the first of the turns `view`'s visit
-    /// keeps whole (`unread`: the first unread message), those that came
-    /// since the user last read marked. Without a view, as one that starts
+    /// before the last one the user started, or before the first of the
+    /// turns `view`'s visit keeps whole (`unread`: the first unread
+    /// message), those that came since the user last read marked. Turns
+    /// another thread started after that one are lines under it, open if
+    /// their reply ends on a question. Without a view, as one that starts
     /// to show the thread would with nothing unread.
     fn quiet_rows(
         &mut self,
@@ -1767,7 +1790,7 @@ impl Conversation {
         let Some(cache) = self.thread_caches.get(thread) else { return rows };
         let mut turns = cache.turns(items, infos);
         let first = |turn: &quiet::Turn| items[turn.items.start].id;
-        let Some(last) = turns.last().map(first) else { return rows };
+        let Some(last) = quiet::page(&turns).map(first) else { return rows };
         let turn_of = |item| turns.iter().rev().map(first).find(|&first| first <= item);
         let mut visit = view.and_then(|view| self.visits.get_mut(view));
         let whole = match &mut visit {
@@ -1775,14 +1798,22 @@ impl Conversation {
             None => last,
         };
         let at = |id: u64| items.partition_point(|k| k.id < id);
-        let new = visit.as_ref().and_then(|visit| visit.new).map(at);
+        let (page, new) = (at(whole), visit.as_ref().and_then(|visit| visit.new).map(at));
         for turn in &mut turns {
-            let came = new.is_some_and(|new| turn.items.start >= new);
+            let under = turn.items.start > page && !turn.own;
+            // A question to the user shows, as one in a card does.
+            turn.waiting |= under && turn.reply.is_some_and(|reply| infos[reply].asks);
+            let came = if under {
+                let last = items[turn.items.end - 1].id;
+                visit.as_ref().is_some_and(|v| v.came_since(last))
+            } else {
+                new.is_some_and(|new| turn.items.start >= new)
+            };
             turn.new = came && visit.as_ref().is_some_and(|v| !v.looked.contains(&first(turn)));
             turn.reply = turn.reply.filter(|_| came);
         }
         let opened = self.thread_ui.get(thread).map(|ui| &ui.open_turns);
-        quiet::rows(rows, turns, at(whole), new, |turn| {
+        quiet::rows(rows, turns, page, new, |turn| {
             opened.is_some_and(|opened| opened.contains(&items[turn.items.start].id))
         })
     }
@@ -4814,10 +4845,14 @@ impl Conversation {
             })
         };
         let (mut rows, infos) = self.rows_with_info(thread, &items);
-        // In quiet mode its turn may be a line: open it.
+        // In quiet mode its turn may be a line: open it. Not the turn that
+        // shows whole, which would stay open once it's a line.
         if self.quiet.is_on(thread) {
             let turns = self.thread_caches.get(thread).map(|c| c.turns(&items, &infos));
-            if let Some(turn) = turns.as_deref().and_then(|t| quiet::earlier_turn(t, at)) {
+            let turns = turns.as_deref().unwrap_or_default();
+            let page = quiet::page(turns).map(|turn| turn.items.start);
+            let turn = quiet::turn_at(turns, at).filter(|turn| Some(turn.items.start) != page);
+            if let Some(turn) = turn {
                 let first = items[turn.items.start].id;
                 self.thread_ui.entry(thread.clone()).or_default().open_turns.insert(first);
                 self.visits.looked_at(thread, first);
@@ -4932,6 +4967,19 @@ fn typed_by_user(sender: Option<&MessageSender>) -> bool {
 /// report) or another Claude session, not the user's own or a plugin's.
 fn incoming(sender: &MessageSender) -> bool {
     sender.reference.starts_with("thread:") || sender.reference.starts_with("session:")
+}
+
+/// Whether `sender` is another thread reporting to one whose parent is
+/// `parent` (a subthread, say): the turn its message starts isn't the user's.
+/// What the parent sends counts as theirs, as do a plugin's messages and an
+/// outside session's. The host goes by whom a thread works for instead
+/// (`reports_to`), which plugins aren't told: a worker started with `--parent
+/// none` has its coordinator's messages as lines.
+fn reports(parent: Option<&ThreadParent>, sender: &MessageSender) -> bool {
+    sender
+        .reference
+        .strip_prefix("thread:")
+        .is_some_and(|from| !matches!(parent, Some(ThreadParent::Thread(parent)) if parent == from))
 }
 
 /// The host says on it whether the window is active (key `active`, `1` or
@@ -5254,7 +5302,7 @@ mod tests {
     use super::*;
 
     fn info(follows: Follows, kind: Kind) -> Info {
-        Info { follows, kind, counts: false, part: quiet::Part::Other }
+        Info { follows, kind, counts: false, part: quiet::Part::Other, asks: false }
     }
 
     /// A short transcript is whole on its first draw; a long one starts
@@ -6008,13 +6056,13 @@ mod tests {
         let key = |rest: &str| format!("{thread}|{rest}");
         assert_eq!(
             shown(&mut conv),
-            ["t:0:2:0:0:0:1::0", "t:3:5:3:0:0:1::0", "q:6:2:0", "6@1", "7@1", "8@1"].map(key)
+            ["t:0:2:0:0:0:1::0:0", "t:3:5:3:0:0:1::0:0", "q:6:2:0", "6@1", "7@1", "8@1"].map(key)
         );
         // An opened turn has its rows under its line.
         conv.thread_ui.entry(thread.to_owned()).or_default().open_turns.insert(3);
         assert_eq!(
             shown(&mut conv)[1..6],
-            ["t:3:5:3:0:0:0::0", "3@1", "4@1", "5@1", "q:6:2:0"].map(key)
+            ["t:3:5:3:0:0:0::0:0", "3@1", "4@1", "5@1", "q:6:2:0"].map(key)
         );
         // A thread with nothing worked out yet.
         assert_eq!(conv.quiet_rows(None, "other", &[], Vec::new(), &[], None), []);
@@ -6039,12 +6087,173 @@ mod tests {
         let key = |rest: &str| format!("{thread}|{rest}");
         assert_eq!(
             shown(&mut conv, Some(4))[..4],
-            ["t:0:2:0:0:0:1::0", "q:3:1:2", "t:3:5:3:0:0:1:4:1", "6@1"].map(key)
+            ["t:0:2:0:0:0:1::0:0", "q:3:1:2", "t:3:5:3:0:0:1:4:1:0", "6@1"].map(key)
         );
         // Read by now, and opened: the line stays there, without its mark.
         conv.visits.get_mut(1).unwrap().looked.insert(3);
         conv.thread_ui.entry(thread.to_owned()).or_default().open_turns.insert(3);
-        assert_eq!(shown(&mut conv, None)[1..4], ["q:3:1:2", "t:3:5:3:0:0:0::0", "3@1"].map(key));
+        assert_eq!(shown(&mut conv, None)[1..4], ["q:3:1:2", "t:3:5:3:0:0:0::0:0", "3@1"].map(key));
+    }
+
+    /// [`three_turns`], the last one a subthread's report (item 6) with the
+    /// agent's reply to it (item 7).
+    fn a_report(thread: &str) -> (Conversation, Vec<ItemKey>) {
+        let (mut conv, items) = three_turns(thread);
+        conv.quiet = quiet::Quiet::everywhere();
+        let part = quiet::Part::Incoming;
+        let report = Info { counts: true, part, ..info(Follows::Nothing, Kind::Other) };
+        conv.cache_mut(thread).live.insert(6, (1, report));
+        let part = quiet::Part::Work;
+        let reply = Info { counts: true, part, ..info(Follows::Nothing, Kind::Other) };
+        conv.cache_mut(thread).live.insert(7, (1, reply));
+        (conv, items)
+    }
+
+    /// What `view` shows of `items` in quiet mode, as row keys.
+    fn quiet_keys(
+        conv: &mut Conversation,
+        view: u64,
+        thread: &str,
+        items: &[ItemKey],
+    ) -> Vec<String> {
+        let (rows, infos) = conv.rows_with_info(thread, items);
+        let rows = conv.quiet_rows(Some(view), thread, items, rows, &infos, None);
+        conv.row_keys_with_info(thread, items, &rows, &infos, false)
+    }
+
+    #[test]
+    fn a_turn_another_thread_starts_is_a_line_under_the_one_that_shows() {
+        let thread = "t-report";
+        let (mut conv, items) = a_report(thread);
+        let key = |rest: &str| format!("{thread}|{rest}");
+        // The user reads the second turn, at the list's end.
+        conv.visits.visit(1, thread, u64::MAX, 0, false);
+        assert_eq!(
+            quiet_keys(&mut conv, 1, thread, &items[..6])[1..],
+            ["q:3:1:0", "3@1", "4@1", "5@1"].map(key)
+        );
+        let visit = conv.visits.get_mut(1).unwrap();
+        (visit.fresh, visit.since) = (false, 6);
+        visit.seen(Some(5), false, true, false);
+        // The report comes, and the agent works on it: nothing above moves.
+        let page = ["t:0:2:0:0:0:1::0:0", "q:3:1:0", "3@1", "4@1", "5@1"].map(key);
+        let now = quiet_keys(&mut conv, 1, thread, &items[..8]);
+        assert_eq!((&now[..5], &now[5..]), (&page[..], &[key("t:6:7:6:0:0:1::1:1")][..]));
+        // Done: its line has how the reply starts.
+        let now = quiet_keys(&mut conv, 1, thread, &items);
+        assert_eq!((&now[..5], &now[5..]), (&page[..], &[key("t:6:8:6:0:0:1:7:1:0")][..]));
+        // Opened, its rows are under it, and it isn't marked.
+        conv.thread_ui.entry(thread.to_owned()).or_default().open_turns.insert(6);
+        conv.visits.looked_at(thread, 6);
+        assert_eq!(
+            quiet_keys(&mut conv, 1, thread, &items)[5..],
+            ["t:6:8:6:0:0:0::0:0", "6@1", "7@1", "8@1"].map(key)
+        );
+    }
+
+    #[test]
+    fn a_thread_opens_on_the_last_turn_the_user_started() {
+        let thread = "t-report-later";
+        let (mut conv, items) = a_report(thread);
+        let key = |rest: &str| format!("{thread}|{rest}");
+        let page = ["t:0:2:0:0:0:1::0:0", "q:3:1:0", "3@1", "4@1", "5@1"].map(key);
+        // Read before: a plain line under the user's turn.
+        conv.visits.visit(1, thread, u64::MAX, 0, false);
+        let now = quiet_keys(&mut conv, 1, thread, &items);
+        assert_eq!((&now[..5], &now[5..]), (&page[..], &[key("t:6:8:6:0:0:1::0:0")][..]));
+        // Its reply unread: marked, with how the reply starts.
+        conv.visits.visit(2, thread, 7, 1, false);
+        let now = quiet_keys(&mut conv, 2, thread, &items);
+        assert_eq!((&now[..5], &now[5..]), (&page[..], &[key("t:6:8:6:0:0:1:7:1:0")][..]));
+        // A reply that ends on a question for the user shows.
+        conv.cache_mut(thread).live.get_mut(&7).unwrap().1.asks = true;
+        assert_eq!(
+            quiet_keys(&mut conv, 1, thread, &items)[5..],
+            ["t:6:8:6:0:0:0::0:0", "6@1", "7@1", "8@1"].map(key)
+        );
+        // In a turn of the user's own above, a question changes nothing.
+        conv.cache_mut(thread).live.get_mut(&7).unwrap().1.asks = false;
+        let asks = Info {
+            asks: true,
+            counts: true,
+            part: quiet::Part::Work,
+            ..info(Follows::Nothing, Kind::Other)
+        };
+        conv.cache_mut(thread).live.insert(1, (1, asks));
+        assert_eq!(quiet_keys(&mut conv, 1, thread, &items)[0], key("t:0:2:0:0:0:1::0:0"));
+    }
+
+    #[test]
+    fn only_another_threads_message_is_a_report() {
+        let from =
+            |reference: &str| MessageSender { reference: reference.into(), name: "x".into() };
+        let parent = ThreadParent::Thread("coordinator".into());
+        assert!(reports(Some(&parent), &from("thread:worker")));
+        assert!(reports(None, &from("thread:worker")));
+        assert!(reports(Some(&ThreadParent::Plugin("x.tasks".into())), &from("thread:worker")));
+        // The thread it works for, a plugin, a session and the user's phone.
+        for theirs in ["thread:coordinator", "plugin:x.tasks", "session:outside", "mobile:d1"] {
+            assert!(!reports(Some(&parent), &from(theirs)), "{theirs}");
+        }
+    }
+
+    #[test]
+    fn a_message_the_user_sends_into_a_report_makes_the_turn_theirs() {
+        let thread = "t-report-steered";
+        let (mut conv, items) = a_report(thread);
+        let key = |rest: &str| format!("{thread}|{rest}");
+        conv.visits.visit(1, thread, u64::MAX, 0, false);
+        // The report alone is a line under the user's last turn.
+        assert_eq!(quiet_keys(&mut conv, 1, thread, &items)[1], key("q:3:1:0"));
+        // They write while the agent works on it: the page is that turn.
+        let theirs = Info { part: quiet::Part::Message, ..info(Follows::Nothing, Kind::Other) };
+        conv.cache_mut(thread).live.insert(7, (1, theirs));
+        conv.visits.get_mut(1).unwrap().sent(7);
+        assert_eq!(
+            quiet_keys(&mut conv, 1, thread, &items)[1..],
+            ["t:3:5:3:0:0:1::0:0", "q:6:2:0", "6@1", "7@1", "8@1"].map(key)
+        );
+    }
+
+    #[test]
+    fn a_report_that_fails_has_a_failed_line_not_a_running_one() {
+        let thread = "t-report-failed";
+        let (mut conv, items) = a_report(thread);
+        let key = |rest: &str| format!("{thread}|{rest}");
+        // An error where its end would be, such as a provider that is down.
+        let error = Info { part: quiet::Part::Error, ..info(Follows::Nothing, Kind::Other) };
+        let cache = conv.cache_mut(thread);
+        cache.live.insert(8, (1, error));
+        let mark = landmarks::Landmark {
+            what: landmarks::What::Failed,
+            title: "Error".into(),
+            detail: String::new(),
+            at: None,
+        };
+        cache.landmarks.insert(8, mark);
+        conv.visits.visit(1, thread, 7, 1, false);
+        assert_eq!(quiet_keys(&mut conv, 1, thread, &items)[5], key("t:6:8:6:0:1:1:7:1:0"));
+        // An error the agent works on after: it runs.
+        let work = Info { part: quiet::Part::Work, ..info(Follows::Nothing, Kind::Other) };
+        conv.cache_mut(thread).live.insert(7, (1, error));
+        conv.cache_mut(thread).live.insert(8, (1, work));
+        assert_eq!(quiet_keys(&mut conv, 1, thread, &items)[5], key("t:6:8:6:0:0:1::1:1"));
+    }
+
+    #[test]
+    fn a_thread_with_no_turn_of_the_users_shows_its_last_turn() {
+        let thread = "t-worker";
+        let (mut conv, items) = three_turns(thread);
+        conv.quiet = quiet::Quiet::everywhere();
+        for id in [0, 3, 6] {
+            conv.cache_mut(thread).live.get_mut(&id).unwrap().1.part = quiet::Part::Incoming;
+        }
+        conv.visits.visit(1, thread, u64::MAX, 0, false);
+        let key = |rest: &str| format!("{thread}|{rest}");
+        assert_eq!(
+            quiet_keys(&mut conv, 1, thread, &items),
+            ["t:0:2:0:0:0:1::0:0", "t:3:5:3:0:0:1::0:0", "q:6:2:0", "6@1", "7@1", "8@1"].map(key)
+        );
     }
 
     #[test]

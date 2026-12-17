@@ -267,6 +267,15 @@ impl Visit {
         self.opened_line = (self.at_end != Some(false)).then_some(first);
     }
 
+    /// Whether item `id` came since the user last read: it was unread as the
+    /// visit started, or came during it.
+    pub fn came_since(&self, id: u64) -> bool {
+        match self.divider {
+            Some(divider) => id >= divider,
+            None => !self.fresh && id >= self.since,
+        }
+    }
+
     /// The divider, unless the lines of the turns that came say it.
     pub fn shown_divider(&self) -> Option<u64> {
         self.divider.filter(|_| self.new.is_none())
@@ -807,6 +816,18 @@ mod tests {
         // Over a reply that came unseen, which is marked.
         assert_eq!((visit.whole_from(40, Some(35), tens), visit.new), (40, Some(30)));
         assert!(!visit.looked.contains(&30));
+    }
+
+    #[test]
+    fn what_was_unread_or_comes_during_a_visit_came_since_the_user_last_read() {
+        // Unread from item 5 as the visit starts.
+        let visit = Visit::start("t", 5, 1);
+        assert_eq!([4, 5, 9].map(|id| visit.came_since(id)), [false, true, true]);
+        // Nothing unread: what comes once its rows are known.
+        let mut visit = Visit::start("t", u64::MAX, 0);
+        assert!(!visit.came_since(9));
+        (visit.fresh, visit.since) = (false, 8);
+        assert_eq!([7, 8].map(|id| visit.came_since(id)), [false, true]);
     }
 
     #[test]
