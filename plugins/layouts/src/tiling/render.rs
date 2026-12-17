@@ -235,7 +235,7 @@ fn header_controls_min_w(
     mark: Mark<'_>,
     cx: &Ctx,
     pane_w: Option<f32>,
-    cramped: bool,
+    tools_w: f32,
     finished: bool,
 ) -> f32 {
     let marked = match mark {
@@ -243,10 +243,10 @@ fn header_controls_min_w(
         Mark::ThisDevice => true,
         Mark::Computer(server) => cx.computers().server(server).is_some(),
     };
-    remote_header_min_w(marked, pane_w, cramped, finished)
+    remote_header_min_w(marked, pane_w, tools_w, finished)
 }
 
-fn remote_header_min_w(paired: bool, pane_w: Option<f32>, cramped: bool, finished: bool) -> f32 {
+fn remote_header_min_w(paired: bool, pane_w: Option<f32>, tools_w: f32, finished: bool) -> f32 {
     if !paired {
         return CONVERSATION_CONTROLS_MIN_W;
     }
@@ -254,7 +254,6 @@ fn remote_header_min_w(paired: bool, pane_w: Option<f32>, cramped: bool, finishe
     let Some(pane_w) = pane_w else {
         return desired;
     };
-    let tools_w = if cramped { 36. } else { 116. };
     let finished_w = if finished { 88. } else { 0. };
     // Keep room for left/right padding, gap, right-side pane tools, optional
     // Finished pill, and at least 60px for the truncated title.
@@ -467,7 +466,9 @@ impl Tiling {
             dragging: None,
             workspace,
         };
-        let cards = self.drag_cards(&cx, width, height);
+        let cards_h =
+            if self.minimised.is_empty() { height } else { (height - MINIMISED_BAR_H).max(0.) };
+        let cards = self.drag_cards(&cx, width, cards_h);
         if self.ghost.is_none()
             && let Some(pane) = self.focus_mode_pane().and_then(|id| self.root.pane(id))
         {
@@ -551,8 +552,7 @@ impl Tiling {
         // Half the gap around the layout, and half around each pane. The
         // directional focus rim goes after the panes so it paints cleanly over
         // the focused island's perimeter.
-        let el = div()
-            .size_full()
+        let tiles = div()
             .relative()
             .p(ISLAND_GAP / 2.)
             .child(self.tile(tree, titlebar, true, &cx))
@@ -562,6 +562,15 @@ impl Tiling {
             .when_some(zones, |d, zones| {
                 d.child(div().absolute().inset(0.).p(ISLAND_GAP / 2.).child(zones))
             });
+        let el = if self.minimised.is_empty() {
+            tiles.size_full()
+        } else {
+            div()
+                .size_full()
+                .flex_col()
+                .child(tiles.flex_1().min_h_0().w_full())
+                .child(self.minimised_bar(&cx))
+        };
         (el, cards, cx.threads.into_inner())
     }
 
@@ -1049,7 +1058,14 @@ impl Tiling {
                             0.
                         } else {
                             let mark = cx.mark(&pane.show);
-                            header_controls_min_w(mark, cx, cx.width(id), cx.cramped(id), finished)
+                            let tools_w = if cx.cramped(id) {
+                                36.
+                            } else if self.can_minimise(id) {
+                                142.
+                            } else {
+                                116.
+                            };
+                            header_controls_min_w(mark, cx, cx.width(id), tools_w, finished)
                         })
                         .min_h(height)
                         .flex_row()
@@ -1216,6 +1232,7 @@ impl Tiling {
         // Fixed panels (the sidebar…) are often narrow and rarely split: their
         // split buttons are in the menu their title opens, so the header fits.
         let splits = !pane.is_fixed() && !cx.cramped(id);
+        let can_minimise = self.can_minimise(id) && !cx.cramped(id);
         div()
             .flex_none()
             .flex_row()
@@ -1245,6 +1262,17 @@ impl Tiling {
                             hal_sdk::util::pretty_keys("cmd-shift-f")
                         ))
                         .on_click(action("tile-focus-mode", id)),
+                )
+            })
+            .when(can_minimise, |d| {
+                d.child(
+                    icon_button(MINIMISE_ICON)
+                        .flex_none()
+                        .tooltip(format!(
+                            "Minimise pane ({})",
+                            hal_sdk::util::pretty_keys("cmd-shift-m")
+                        ))
+                        .on_click(action("tile-minimise", id)),
                 )
             })
             .when(cx.panes > 1, |d| {
@@ -1319,6 +1347,9 @@ impl Tiling {
         menu = menu
             .child(item("Split right", action("tile-split-right", id)))
             .child(item("Split down", action("tile-split-down", id)));
+        if self.can_minimise(id) {
+            menu = menu.child(item("Minimise pane", action("tile-minimise", id)));
+        }
         if pane.show != SIDEBAR {
             // The workspaces' (`crate::workspaces`): it lists where to.
             menu = menu.child(item("Move to another workspace…", action("ws-move-pane", id)));
@@ -1630,19 +1661,19 @@ mod tests {
 
     #[test]
     fn remote_header_reserves_badge_room_and_clamps_on_narrow_panes() {
-        let wide = remote_header_min_w(true, Some(520.), false, false);
+        let wide = remote_header_min_w(true, Some(520.), 142., false);
         assert_eq!(wide, CONVERSATION_CONTROLS_MIN_W + hal_sdk::remote::COMPUTER_MARK_SIZE + 8.);
         // Narrow pane clamps down so pane tools and truncated title keep room.
-        let narrow = remote_header_min_w(true, Some(250.), false, false);
+        let narrow = remote_header_min_w(true, Some(250.), 142., false);
         assert!(narrow >= CONVERSATION_CONTROLS_MIN_W);
         assert!(narrow < wide);
         // Finished badge leaves room for itself too.
-        let with_finished = remote_header_min_w(true, Some(360.), false, true);
-        let without_finished = remote_header_min_w(true, Some(360.), false, false);
+        let with_finished = remote_header_min_w(true, Some(360.), 142., true);
+        let without_finished = remote_header_min_w(true, Some(360.), 142., false);
         assert!(with_finished <= without_finished);
         // Unknown server falls back to local controls minimum.
         assert_eq!(
-            remote_header_min_w(false, Some(520.), false, false),
+            remote_header_min_w(false, Some(520.), 116., false),
             CONVERSATION_CONTROLS_MIN_W
         );
     }

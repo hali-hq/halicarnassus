@@ -93,6 +93,10 @@ impl Tiling {
                 self.scroll_current_tab_into_view(id);
                 return true;
             }
+            if let Some(id) = self.reveal_minimised(reference) {
+                self.scroll_current_tab_into_view(id);
+                return true;
+            }
             if reference == SIDEBAR {
                 self.dock_sidebar();
                 return true;
@@ -106,9 +110,10 @@ impl Tiling {
             self.focus(id);
             return changed;
         }
-        // A tab behind another in its pane: brought to the front.
+        // A tab behind another in its pane, or in a minimised pane: brought to the front.
         if placement == Placement::Auto
-            && let Some(id) = self.reveal_hidden_tab(reference)
+            && let Some(id) =
+                self.reveal_hidden_tab(reference).or_else(|| self.reveal_minimised(reference))
         {
             self.scroll_current_tab_into_view(id);
             return true;
@@ -177,10 +182,7 @@ impl Tiling {
         presence: impl Fn(&str) -> host::Existence,
         dropped: &mut Vec<String>,
     ) -> bool {
-        let needs_repair = self.pane_ids().into_iter().any(|id| {
-            let Some(p) = self.root.pane(id) else {
-                return false;
-            };
+        let pane_broken = |p: &Pane| {
             let ref_broken = |show: &str, allow_empty: bool| {
                 if hal_sdk::is_remote(show) && matches!(presence(show), host::Existence::Forgotten)
                 {
@@ -198,11 +200,11 @@ impl Tiling {
                     !local_exists(tid)
                 }
             };
-            if ref_broken(&p.show, false) {
-                return true;
-            }
-            p.tabs.iter().any(|tab| ref_broken(&tab.show, true))
-        });
+            ref_broken(&p.show, false) || p.tabs.iter().any(|tab| ref_broken(&tab.show, true))
+        };
+        let needs_repair =
+            self.pane_ids().into_iter().any(|id| self.root.pane(id).is_some_and(&pane_broken))
+                || self.minimised.iter().any(|m| pane_broken(&m.pane));
         if !needs_repair {
             return false;
         }
@@ -222,6 +224,9 @@ impl Tiling {
             if let Some(p) = self.root.pane_mut(id) {
                 changed |= p.move_references(moved);
             }
+        }
+        for m in &mut self.minimised {
+            changed |= m.pane.move_references(moved);
         }
         changed
     }
@@ -264,6 +269,33 @@ impl Tiling {
                 );
             }
         }
+        // Minimised panes: drop gone hidden tabs; if the shown tab is gone,
+        // close it or drop the minimised pane if it was the last tab.
+        let mut kept_minimised = Vec::with_capacity(self.minimised.len());
+        for mut m in std::mem::take(&mut self.minimised) {
+            changed |= m.pane.drop_hidden_tabs(
+                |show| {
+                    show.strip_prefix("thread:").is_none_or(|t| t.is_empty() || !gone(t))
+                        && !forgotten_panel(show)
+                },
+                dropped,
+            );
+            let shown_gone = m.pane.show.strip_prefix("thread:").is_some_and(gone)
+                || forgotten_panel(&m.pane.show);
+            if shown_gone {
+                changed = true;
+                dropped.push(m.pane.show.clone());
+                dropped.extend(m.pane.back.iter().chain(&m.pane.forward).cloned());
+                if m.pane.tab_count() > 1 {
+                    let at = m.pane.current_tab();
+                    m.pane.close_tab(at);
+                    kept_minimised.push(m);
+                }
+            } else {
+                kept_minimised.push(m);
+            }
+        }
+        self.minimised = kept_minimised;
         // A pane showing one shows its picker instead.
         for id in self.pane_ids() {
             if let Some(p) = self.root.pane_mut(id)
@@ -506,6 +538,7 @@ impl Tiling {
         if self.root.pane(here).is_none_or(|p| !p.is_fixed() || p.show == SIDEBAR)
             || self.showing(reference).is_some()
             || self.hidden_tab_showing(reference).is_some()
+            || self.minimised_tab_showing(reference).is_some()
         {
             return false;
         }
@@ -673,6 +706,13 @@ impl Tiling {
             return Ok(id);
         }
         let Some(target) = pane else {
+            if how == How::Auto
+                && self.showing(reference).is_none()
+                && self.hidden_tab_showing(reference).is_none()
+                && let Some((id, _)) = self.minimised_tab_showing(reference)
+            {
+                return self.put_in_minimised(id, reference, How::Auto).ok_or_else(gone);
+            }
             let placement = match how {
                 How::Tab => match self.target_pane() {
                     Some(id) => {
@@ -693,6 +733,25 @@ impl Tiling {
             // those that show it.
             return self.showing(reference).ok_or_else(gone);
         };
+        if self.root.pane(target).is_none() {
+            if !self.has_pane(target) {
+                return Err(format!("There's no pane-{target} here."));
+            }
+            if how == How::Beside {
+                let beside = self
+                    .minimised_anchor_neighbour(target)
+                    .or_else(|| self.target_pane())
+                    .unwrap_or_else(|| self.focused());
+                let pane = Pane::new(self.next_id, reference);
+                self.next_id += 1;
+                let id = pane.id;
+                if !self.add_beside(beside, pane, self.longer_side(beside), false) {
+                    return Err(gone());
+                }
+                return Ok(id);
+            }
+            return self.put_in_minimised(target, reference, how).ok_or_else(gone);
+        }
         let Some(p) = self.root.pane(target) else {
             return Err(format!("There's no pane-{target} here."));
         };
@@ -741,7 +800,10 @@ impl Tiling {
     /// if nothing shows `old` it opens beside. Returns whether the tree
     /// changed.
     pub fn show_instead(&mut self, old: &str, new: &str) -> bool {
-        if self.showing(new).is_some() || self.hidden_tab_showing(new).is_some() {
+        if self.showing(new).is_some()
+            || self.hidden_tab_showing(new).is_some()
+            || self.minimised_tab_showing(new).is_some()
+        {
             return self.open(new, Placement::Auto);
         }
         let Some(id) = self.showing(old) else { return self.open(new, Placement::Beside) };
@@ -751,12 +813,16 @@ impl Tiling {
         true
     }
 
-    /// Replace `old` with `new` inside `pane` (active tab or hidden tab)
-    /// without switching tabs or stealing focus. Returns `Some(true)` if the
-    /// active tab was replaced, `Some(false)` if a hidden tab was replaced, or
-    /// `None` if `pane` doesn't exist or doesn't show `old`.
+    /// Replace `old` with `new` inside `pane` (active tab or hidden tab,
+    /// visible or minimised) without switching tabs or stealing focus. Returns
+    /// `Some(true)` if the active tab was replaced, `Some(false)` if a hidden
+    /// tab was replaced, or `None` if `pane` doesn't exist or doesn't show
+    /// `old`.
     pub fn replace_in_pane_tree(&mut self, pane: u32, old: &str, new: &str) -> Option<bool> {
-        self.root.pane_mut(pane)?.replace_tab_reference(old, new)
+        if let Some(p) = self.root.pane_mut(pane) {
+            return p.replace_tab_reference(old, new);
+        }
+        self.minimised.iter_mut().find(|m| m.pane.id == pane)?.pane.replace_tab_reference(old, new)
     }
 
     /// `preview-in-tab` (the Files panel's click): show `new` in the tab
@@ -867,7 +933,7 @@ impl Tiling {
     /// Stop showing `reference` (a `close` request): close the panes that
     /// show it, but never the last one. Returns whether any closed.
     pub fn close_reference(&mut self, reference: &str) -> bool {
-        let mut closed = false;
+        let mut closed = self.close_minimised_reference(reference);
         for id in self.pane_ids() {
             closed |= self.close_tabs_showing(id, reference);
             if self.root.pane(id).is_some_and(|p| p.show == reference) && self.pane_count() > 1 {
@@ -884,7 +950,7 @@ impl Tiling {
     /// closed.
     pub fn close_thread(&mut self, thread: &str) -> bool {
         let reference = Ref::thread(thread).as_string();
-        let mut closed = false;
+        let mut closed = self.close_minimised_reference(&reference);
         for id in self.pane_ids() {
             closed |= self.close_tabs_showing(id, &reference);
             let others = self
@@ -904,7 +970,7 @@ impl Tiling {
     /// Returns whether any did.
     pub fn blank_thread(&mut self, thread: &str) -> bool {
         let reference = Ref::thread(thread).as_string();
-        let mut changed = false;
+        let mut changed = self.close_minimised_reference(&reference);
         for id in self.pane_ids() {
             if let Some(p) = self.root.pane_mut(id)
                 && p.show == reference
@@ -916,15 +982,16 @@ impl Tiling {
         changed
     }
 
-    /// Focus the pane showing `reference`, bringing its tab to the front.
-    /// Returns its pane and whether the selected pane or tab changed.
+    /// Focus the pane showing `reference`, bringing its tab to the front
+    /// (restoring a minimised pane if needed). Returns its pane and whether
+    /// the selected pane or tab changed.
     pub(crate) fn bring_forward(&mut self, reference: &str) -> Option<(u32, bool)> {
         if let Some(id) = self.showing(reference) {
             let changed = self.focused != id;
             self.focus(id);
             return Some((id, changed));
         }
-        self.reveal_hidden_tab(reference).map(|id| {
+        self.reveal_hidden_tab(reference).or_else(|| self.reveal_minimised(reference)).map(|id| {
             self.scroll_current_tab_into_view(id);
             (id, true)
         })

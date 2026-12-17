@@ -222,6 +222,11 @@ impl Tiling {
     /// Add the unshown child beside the ancestor's tabs, even if the selected
     /// tab in this pane is a picker.
     pub(crate) fn tab_with_ancestor(&mut self, pane: u32, reference: &str) -> Option<u32> {
+        let pane = if self.root.pane(pane).is_none() {
+            self.restore_minimised_pane(pane, None)?
+        } else {
+            pane
+        };
         self.root.pane_mut(pane)?.add_tab(reference);
         self.focus(pane);
         self.scroll_current_tab_into_view(pane);

@@ -7,6 +7,7 @@ mod drag;
 mod focus;
 mod focus_mode;
 mod ghost;
+mod minimised;
 mod open;
 mod persist;
 mod picker;

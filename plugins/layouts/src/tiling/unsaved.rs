@@ -59,6 +59,11 @@ fn edits(id: &str, path: &str) -> bool {
     id == path || Ref::file_location(id).0 == path
 }
 
+/// Whether tab reference `show` edits file `path`.
+pub(super) fn edits_path(show: &str, path: &str) -> bool {
+    file_id(show).is_some_and(|id| edits(&id, path))
+}
+
 /// Ask the viewer to `save` or `discard` `path`'s changes.
 fn ask_viewer(method: &str, path: &str) {
     #[cfg(not(test))]
@@ -91,6 +96,25 @@ pub(super) enum Phase {
 }
 
 impl Tiling {
+    /// Whether another tab in this workspace (visible or minimised) or in
+    /// another workspace (`elsewhere`) edits the same unsaved file as
+    /// `(pane, ix)` showing `show`.
+    pub(super) fn other_tab_edits_same_draft(&self, pane: u32, ix: usize, path: &str) -> bool {
+        let mut others: Vec<String> = Vec::new();
+        for id in self.pane_ids() {
+            let Some(p) = self.root.pane(id) else { continue };
+            let shows = p.tab_shows().into_iter().enumerate();
+            others.extend(shows.filter(|(i, _)| (id, *i) != (pane, ix)).map(|(_, s)| s.to_owned()));
+        }
+        for m in &self.minimised {
+            let shows = m.pane.tab_shows().into_iter().enumerate();
+            others.extend(
+                shows.filter(|(i, _)| (m.pane.id, *i) != (pane, ix)).map(|(_, s)| s.to_owned()),
+            );
+        }
+        others.iter().chain(&self.elsewhere).filter_map(|s| file_id(s)).any(|id| edits(&id, path))
+    }
+
     /// Closing tab `ix` of `pane` would close the last tab of a file with
     /// unsaved changes: ask instead, and return true.
     pub(super) fn asks_unsaved(&mut self, pane: u32, ix: usize) -> bool {
@@ -100,14 +124,7 @@ impl Tiling {
             return false;
         };
         let Some((path, _)) = draft_of(&show) else { return false };
-        let mut others: Vec<String> = Vec::new();
-        for id in self.pane_ids() {
-            let Some(p) = self.root.pane(id) else { continue };
-            let shows = p.tab_shows().into_iter().enumerate();
-            others.extend(shows.filter(|(i, _)| (id, *i) != (pane, ix)).map(|(_, s)| s.to_owned()));
-        }
-        let shown = others.iter().chain(&self.elsewhere).filter_map(|s| file_id(s));
-        if shown.into_iter().any(|id| edits(&id, &path)) {
+        if self.other_tab_edits_same_draft(pane, ix, &path) {
             return false;
         }
         self.menu = None;
@@ -145,6 +162,9 @@ impl Tiling {
         for id in self.pane_ids() {
             let Some(p) = self.root.pane(id) else { continue };
             shown.extend(p.tab_shows().into_iter().map(str::to_owned));
+        }
+        for m in &self.minimised {
+            shown.extend(m.pane.tab_shows().into_iter().map(str::to_owned));
         }
         let kept: BTreeSet<String> =
             shown.into_iter().filter(|s| self.kept.contains(s) || has_draft(s)).collect();

@@ -46,6 +46,7 @@ mod focus_mode;
 pub(crate) use focus_mode::{CONVERSATION_WIDTH, read_conversation_width};
 mod ghost;
 mod hand_over;
+mod minimised;
 mod open;
 mod persist;
 mod picker;
@@ -63,11 +64,21 @@ mod unsaved;
 pub use self::ghost::{GHOST_INPUT, Landed};
 pub(crate) use self::open::project_holding;
 use self::{
-    drag::*, focus::*, ghost::*, picker::*, render::*, resize::*, tabs::*, tree::*, undo::History,
+    drag::*,
+    focus::*,
+    ghost::*,
+    minimised::*,
+    picker::*,
+    render::*,
+    resize::*,
+    tabs::*,
+    tree::*,
+    undo::{Closed, History},
 };
 pub use self::{
     drag::{DRAG_DRAWN, DRAG_PREFIXES, DRAG_WATCH, GLIDE_PREFIX, REF_DRAWN, REF_HOVER},
     focus::Dir,
+    minimised::{MINIMISE_ICON, MINIMISE_ICON_SVG, MinimisedPane},
     open::after_replace_in_pane,
     picker::{clear_file_search, is_launcher},
     presets::Preset,
@@ -629,6 +640,8 @@ pub struct Tiling {
     /// Tabs edited since they were shown (`unsaved`): the Files pane's
     /// next click doesn't take their place, even once saved.
     kept: BTreeSet<String>,
+    /// Panes minimised into the workspace's bottom bar (see `minimised`).
+    minimised: Vec<MinimisedPane>,
     /// The last pane added, with the tree's shape just before and just after:
     /// closing it while the tree still looks like `after` (nothing resized,
     /// moved or added since) puts every split's sizes back as in `before`.
@@ -668,7 +681,7 @@ enum Node {
 
 /// A tree with only which panes sit where: each split's direction and its
 /// children in order, without sizes or ids.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 enum Arrangement {
     Pane(u32),
     Split(Axis, Vec<Arrangement>),
@@ -724,6 +737,7 @@ impl Tiling {
             sidebar_share: None,
             focus_mode: false,
             kept: BTreeSet::new(),
+            minimised: Vec::new(),
             added: None,
             resize: None,
             elsewhere: Vec::new(),
@@ -768,14 +782,27 @@ impl Tiling {
         self.base = base;
         let mut ids = Vec::new();
         self.root.all_ids(&mut ids);
+        for m in &self.minimised {
+            ids.push(m.pane.id);
+        }
         if ids.iter().all(|id| *id > base && *id < base + span) {
-            self.next_id = self.next_id.clamp(self.root.max_id() + 1, base + span);
+            let max_id =
+                self.minimised.iter().map(|m| m.pane.id).fold(self.root.max_id(), u32::max);
+            self.next_id = self.next_id.clamp(max_id + 1, base + span);
             return;
         }
         let map: Vec<(u32, u32)> =
             ids.iter().enumerate().map(|(ix, old)| (*old, base + 1 + ix as u32)).collect();
         let new = |old: u32| map.iter().find(|(o, _)| *o == old).map_or(old, |(_, n)| *n);
         self.root.renumber(&new);
+        for m in &mut self.minimised {
+            m.pane.id = new(m.pane.id);
+            m.before = None;
+            m.after = None;
+            if let Some(anchor) = &mut m.anchor {
+                anchor.neighbour = new(anchor.neighbour);
+            }
+        }
         self.focused = new(self.focused);
         for id in &mut self.recent {
             *id = new(*id);
@@ -809,9 +836,9 @@ impl Tiling {
         !self.focus_mode && self.showing(SIDEBAR).is_some()
     }
 
-    /// Whether pane `pane` is in this tree.
+    /// Whether pane `pane` is in this tree (visible or minimised).
     pub fn has_pane(&self, pane: u32) -> bool {
-        self.root.pane(pane).is_some()
+        self.root.pane(pane).is_some() || self.minimised.iter().any(|m| m.pane.id == pane)
     }
 
     /// Every pane, in reading order.
@@ -854,6 +881,18 @@ impl Tiling {
                 out.push(show.to_owned());
             }
         }
+        for m in &self.minimised {
+            for show in m.pane.tab_shows() {
+                if show.is_empty()
+                    || show == "thread:"
+                    || show == SIDEBAR
+                    || out.iter().any(|r| r == show)
+                {
+                    continue;
+                }
+                out.push(show.to_owned());
+            }
+        }
         out
     }
 
@@ -870,6 +909,13 @@ impl Tiling {
                 }
             }
         }
+        for m in &self.minimised {
+            for show in m.pane.history_shows() {
+                if !show.is_empty() && !out.iter().any(|r| r == show) {
+                    out.push(show.to_owned());
+                }
+            }
+        }
         out
     }
 
@@ -880,6 +926,7 @@ impl Tiling {
     /// (`crate::membership`).
     pub fn visit_references(&self, visit: &mut impl FnMut(&str) -> bool) -> bool {
         self.root.visit_references(visit)
+            && self.minimised.iter().all(|m| m.pane.visit_references(visit))
     }
 
     /// Every reference pane `pane` holds, in its tabs and their Back and
@@ -941,8 +988,11 @@ impl Tiling {
         self.showing(reference)
     }
 
-    /// The pane containing this reference, including a tab behind another.
+    /// The pane containing this reference, including a tab behind another or a
+    /// minimised pane.
     pub fn pane_of_tab(&self, reference: &str) -> Option<u32> {
-        self.showing(reference).or_else(|| self.hidden_tab_showing(reference).map(|(id, _)| id))
+        self.showing(reference)
+            .or_else(|| self.hidden_tab_showing(reference).map(|(id, _)| id))
+            .or_else(|| self.minimised_tab_showing(reference).map(|(id, _)| id))
     }
 }

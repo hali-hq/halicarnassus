@@ -757,6 +757,20 @@ impl Workspaces {
                     out.push(format!("{lead}  {}{named}{behind}", shown_as(&catalog, show)));
                 }
             }
+            for entry in ws.tiling.minimised_panes() {
+                let pane = &entry.pane;
+                let slot = format!("pane-{}", pane.id);
+                for (t, (show, name)) in
+                    pane.tab_shows().into_iter().zip(pane.tab_names()).enumerate()
+                {
+                    let lead =
+                        if t == 0 { format!("     {slot}") } else { " ".repeat(5 + slot.len()) };
+                    let state =
+                        if t == pane.current_tab() { "  (minimised)" } else { "  (minimised tab)" };
+                    let named = name.map(|n| format!("  (tab named “{n}”)")).unwrap_or_default();
+                    out.push(format!("{lead}  {}{named}{state}", shown_as(&catalog, show)));
+                }
+            }
         }
         out.join("\n")
     }

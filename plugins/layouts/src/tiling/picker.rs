@@ -401,6 +401,13 @@ impl Tiling {
                 }
             }
         }
+        for m in &self.minimised {
+            for show in m.pane.tab_shows() {
+                if !show.is_empty() && show != "thread:" && !out.iter().any(|r| r == show) {
+                    out.push(show.to_owned());
+                }
+            }
+        }
         out
     }
 

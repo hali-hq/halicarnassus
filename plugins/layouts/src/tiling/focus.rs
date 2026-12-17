@@ -260,6 +260,12 @@ impl Tiling {
     /// went there; what it shows becomes the active thread if it's one
     /// (`hal open --focus`).
     pub fn focus_on(&mut self, pane: u32) {
+        let pane = if self.root.pane(pane).is_none() {
+            let Some(id) = self.restore_minimised_pane(pane, None) else { return };
+            id
+        } else {
+            pane
+        };
         let Some(show) = self.root.pane(pane).map(|p| p.show.clone()) else { return };
         self.focus(pane);
         self.after_tab_change(pane, &show);

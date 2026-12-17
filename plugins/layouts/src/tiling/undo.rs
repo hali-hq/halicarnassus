@@ -26,6 +26,8 @@ pub(super) enum Closed {
     /// left: while the panes are still arranged so, ⌘Z puts the tree back
     /// as it was, sizes and all.
     Pane { pane: Pane, before: Tile, after: Arrangement },
+    /// A pane closed from the minimised bar, with its remembered split anchor.
+    Minimised { pane: Pane, anchor: Option<Anchor> },
     /// One of a pane's tabs, its place in the strip, and whether it was the
     /// one shown.
     Tab { pane: u32, ix: usize, shown: bool, tab: Tab },
@@ -43,7 +45,7 @@ pub(super) enum Reopened {
 }
 
 impl History {
-    fn push(&mut self, closed: Closed) {
+    pub(super) fn push(&mut self, closed: Closed) {
         self.undo.push(closed);
         if self.undo.len() > MAX_UNDO {
             self.undo.remove(0);
@@ -100,6 +102,10 @@ impl Tiling {
                 let id = self.put_back(pane, before, &after);
                 (id, Reopened::Pane(id))
             }
+            Closed::Minimised { pane, anchor } => {
+                let id = self.put_back_minimised(pane, None, None, anchor);
+                (id, Reopened::Pane(id))
+            }
             Closed::Tab { pane, ix, shown, tab } => match self.root.pane_mut(pane) {
                 Some(p) => {
                     let show = tab.show.clone();
@@ -142,7 +148,7 @@ impl Tiling {
             return pane.id;
         }
         let id = pane.id;
-        match before.neighbour(old).filter(|(n, ..)| self.has_pane(*n)) {
+        match before.neighbour(old).filter(|(n, ..)| self.root.pane(*n).is_some()) {
             // It's in the tree, so the pane goes in.
             Some((neighbour, axis, first)) => {
                 self.add_beside(neighbour, pane, axis, first);
@@ -154,7 +160,7 @@ impl Tiling {
 
     /// Add `pane` after the pane commands act on, along its longer side.
     /// Returns its id, if it went in.
-    fn put_beside_command_pane(&mut self, pane: Pane) -> Option<u32> {
+    pub(super) fn put_beside_command_pane(&mut self, pane: Pane) -> Option<u32> {
         let target = self.command_pane();
         let id = pane.id;
         self.add_beside(target, pane, self.longer_side(target), false).then_some(id)
@@ -220,7 +226,7 @@ impl Tiling {
 impl Tile {
     /// Put `current`'s panes in place of this tree's ones with the same ids,
     /// and `closed` in its own place.
-    fn refill(&mut self, current: &Tile, closed: &Pane) {
+    pub(super) fn refill(&mut self, current: &Tile, closed: &Pane) {
         match self {
             Tile::Pane(p) if p.id == closed.id => *p = closed.clone(),
             Tile::Pane(p) => {
@@ -237,7 +243,7 @@ impl Tile {
     /// The pane right next to pane `pane` in its split, the axis of that
     /// split, and whether `pane` comes before it: for [`Tile::insert`] to put
     /// `pane` back there.
-    fn neighbour(&self, pane: u32) -> Option<(u32, Axis, bool)> {
+    pub(super) fn neighbour(&self, pane: u32) -> Option<(u32, Axis, bool)> {
         let Tile::Split { axis, children, .. } = self else {
             return None;
         };

@@ -3,6 +3,7 @@
 One line per closed day, newest first. Open the day file for detail. How these files are
 kept is described in `AGENTS.md`.
 
+- [2026-12-16](2026-12-16.md): Sidebar archive scoped to workspace project tags; auto-archive spares threads open in hidden tabs and off-screen workspaces.
 - [2026-12-15](2026-12-15.md): File editing up to 500 MB and 64 KiB lines (#697, #704); Pi
   follow-ups (#692–#694); long-context price tiers (#689); plugin icons on phones (#687);
   Usage/picker fixes (#698–#700); pre-compiled Metal shaders; background remote tabs; v0.4.6;

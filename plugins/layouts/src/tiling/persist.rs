@@ -162,6 +162,50 @@ impl TabName {
     }
 }
 
+impl Persist for Anchor {
+    fn to_json(&self) -> Value {
+        let mut map = std::collections::BTreeMap::new();
+        map.insert("neighbour".into(), self.neighbour.to_json());
+        let axis = if self.axis == Axis::Horizontal { "horizontal" } else { "vertical" };
+        map.insert("axis".into(), Value::String(axis.into()));
+        map.insert("before".into(), self.before.to_json());
+        Value::Object(map)
+    }
+
+    fn from_json(value: &Value) -> Option<Self> {
+        let neighbour = value.get("neighbour").and_then(u32::from_json)?;
+        let axis = match value.get("axis")?.as_str()? {
+            "horizontal" => Axis::Horizontal,
+            "vertical" => Axis::Vertical,
+            _ => return None,
+        };
+        let before = value.get("before").and_then(bool::from_json)?;
+        Some(Anchor { neighbour, axis, before })
+    }
+}
+
+impl Persist for MinimisedPane {
+    fn to_json(&self) -> Value {
+        let mut map = std::collections::BTreeMap::new();
+        map.insert("pane".into(), Tile::Pane(self.pane.clone()).to_json());
+        if let Some(anchor) = self.anchor {
+            map.insert("anchor".into(), anchor.to_json());
+        }
+        Value::Object(map)
+    }
+
+    fn from_json(value: &Value) -> Option<Self> {
+        let Tile::Pane(pane) = Tile::from_json(value.get("pane")?)? else {
+            return None;
+        };
+        if pane.holds_sidebar() {
+            return None;
+        }
+        let anchor = value.get("anchor").and_then(Anchor::from_json);
+        Some(MinimisedPane { pane, before: None, after: None, anchor })
+    }
+}
+
 impl Persist for Tiling {
     fn to_json(&self) -> Value {
         let mut map = std::collections::BTreeMap::new();
@@ -174,6 +218,9 @@ impl Persist for Tiling {
         }
         if !self.kept.is_empty() {
             map.insert("kept".into(), self.kept.to_json());
+        }
+        if !self.minimised.is_empty() {
+            map.insert("minimised".into(), self.minimised.to_json());
         }
         // Kept so a closed pane's id isn't given to a new one after a restart:
         // plugins key a pane's state by its slot (`pane-<id>`).
@@ -192,13 +239,22 @@ impl Persist for Tiling {
         if ids.len() != count {
             return None;
         }
+        let mut seen: BTreeSet<u32> = ids.into_iter().collect();
+        let minimised: Vec<MinimisedPane> = value
+            .get("minimised")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(MinimisedPane::from_json)
+                    .filter(|m| seen.insert(m.pane.id))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let max_id = minimised.iter().map(|m| m.pane.id).fold(root.max_id(), u32::max);
         let focused = value.get("focused").and_then(u32::from_json).unwrap_or(0);
         Some(Tiling {
-            next_id: value
-                .get("next_id")
-                .and_then(u32::from_json)
-                .unwrap_or(0)
-                .max(root.max_id() + 1),
+            next_id: value.get("next_id").and_then(u32::from_json).unwrap_or(0).max(max_id + 1),
             // The workspace sets it (`rebase`); trees from before workspaces start at 0.
             base: 0,
             project: None,
@@ -228,6 +284,7 @@ impl Persist for Tiling {
             sidebar_share: value.get("sidebar_share").and_then(f32::from_json),
             focus_mode: value.get("focus_mode").and_then(bool::from_json).unwrap_or(false),
             kept: value.get("kept").and_then(BTreeSet::from_json).unwrap_or_default(),
+            minimised,
             added: None,
             resize: None,
             elsewhere: Vec::new(),

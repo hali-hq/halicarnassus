@@ -308,6 +308,9 @@ impl Tiling {
                 true
             }
             ("tile-focus-mode", Some(id)) => self.enter_focus_mode(id),
+            ("tile-minimise", Some(id)) => self.minimise(id),
+            ("tile-restore", Some(id)) => self.restore_minimised(id),
+            ("tile-minimised-close", Some(id)) => self.close_minimised(id),
             ("tile-exit-focus-mode", _) => {
                 if !self.in_focus_mode() {
                     return false;

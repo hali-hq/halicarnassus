@@ -430,7 +430,7 @@ impl Tiling {
     /// Whether pane `pane` is the only one here besides the sidebar: moving
     /// it away leaves nothing.
     pub fn is_last_pane(&self, pane: u32) -> bool {
-        self.panes().iter().all(|p| p.id == pane || p.show == SIDEBAR)
+        self.minimised.is_empty() && self.panes().iter().all(|p| p.id == pane || p.show == SIDEBAR)
     }
 
     /// The one pane here besides the sidebar, if it shows nothing yet (a new
@@ -483,6 +483,11 @@ impl Tiling {
     /// Pane `pane` went to another workspace: it goes from here, as if
     /// closed (nothing for ⌘Z to reopen: it's still open, there).
     pub fn remove_moved(&mut self, pane: u32) {
+        if self.panes().iter().all(|p| p.id == pane || p.show == SIDEBAR)
+            && let Some(last) = self.minimised.last().map(|m| m.pane.id)
+        {
+            self.restore_minimised_pane(last, None);
+        }
         self.close(pane);
     }
 

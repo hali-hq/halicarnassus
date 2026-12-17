@@ -819,6 +819,16 @@ impl Plugin for Layouts {
             .viewer(tiling::PICKER_KIND, tiling::PICKER_PANEL)
             .command("toggle-sidebar", "Toggle sidebar", Some("cmd-b"))
             .command("focus-mode", FOCUS_MODE_TITLE, Some("cmd-shift-f"))
+            .command("minimise-pane", "Pane: Minimise", Some("cmd-shift-m"))
+            .command_keywords(
+                "minimise-pane",
+                &["minimize", "minimise", "hide", "dock", "collapse", "pane"],
+            )
+            .command("restore-minimised-pane", "Pane: Restore minimised pane", None)
+            .command_keywords(
+                "restore-minimised-pane",
+                &["restore", "unminimise", "unminimize", "minimised", "minimized", "dock"],
+            )
             .command("split-right", "Pane: Split right", Some("cmd-d"))
             .command("split-down", "Pane: Split down", Some("cmd-shift-d"))
             .command("pick-here", "Pane: New, in place (choose what it shows)", Some("cmd-n"))
@@ -918,6 +928,9 @@ impl Plugin for Layouts {
     }
 
     fn init(&mut self, previous: Option<String>) {
+        if let Err(err) = register_icon("minus", tiling::MINIMISE_ICON_SVG) {
+            host::log(&format!("[layouts] minus icon: {err}"));
+        }
         host::extend(&[settings_subsection(
             "hal.plugins/layout",
             settings::SURFACE,
@@ -1343,6 +1356,12 @@ impl Layouts {
                 match command.as_str() {
                     "toggle-sidebar" => self.command(tiling::Tiling::toggle_sidebar),
                     "focus-mode" => self.command(tiling::Tiling::toggle_focus_mode),
+                    "minimise-pane" => self.arrange(|t| {
+                        t.minimise_focused();
+                    }),
+                    "restore-minimised-pane" => self.arrange(|t| {
+                        t.restore_last_minimised();
+                    }),
                     "split-right" => self.arrange(|t| t.split_focused(Axis::Horizontal)),
                     "split-down" => self.arrange(|t| t.split_focused(Axis::Vertical)),
                     "pick-here" => self.command(tiling::Tiling::pick_here),
