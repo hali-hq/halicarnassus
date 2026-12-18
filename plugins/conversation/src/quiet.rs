@@ -279,7 +279,8 @@ pub struct Turn {
     pub reply: Option<usize>,
     /// It came since the user last read, and they haven't opened it.
     pub new: bool,
-    /// The user's: a message of theirs is in it, or none of another thread's.
+    /// The user's: a message of theirs or their answers to a question are in
+    /// it, or no message of another thread's.
     pub own: bool,
     /// It hasn't ended.
     pub running: bool,

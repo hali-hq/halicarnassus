@@ -74,6 +74,9 @@ struct Info {
     asks: bool,
     /// What the agent says in it, for folding short updates.
     said: quiet::Said,
+    /// A question card with the user's answers: their say in the turn, as a
+    /// message of theirs is.
+    answered: bool,
 }
 
 impl Info {
@@ -1342,7 +1345,11 @@ impl ThreadCache {
             Some(Item::Assistant(_)) => quiet::Said::More,
             _ => quiet::Said::Nothing,
         };
-        let info = Info { follows, kind, counts, part, asks, said };
+        let answered = matches!(
+            &item,
+            Some(Item::Tool(t)) if t.name == "AskUserQuestion" && t.answers.is_some()
+        );
+        let info = Info { follows, kind, counts, part, asks, said, answered };
         self.live.insert(key.id, (key.rev, info));
         info
     }
@@ -1398,8 +1405,9 @@ impl ThreadCache {
             quiet::Turn {
                 prompt: item(infos.iter().position(|i| message(&i))),
                 // A message the user sends while a report is worked on makes
-                // the turn theirs.
-                own: infos.iter().any(|i| i.part == quiet::Part::Message)
+                // the turn theirs, and so do their answers to a question in
+                // it: what the agent does next is its reply to them.
+                own: infos.iter().any(|i| i.part == quiet::Part::Message || i.answered)
                     || !infos.iter().any(|i| i.part == quiet::Part::Incoming),
                 running: !done,
                 calls: infos.iter().filter(|i| matches!(i.kind, Kind::Call(_))).count(),
@@ -5427,6 +5435,7 @@ mod tests {
             part: quiet::Part::Other,
             asks: false,
             said: quiet::Said::Nothing,
+            answered: false,
         }
     }
 
@@ -6463,6 +6472,45 @@ mod tests {
         assert_eq!(sent_label(6, 6, false), "Your message · Working…");
         assert_eq!(sent_label(8, 6, true), "Your message · Working…");
         assert_eq!(sent_label(8, 6, false), "The reply to your message is ready");
+    }
+
+    #[test]
+    fn the_users_answers_to_a_question_in_a_report_make_the_turn_theirs() {
+        let thread = "t-report-asked";
+        let (mut conv, items) = a_report(thread);
+        let key = |rest: &str| format!("{thread}|{rest}");
+        conv.visits.visit(1, thread, u64::MAX, 0, false);
+        let visit = conv.visits.get_mut(1).unwrap();
+        (visit.fresh, visit.since) = (false, 6);
+        visit.seen(Some(8), false, true, false);
+        // The agent asks while it works on the report: the turn is still a
+        // line under the user's last one, open while the card waits.
+        let work = Info { part: quiet::Part::Work, ..info(Follows::Keyboard, Kind::Other) };
+        conv.cache_mut(thread).live.insert(7, (1, work));
+        let asked = ["q:3:1:0", "3@1", "4@1", "5@1", "t:6:8:6:0:0:0::1:0", "6@1", "7@1~k0", "8@1"];
+        assert_eq!(quiet_keys(&mut conv, 1, thread, &items)[1..], asked.map(key));
+        // Skipped, the card waits no more and the line folds.
+        let skipped = Info { follows: Follows::Nothing, ..work };
+        conv.cache_mut(thread).live.insert(7, (1, skipped));
+        assert_eq!(quiet_keys(&mut conv, 1, thread, &items)[5..], [key("t:6:8:6:0:0:1::1:0")]);
+        // Answered, the page is that turn, with the answers and what the
+        // agent did with them.
+        let answered = Info { answered: true, ..skipped };
+        conv.cache_mut(thread).live.insert(7, (1, answered));
+        assert_eq!(
+            quiet_keys(&mut conv, 1, thread, &items)[1..],
+            ["t:3:5:3:0:0:1::0:0", "q:6:2:0", "6@1", "7@1", "8@1"].map(key)
+        );
+        // Further up, their last turn stays whole over it.
+        conv.visits.visit(2, thread, u64::MAX, 0, false);
+        conv.cache_mut(thread).live.insert(7, (1, skipped));
+        quiet_keys(&mut conv, 2, thread, &items);
+        conv.visits.get_mut(2).unwrap().seen(Some(4), true, false, false);
+        conv.cache_mut(thread).live.insert(7, (1, answered));
+        assert_eq!(
+            quiet_keys(&mut conv, 2, thread, &items)[1..],
+            ["q:3:1:0", "3@1", "4@1", "5@1", "6@1", "7@1", "8@1"].map(key)
+        );
     }
 
     #[test]
