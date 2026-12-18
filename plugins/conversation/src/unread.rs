@@ -1,5 +1,6 @@
 //! What the user hasn't read yet: the "New messages" divider, the opening
-//! hold and the "N new messages" pill.
+//! hold and the "N new messages" pill. Also the pill of a message sent from
+//! further up in quiet mode.
 //!
 //! The host keeps one read cursor per thread (`thread-info.unread-from`:
 //! items with an id at or past it are unread) and tells us which row is the
@@ -56,6 +57,11 @@ pub struct Visit {
     /// The user sent a message, when the thread's next item id was this, and
     /// the list went to its end, where it still is.
     sent: Option<u64>,
+    /// Quiet mode: the user sent a message while they read further up, when
+    /// the thread's next item id was this. Nothing moved or folded, and a
+    /// pill stands for the message until the list's end shows or the user
+    /// clicks it (see [`Visit::stay_if_reading`]).
+    stayed: Option<u64>,
     /// Quiet mode: the first of the turns that came since the user last read,
     /// by its first item. They stay marked until the user sends a message or
     /// leaves, though the thread counts as read once its end shows.
@@ -186,6 +192,7 @@ impl Visit {
             away: None,
             whole: None,
             sent: None,
+            stayed: None,
             new: None,
             looked: HashSet::new(),
             above_page: None,
@@ -246,6 +253,35 @@ impl Visit {
         }
     }
 
+    /// Quiet mode: the user sent a message, when the thread's next item id
+    /// was `next`. Whether they read further up, where the list stays, with
+    /// what they read still whole. No scroll folds it: the page turns when
+    /// they click the message's pill ([`Visit::jump`]), with their next
+    /// message sent from the end, or on a new visit. At the end the caller
+    /// turns it at once ([`Visit::sent`]).
+    pub fn stay_if_reading(&mut self, next: u64) -> bool {
+        if self.at_end != Some(false) {
+            return false;
+        }
+        self.stayed = Some(next);
+        true
+    }
+
+    /// The thread's next item id as the user last sent a message from further
+    /// up, while its pill shows.
+    pub fn stayed(&self) -> Option<u64> {
+        self.stayed
+    }
+
+    /// The list's end shows, so the user has seen a message sent from further
+    /// up and what came under it: its pill goes, and the page stays as it
+    /// is. Whether there was one, for a render. (At the end before the
+    /// message's turn starts, that turn takes the page, as one does when
+    /// it's sent from there.)
+    pub fn reached_end(&mut self) -> bool {
+        self.at_end == Some(true) && self.stayed.take().is_some()
+    }
+
     /// Quiet mode shows the last turn whole and no other.
     pub fn only_last_turn(&self) -> bool {
         self.whole.is_some_and(|(last, from)| last == from)
@@ -284,6 +320,7 @@ impl Visit {
     /// Quiet mode was turned on or off: start over, at the end.
     pub fn requiet(&mut self) {
         self.whole = None;
+        self.stayed = None;
         self.new = None;
         self.looked.clear();
         self.scroll = Some(u32::MAX);
@@ -336,8 +373,17 @@ impl Visit {
         from
     }
 
-    /// The pill was clicked: to the end, everything read.
+    /// The pill was clicked: to the end, everything read. The pill of a
+    /// message sent from further up turns the page to the last turn, as the
+    /// message would have, sent from the end.
     pub fn jump(&mut self) {
+        if let Some(next) = self.stayed.take() {
+            // For its turn, if that hasn't started.
+            self.sent(next);
+            if let Some((last, _)) = self.whole {
+                self.whole = Some((last, last));
+            }
+        }
         self.held = false;
         self.scroll = Some(u32::MAX);
     }
@@ -846,6 +892,61 @@ mod tests {
         visit.sent(23);
         visit.seen(Some(22), true, false, false);
         assert_eq!(visit.whole_from(30, None, tens), 10);
+    }
+
+    #[test]
+    fn a_message_sent_from_further_up_leaves_the_page_until_the_user_asks() {
+        let mut visit = Visit::start("t", u64::MAX, 0);
+        visit.whole_from(10, None, tens);
+        // Before the list says where it is, and at its end: as ever.
+        assert!(!visit.stay_if_reading(16));
+        visit.seen(Some(15), false, true, false);
+        assert!(!visit.stay_if_reading(16) && !visit.reached_end());
+        // Reading further up: the reply stays whole over their message's turn.
+        visit.seen(Some(12), true, false, false);
+        assert!(visit.stay_if_reading(16) && !visit.reached_end());
+        assert_eq!(visit.whole_from(20, Some(21), tens), 10);
+        // The pill is for the last message sent from there.
+        assert!(visit.stay_if_reading(23));
+        assert_eq!(visit.stayed(), Some(23));
+        // Down at the end, the pill goes, once, and nothing folds.
+        visit.seen(Some(25), true, true, false);
+        assert!(visit.reached_end() && !visit.reached_end());
+        assert_eq!((visit.whole_from(20, None, tens), visit.stayed()), (10, None));
+        // Their next message, sent from the end, turns the page.
+        visit.sent(26);
+        assert_eq!(visit.whole_from(30, None, tens), 30);
+    }
+
+    #[test]
+    fn the_pill_of_a_message_sent_from_further_up_turns_its_page() {
+        let mut visit = Visit::start("t", u64::MAX, 0);
+        visit.whole_from(10, None, tens);
+        visit.seen(Some(12), true, false, false);
+        assert!(visit.stay_if_reading(16));
+        assert_eq!(visit.whole_from(20, Some(21), tens), 10);
+        // A click: to the end, on the message's page, and the turns that
+        // came lose their marks.
+        visit.new = Some(10);
+        visit.jump();
+        assert_eq!((visit.scroll, visit.new, visit.stayed()), (Some(u32::MAX), None, None));
+        assert_eq!(visit.whole_from(20, Some(21), tens), 20);
+        // Clicked before the message's turn starts, that turn takes the page.
+        visit.seen(Some(22), true, false, false);
+        assert!(visit.stay_if_reading(26));
+        visit.jump();
+        assert_eq!(visit.whole_from(30, None, tens), 30);
+        // So does one the user was at the end for as it started.
+        visit.seen(Some(32), true, false, false);
+        assert!(visit.stay_if_reading(36));
+        visit.seen(Some(35), true, true, false);
+        assert!(visit.reached_end());
+        assert_eq!(visit.whole_from(40, None, tens), 40);
+        // Quiet mode turned off and on forgets one.
+        visit.seen(Some(42), true, false, false);
+        assert!(visit.stay_if_reading(46));
+        visit.requiet();
+        assert_eq!(visit.stayed(), None);
     }
 
     #[test]

@@ -2165,7 +2165,8 @@ impl Composer {
         }
         if !queue || worktree_note {
             // Scrolled up, the transcript would stay put: bring it down to
-            // what was just sent, and follow the reply.
+            // what was just sent, and follow the reply. (In quiet mode it
+            // does stay, with a pill for the message.)
             host::call_plugin("hal.conversation", "follow", &[thread.to_owned()]);
         }
         if self.setup_drafts.remove(thread).is_some() {

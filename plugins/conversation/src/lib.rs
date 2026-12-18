@@ -892,14 +892,19 @@ impl Plugin for Conversation {
                 }
             }
             // `follow <thread>`: back to the transcript's end, following it
-            // again (the composer calls it once it has sent a message).
+            // again (the composer calls it once it has sent a message). In
+            // quiet mode, a view where the user reads further up stays there.
             "follow" => {
                 let [thread] = args.as_slice() else {
                     return Err("Usage: follow <thread>".into());
                 };
                 let next = loaded_keys(thread).last().map_or(0, |k| k.id + 1);
-                self.visits.of(thread).for_each(|visit| visit.sent(next));
-                host::scroll_to_child(&transcript_list(thread), u32::MAX);
+                if self.sent(thread, next) {
+                    host::scroll_to_child(&transcript_list(thread), u32::MAX);
+                } else {
+                    // For the pill that stands for the message.
+                    host::request_render();
+                }
                 Ok(String::new())
             }
             // `worktree-default <new|main>`: whether a new thread starts in a
@@ -1551,6 +1556,9 @@ impl Conversation {
         self.lowest_seen.insert(thread.clone(), key.to_owned());
         if let Some(visit) = self.visits.get_mut(seen.view) {
             visit.note_end(key.split('@').next() == Some(unread::END));
+            if visit.reached_end() {
+                host::request_render();
+            }
         }
         // Only once the user scrolls: opening a long thread to read its end
         // doesn't fetch what's above.
@@ -1568,7 +1576,7 @@ impl Conversation {
         if self.note_lowest_seen(seen) {
             return;
         }
-        self.list_seen_with(
+        let pill_went = self.list_seen_with(
             seen,
             host::thread_items,
             |thread| host::thread_items_tail(thread, 1),
@@ -1579,11 +1587,32 @@ impl Conversation {
             },
             host::mark_read,
         );
+        if pill_went {
+            host::request_render();
+        }
+    }
+
+    /// The user sent a message in `thread`, whose next item id was `next`.
+    /// Whether its views go to the end, on a new page: in quiet mode, one
+    /// where the user reads further up stays as it is.
+    fn sent(&mut self, thread: &str, next: u64) -> bool {
+        let quiet = self.quiet.is_on(thread);
+        let mut to_end = true;
+        for visit in self.visits.of(thread) {
+            if quiet && visit.stay_if_reading(next) {
+                to_end = false;
+            } else {
+                visit.sent(next);
+            }
+        }
+        to_end
     }
 
     /// Core of [`Self::list_seen`] with injectable host reads/writes for unit
     /// testing. Fast-paths `end@{id}` and `DIVIDER` keys so they skip fetching
-    /// full `thread_items` and rebuilding `rows`.
+    /// full `thread_items` and rebuilding `rows`. Whether the pill of a
+    /// message sent from further up went ([`unread::Visit::reached_end`]),
+    /// for a render.
     fn list_seen_with(
         &mut self,
         seen: &ListSeenEvent,
@@ -1592,21 +1621,21 @@ impl Conversation {
         mut fetch_unread_from: impl FnMut(&str) -> u64,
         mut is_user_reply: impl FnMut(&str, u64) -> bool,
         mut mark_read: impl FnMut(&str, u64),
-    ) {
+    ) -> bool {
         let Some((thread, divider, held, since)) =
             self.visits.get_mut(seen.view).map(|v| (v.thread.clone(), v.divider, v.held, v.since))
         else {
-            return;
+            return false;
         };
         let Some(key) = seen.key.strip_prefix(thread.as_str()).and_then(|s| s.strip_prefix('|'))
         else {
-            return;
+            return false;
         };
         // Still growing: what's on screen says nothing about older items.
         if seen.list != transcript_list(&thread)
             || self.thread_caches.get(&thread).is_some_and(|c| c.growing.is_some())
         {
-            return;
+            return false;
         }
         let mut loaded_items: Option<Vec<ItemKey>> = None;
         let through = match unread::read_through_fast(key, divider) {
@@ -1636,12 +1665,13 @@ impl Conversation {
                 false
             }
         };
-        let Some(visit) = self.visits.get_mut(seen.view) else { return };
+        let Some(visit) = self.visits.get_mut(seen.view) else { return false };
         if let Some(item) = visit.seen(through, seen.scrolled, at_end, replied)
             && item.checked_add(1).is_some_and(|next| next > unread_from)
         {
             mark_read(&thread, item);
         }
+        visit.reached_end()
     }
 
     fn transcript(&mut self, view: u64, thread: &str) -> El {
@@ -1695,6 +1725,8 @@ impl Conversation {
                 }
             }
             let first_row = keys.len();
+            let sent = self.visits.get_mut(view).and_then(|visit| visit.stayed());
+            let sent = sent.map(|next| sent_pill(view, &items, next, running));
             self.set_marks(view, thread, &items, &rows, first_row, from_start, None);
             self.fill_and_scroll(view, thread, &items, &rows, first_row, None);
             keys.extend(self.row_keys_with_info(thread, &items, &rows, &infos, running));
@@ -1713,7 +1745,8 @@ impl Conversation {
                         .relative()
                         // Says what's on screen, for loading earlier items.
                         .child(list(transcript_list(thread), keys, true).report_seen())
-                        .when(loading_earlier, |d| d.child(remote::loading_earlier())),
+                        .when(loading_earlier, |d| d.child(remote::loading_earlier()))
+                        .when_some(sent, El::child),
                 );
         }
         if items.is_empty() {
@@ -1781,6 +1814,11 @@ impl Conversation {
         let unread = unread.map(|ix| items[ix].id);
         let rows = self.quiet_rows(Some(view), thread, &items, rows, &infos, unread);
         let visit = self.visits.visit(view, thread, from, new, false);
+        // Their message's pill stands for what came under it too.
+        let pill = match visit.stayed() {
+            Some(next) => Some(sent_pill(view, &items, next, running)),
+            None => (new > 0).then(|| unread_pill(view, new)),
+        };
         let divider = visit.shown_divider().and_then(|d| unread::divider_row(&rows, &items, d));
         // Open at the divider, not the end.
         if std::mem::take(&mut visit.fresh) {
@@ -1805,7 +1843,7 @@ impl Conversation {
             .size_full()
             .relative()
             .child(list(transcript_list(thread), keys, true).report_seen())
-            .when(new > 0, |d| d.child(unread_pill(view, new)))
+            .when_some(pill, El::child)
     }
 
     /// `rows` as `view` shows them: in quiet mode, a line for each turn
@@ -2207,14 +2245,17 @@ impl Conversation {
                 host::open(&format!("secret:{arg}"), host::Placement::Auto);
                 return;
             }
-            // The unread pill: to the end, everything read.
+            // A pill over the transcript's end: to the end, everything read.
             "unread-jump" => {
                 let Some(visit) = arg.parse().ok().and_then(|view| self.visits.get_mut(view))
                 else {
                     return;
                 };
                 visit.jump();
-                if let Some(last) = host::thread_items_tail(&visit.thread, 1).last() {
+                // A paired computer's thread is read as it comes.
+                if !hal_sdk::is_remote(&visit.thread)
+                    && let Some(last) = host::thread_items_tail(&visit.thread, 1).last()
+                {
                     host::mark_read(&visit.thread, last.id);
                 }
                 host::request_render();
@@ -4986,7 +5027,30 @@ fn bottom_fade(token: &str, height: f32) -> El {
 /// "N new messages ↓" over the bottom of view `view`'s transcript: a click
 /// goes to the end and marks everything read.
 fn unread_pill(view: u64, new: usize) -> El {
-    let label = format!("{new} new message{}", plural(new));
+    end_pill(view, format!("{new} new message{}", plural(new)))
+}
+
+/// The pill of a message the user sent while they read further up in quiet
+/// mode, when the thread's next item id was `next`: nothing moved, so it
+/// says where the message is and whether its reply is there. A click goes
+/// to the end, on the message's page.
+fn sent_pill(view: u64, items: &[ItemKey], next: u64, running: bool) -> El {
+    end_pill(view, sent_label(items.last().map_or(0, |k| k.id), next, running).to_owned())
+}
+
+/// What [`sent_pill`] says: the reply is ready once the thread has stopped
+/// with something after the message.
+fn sent_label(last: u64, next: u64, running: bool) -> &'static str {
+    if running || last <= next {
+        "Your message · Working…"
+    } else {
+        "The reply to your message is ready"
+    }
+}
+
+/// A pill over the bottom of view `view`'s transcript that says `label`,
+/// with an arrow down: a click goes to the end.
+fn end_pill(view: u64, label: String) -> El {
     div().absolute().bottom(12.).left(0.).right(0.).flex_row().justify_center().child(
         div()
             .id(format!("unread-pill-{view}"))
@@ -6343,6 +6407,62 @@ mod tests {
             quiet_keys(&mut conv, 1, thread, &items)[1..],
             ["t:3:5:3:0:0:1::0:0", "q:6:2:0", "6@1", "7@1", "8@1"].map(key)
         );
+    }
+
+    #[test]
+    fn a_message_sent_from_further_up_leaves_a_quiet_page_as_it_is() {
+        let thread = "t-sent-further-up";
+        let (mut conv, items) = three_turns(thread);
+        conv.quiet = quiet::Quiet::everywhere();
+        let key = |rest: &str| format!("{thread}|{rest}");
+        let list = transcript_list(thread);
+        let seen = |conv: &mut Conversation, view, row: &str, items: &[ItemKey]| {
+            let seen = ListSeenEvent { view, list: list.clone(), key: key(row), scrolled: true };
+            let tail = |_: &str| vec![*items.last().unwrap()];
+            conv.list_seen_with(
+                &seen,
+                |_| items.to_vec(),
+                tail,
+                |_| u64::MAX,
+                |_, _| false,
+                |_, _| {},
+            )
+        };
+        // Two views on the first two turns: one at the end, one further up.
+        for view in [1, 2] {
+            conv.visits.visit(view, thread, u64::MAX, 0, false);
+            quiet_keys(&mut conv, view, thread, &items[..6]);
+        }
+        assert!(!seen(&mut conv, 1, "end@5", &items[..6]));
+        assert!(!seen(&mut conv, 2, "4@1", &items[..6]));
+        let page = ["q:3:1:0", "3@1", "4@1", "5@1"].map(key);
+        // The user sends the third turn's message: only the view at the end
+        // turns its page.
+        assert!(!conv.sent(thread, 6));
+        assert_eq!(
+            quiet_keys(&mut conv, 1, thread, &items)[2..],
+            ["q:6:2:0", "6@1", "7@1", "8@1"].map(key)
+        );
+        let now = quiet_keys(&mut conv, 2, thread, &items);
+        assert_eq!((&now[1..5], &now[5..]), (&page[..], &["6@1", "7@1", "8@1"].map(key)[..]));
+        assert_eq!(conv.visits.get_mut(2).unwrap().stayed(), Some(6));
+        // Its end shows: the pill goes, and the page stays.
+        assert!(seen(&mut conv, 2, "end@8", &items));
+        assert_eq!(quiet_keys(&mut conv, 2, thread, &items), now);
+        assert_eq!(conv.visits.get_mut(2).unwrap().stayed(), None);
+        // With quiet mode off, every view goes to the end.
+        assert!(!seen(&mut conv, 2, "7@1", &items));
+        conv.quiet = quiet::Quiet::default();
+        assert!(conv.sent(thread, 9));
+    }
+
+    #[test]
+    fn the_pill_of_a_sent_message_says_when_its_reply_is_ready() {
+        // Not an item yet, alone, and with the agent at work on it.
+        assert_eq!(sent_label(5, 6, false), "Your message · Working…");
+        assert_eq!(sent_label(6, 6, false), "Your message · Working…");
+        assert_eq!(sent_label(8, 6, true), "Your message · Working…");
+        assert_eq!(sent_label(8, 6, false), "The reply to your message is ready");
     }
 
     #[test]
