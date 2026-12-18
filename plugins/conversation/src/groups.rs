@@ -2,7 +2,8 @@
 //! Bash cargo test …". A group is a run of at least [`MIN_CALLS`] tool calls
 //! and their adjacent thoughts. A message, question card, preview card (a
 //! finished `hal call preview show`, `preview_card`) or turn boundary ends
-//! the group.
+//! the group. Where quiet mode folds short updates (`quiet::fold_updates`),
+//! one of those is part of the group too: "3 updates · 5 calls".
 //!
 //! Groups start folded even while calls run or after one fails. A pending
 //! approval starts its group open so its controls are visible. Clicking the
@@ -21,6 +22,9 @@ pub enum Kind {
     Call(Call),
     /// Thinking, or text with nothing in it: part of a group it falls in.
     Quiet,
+    /// A short update the agent wrote between calls, where those fold: part
+    /// of a group it falls in, and counted in its header.
+    Update,
     /// Anything else (text, a message, a question card, a preview card):
     /// ends a group.
     Other,
@@ -42,6 +46,8 @@ pub struct Group {
     /// The call shown in the folded header, even while a later thought streams.
     pub last_call: usize,
     pub count: usize,
+    /// The short updates folded in with the calls.
+    pub updates: usize,
     pub status: Call,
 }
 
@@ -57,17 +63,22 @@ pub fn find(kinds: &[Kind]) -> Vec<Group> {
         let mut end = at;
         let mut last_call = at;
         let mut count = 0;
+        let mut updates = 0;
         let mut status = Call::Ok;
         while end < kinds.len() && kinds[end] != Kind::Other {
-            if let Kind::Call(call) = kinds[end] {
-                count += 1;
-                status = status.max(call);
-                last_call = end;
+            match kinds[end] {
+                Kind::Call(call) => {
+                    count += 1;
+                    status = status.max(call);
+                    last_call = end;
+                }
+                Kind::Update => updates += 1,
+                Kind::Quiet | Kind::Other => {}
             }
             end += 1;
         }
         if count >= MIN_CALLS {
-            groups.push(Group { items: at..end, last_call, count, status });
+            groups.push(Group { items: at..end, last_call, count, updates, status });
         }
         at = end;
     }
@@ -103,16 +114,16 @@ impl Row {
 }
 
 /// The transcript's rows, for `len` items with these groups. `folded`
-/// says whether a group is folded, given whether it would start
-/// folded and the index of its first item.
-pub fn rows(len: usize, groups: &[Group], folded: &impl Fn(usize, bool) -> bool) -> Vec<Row> {
+/// says whether a group is folded, given the group and whether it would
+/// start folded.
+pub fn rows(len: usize, groups: &[Group], folded: &impl Fn(&Group, bool) -> bool) -> Vec<Row> {
     let mut rows = Vec::with_capacity(len);
     let mut groups = groups.iter().peekable();
     let mut at = 0;
     while at < len {
         match groups.peek() {
             Some(group) if group.items.start == at => {
-                let folded = folded(at, group.status != Call::Pending);
+                let folded = folded(group, group.status != Call::Pending);
                 rows.push(Row::Header { group: (*group).clone(), folded });
                 if folded {
                     at = group.items.end;
@@ -138,6 +149,7 @@ mod tests {
     const BAD: Kind = Kind::Call(Call::Failed);
     const ASK: Kind = Kind::Call(Call::Pending);
     const Q: Kind = Kind::Quiet;
+    const UPD: Kind = Kind::Update;
     const TEXT: Kind = Kind::Other;
 
     fn default_rows(kinds: &[Kind]) -> Vec<Row> {
@@ -149,8 +161,20 @@ mod tests {
         let kinds = [TEXT, Q, OK, Q, OK, OK, Q, TEXT, OK, TEXT];
         assert_eq!(
             find(&kinds),
-            vec![Group { items: 1..7, last_call: 5, count: 3, status: Call::Ok }]
+            vec![Group { items: 1..7, last_call: 5, count: 3, updates: 0, status: Call::Ok }]
         );
+    }
+
+    #[test]
+    fn updates_are_part_of_the_group_and_counted() {
+        // Two steps of an update and its calls are one group.
+        let kinds = [TEXT, UPD, OK, OK, UPD, Q, OK, TEXT];
+        assert_eq!(
+            find(&kinds),
+            vec![Group { items: 1..7, last_call: 6, count: 3, updates: 2, status: Call::Ok }]
+        );
+        // An update makes no group by itself: with one call it shows whole.
+        assert!(find(&[TEXT, UPD, OK, TEXT]).is_empty());
     }
 
     #[test]
@@ -161,14 +185,15 @@ mod tests {
     #[test]
     fn live_and_failed_groups_start_folded() {
         for (kinds, status) in [([OK, Q, RUN], Call::Running), ([BAD, Q, OK], Call::Failed)] {
-            let group = Group { items: 0..3, last_call: 2, count: 2, status };
+            let group = Group { items: 0..3, last_call: 2, count: 2, updates: 0, status };
             assert_eq!(default_rows(&kinds), vec![Row::Header { group, folded: true }]);
         }
     }
 
     #[test]
     fn pending_approval_starts_open_even_after_a_failure() {
-        let group = Group { items: 0..2, last_call: 1, count: 2, status: Call::Pending };
+        let group =
+            Group { items: 0..2, last_call: 1, count: 2, updates: 0, status: Call::Pending };
         assert_eq!(
             default_rows(&[BAD, ASK]),
             vec![Row::Header { group, folded: false }, Row::Item(0), Row::Item(1)]
@@ -179,7 +204,8 @@ mod tests {
     fn expanded_group_stays_open_as_it_grows() {
         for kinds in [&[Q, OK, RUN][..], &[Q, OK, OK, Q], &[Q, OK, OK, Q, BAD, RUN]] {
             let groups = find(kinds);
-            let open = rows(kinds.len(), &groups, &|first, default| first != 0 && default);
+            let open =
+                rows(kinds.len(), &groups, &|group, default| group.items.start != 0 && default);
             assert!(matches!(open.first(), Some(Row::Header { folded: false, .. })));
             assert_eq!(open.len(), kinds.len() + 1);
         }

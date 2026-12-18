@@ -72,6 +72,16 @@ struct Info {
     part: quiet::Part,
     /// A reply that ends on a question.
     asks: bool,
+    /// What the agent says in it, for folding short updates.
+    said: quiet::Said,
+}
+
+impl Info {
+    /// Whether it ends a group of calls wherever it stands: not a call or a
+    /// thought, and not a short update, which is in a group where those fold.
+    fn ends_group(self) -> bool {
+        self.kind == Kind::Other && self.said != quiet::Said::Briefly
+    }
 }
 
 /// Per-thread rebuildable item caches, keyed by `u64` item id. Dropped on
@@ -291,6 +301,11 @@ impl Plugin for Conversation {
                 "Quiet mode",
                 "calm focus last turn hide earlier turns history",
             )
+            .setting(
+                quiet::UPDATES_SETTING,
+                "Fold short updates with their calls",
+                "quiet progress narration chatter talkative steps tool calls group",
+            )
             // Each computer's own: Settings there shows its sections.
             .not_on_computers(width::SETTINGS);
         let built = QUESTION_KEYS
@@ -341,7 +356,11 @@ impl Plugin for Conversation {
                 .flex_col()
                 .gap(24.)
                 .child(width::settings(self.width, highlighted(width::SETTING)))
-                .child(quiet::settings(self.quiet.all(), highlighted(quiet::SETTING)));
+                .child(quiet::settings(
+                    &self.quiet,
+                    highlighted(quiet::SETTING),
+                    highlighted(quiet::UPDATES_SETTING),
+                ));
         }
         self.list_marks.start(view.id);
         // A phone's Subthreads tab: its own thread (never the Mac's active
@@ -1149,6 +1168,7 @@ struct GroupHeader<'a> {
     first: u64,
     last: u64,
     count: usize,
+    updates: usize,
     status: &'a str,
     folded: bool,
 }
@@ -1160,6 +1180,7 @@ impl<'a> GroupHeader<'a> {
             first: fields.next()?.parse().ok()?,
             last: fields.next()?.parse().ok()?,
             count: fields.next()?.parse().ok()?,
+            updates: fields.next()?.parse().ok()?,
             status: fields.next()?,
             folded: fields.next()? == "f",
         })
@@ -1176,7 +1197,7 @@ fn group_key(
 ) -> String {
     let first = items[group.items.start].id;
     let last = &items[group.last_call];
-    let count = group.count;
+    let (count, updates) = (group.count, group.updates);
     let status = match group.status {
         Call::Ok => "ok",
         Call::Failed => "failed",
@@ -1185,7 +1206,8 @@ fn group_key(
         Call::Running => "incomplete",
     };
     let state = if folded { "f" } else { "o" };
-    let mut key = format!("{thread}|g:{first}:{}:{count}:{status}:{state}:{}", last.id, last.rev);
+    let mut key =
+        format!("{thread}|g:{first}:{}:{count}:{updates}:{status}:{state}:{}", last.id, last.rev);
     // A field `GroupHeader::parse` doesn't read: a new width draws it again.
     let tag = width.key_tag();
     if !tag.is_empty() {
@@ -1309,18 +1331,26 @@ impl ThreadCache {
             _ => quiet::Part::Other,
         };
         let asks = matches!(&item, Some(Item::Assistant((text, _))) if quiet::asks(text));
-        let info = Info { follows, kind, counts, part, asks };
+        let said = match &item {
+            Some(Item::Assistant((text, _))) if text.trim().is_empty() => quiet::Said::Nothing,
+            Some(Item::Assistant((text, _))) if quiet::short_update(text) => quiet::Said::Briefly,
+            Some(Item::Assistant(_)) => quiet::Said::More,
+            _ => quiet::Said::Nothing,
+        };
+        let info = Info { follows, kind, counts, part, asks, said };
         self.live.insert(key.id, (key.rev, info));
         info
     }
 
     /// The transcript's rows and per-item info, computed in one pass over
-    /// `items` without allocating string keys.
+    /// `items` without allocating string keys. `fold_updates`: short updates
+    /// fold with the calls after them (`quiet::fold_updates`).
     fn rows_with_info(
         &mut self,
         thread: &str,
         items: &[ItemKey],
         folded_groups: Option<&HashMap<u64, bool>>,
+        fold_updates: bool,
     ) -> (Vec<Row>, Vec<Info>) {
         let mut infos = Vec::with_capacity(items.len());
         let mut kinds = Vec::with_capacity(items.len());
@@ -1329,9 +1359,19 @@ impl ThreadCache {
             kinds.push(info.kind);
             infos.push(info);
         }
+        if fold_updates {
+            let turns = quiet::turns(infos.iter().map(|i| i.part));
+            quiet::fold_updates(&mut kinds, |ix| infos[ix].said, &turns);
+        }
         let groups = groups::find(&kinds);
-        let rows = groups::rows(items.len(), &groups, &|first, foldable| {
-            folded_groups.and_then(|map| map.get(&items[first].id)).copied().unwrap_or(foldable)
+        // The user's choice is kept under the group's first item. A group
+        // that grew at its start since (a short update joined it, or the group
+        // before it) keeps the choice made for what it was.
+        let chosen = folded_groups.filter(|map| !map.is_empty());
+        let rows = groups::rows(items.len(), &groups, &|group, foldable| {
+            let choice =
+                chosen.and_then(|map| group.items.clone().find_map(|ix| map.get(&items[ix].id)));
+            choice.copied().unwrap_or(foldable)
         });
         (rows, infos)
     }
@@ -1948,7 +1988,7 @@ impl Conversation {
         let cache = self.cache_mut(thread);
         let drawn_from = cache.growing.map(|oldest| items.partition_point(|k| k.id < oldest));
         let start = grow_from(items.len(), drawn_from, |ix| {
-            cache.item_info(thread, &items[ix]).kind == Kind::Other
+            cache.item_info(thread, &items[ix]).ends_group()
         });
         if start == 0 {
             cache.growing = None;
@@ -1971,9 +2011,8 @@ impl Conversation {
         // drawn has the item before it (a turn's end looks at it).
         let whole = usize::try_from(host::thread_item_count(thread)).unwrap_or(usize::MAX);
         let cache = self.cache_mut(thread);
-        let mut start = grow_from(held.len(), None, |ix| {
-            cache.item_info(thread, &held[ix]).kind == Kind::Other
-        });
+        let mut start =
+            grow_from(held.len(), None, |ix| cache.item_info(thread, &held[ix]).ends_group());
         if held.len() < whole {
             start = start.max(1);
         }
@@ -2112,7 +2151,7 @@ impl Conversation {
         let cache = self.thread_caches.entry(thread.to_owned()).or_default();
         cache.last_used = clock;
         let folded_groups = self.thread_ui.get(thread).map(|u| &u.folded_groups);
-        cache.rows_with_info(thread, items, folded_groups)
+        cache.rows_with_info(thread, items, folded_groups, self.quiet.folds_updates(thread))
     }
 
     /// The transcript's rows: its items, with groups of tool calls folded.
@@ -2136,6 +2175,11 @@ impl Conversation {
             quiet::ALL => {
                 self.quiet.toggle_all();
                 self.requiet(quiet::Quiet::follows_setting);
+                return;
+            }
+            quiet::UPDATES => {
+                self.quiet.toggle_updates();
+                host::request_render();
                 return;
             }
             quiet::EARLIER => {
@@ -3626,7 +3670,11 @@ fn tool_label(tool: &ToolItem, input: &Value) -> (&'static str, String, String) 
 /// Folded, it says how many calls there were and shows the last one's row,
 /// with the aggregate status. Unfolded, just the count.
 fn tool_group(thread: &str, header: GroupHeader<'_>) -> El {
-    let GroupHeader { first, last, count, status, folded } = header;
+    let GroupHeader { first, last, count, updates, status, folded } = header;
+    let mut counts = format!("{count} call{}", plural(count));
+    if updates > 0 {
+        counts = format!("{updates} update{} · {counts}", plural(updates));
+    }
     let slot = format!("{thread}|{first}");
     let row = div()
         .id(format!("group-{slot}"))
@@ -3644,11 +3692,7 @@ fn tool_group(thread: &str, header: GroupHeader<'_>) -> El {
                 .size(14.)
                 .text_color("text-faint"),
         )
-        .child(div().flex_none().medium().text_color("text-muted").child(format!(
-            "{} call{}",
-            count,
-            plural(count)
-        )));
+        .child(div().flex_none().medium().text_color("text-muted").child(counts));
     if !folded {
         return row;
     }
@@ -5312,7 +5356,14 @@ mod tests {
     use super::*;
 
     fn info(follows: Follows, kind: Kind) -> Info {
-        Info { follows, kind, counts: false, part: quiet::Part::Other, asks: false }
+        Info {
+            follows,
+            kind,
+            counts: false,
+            part: quiet::Part::Other,
+            asks: false,
+            said: quiet::Said::Nothing,
+        }
     }
 
     /// A short transcript is whole on its first draw; a long one starts
@@ -5919,7 +5970,7 @@ mod tests {
         // through the exact item or group end.
         conv.visits.visit(4, thread, 0, 0, false);
         let mut marked_rows = Vec::new();
-        for key in [format!("{thread}|5@1"), format!("{thread}|g:10:14:5:ok:f:1")] {
+        for key in [format!("{thread}|5@1"), format!("{thread}|g:10:14:5:0:ok:f:1")] {
             let ev = ListSeenEvent { view: 4, list: list.clone(), key, scrolled: false };
             conv.list_seen_with(
                 &ev,
@@ -5999,6 +6050,75 @@ mod tests {
         assert!(conv.drawers.contains_key("t-0"));
         assert!(conv.docked.contains_key("pane:p1|t-0"));
         assert!(conv.drafts.contains_key("t-0|1"));
+    }
+
+    #[test]
+    fn short_updates_fold_with_their_calls_in_a_quiet_thread() {
+        let thread = "t-updates";
+        let items: Vec<ItemKey> = (1..=6).map(|id| ItemKey { id, rev: 1 }).collect();
+        let mut conv = Conversation::default();
+        let work =
+            |kind, said| Info { part: quiet::Part::Work, said, ..info(Follows::Nothing, kind) };
+        let message = Info { part: quiet::Part::Message, ..info(Follows::Nothing, Kind::Other) };
+        let update = work(Kind::Other, quiet::Said::Briefly);
+        let call = work(Kind::Call(Call::Ok), quiet::Said::Nothing);
+        let reply = work(Kind::Other, quiet::Said::More);
+        for (id, info) in [(1, message), (2, update), (3, call), (4, update), (5, call), (6, reply)]
+        {
+            conv.cache_mut(thread).live.insert(id, (1, info));
+        }
+        // Quiet mode off, or its switch for updates off: every item is a row.
+        assert_eq!(conv.rows(thread, &items).len(), 6);
+        conv.quiet = quiet::Quiet::everywhere();
+        assert_eq!(conv.rows(thread, &items).len(), 6);
+        // On: the updates and their calls are one group, the reply stays.
+        conv.quiet = quiet::Quiet::folding();
+        let group =
+            groups::Group { items: 1..5, last_call: 4, count: 2, updates: 2, status: Call::Ok };
+        let (rows, infos) = conv.rows_with_info(thread, &items);
+        assert_eq!(rows, [Row::Item(0), Row::Header { group, folded: true }, Row::Item(5)]);
+        let keys = conv.row_keys_with_info(thread, &items, &rows, &infos, false);
+        assert!(keys[1].starts_with("t-updates|g:2:5:2:2:ok:f:"), "{keys:?}");
+        let header = GroupHeader::parse(keys[1].split_once('|').unwrap().1).unwrap();
+        assert_eq!((header.count, header.updates, header.folded), (2, 2, true));
+    }
+
+    /// A group the user opened while its calls ran stays open when a short
+    /// update joins it at its start, and when the group before it does.
+    #[test]
+    fn an_opened_group_stays_open_as_updates_join_it() {
+        let thread = "t-open";
+        let mut conv = Conversation { quiet: quiet::Quiet::folding(), ..Conversation::default() };
+        let work =
+            |kind, said| Info { part: quiet::Part::Work, said, ..info(Follows::Nothing, kind) };
+        let message = Info { part: quiet::Part::Message, ..info(Follows::Nothing, Kind::Other) };
+        let update = work(Kind::Other, quiet::Said::Briefly);
+        let call = work(Kind::Call(Call::Ok), quiet::Said::Nothing);
+        // A message, two calls, an update and two calls: the turn runs.
+        let infos = [message, call, call, update, call, call, update];
+        for (id, info) in (1..).zip(infos) {
+            conv.cache_mut(thread).live.insert(id, (1, info));
+        }
+        let items: Vec<ItemKey> = (1..=7).map(|id| ItemKey { id, rev: 1 }).collect();
+        let headers = |conv: &mut Conversation, items: &[ItemKey]| -> Vec<(usize, bool)> {
+            let rows = conv.rows(thread, items);
+            let header = |row: &Row| match row {
+                Row::Header { group, folded } => Some((group.items.start, *folded)),
+                _ => None,
+            };
+            rows.iter().filter_map(header).collect()
+        };
+        // The update is what the agent wrote last: two groups, both folded.
+        assert_eq!(headers(&mut conv, &items[..6]), [(1, true), (4, true)]);
+        // The user opens the second one (its first item is 5).
+        conv.thread_ui.entry(thread.to_owned()).or_default().folded_groups.insert(5, false);
+        assert_eq!(headers(&mut conv, &items[..6]), [(1, true), (4, false)]);
+        // The agent writes again: the update joins the calls, and both groups
+        // are one, which stays open.
+        assert_eq!(headers(&mut conv, &items), [(1, false)]);
+        // A click on its header (its first item is 2) folds it.
+        conv.thread_ui.entry(thread.to_owned()).or_default().folded_groups.insert(2, true);
+        assert_eq!(headers(&mut conv, &items), [(1, true)]);
     }
 
     #[test]

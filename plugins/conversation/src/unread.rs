@@ -653,7 +653,7 @@ mod tests {
         assert_eq!(divider_row(&items(6), &ids, 3), Some(3));
         assert_eq!(divider_row(&items(6), &ids, 6), None);
         // Items 1–4 folded: the boundary inside puts it before the header.
-        let group = Group { items: 1..5, last_call: 4, count: 3, status: Call::Ok };
+        let group = Group { items: 1..5, last_call: 4, count: 3, updates: 0, status: Call::Ok };
         let folded =
             [Row::Item(0), Row::Header { group: group.clone(), folded: true }, Row::Item(5)];
         assert_eq!(divider_row(&folded, &ids, 3), Some(1));
@@ -675,16 +675,16 @@ mod tests {
     #[test]
     fn rows_map_to_the_items_they_show() {
         let ids = keys(&[0, 1, 2, 3, 4, 7]);
-        let group = Group { items: 1..5, last_call: 3, count: 2, status: Call::Ok };
+        let group = Group { items: 1..5, last_call: 3, count: 2, updates: 0, status: Call::Ok };
         let folded =
             [Row::Item(0), Row::Header { group: group.clone(), folded: true }, Row::Item(5)];
         assert_eq!(read_through("0@2", &folded, &ids, None), Some(0));
         assert_eq!(read_through("7@0~r", &folded, &ids, None), Some(7));
         // A folded group covers every item it folds, past its last call.
-        assert_eq!(read_through("g:1:3:2:ok:f:0", &folded, &ids, None), Some(4));
+        assert_eq!(read_through("g:1:3:2:0:ok:f:0", &folded, &ids, None), Some(4));
         // Open, its header covers none: the items above it.
         let open = [Row::Item(0), Row::Header { group, folded: false }, Row::Item(1)];
-        assert_eq!(read_through("g:1:3:2:ok:o:0", &open, &ids, None), Some(0));
+        assert_eq!(read_through("g:1:3:2:0:ok:o:0", &open, &ids, None), Some(0));
         assert_eq!(read_through(DIVIDER, &open, &ids, Some(3)), Some(2));
         // At a width other than the default, its key says which.
         assert_eq!(read_through("unreadw2", &open, &ids, Some(3)), Some(2));

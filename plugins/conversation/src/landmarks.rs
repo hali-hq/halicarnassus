@@ -158,7 +158,7 @@ mod tests {
             Some(mark(What::Failed, "Failed · Bash")),
             None,
         ];
-        let group = Group { items: 1..4, last_call: 3, count: 3, status: Call::Failed };
+        let group = Group { items: 1..4, last_call: 3, count: 3, updates: 0, status: Call::Failed };
         let rows = [Row::Item(0), Row::Header { group: group.clone(), folded: true }];
         let marks = marks(&rows, 0, true, |ix| items[ix].as_ref());
         assert_eq!(summary(&marks), [(0, "You · Turn 1".into()), (1, "Failed · Bash".into())]);
@@ -179,7 +179,8 @@ mod tests {
     #[test]
     fn a_group_waiting_on_you_shows_the_wait_over_a_failure() {
         let items = [Some(mark(What::Failed, "Failed")), Some(mark(What::Waiting, "Waiting"))];
-        let group = Group { items: 0..2, last_call: 1, count: 2, status: Call::Pending };
+        let group =
+            Group { items: 0..2, last_call: 1, count: 2, updates: 0, status: Call::Pending };
         let marks = marks(&[Row::Header { group, folded: true }], 0, true, |ix| items[ix].as_ref());
         assert_eq!(summary(&marks), [(0, "Waiting".into())]);
         assert!(marks[0].emphasis == ListMarkEmphasis::Attention);

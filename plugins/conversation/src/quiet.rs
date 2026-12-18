@@ -9,6 +9,10 @@
 //! agents stays out of the way. It shows whole only when it asks the user
 //! something: a prompt, or a reply that ends on a question.
 //!
+//! Where it's on, a short update the agent writes between its calls folds in
+//! with those calls ([`fold_updates`]), unless its own switch in Settings is
+//! off: a turn of many small steps reads as its reply and a few groups.
+//!
 //! On (the default) or off for every thread (Settings › Layout › Conversation), and for one
 //! thread with its header's button, which wins until it's changed back. This
 //! only picks the transcript's rows. The host is asked for one thing: that the
@@ -18,7 +22,7 @@ use std::{collections::BTreeMap, ops::Range};
 
 use hal_sdk::*;
 
-use crate::groups::Row;
+use crate::groups::{Kind, Row};
 
 /// The setting, for Settings' search, and its key in the plugin's store.
 pub const SETTING: &str = "quiet-mode";
@@ -27,6 +31,13 @@ pub const SETTING: &str = "quiet-mode";
 const THREADS: &str = "quiet-mode-threads";
 /// The setting's switch was clicked.
 pub const ALL: &str = "quiet-all";
+/// Whether short updates fold with their calls where quiet mode is on: the
+/// setting, for Settings' search, and its key in the plugin's store.
+pub const UPDATES_SETTING: &str = "quiet-fold-updates";
+/// Its switch was clicked.
+pub const UPDATES: &str = "quiet-updates";
+/// The longest update that folds, in characters: about two sentences.
+const UPDATE_CHARS: usize = 200;
 /// The command, and `quiet:<thread>` from the thread's header.
 pub const THREAD: &str = "quiet";
 /// `quiet-turn:<thread>|<the turn's first item>|<view>`: open or close its line.
@@ -48,6 +59,8 @@ const ICON_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" hei
 #[derive(Debug, Default, PartialEq)]
 pub struct Quiet {
     all: bool,
+    /// Short updates fold with their calls, where quiet mode is on.
+    updates: bool,
     /// Threads whose choice differs from `all` when it was made.
     threads: BTreeMap<String, bool>,
 }
@@ -59,6 +72,7 @@ impl Quiet {
         }
         Quiet {
             all: host::kv_get(SETTING).as_deref() != Some("off"),
+            updates: host::kv_get(UPDATES_SETTING).as_deref() != Some("off"),
             threads: parse_threads(&host::kv_get(THREADS).unwrap_or_default()),
         }
     }
@@ -69,12 +83,25 @@ impl Quiet {
         Quiet { all: true, ..Quiet::default() }
     }
 
-    pub fn all(&self) -> bool {
-        self.all
+    /// [`Self::everywhere`], with short updates folding.
+    #[cfg(test)]
+    pub fn folding() -> Self {
+        Quiet { all: true, updates: true, ..Quiet::default() }
     }
 
     pub fn is_on(&self, thread: &str) -> bool {
         self.threads.get(thread).copied().unwrap_or(self.all)
+    }
+
+    /// Whether short updates fold with their calls in `thread`: where quiet
+    /// mode is on, unless their own switch is off.
+    pub fn folds_updates(&self, thread: &str) -> bool {
+        self.updates && self.is_on(thread)
+    }
+
+    pub fn toggle_updates(&mut self) {
+        self.updates = !self.updates;
+        host::kv_set(UPDATES_SETTING, Some(if self.updates { "on" } else { "off" }));
     }
 
     /// Whether `thread` goes by the setting.
@@ -178,6 +205,60 @@ pub fn turns(parts: impl IntoIterator<Item = Part>) -> Vec<Range<usize>> {
 pub fn asks(reply: &str) -> bool {
     let last = reply.lines().map(str::trim).rfind(|line| !line.is_empty());
     last.is_some_and(|line| line.trim_end_matches(['*', '_', ')', ']']).ends_with('?'))
+}
+
+/// What the agent says in an item, as far as folding updates goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Said {
+    Nothing,
+    /// A [`short_update`].
+    Briefly,
+    /// Any other text.
+    More,
+}
+
+/// Whether `text` is short enough to fold with the calls around it: one
+/// plain paragraph of at most [`UPDATE_CHARS`] characters that asks nothing.
+/// A list, a table, a heading, a quote or a code block says more than "now
+/// I'm doing this", whatever its length.
+pub fn short_update(text: &str) -> bool {
+    let text = text.trim();
+    let structured = |line: &str| {
+        let line = line.trim_start();
+        let numbered = line.trim_start_matches(|c: char| c.is_ascii_digit());
+        line.starts_with(['#', '|', '>'])
+            || line.starts_with("```")
+            || ["- ", "* ", "+ "].iter().any(|bullet| line.starts_with(bullet))
+            || (numbered.len() < line.len()
+                && [". ", ") "].iter().any(|mark| numbered.starts_with(mark)))
+    };
+    !text.is_empty()
+        && text.chars().count() <= UPDATE_CHARS
+        && !text.contains("\n\n")
+        && !text.lines().any(structured)
+        && !asks(text)
+}
+
+/// Marks the short updates in `kinds` that fold with the calls after them
+/// ([`Kind::Update`]). One folds when a call comes next (thoughts aside) and
+/// the agent says something more later in the same turn. So what it writes
+/// now, what it says before a question card, and its reply stay whole.
+/// `said` is what each item says, and `turns` are the items of each turn.
+pub fn fold_updates(kinds: &mut [Kind], said: impl Fn(usize) -> Said, turns: &[Range<usize>]) {
+    for turn in turns {
+        let mut says_more = false;
+        let mut next = Kind::Other;
+        for ix in turn.clone().rev() {
+            let said = said(ix);
+            if said == Said::Briefly && says_more && matches!(next, Kind::Call(_)) {
+                kinds[ix] = Kind::Update;
+            }
+            says_more |= said != Said::Nothing;
+            if kinds[ix] != Kind::Quiet {
+                next = kinds[ix];
+            }
+        }
+    }
 }
 
 /// An earlier turn's line in the transcript.
@@ -492,10 +573,9 @@ pub fn button(thread: &str, on: bool) -> El {
 }
 
 /// Settings › Layout › Conversation, under the width.
-pub fn settings(on: bool, highlighted: bool) -> El {
-    div()
-        .flex_col()
-        .gap(10.)
+pub fn settings(quiet: &Quiet, highlighted: bool, updates_highlighted: bool) -> El {
+    let section = || div().flex_col().gap(10.);
+    let quiet_mode = section()
         .child(settings_heading("Quiet mode", highlighted))
         .child(
             text(
@@ -508,7 +588,21 @@ pub fn settings(on: bool, highlighted: bool) -> El {
             .text_xs()
             .text_color("text-muted"),
         )
-        .child(ui::toggle("Show only the last turn", on, ALL))
+        .child(ui::toggle("Show only the last turn", quiet.all, ALL));
+    let updates = section()
+        .child(settings_heading("Short updates", updates_highlighted))
+        .child(
+            text(
+                "In a thread in quiet mode, a short update that the agent writes between its \
+                 tool calls folds in with those calls: \"3 updates · 5 calls\". Click the group to \
+                 read them. A longer update, a list, a question, what the agent writes now and \
+                 its reply stay whole.",
+            )
+            .text_xs()
+            .text_color("text-muted"),
+        )
+        .child(ui::toggle("Fold short updates with their calls", quiet.updates, UPDATES));
+    div().flex_col().gap(24.).child(quiet_mode).child(updates)
 }
 
 #[cfg(test)]
@@ -603,11 +697,79 @@ mod tests {
     }
 
     #[test]
+    fn updates_fold_only_where_quiet_mode_is_on() {
+        let mut quiet = Quiet::folding();
+        assert!(quiet.folds_updates("a"));
+        // The thread's own button turns quiet mode off there, and this with it.
+        quiet.flip("a");
+        assert!(!quiet.folds_updates("a") && quiet.folds_updates("b"));
+        // Without the switch, nowhere.
+        assert!(!Quiet::everywhere().folds_updates("b"));
+    }
+
+    #[test]
+    fn a_short_update_is_one_plain_paragraph_that_asks_nothing() {
+        assert!(short_update("The counter is in. Now I'm running the limiter tests."));
+        assert!(short_update("  The refusal path is in `check`.\nI'm adding a counter there.\n"));
+        // A number that starts a sentence isn't a list.
+        assert!(short_update("12 tests pass. 3.5 seconds."));
+        // As long as it may be (in characters, not bytes), and one more.
+        assert!(short_update(&"é".repeat(UPDATE_CHARS)));
+        assert!(!short_update(&"x".repeat(UPDATE_CHARS + 1)));
+        for more in [
+            "",
+            "  ",
+            "Two paragraphs.\n\nHere.",
+            "Found:\n- a bug",
+            "1. First",
+            "2) Second",
+            "## Done",
+            "| a | b |",
+            "> quoted",
+            "```\ncode\n```",
+            "Which page do you want?",
+        ] {
+            assert!(!short_update(more), "{more:?}");
+        }
+    }
+
+    #[test]
+    #[expect(clippy::single_range_in_vec_init, reason = "a list of one turn")]
+    fn a_short_update_folds_when_a_call_and_more_text_follow() {
+        use crate::groups::Call;
+        let (call, thought, o, update) =
+            (Kind::Call(Call::Ok), Kind::Quiet, Kind::Other, Kind::Update);
+        let (b, m, n) = (Said::Briefly, Said::More, Said::Nothing);
+        let fold = |kinds: &[Kind], said: &[Said], turns: &[Range<usize>]| {
+            let mut kinds = kinds.to_vec();
+            fold_updates(&mut kinds, |ix| said[ix], turns);
+            kinds
+        };
+        // A message, two steps of an update and a call, the reply, the end.
+        let kinds = [o, o, call, thought, o, call, o, o];
+        let said = [n, b, n, n, b, n, m, n];
+        assert_eq!(fold(&kinds, &said, &[0..8]), [o, update, call, thought, update, call, o, o]);
+        // While the turn runs, what the agent wrote last stays whole.
+        assert_eq!(fold(&kinds[..6], &said[..6], &[0..6]), [o, update, call, thought, o, call]);
+        // So does a long update, and a short one before a card (no call).
+        assert_eq!(
+            fold(&[o, o, call, o, o, o], &[n, m, n, b, n, m], &[0..6]),
+            [o, o, call, o, o, o]
+        );
+        // A short reply is no update, whatever the next turn says.
+        let two = [o, o, call, o, o, o, call, o];
+        let said = [n, b, n, b, n, b, n, m];
+        assert_eq!(fold(&two, &said, &[0..4, 4..8]), [o, update, call, o, o, update, call, o]);
+        assert_eq!(fold(&two[..3], &said[..3], &[0..3]), [o, o, call]);
+    }
+
+    #[test]
     fn a_folded_group_goes_with_its_turn() {
         let group = crate::groups::Group {
             items: 1..3,
             last_call: 2,
             count: 2,
+            updates: 0,
             status: crate::groups::Call::Ok,
         };
         let all = vec![Row::Item(0), Row::Header { group, folded: true }, Row::Item(3)];
@@ -701,7 +863,7 @@ mod tests {
             assert_eq!(parse_earlier(&format!("{key}#w1")), Some((10, turns, new)));
             assert_eq!(read_before(&key), Some(10));
         }
-        for other in ["9@1", "g:1:2:2:ok:f", "end@9", "unread", "t:", "q:x"] {
+        for other in ["9@1", "g:1:2:2:0:ok:f", "end@9", "unread", "t:", "q:x"] {
             assert_eq!(read_before(other), None, "{other}");
         }
     }

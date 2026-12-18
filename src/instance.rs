@@ -424,6 +424,14 @@ fn host_summary(commit: &str, dirty: bool, changed: &[&str]) -> String {
     )
 }
 
+/// Tells every agent that the conversation can fold its short updates in with
+/// its tool calls (the conversation plugin's quiet mode, `quiet::fold_updates`
+/// there): what the user must know mustn't be only in one.
+const FOLDED_UPDATES_NOTE: &str = "The conversation can fold a short update that you write \
+    between tool calls in with those calls, so the user may not read it. What they must know (a \
+    finding, a risk, a change they didn't ask for) goes in your final reply, or in a message \
+    that ends on your question when you need their answer.";
+
 /// Appended to every thread's system prompt. Keep it short: every thread pays
 /// for it, in every project.
 pub fn prompt() -> String {
@@ -442,7 +450,7 @@ pub fn prompt() -> String {
          run `hal secret ask NAME --why <reason>` and end your turn: a message tells you once \
          it's provided. Then read it in a shell (the tool refuses), only inside `$(hal secret \
          get NAME)` or with a redirect (`hal secret get NAME > file`), never bare: what a \
-         command prints goes into the conversation.",
+         command prints goes into the conversation. {FOLDED_UPDATES_NOTE}",
         build(),
         app.display(),
         kind(&app),
