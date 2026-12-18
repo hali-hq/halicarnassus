@@ -729,6 +729,42 @@ fn self_sent_messages_omit_sender_while_other_devices_keep_theirs() {
     });
 }
 
+/// A mirrored thread's message reads back with the tags its computer sent
+/// (an automatic `/compact`'s mark), as a local one does; one from an older
+/// host has none, and the local thread with the same id isn't asked.
+#[test]
+fn a_remote_messages_tags_read_back_as_a_local_ones() {
+    let app = colliding_app();
+    app.update(|cx| {
+        let message = |id: u64, ix: u64, tags: &[(&str, &str)]| proto::Item {
+            id,
+            ix,
+            at: Some(0),
+            kind: proto::ItemKind::User {
+                text: "/compact".into(),
+                images: Vec::new(),
+                sender: Some("Compact".into()),
+                from_other: Some(true),
+            },
+            meta: (!tags.is_empty()).then(|| {
+                Box::new(proto::ItemMeta {
+                    tags: tags.iter().map(|&(k, v)| (k.to_owned(), v.to_owned())).collect(),
+                    ..Default::default()
+                })
+            }),
+        };
+        let items = vec![message(8, 0, &[("auto-compact", "cache-expiring")]), message(9, 1, &[])];
+        let remotes = cx.global_mut::<Remotes>();
+        let changes = vec![patch(SHARED_ID, true, items, 2)];
+        remotes.mirror.apply(A, Changes { transcripts: changes, ..Default::default() });
+        let mut host = host(cx);
+        let tags = vec![("auto-compact".to_owned(), "cache-expiring".to_owned())];
+        assert_eq!(host.item_meta(remote_id(), 8), tags);
+        assert!(host.item_meta(remote_id(), 9).is_empty());
+        assert!(host.item_meta(SHARED_ID.into(), 8).is_empty());
+    });
+}
+
 /// A mirrored thread's divider notice (a move to another account or
 /// provider) is marked for the conversation as a local one is; its other
 /// notices, and the local thread with the same id, aren't.

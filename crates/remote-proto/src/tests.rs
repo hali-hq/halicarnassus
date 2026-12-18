@@ -1633,6 +1633,22 @@ fn item_meta_is_left_out_unless_there_and_an_old_app_reads_past_it() {
     assert_eq!(back.kind, tool_item(None).kind);
 }
 
+/// A message's tags go as an object, only when it has some; an item from
+/// an older host, without them, reads as having none.
+#[test]
+fn a_messages_tags_are_left_out_unless_there() {
+    let plain = serde_json::to_value(ItemMeta::default()).unwrap();
+    assert!(plain.get("tags").is_none());
+    let tagged = ItemMeta {
+        tags: [("auto-compact".to_owned(), "cache-expiring".to_owned())].into(),
+        ..ItemMeta::default()
+    };
+    let json = round_trip(&tagged);
+    assert_eq!(json["tags"], json!({"auto-compact": "cache-expiring"}));
+    let older: ItemMeta = serde_json::from_value(json!({"rev": 1, "status": "done"})).unwrap();
+    assert!(older.tags.is_empty());
+}
+
 #[test]
 fn detail_requests_and_chunks_round_trip() {
     let request = ClientMessage {

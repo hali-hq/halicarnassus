@@ -6,6 +6,8 @@
 //! (every phone app so far) never sees any of it, so its payloads stay as
 //! small as they were.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::is_false;
@@ -256,6 +258,11 @@ pub struct ItemMeta {
     /// False from an older host.
     #[serde(default, skip_serializing_if = "is_false")]
     pub forkable: bool,
+    /// What the host keeps with a message for whoever draws it (a plugin's
+    /// `send-options.meta`, the app's `hal.*` keys): the same keys and
+    /// values its own `item-meta` reads. Empty from an older host.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tags: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

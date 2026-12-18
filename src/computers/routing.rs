@@ -624,10 +624,18 @@ fn shown_sender(
 }
 
 /// What the app keeps with item `item` of remote thread `thread` for
-/// whoever draws it (see the local `item-meta`): a divider notice's mark.
+/// whoever draws it (see the local `item-meta`): a message's tags, a
+/// divider notice's mark.
 pub fn meta(thread: Remote, item: u64, cx: &App) -> Vec<(String, String)> {
     let held = mirror(cx).and_then(|m| m.transcript(thread));
-    match held.and_then(|h| h.item(item)).map(|i| &i.kind) {
+    let item = held.and_then(|h| h.item(item));
+    match item.map(|i| &i.kind) {
+        // As its computer sent them (an automatic `/compact`'s mark, its
+        // context sizes).
+        Some(proto::ItemKind::User { .. }) => {
+            let tags = item.and_then(|i| i.meta.as_ref()).map(|m| &m.tags);
+            tags.into_iter().flatten().map(|(k, v)| (k.clone(), v.clone())).collect()
+        }
         Some(proto::ItemKind::Notice { divider: true, .. }) => {
             vec![(crate::thread::DIVIDER_META.to_owned(), String::new())]
         }

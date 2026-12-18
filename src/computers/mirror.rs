@@ -409,6 +409,7 @@ pub fn item_bytes(item: &proto::Item) -> usize {
                 .as_ref()
                 .map_or(0, |t| t.id.len() + t.last_step.as_ref().map_or(0, String::len))
             + m.turn_end.as_ref().map_or(0, |e| e.message.as_ref().map_or(0, String::len))
+            + m.tags.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>()
     });
     // What every item costs besides its texts.
     const OVERHEAD: usize = 96;

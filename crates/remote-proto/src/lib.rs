@@ -154,7 +154,7 @@
 //! - [`Feature::RichItems`]: every item it's sent (an open, earlier items,
 //!   live [`Event::Items`]) carries [`Item::meta`]: its revision, how its
 //!   row reads collapsed, its status, a short preview, who sent it, its
-//!   turn, and what detail there is to fetch.
+//!   turn, what detail there is to fetch, and a message's tags.
 //! - [`Feature::ItemDetail`]: [`Request::ItemDetail`] reads an item's full
 //!   tool input, output or subagent steps, in chunks of at most
 //!   [`DETAIL_CHUNK`] bytes, [`MAX_DETAIL`] at most in all.

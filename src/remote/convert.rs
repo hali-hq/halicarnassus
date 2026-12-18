@@ -814,11 +814,12 @@ fn item_meta(item: &Item, out: &proto::Item, input_bytes: usize, rev: u64) -> pr
     let first_line =
         |text: &str| proto::preview(text.lines().find(|l| !l.trim().is_empty()).unwrap_or(""));
     match &item.kind {
-        ItemKind::User { text, sender, .. } => {
+        ItemKind::User { text, sender, meta: tags, .. } => {
             let text = match sender {
                 Some(Sender::Mobile { .. }) | None => text.as_str(),
                 Some(_) => Sender::strip_header(text),
             };
+            meta.tags.clone_from(tags);
             meta.label = first_line(text);
             meta.preview = proto::preview(text);
             meta.sender = sender.as_ref().map(|sender| proto::SenderInfo {
@@ -1507,6 +1508,40 @@ mod tests {
         // Typed at the Mac: unchanged.
         let (text, sender, from_other) = user(convert(None, "hello", &mut images));
         assert_eq!((text.as_str(), sender, from_other), ("hello", None, None));
+    }
+
+    /// A message's tags (an automatic `/compact`'s mark, its context
+    /// sizes) go with its meta, as the local `item-meta` has them; other
+    /// items carry none.
+    #[test]
+    fn a_messages_tags_go_with_its_meta() {
+        let tags: crate::thread::Meta = [
+            ("auto-compact".to_owned(), "cache-expiring".to_owned()),
+            ("hal.compact.pre-tokens".to_owned(), "180000".to_owned()),
+        ]
+        .into();
+        let message = Item {
+            id: 1,
+            kind: ItemKind::User {
+                text: "/compact".into(),
+                attachments: Vec::new(),
+                sender: Some(Sender::Plugin { id: "x.compact".into(), name: "Compact".into() }),
+                meta: tags.clone(),
+            },
+            at: None,
+            fork_from: None,
+            message: None,
+            git: None,
+            turn_id: None,
+        };
+        let meta =
+            |item: &Item| item_with_meta(item, 0, 1, Path::new("/"), &mut Images::default()).1;
+        assert_eq!(meta(&message).tags, tags);
+        let reply = Item {
+            kind: ItemKind::Assistant { text: "Done.".into(), streaming: false },
+            ..message
+        };
+        assert!(meta(&reply).tags.is_empty());
     }
 
     #[test]

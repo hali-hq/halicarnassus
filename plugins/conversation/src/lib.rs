@@ -3913,7 +3913,7 @@ fn turn_end(thread: &str, item: u64, end: &TurnEnd, at: Option<u64>, forkable: b
         .text_color(faded("text-faint", 0.))
         .hover(|s| s.text_color("text-faint"))
         // As wide as the fork button at the other end, so the label is centred.
-        .when(forkable, |d| d.child(div().flex_none().w(20.)))
+        .when(forkable, |d| d.child(fork_slot()))
         .child(rule("border-strong"))
         .child(div().flex_none().text_color(color).child(parts.join("  ·  ")))
         .child(rule("border-strong"))
@@ -4028,10 +4028,12 @@ fn auto_compact(thread: &str, item: u64) -> El {
         .text_xs()
         .text_color(color)
         .tooltip(tip)
+        .child(fork_slot())
         .child(rule("border-strong"))
         .child(icon("refresh").size(12.).flex_none().text_color(color))
         .child(div().flex_none().child(parts.join("  ·  ")))
         .child(rule("border-strong"))
+        .child(fork_slot())
 }
 
 /// The app marks a notice where the thread moved to another account or
@@ -4043,6 +4045,12 @@ fn is_divider(thread: &str, item: u64) -> bool {
 /// One side of a divider row's line: the label sits centred between two.
 fn rule(color: &str) -> El {
     div().flex_1().h(1.).bg(color)
+}
+
+/// As wide as a turn's end keeps for its fork button: a divider with one at
+/// each end is as wide as the turns' ends around it.
+fn fork_slot() -> El {
+    div().flex_none().w(20.)
 }
 
 /// Where the messages the user hasn't read start: a divider in the accent
@@ -4074,9 +4082,11 @@ fn divider(text: &str) -> El {
         .py(8.)
         .text_xs()
         .text_color("text-faint")
+        .child(fork_slot())
         .child(rule("border-strong"))
         .child(div().flex_none().child(sel_text(text.to_owned())))
         .child(rule("border-strong"))
+        .child(fork_slot())
 }
 
 /// The `item-meta` of the notice saying a thread's folder is gone, while it
