@@ -838,9 +838,12 @@ pub struct Thread {
     /// A turn ended that the user hasn't looked at yet (see
     /// [`Thread::set_finished_unseen`]).
     finished_unseen: bool,
-    /// Its last turn ended on a question to the user: the item id of the
-    /// agent's final message (see [`Thread::asked`]).
+    /// A turn ended on a question to the user, who hasn't answered: the item
+    /// id of the agent's final message (see [`Thread::asked`]).
     asked: Option<u64>,
+    /// [`Thread::asked`] as the running turn started: back if the turn turns
+    /// out to be another thread's doing. Not saved.
+    asked_before: Option<u64>,
     /// What its last turn asked or said, in a line (see [`Thread::turn_line`]).
     turn_line: Option<String>,
     /// Secrets its agent asked for that the user hasn't answered
@@ -1227,6 +1230,7 @@ impl Thread {
             tasks: Tasks::default(),
             finished_unseen: false,
             asked: None,
+            asked_before: None,
             turn_line: None,
             secret_requests: 0,
             background: false,
@@ -2126,10 +2130,13 @@ impl Thread {
         cx.notify();
     }
 
-    /// Its last turn ended cleanly on a question to the user: the item id of
-    /// the agent's final message, whose last sentence asks ([`crate::asks`]).
-    /// Set when a turn ends, cleared when the next starts or it goes to the
-    /// background; saved with the thread. Never for a background thread.
+    /// A turn ended cleanly on a question to the user, and they haven't
+    /// answered: the item id of the agent's final message, whose last sentence
+    /// asks ([`crate::asks`]). Set when a turn ends, cleared when the next
+    /// starts or it goes to the background; saved with the thread. A turn
+    /// that is another thread's doing ([`Thread::reported`]) answers nothing:
+    /// the question is back when it ends, unless it asks one of its own.
+    /// Never for a background thread.
     pub fn asked(&self) -> Option<u64> {
         self.asked
     }
@@ -2155,15 +2162,36 @@ impl Thread {
         self.asked = asked;
     }
 
-    /// [`Thread::turn_line`] for the turn that ended at item index `end`.
-    fn ended_line(&self, end: usize) -> Option<String> {
-        let start = self.items[..end]
+    /// Where the turn that ended at item index `end` starts: after the
+    /// previous turn's end.
+    fn turn_start(&self, end: usize) -> usize {
+        self.items[..end]
             .iter()
             .rposition(|item| matches!(item.kind, ItemKind::TurnEnd { .. }))
-            .map_or(0, |ix| ix + 1);
-        let turn = self.items.get(start..=end).unwrap_or_default();
-        let asked = self.asked.and_then(|id| turn.iter().find(|i| i.id == id));
+            .map_or(0, |ix| ix + 1)
+    }
+
+    /// [`Thread::turn_line`] for the turn that ended at item index `end`.
+    /// The question may be an earlier turn's (see [`Thread::asked`]).
+    fn ended_line(&self, end: usize) -> Option<String> {
+        let turn = self.items.get(self.turn_start(end)..=end).unwrap_or_default();
+        let asked = self.asked.and_then(|id| self.items[..end].iter().rfind(|i| i.id == id));
         crate::status_line::ended(turn, asked)
+    }
+
+    /// Whether the turn that ended at item index `end` is another thread's
+    /// doing (a subthread's report, say): every message in it is a thread's,
+    /// none the user's. Such a turn answers no question the agent asked them.
+    fn reported(&self, end: usize) -> bool {
+        let mut senders = self.items[self.turn_start(end)..end]
+            .iter()
+            .filter_map(|item| match &item.kind {
+                ItemKind::User { sender, .. } => Some(sender),
+                _ => None,
+            })
+            .peekable();
+        senders.peek().is_some()
+            && senders.all(|sender| matches!(sender, Some(Sender::Thread { .. })))
     }
 
     /// The agent's final message of the turn that ended at item index
@@ -2236,6 +2264,7 @@ impl Thread {
         if background {
             self.finished_unseen = false;
             self.asked = None;
+            self.asked_before = None;
             self.turn_line = None;
         }
     }
@@ -2250,6 +2279,7 @@ impl Thread {
         if background {
             self.finished_unseen = false;
             self.asked = None;
+            self.asked_before = None;
             self.turn_line = None;
         }
         self.persist_dirty = true;
@@ -5446,8 +5476,13 @@ impl Thread {
 
     fn set_running(&mut self, running: bool, cx: &mut Context<Self>) {
         if running {
+            // Kept for the turn's end, which knows whether it answered it.
+            let asked = self.asked.take();
+            if self.status != ThreadStatus::Running {
+                self.asked_before = asked;
+            }
             self.status = ThreadStatus::Running;
-            if self.asked.take().is_some() | self.turn_line.take().is_some() {
+            if asked.is_some() | self.turn_line.take().is_some() {
                 self.persist_dirty = true;
             }
             self.turn_started = Some(Instant::now());
@@ -5851,7 +5886,11 @@ impl Thread {
                 let clean = turn_status == TurnStatus::Completed
                     && !self.background
                     && !self.has_pending_permission();
-                self.asked = if clean { self.final_question(end) } else { None };
+                let asked = if clean { self.final_question(end) } else { None };
+                // A report answers nothing: the question before it stands.
+                let before = self.asked_before.take();
+                self.asked =
+                    asked.or_else(|| before.filter(|_| !self.background && self.reported(end)));
                 self.turn_line = (!self.background).then(|| self.ended_line(end)).flatten();
                 self.finish_active_turn(Some(end_item_id), now_ms, turn_status);
                 self.tokens.turn_ended();
@@ -10227,6 +10266,90 @@ mod tests {
                 assert_eq!(t.asked(), None);
                 // A background thread never asks.
                 turn_saying(t, "Ready to ship?", ok(), cx);
+                assert_eq!(t.asked(), None);
+            });
+        });
+    }
+
+    /// A turn that `sender`'s message starts (the user's: `None`), in which
+    /// the agent says `text`: that reply's item id.
+    fn turn_from(
+        t: &mut Thread,
+        sender: Option<Sender>,
+        text: &str,
+        result: TurnResult,
+        cx: &mut Context<Thread>,
+    ) -> u64 {
+        t.set_running(true, cx);
+        t.push(ItemKind::User {
+            text: "A message.".into(),
+            attachments: Vec::new(),
+            sender,
+            meta: Default::default(),
+        });
+        let ix = t.push(ItemKind::Assistant { text: text.into(), streaming: false });
+        let id = t.items[ix].id;
+        t.handle_event(0, AgentEvent::Result(result), cx);
+        id
+    }
+
+    #[test]
+    fn a_report_doesnt_answer_the_question() {
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            let thread = cx.new(|_| Thread::new("/repo".into(), None, None, PermissionMode::Auto));
+            thread.update(cx, |t, cx| {
+                let ok = || TurnResult { subtype: "success".into(), ..Default::default() };
+                let worker = || Some(Sender::Thread { id: "w1".into(), title: None });
+                let asked = turn_saying(t, "Tests pass.\n\nShould I merge it?", ok(), cx);
+                // A subthread reports and the agent notes it: nothing asks
+                // while that runs, then the question stands, in its line too.
+                t.set_running(true, cx);
+                assert_eq!(t.asked(), None);
+                turn_from(t, worker(), "Noted.", ok(), cx);
+                assert_eq!(t.asked(), Some(asked));
+                assert_eq!(t.turn_line(), Some("Should I merge it?"));
+                // Through a report that fails, whose line says why.
+                let failed =
+                    TurnResult { is_error: true, result: Some("Overloaded".into()), ..ok() };
+                turn_from(t, worker(), "Hm.", failed, cx);
+                assert_eq!(t.asked(), Some(asked));
+                assert_eq!(t.turn_line(), Some("Overloaded"));
+                // A report whose reply asks: that question now.
+                let next = turn_from(t, worker(), "The canary failed. Roll back?", ok(), cx);
+                assert_eq!(t.asked(), Some(next));
+                // The user writes into a report's turn: answered.
+                t.set_running(true, cx);
+                for sender in [worker(), None] {
+                    t.push(ItemKind::User {
+                        text: "A message.".into(),
+                        attachments: Vec::new(),
+                        sender,
+                        meta: Default::default(),
+                    });
+                }
+                t.push(ItemKind::Assistant { text: "Rolled back.".into(), streaming: false });
+                t.handle_event(0, AgentEvent::Result(ok()), cx);
+                assert_eq!(t.asked(), None);
+                // A turn of the user's own answers, as a plugin's does (the
+                // conversation shows its turn as theirs).
+                let plugin = Sender::Plugin { id: "x.tasks".into(), name: "Tasks".into() };
+                for sender in [None, Some(plugin)] {
+                    turn_saying(t, "Ship it?", ok(), cx);
+                    turn_from(t, sender, "Shipped.", ok(), cx);
+                    assert_eq!(t.asked(), None);
+                }
+                // A process that exits mid-turn leaves nothing for a later report.
+                turn_saying(t, "Ship it?", ok(), cx);
+                t.set_running(true, cx);
+                t.handle_event(0, AgentEvent::Exited { code: Some(0) }, cx);
+                turn_from(t, worker(), "Noted.", ok(), cx);
+                assert_eq!(t.asked(), None);
+                // Nothing stands in a thread that went to the background.
+                turn_saying(t, "Ship it?", ok(), cx);
+                t.set_running(true, cx);
+                t.set_background(true, cx);
+                turn_from(t, worker(), "Noted.", ok(), cx);
                 assert_eq!(t.asked(), None);
             });
         });

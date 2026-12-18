@@ -18646,11 +18646,14 @@ pub mod hal {
             }
             #[allow(unused_unsafe, clippy::all)]
             /// For each of `threads` (this app's ids or another computer's), the
-            /// question its last turn ended on: the item id of the agent's final
-            /// message when its last sentence asks the user something. None while a
+            /// question a turn ended on that the user hasn't answered: the item id
+            /// of the agent's final message when its last sentence asks the user
+            /// something. It stands through a turn another thread starts (a
+            /// subthread's report) that the user writes nothing in. None while a
             /// turn runs, for a background thread, after an interrupted or failed
-            /// turn, and for another computer's thread while that computer is
-            /// offline, not synced yet, or too old to say. Read under `threads`.
+            /// turn of the user's, and for another computer's thread while that
+            /// computer is offline, not synced yet, or too old to say. Read under
+            /// `threads`.
             #[allow(async_fn_in_trait)]
             pub fn thread_asked(
                 threads: &[_rt::String],

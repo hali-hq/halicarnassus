@@ -1,6 +1,6 @@
 //! Threads whose agent ended its turn on a question to the user ("Should I
 //! merge it?"), with no prompt open: "Now" lists them under "Asked you" until
-//! the user answers (a new turn) or dismisses that question. The host says
+//! the user answers (a turn they write in) or dismisses that question. The host says
 //! which threads asked (`thread-asked`), for this computer's threads and the
 //! paired computers'; dismissals stay on this device.
 

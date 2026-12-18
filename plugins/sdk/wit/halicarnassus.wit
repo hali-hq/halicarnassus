@@ -2567,11 +2567,14 @@ interface host {
     /// question takes priority over the done mark, even after a visit.
     thread-finished-unseen: func(thread: string) -> bool;
     /// For each of `threads` (this app's ids or another computer's), the
-    /// question its last turn ended on: the item id of the agent's final
-    /// message when its last sentence asks the user something. None while a
+    /// question a turn ended on that the user hasn't answered: the item id
+    /// of the agent's final message when its last sentence asks the user
+    /// something. It stands through a turn another thread starts (a
+    /// subthread's report) that the user writes nothing in. None while a
     /// turn runs, for a background thread, after an interrupted or failed
-    /// turn, and for another computer's thread while that computer is
-    /// offline, not synced yet, or too old to say. Read under `threads`.
+    /// turn of the user's, and for another computer's thread while that
+    /// computer is offline, not synced yet, or too old to say. Read under
+    /// `threads`.
     thread-asked: func(threads: list<string>) -> list<option<u64>>;
     /// The sidebar supplies this device's dismissed (thread, item) pairs
     /// at startup and on changes. Does not change the raw thread-asked ids.
