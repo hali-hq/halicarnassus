@@ -1617,8 +1617,9 @@ impl Conversation {
     }
 
     /// Core of [`Self::list_seen`] with injectable host reads/writes for unit
-    /// testing. Fast-paths `end@{id}` and `DIVIDER` keys so they skip fetching
-    /// full `thread_items` and rebuilding `rows`. Whether the pill of a
+    /// testing. Fast-paths `end@{id}` and `DIVIDER` keys, and an item read
+    /// already on a visit that doesn't hold, so they skip fetching full
+    /// `thread_items` and rebuilding `rows`. Whether the pill of a
     /// message sent from further up went ([`unread::Visit::reached_end`]),
     /// for a render.
     fn list_seen_with(
@@ -1646,8 +1647,14 @@ impl Conversation {
             return false;
         }
         let mut loaded_items: Option<Vec<ItemKey>> = None;
+        let unread_from = fetch_unread_from(&thread);
+        // An item read already has nothing to mark. A reply being written
+        // is the lowest row in view for someone reading further up in it,
+        // and its key changes with every batch of text.
+        let read = unread::item_row(key).filter(|&id| !held && id < unread_from);
         let through = match unread::read_through_fast(key, divider) {
             unread::FastReadThrough::Resolved(fast) => fast,
+            unread::FastReadThrough::NeedsRows if read.is_some() => read,
             unread::FastReadThrough::NeedsRows => {
                 let items = fetch_items(&thread);
                 let rows = self.rows(&thread, &items);
@@ -1656,7 +1663,6 @@ impl Conversation {
                 through
             }
         };
-        let unread_from = fetch_unread_from(&thread);
         let at_end = key.split('@').next() == Some(unread::END);
         // A message of the user's own sent during the visit (here or on
         // their phone): only looked for while it holds.
@@ -6055,6 +6061,29 @@ mod tests {
             );
         }
         assert_eq!(marked_rows, [5, 14]);
+
+        // An item read already (a reply being written, seen from further
+        // up, says so with every batch of text) marks nothing and reads no
+        // items; one not read yet does both.
+        let (mut fetches, mut marked) = (0, Vec::new());
+        for key in [format!("{thread}|5@2"), format!("{thread}|20@1")] {
+            let ev = ListSeenEvent { view: 4, list: list.clone(), key, scrolled: false };
+            conv.list_seen_with(
+                &ev,
+                |_| {
+                    fetches += 1;
+                    items.clone()
+                },
+                |_| vec![ItemKey { id: 999, rev: 1 }],
+                |_| 10,
+                |_, _| false,
+                |_, item| marked.push(item),
+            );
+            if marked.is_empty() {
+                assert_eq!(fetches, 0);
+            }
+        }
+        assert_eq!((fetches, marked), (1, vec![20]));
     }
 
     #[test]

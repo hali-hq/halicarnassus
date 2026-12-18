@@ -148,7 +148,8 @@ struct Seen {
     /// That key went again because the user scrolled without changing it
     /// (a list too short to move): once per key.
     sent_scrolled: bool,
-    /// The last probe, to tell a measure that changed nothing.
+    /// The last probe, to tell a measure that changed nothing. None after
+    /// the list's keys changed: the same probe can be another row then.
     probe: Rc<std::cell::Cell<Option<SeenProbe>>>,
     /// The scroll position at the last probe.
     top: Option<ListOffset>,
@@ -461,6 +462,12 @@ impl ListEntry {
     ) -> Option<usize> {
         if self.keys == new {
             return None;
+        }
+        // The lowest row in view can have another key now at the same row
+        // number and scroll position (items that went into a folded row
+        // change only its key and the end row's): measure again.
+        if let Some(seen) = &self.seen {
+            seen.probe.set(None);
         }
         let old_len = self.keys.len();
         let changes = list_changes(&self.keys, new, grows_up);
@@ -3831,7 +3838,7 @@ impl PluginView {
     /// For a `report-seen` list: an element that, once the list is laid
     /// out, measures what it shows ([`SeenProbe`]), and when that changed,
     /// has [`PluginView::seen_changed`] tell the plugin. Nothing while the
-    /// list stays put.
+    /// list stays put and its keys stay the same.
     fn seen_probe(
         &self,
         list: &str,
@@ -5713,6 +5720,36 @@ mod tests {
         assert_eq!(seen.measured(&keys, probe(1, 0, true), false), Some(("b".into(), false)));
         seen.wheeled.set(true);
         assert_eq!(seen.measured(&keys, probe(1, 0, true), false), Some(("b".into(), true)));
+    }
+
+    #[test]
+    fn a_seen_list_measures_again_when_its_keys_change_in_place() {
+        // The end row's key names the last item. Items that go into a folded
+        // row above it change both keys, and no row number.
+        let keys = ["a", "line:1", "end@1"].map(String::from).to_vec();
+        let mut entry = test_list_entry(LIST_KEY_STRIDE, keys.clone());
+        let mut sel = SelectionState::default();
+        let at = probe(2, 0, true);
+        let mut seen = Seen::default();
+        assert_eq!(seen.measured(&keys, at, true), Some(("end@1".into(), false)));
+        seen.probe.set(Some(at));
+        entry.seen = Some(seen);
+        // Drawn again with the same rows: nothing to measure.
+        entry.sync_keys(&keys, true, &mut sel);
+        assert_eq!(entry.seen.as_ref().unwrap().probe.get(), Some(at));
+        // The same rows with other keys: the probe, though it's the same,
+        // reports the end row's new key.
+        let keys = ["a", "line:2", "end@2"].map(String::from).to_vec();
+        entry.sync_keys(&keys, true, &mut sel);
+        let seen = entry.seen.as_mut().unwrap();
+        assert_eq!(seen.probe.get(), None);
+        assert_eq!(seen.measured(&keys, at, true), Some(("end@2".into(), false)));
+        seen.probe.set(Some(at));
+        // A change that leaves the lowest row's key alone reports nothing.
+        let keys = ["a2", "line:2", "end@2"].map(String::from).to_vec();
+        entry.sync_keys(&keys, true, &mut sel);
+        let seen = entry.seen.as_mut().unwrap();
+        assert_eq!((seen.probe.get(), seen.measured(&keys, at, true)), (None, None));
     }
 
     #[test]

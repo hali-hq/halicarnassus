@@ -429,6 +429,12 @@ pub fn read_through_fast(key: &str, divider: Option<u64>) -> FastReadThrough {
     FastReadThrough::NeedsRows
 }
 
+/// The item whose row is keyed `key` (after `<thread>|`: `<id>@<rev>` and
+/// what else it depends on), if it's an item's.
+pub fn item_row(key: &str) -> Option<u64> {
+    key.split_once('@').and_then(|(id, _)| id.parse().ok())
+}
+
 /// The last item read once the user has seen the row keyed `key` (after
 /// `<thread>|`) and those above it: none if no row has that key any more
 /// (the rows changed since), or it's above every item.
@@ -716,6 +722,13 @@ mod tests {
         ];
         assert_eq!(divider_row(&open, &ids, 3), Some(4));
         assert_eq!(divider_row(&open, &ids, 1), Some(1), "the whole group: before its header");
+    }
+
+    #[test]
+    fn only_an_items_row_names_an_item() {
+        assert_eq!(item_row("7@0~r"), Some(7));
+        assert_eq!(item_row("end@5"), None);
+        assert_eq!(item_row("g:10:14:5:0:ok:f:1"), None);
     }
 
     #[test]
