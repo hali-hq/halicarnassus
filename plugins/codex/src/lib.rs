@@ -174,8 +174,7 @@ struct Sess {
     /// skills to be set up.
     deferred_thread: Option<String>,
     deferred_params: Option<Value>,
-    /// The instructions the host appends for this session
-    /// (`append_system_prompt`).
+    /// The session's developer instructions ([`instructions`]).
     instructions: Option<String>,
     /// The Codex thread whose instructions a resumed or forked one carries
     /// (`None` for a new thread, which Codex gives them itself): Codex keeps
@@ -422,6 +421,41 @@ impl Sess {
     fn allows_by_itself(&self, elicitation: bool) -> bool {
         self.mode == Some(PermissionMode::FullAccess) && !elicitation
     }
+}
+
+/// Codex's feature that offers its question tool (`request_user_input`)
+/// outside Plan mode too. Codex 0.178 lists it as under development.
+const QUESTION_FEATURE: &str = "features.default_mode_request_user_input";
+
+/// How a thread asks the user. Codex's own instructions for its Default mode
+/// keep the question tool for optional questions and have the model write
+/// the ones it needs answered as text; the app shows a card for whatever the
+/// tool asks. Tool search is named because Codex 0.178 defers the tool: asked
+/// in a live turn whether it had it, the model said no until it searched.
+const QUESTION_NOTE: &str = "Halicarnassus shows `request_user_input` to the user as a question \
+    card and waits for the answer. When you need the user's answer, ask with that tool, also \
+    when you can't continue without the answer; find it with tool search if it isn't listed. \
+    Don't write such questions as plain text. If the tool isn't available, end your reply on \
+    the question.";
+
+/// A session's developer instructions: the host's (`append_system_prompt`),
+/// then [`QUESTION_NOTE`].
+fn instructions(host: Option<&str>) -> String {
+    match host.map(str::trim).filter(|host| !host.is_empty()) {
+        Some(host) => format!("{host}\n\n{QUESTION_NOTE}"),
+        None => QUESTION_NOTE.to_owned(),
+    }
+}
+
+/// A thread's config overrides: Hal's MCP server and [`QUESTION_FEATURE`].
+/// The feature goes here and not in `session_spawn`: Codex ignores a feature
+/// it doesn't know in a request, but won't start with one in `-c`.
+fn thread_config(hal: &agent::HalTools, cwd: &str) -> Value {
+    let mut config = BTreeMap::from([(QUESTION_FEATURE.to_owned(), Value::Bool(true))]);
+    if let Value::Object(mcp) = hal_mcp_config(hal, cwd) {
+        config.extend(mcp);
+    }
+    Value::Object(config)
 }
 
 /// Where the digest of the instructions a Codex thread last received is
@@ -858,6 +892,7 @@ impl Codex {
 
     fn start(&mut self, id: &str, config: &StartRequest) -> Result<(), String> {
         session_spawn(config, self.compact.0.value()).start(id)?;
+        let instructions = instructions(config.append_system_prompt.as_deref());
         self.lines.remove(id);
         state::clear_offset(id);
         self.sessions.insert(
@@ -880,7 +915,7 @@ impl Codex {
                         .filter(|_| !self.no_imports.contains(&config.cwd)),
                 ),
                 own_catalog: config.hal.imported_skills.is_some(),
-                instructions: config.append_system_prompt.clone(),
+                instructions: Some(instructions.clone()),
                 instructions_of: config.resume.clone(),
                 ..Sess::default()
             },
@@ -909,7 +944,7 @@ impl Codex {
         let (approval, sandbox) = rpc::policy(config.permission_mode);
         let mut params = BTreeMap::from([
             ("cwd".to_owned(), string(&config.cwd)),
-            ("config".to_owned(), hal_mcp_config(&config.hal, &config.cwd)),
+            ("config".to_owned(), thread_config(&config.hal, &config.cwd)),
             ("approvalPolicy".to_owned(), string(approval)),
             (
                 "approvalsReviewer".to_owned(),
@@ -920,15 +955,13 @@ impl Codex {
         if let Some(model) = config.model.as_ref().filter(|m| m.as_str() != "default") {
             params.insert("model".into(), string(model));
         }
-        // What the host appends can change between sessions (a thread moved
+        // The instructions can change between sessions (a thread moved
         // out of the background loses its worker note, a moved one is told
-        // so), but Codex (CLI 0.172.0) applies it only on `thread/start`: a
+        // so), but Codex (CLI 0.172.0) applies them only on `thread/start`: a
         // resumed or forked thread keeps the instructions it began with.
         // Changed ones reach it as a note once its thread is up
         // (`deliver_instructions`).
-        if let Some(prompt) = &config.append_system_prompt {
-            params.insert("developerInstructions".into(), string(prompt));
-        }
+        params.insert("developerInstructions".into(), string(&instructions));
         let method = match &config.resume {
             Some(thread) => {
                 params.insert("threadId".into(), string(thread));
@@ -1583,7 +1616,7 @@ impl Codex {
                 vec![Event::PermissionRequest(request)]
             }
             None => {
-                // Questions and the like: not something the app shows yet.
+                // Not something the app shows yet.
                 host::log(&format!("[codex] declined {method}: {params}"));
                 let reply = rpc::error_response(
                     rpc_id,
@@ -2756,6 +2789,30 @@ mod tests {
     }
 
     #[test]
+    fn every_thread_is_told_how_to_ask_and_gets_the_question_tool() {
+        assert_eq!(instructions(None), QUESTION_NOTE);
+        assert_eq!(instructions(Some("  ")), QUESTION_NOTE);
+        assert_eq!(
+            instructions(Some("Report to your coordinator.")),
+            format!("Report to your coordinator.\n\n{QUESTION_NOTE}")
+        );
+        // A thread from before the note is told once, when it's resumed.
+        let before = instructions_digest("Report to your coordinator.");
+        let now = instructions(Some("Report to your coordinator."));
+        assert!(instructions_note(Some(&before), &now).is_some_and(|n| n.contains(QUESTION_NOTE)));
+        assert_eq!(instructions_note(Some(&instructions_digest(&now)), &now), None);
+
+        let mut hal = agent::HalTools::default();
+        hal.mcp.name = "hal".into();
+        let config = thread_config(&hal, "/example/thread");
+        assert_eq!(
+            config.get("features.default_mode_request_user_input").and_then(Value::as_bool),
+            Some(true)
+        );
+        assert!(config.get("mcp_servers").and_then(|servers| servers.get("hal")).is_some());
+    }
+
+    #[test]
     fn instructions_digest_is_stable() {
         // Stored across builds: it must never change for the same text.
         assert_eq!(instructions_digest(""), "cbf29ce484222325");
@@ -2778,6 +2835,8 @@ mod tests {
         assert_eq!(opts.command[..2], ["codex", "app-server"]);
         assert!(opts.command.contains(&r#"mcp_servers.hal.command="/usr/bin/false""#.into()));
         assert!(opts.command.contains(&"mcp_servers.hal.enabled=false".into()));
+        // Codex won't start with a feature it doesn't know in `-c`.
+        assert!(opts.command.iter().all(|arg| !arg.contains("features.")));
         for (name, value) in &request.env {
             assert!(opts.env.contains(&(name.clone(), value.clone())));
         }

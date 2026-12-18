@@ -173,7 +173,8 @@ to that thread provider’s fast model. Antigravity advertises Gemini Hydrogen f
    sends Codex's proposed exec-policy amendment, or `acceptForSession`. Modes map as above,
    except Accept edits, which is `on-request` like Auto (`on-failure` is gone). Context usage
    comes from `thread/tokenUsage/updated`. Codex reports no cost. Questions
-   (`item/tool/requestUserInput`) are declined for now.
+   (`item/tool/requestUserInput`) become question cards; the plugin turns the tool on outside
+   Plan mode and tells the thread to use it.
 5. **`hal.acp`**: one ACP client for Antigravity (`agy acp`) and Gemini CLI (`gemini --acp`).
    - Uses `session/new` with `mcpServers`, `session/load`, `session/prompt`, `session/cancel`
      and `session/request_permission`.
