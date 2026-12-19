@@ -55,7 +55,8 @@ pub struct Visit {
     /// each by its first item (see [`Visit::whole_from`]).
     whole: Option<(u64, u64)>,
     /// The user sent a message, when the thread's next item id was this, and
-    /// the list went to its end, where it still is.
+    /// the list has been at its end since: it went there with the message,
+    /// or the user scrolled there before the message's turn started.
     sent: Option<u64>,
     /// Quiet mode: the user sent a message while they read further up, when
     /// the thread's next item id was this. Nothing moved or folded, and a
@@ -258,7 +259,8 @@ impl Visit {
     /// what they read still whole. No scroll folds it: the page turns when
     /// they click the message's pill ([`Visit::jump`]), with their next
     /// message sent from the end, or on a new visit. At the end the caller
-    /// turns it at once ([`Visit::sent`]).
+    /// has the list show the message ([`Visit::sent`]), under what they
+    /// answered.
     pub fn stay_if_reading(&mut self, next: u64) -> bool {
         if self.at_end != Some(false) {
             return false;
@@ -276,10 +278,17 @@ impl Visit {
     /// The list's end shows, so the user has seen a message sent from further
     /// up and what came under it: its pill goes, and the page stays as it
     /// is. Whether there was one, for a render. (At the end before the
-    /// message's turn starts, that turn takes the page, as one does when
-    /// it's sent from there.)
+    /// message's turn starts, that turn goes under the last one, as one
+    /// does when it's sent from there.)
     pub fn reached_end(&mut self) -> bool {
-        self.at_end == Some(true) && self.stayed.take().is_some()
+        if self.at_end != Some(true) {
+            return false;
+        }
+        let Some(next) = self.stayed.take() else { return false };
+        if self.whole.is_none_or(|(last, _)| last < next) {
+            self.sent = Some(next);
+        }
+        true
     }
 
     /// Quiet mode shows the last turn whole and no other.
@@ -331,7 +340,9 @@ impl Visit {
     /// message, and `turn_of` gives an item's turn.
     ///
     /// A new turn takes over only while the user is at the end, so what
-    /// they read further up doesn't fold away under their eyes. Turns with
+    /// they read further up doesn't fold away under their eyes. One their
+    /// message starts leaves the turn before it whole: they answered it,
+    /// and may still read it. Their next message folds that one. Turns with
     /// messages they haven't seen are `new` from then on, unless they
     /// answered them.
     pub fn whole_from(
@@ -354,7 +365,7 @@ impl Visit {
                     turn = first.checked_sub(1).and_then(&turn_of);
                 }
                 if sent.is_some_and(|next| unread.is_none_or(|id| id < next)) {
-                    last
+                    whole.map_or(last, |(was, _)| was)
                 } else if let Some((_, from)) = whole
                     && self.at_end != Some(true)
                 {
@@ -374,8 +385,8 @@ impl Visit {
     }
 
     /// The pill was clicked: to the end, everything read. The pill of a
-    /// message sent from further up turns the page to the last turn, as the
-    /// message would have, sent from the end.
+    /// message sent from further up turns the page to the last turn: the
+    /// user asks for it, so what they read before folds.
     pub fn jump(&mut self) {
         if let Some(next) = self.stayed.take() {
             // For its turn, if that hasn't started.
@@ -794,7 +805,7 @@ mod tests {
         assert_eq!((visit.whole_from(30, None, tens), visit.new), (30, Some(10)));
         assert!(visit.looked.contains(&20) && !visit.looked.contains(&10));
         assert_eq!(visit.shown_divider(), None);
-        // They answer, into the turn under way: a clean page at once.
+        // They answer, into the turn under way: the marks go at once.
         visit.sent(35);
         assert_eq!((visit.whole_from(30, None, tens), visit.new), (30, None));
         assert_eq!(visit.shown_divider(), None);
@@ -890,21 +901,26 @@ mod tests {
     }
 
     #[test]
-    fn a_message_the_user_sends_starts_a_clean_page() {
+    fn a_message_the_user_sends_leaves_what_they_answered_whole() {
         let mut visit = Visit::start("t", 5, 1);
         visit.seen(Some(5), false, false, false);
         visit.whole_from(0, Some(5), tens);
         // They answer without scrolling: the reply above counts as unread
-        // until the list says where it went.
+        // until the list says where it went. It stays whole over their
+        // message's turn, without its mark.
+        visit.new = Some(0);
         visit.sent(6);
-        assert_eq!(visit.whole_from(10, Some(5), tens), 10);
-        // That was for one turn.
-        visit.seen(Some(12), true, false, false);
+        assert_eq!((visit.whole_from(10, Some(5), tens), visit.new), (0, None));
+        // Their next message, from the end, folds it.
+        visit.seen(Some(15), false, true, false);
+        visit.sent(16);
         assert_eq!(visit.whole_from(20, None, tens), 10);
+        // That was for one turn: the next comes by itself, and takes the page.
+        assert_eq!(visit.whole_from(30, None, tens), 30);
         // Sent, but the user scrolled up before its turn started.
-        visit.sent(23);
-        visit.seen(Some(22), true, false, false);
-        assert_eq!(visit.whole_from(30, None, tens), 10);
+        visit.sent(33);
+        visit.seen(Some(32), true, false, false);
+        assert_eq!(visit.whole_from(40, None, tens), 30);
     }
 
     #[test]
@@ -926,9 +942,18 @@ mod tests {
         visit.seen(Some(25), true, true, false);
         assert!(visit.reached_end() && !visit.reached_end());
         assert_eq!((visit.whole_from(20, None, tens), visit.stayed()), (10, None));
-        // Their next message, sent from the end, turns the page.
+        // Their next message, sent from the end, folds what they read then,
+        // and not the turn of the message before.
         visit.sent(26);
-        assert_eq!(visit.whole_from(30, None, tens), 30);
+        assert_eq!(visit.whole_from(30, None, tens), 20);
+        // One sent from further up whose turn started before the end showed
+        // leaves nothing behind: a turn that comes by itself takes the page.
+        visit.seen(Some(32), true, false, false);
+        assert!(visit.stay_if_reading(36));
+        assert_eq!(visit.whole_from(40, None, tens), 20);
+        visit.seen(Some(45), true, true, false);
+        assert!(visit.reached_end());
+        assert_eq!(visit.whole_from(50, None, tens), 50);
     }
 
     #[test]
@@ -944,17 +969,18 @@ mod tests {
         visit.jump();
         assert_eq!((visit.scroll, visit.new, visit.stayed()), (Some(u32::MAX), None, None));
         assert_eq!(visit.whole_from(20, Some(21), tens), 20);
-        // Clicked before the message's turn starts, that turn takes the page.
+        // Clicked before the message's turn starts, that turn goes under
+        // the one the click left whole.
         visit.seen(Some(22), true, false, false);
         assert!(visit.stay_if_reading(26));
         visit.jump();
-        assert_eq!(visit.whole_from(30, None, tens), 30);
+        assert_eq!(visit.whole_from(30, None, tens), 20);
         // So does one the user was at the end for as it started.
         visit.seen(Some(32), true, false, false);
         assert!(visit.stay_if_reading(36));
         visit.seen(Some(35), true, true, false);
         assert!(visit.reached_end());
-        assert_eq!(visit.whole_from(40, None, tens), 40);
+        assert_eq!(visit.whole_from(40, None, tens), 30);
         // Quiet mode turned off and on forgets one.
         visit.seen(Some(42), true, false, false);
         assert!(visit.stay_if_reading(46));

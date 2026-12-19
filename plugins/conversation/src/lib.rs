@@ -1601,8 +1601,9 @@ impl Conversation {
     }
 
     /// The user sent a message in `thread`, whose next item id was `next`.
-    /// Whether its views go to the end, on a new page: in quiet mode, one
-    /// where the user reads further up stays as it is.
+    /// Whether its views go to the end, to the message: in quiet mode, one
+    /// where the user reads further up stays as it is. Neither folds what
+    /// the user answered.
     fn sent(&mut self, thread: &str, next: u64) -> bool {
         let quiet = self.quiet.is_on(thread);
         let mut to_end = true;
@@ -6437,13 +6438,23 @@ mod tests {
         conv.visits.visit(1, thread, u64::MAX, 0, false);
         // The report alone is a line under the user's last turn.
         assert_eq!(quiet_keys(&mut conv, 1, thread, &items)[1], key("q:3:1:0"));
-        // They write while the agent works on it: the page is that turn.
+        // They write while the agent works on it: that turn shows whole,
+        // under the one that did.
         let theirs = Info { part: quiet::Part::Message, ..info(Follows::Nothing, Kind::Other) };
         conv.cache_mut(thread).live.insert(7, (1, theirs));
         conv.visits.get_mut(1).unwrap().sent(7);
         assert_eq!(
             quiet_keys(&mut conv, 1, thread, &items)[1..],
-            ["t:3:5:3:0:0:1::0:0", "q:6:2:0", "6@1", "7@1", "8@1"].map(key)
+            ["q:3:1:0", "3@1", "4@1", "5@1", "6@1", "7@1", "8@1"].map(key)
+        );
+        // Their next message folds the first of the two.
+        let mut more = items.clone();
+        more.push(ItemKey { id: 9, rev: 1 });
+        conv.cache_mut(thread).live.insert(9, (1, theirs));
+        conv.visits.get_mut(1).unwrap().sent(9);
+        assert_eq!(
+            quiet_keys(&mut conv, 1, thread, &more)[1..],
+            ["t:3:5:3:0:0:1::0:0", "q:6:2:0", "6@1", "7@1", "8@1", "9@1"].map(key)
         );
     }
 
@@ -6474,15 +6485,14 @@ mod tests {
         assert!(!seen(&mut conv, 1, "end@5", &items[..6]));
         assert!(!seen(&mut conv, 2, "4@1", &items[..6]));
         let page = ["q:3:1:0", "3@1", "4@1", "5@1"].map(key);
-        // The user sends the third turn's message: only the view at the end
-        // turns its page.
+        // The user sends the third turn's message: both keep the page, with
+        // the message's turn under it, and only the view at the end goes
+        // there (the other has a pill).
         assert!(!conv.sent(thread, 6));
-        assert_eq!(
-            quiet_keys(&mut conv, 1, thread, &items)[2..],
-            ["q:6:2:0", "6@1", "7@1", "8@1"].map(key)
-        );
         let now = quiet_keys(&mut conv, 2, thread, &items);
         assert_eq!((&now[1..5], &now[5..]), (&page[..], &["6@1", "7@1", "8@1"].map(key)[..]));
+        assert_eq!(quiet_keys(&mut conv, 1, thread, &items), now);
+        assert_eq!(conv.visits.get_mut(1).unwrap().stayed(), None);
         assert_eq!(conv.visits.get_mut(2).unwrap().stayed(), Some(6));
         // Its end shows: the pill goes, and the page stays.
         assert!(seen(&mut conv, 2, "end@8", &items));

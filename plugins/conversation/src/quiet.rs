@@ -1,7 +1,9 @@
 //! Quiet mode: the transcript shows its last turn, with a line for each
 //! earlier turn above it, out of view until the user scrolls up. A line opens
-//! its turn in place. Turns that came since the user last read have their
-//! lines in view, right above the last turn, with how each reply starts.
+//! its turn in place. The turn the user answered stays whole over the one
+//! their message starts, until their next message: they may still read it.
+//! Turns that came since the user last read have their lines in view, right
+//! above the last turn, with how each reply starts.
 //!
 //! The last turn is the last one the user started. A turn another thread
 //! starts (a subthread's report, say) never takes the page: it's a line under
@@ -581,7 +583,8 @@ pub fn settings(quiet: &Quiet, highlighted: bool, updates_highlighted: bool) -> 
         .child(
             text(
                 "Conversations show only their last turn, with a line above it for each one that \
-                 came while you were away. A turn that another thread starts is a line under it, \
+                 came while you were away. The turn you answered stays open until your next \
+                 message. A turn that another thread starts is a line under the last turn, \
                  unless it asks you something. Scroll up for the earlier turns, and click a line \
                  to open it. The button in a thread's header turns this on or off for that \
                  thread alone.",
