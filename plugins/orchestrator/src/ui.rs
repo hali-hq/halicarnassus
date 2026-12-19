@@ -346,6 +346,9 @@ fn detail(p: &Orchestrator, world: &World, role: &Role, hl: Option<&str>) -> El 
                 30,
                 &TAB_KEYS,
             )
+            // Not shrunk to fit the column: the min height alone would let it
+            // shrink, and the text would draw past its border.
+            .flex_none()
             .min_h(110.),
         )
 }
