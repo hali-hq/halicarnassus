@@ -215,6 +215,62 @@ Question cards from the coordinator already reach phones.
   `src/thread.rs:5227`. **A new session gets the current notes; a running one keeps what it
   started with.** Antigravity doesn't get appended text on resume (#405).
 
+### Other computers (stage 5, #713)
+
+The rule (the user, 2026-12-19): a mainframe and a terminal. A run on a paired computer happens
+there: its coordinator, workers, roles, records, statuses and alerts are that computer's. This
+computer shows the run and sends what the user does. Every orchestrator screen and action that
+works for a local thread works the same for a thread on a paired computer. A run with workers
+on more than one computer isn't asked for.
+
+What is there already (read from the code on 2026-12-19, not yet tried between two computers):
+
+- The drawer of a thread on another computer lists that computer's drawer sections, drawn by
+  it (`plugins/conversation/src/drawer.rs`, `host.computer-panels`,
+  `docs/design/desktop-remote-panels.md`). Nothing keeps the Run section and its summary from
+  computers, and the section reads its mount's thread, so the other computer's Run section
+  should show here once that computer runs a build with stage 2.
+- A paired computer's Settings open here as a window, and Roles isn't one of the sections kept
+  from computers (`NOT_ON_COMPUTERS`, `plugins/settings/src/lib.rs`), so its roles should be
+  editable from here.
+- Plugins load on a computer without a window (init, host events, timers, `call`), so roles,
+  records and alerts work there. An alert goes to the coordinator there, and its question
+  reaches this computer as any remote thread's question does.
+- `hal thread new --on <computer> --role <id>` is forwarded and resolved there.
+
+What is missing:
+
+1. **Orchestrate on a new thread on another computer.** `NewThread` (`crates/remote-proto`)
+   carries no role, and the composer hides the toggle for a remote thread. `NewThread` gets
+   `role: Option<String>`, with a new feature so an older computer isn't sent it (the toggle
+   stays hidden for that computer). The other computer applies the role with the helper the
+   local first send uses (`cli_thread::start_with_role`) before the prompt goes out. A role it
+   can't apply fails the request with the reason: the send shows as failed with that reason and
+   the draft stays, so nothing is lost and the user can turn Orchestrate off and send again.
+2. **Roles through `hal`.** `hal call orchestrator` gets methods that change roles: show one
+   role whole, set its title, its prompt (from a file) and its model list, add a role, remove
+   one, and set the floor and the warn level. They check what the Settings page checks. They
+   are for a computer without a window and for agents.
+3. **`hal call orchestrator … --on <computer>`**, forwarded as `thread`, `models` and `project`
+   are (`src/computers/forward.rs`, and the accepted list in `src/plugins/cli.rs`). Each
+   forwarded command group needs the user's OK (`docs/design/agents-on-remote-threads.md`).
+4. **A trial between two computers,** and fixes for what the reading above got wrong: the Run
+   section and its header summary on a remote thread, opening a worker from it, the other
+   computer's Settings → Roles, an alert and its question, and "Orchestrator: Show the run" on
+   a remote thread.
+
+No run data crosses the link, and this computer's plugin keeps nothing about another
+computer's run.
+
+Failure paths to test: an older computer (no feature) shows no toggle; the Orchestrator plugin
+off there, or a role removed there between the toggle and the send, fails the first send with
+the reason and keeps the draft; the link dropping before the answer leaves the send
+unconfirmed, as for any new thread there.
+
+Security: nothing changes in pairing or the transport. The new field and the forwarded command
+are for an authenticated, paired computer, which can already start threads and run `hal thread`
+there.
+
 ## Design challenge outcome (2026-12-19)
 
 A GPT Astra thread challenged the design at f59ad4ebd: seven must-fix and five should-fix
@@ -266,3 +322,7 @@ about 700, phones about 300, notes about 500 (2,100, approved by the user). Afte
 about 800 (the bucket-to-model data in the SDK and three emitters, the stricter resolve), pane
 and alerts about 850 (the first-send helper, checkpoints), phones about 300, notes about 550:
 about 2,500. Each stage is its own issue, builder, review and merge.
+
+Stage 5 (other computers, #713), a guess made on 2026-12-19: about 500 lines. The role on
+`NewThread`, both ends and the composer about 200; the role methods of `hal call orchestrator`
+about 200; forwarding about 50; fixes from the trial between two computers unknown, say 50.
