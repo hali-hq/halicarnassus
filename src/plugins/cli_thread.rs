@@ -45,6 +45,12 @@ pub const HELP: &str = "\
                                     --effort <e> (it always starts in auto mode),
                                     --account <id> (an account of the model's provider, as
                                     `hal models` lists them; default: its default account),
+                                    --role <id> (a role from Settings → Roles, `hal call
+                                    orchestrator roles`: the first of its models that can be
+                                    used and has allowance left, with that model's effort and
+                                    account, and its prompt added to the instructions; a
+                                    --model given wins, and then the role gives only its
+                                    prompt; fails, starting nothing, when none can be used),
                                     --title <t>, --instructions <text> or --instructions-file
                                     <path> (added to its system prompt), --env KEY=VALUE
                                     (repeatable; set for every process it starts, resumes and
@@ -546,6 +552,7 @@ pub(super) async fn run(
 // ---- Options ---------------------------------------------------------------------------
 
 #[derive(Default)]
+#[expect(clippy::struct_excessive_bools, reason = "independent command-line flags, not one state")]
 struct Options {
     cwd: Option<String>,
     /// `--worktree <name>`: in a new git worktree of `cwd`'s repository.
@@ -554,6 +561,8 @@ struct Options {
     effort: Option<String>,
     /// `--account <id>`: the Claude account it runs on.
     account: Option<String>,
+    /// `--role <id>`: a role of the orchestrator plugin.
+    role: Option<String>,
     focus: bool,
     background: bool,
     wait: bool,
@@ -596,6 +605,7 @@ impl Options {
                 "--model" => opts.model = Some(value("--model")?),
                 "--effort" => opts.effort = Some(value("--effort")?.trim().to_owned()),
                 "--account" => opts.account = Some(value("--account")?.trim().to_owned()),
+                "--role" => opts.role = Some(value("--role")?.trim().to_owned()),
                 // Gone: plan threads couldn't build or report back, and ask
                 // ones stalled on every read. Old briefs fail loudly.
                 "--mode" => {
@@ -988,6 +998,21 @@ async fn new(
         Some(Err(err)) => return fail(err),
         None => cwd.to_path_buf(),
     };
+    // A role, asked about before anything else is checked: what it gives
+    // goes through the same checks as what was typed.
+    opts.model = opts.model.take().filter(|m| !m.trim().is_empty());
+    let role = match opts.role.take() {
+        Some(role) => {
+            let answer = cx
+                .update(|cx| ask_role(&role, opts.model.is_some(), cx))
+                .and_then(|answer| answer.apply(opts).map(|()| answer));
+            match answer {
+                Ok(answer) => Some(answer),
+                Err(err) => return fail(err),
+            }
+        }
+        None => None,
+    };
     let worktree = opts.worktree.take();
     let given = (opts.instructions.take(), opts.instructions_file.take());
     // The folder and the instructions file are on the disk: not on the main
@@ -1023,6 +1048,10 @@ async fn new(
     let (dir, instructions, project) = match read.await {
         Ok(read) => read,
         Err(err) => return fail(err),
+    };
+    let instructions = match &role {
+        Some(role) => role.instructions(instructions),
+        None => instructions,
     };
     let env = match parse_env(&std::mem::take(&mut opts.env)) {
         Ok(env) => env,
@@ -1186,6 +1215,11 @@ async fn new(
         if let Some(account) = opts.account.take() {
             thread.update(cx, |t, cx| t.set_account(Some(account), cx));
         }
+        // A model the role chose with no effort runs at its own default,
+        // not at the parent's, which may be another provider's.
+        if role.as_ref().is_some_and(RoleAnswer::clears_effort) {
+            thread.update(cx, |t, _| t.effort = None);
+        }
         if !prompt.trim().is_empty() {
             thread.update(cx, |t, cx| t.send_initial(prompt.clone(), Vec::new(), sender, cx));
         }
@@ -1208,7 +1242,23 @@ async fn new(
             .map(|c| (c.root.clone(), c.branch.clone()));
         (t.id.clone(), last_notice_error(t), t.cwd.clone(), worktree)
     });
+    // A first message that didn't go out, on purpose (tests only).
+    #[cfg(test)]
+    let started = started.or_else(|| tests::SEND_FAILS.get().then(|| "refused".to_owned()));
     let shown_id = caller.q(&id);
+    // Recorded once the thread exists, also when its message didn't go out,
+    // with the model and account it really got.
+    let recorded = role.as_ref().map(|role| {
+        cx.update(|cx| {
+            let (model, account) = {
+                let t = thread.read(cx);
+                (t.effective_model(cx), t.account_id(cx))
+            };
+            let (model, account) = (model.as_deref(), account.as_deref());
+            let reason = role.reason_for(model, account);
+            (role.record(&id, model, account, &reason, cx), reason)
+        })
+    });
     if let Some(err) = started {
         return fail(format!("Created thread {shown_id}, but its message didn't go out:\n{err}"));
     }
@@ -1216,6 +1266,12 @@ async fn new(
     if let Some((root, branch)) = worktree {
         let branch = branch.map(|b| format!(" on branch {b}")).unwrap_or_default();
         header = format!("{header} It works in the new worktree {}{branch}.", root.display());
+    }
+    if let (Some(role), Some((recorded, reason))) = (&role, recorded) {
+        header = format!("{header}\nRole {} ({}): {reason}.", role.title, role.role);
+        if let Err(err) = recorded {
+            header = format!("{header} (The role wasn't recorded: {err})");
+        }
     }
     if background && reports_to.is_some() {
         header = format!(
@@ -1235,6 +1291,115 @@ async fn new(
         return Reply { output: format!("{header}\n{}", reply.output), ..reply };
     }
     ok(header)
+}
+
+/// The orchestrator plugin, which owns roles (`--role`).
+const ORCHESTRATOR: &str = "hal.orchestrator";
+
+/// What a role gives a new thread: `hal call orchestrator resolve`'s answer.
+#[derive(Debug, Default, serde::Deserialize)]
+struct RoleAnswer {
+    role: String,
+    title: String,
+    prompt: String,
+    model: Option<String>,
+    effort: Option<String>,
+    account: Option<String>,
+    reason: String,
+}
+
+impl RoleAnswer {
+    /// Take the model, effort and account the role chose, together. With a
+    /// model given, the role gives only its prompt (it was asked for no
+    /// model then); without one, an effort or account given would split
+    /// what was chosen together, so it's refused.
+    fn apply(&self, opts: &mut Options) -> Result<(), String> {
+        if opts.model.is_some() {
+            return Ok(());
+        }
+        if opts.effort.is_some() || opts.account.is_some() {
+            return Err("`--role` chooses the effort and account with its model. Give --model \
+                        too, or leave out --effort and --account."
+                .to_owned());
+        }
+        opts.model.clone_from(&self.model);
+        opts.effort.clone_from(&self.effort);
+        opts.account.clone_from(&self.account);
+        Ok(())
+    }
+
+    /// The role chose a model and no effort for it (the model takes none).
+    fn clears_effort(&self) -> bool {
+        self.model.is_some() && self.effort.is_none()
+    }
+
+    /// Why the thread runs on what it got: the role's reason, and the model
+    /// and account when the role didn't choose them.
+    fn reason_for(&self, model: Option<&str>, account: Option<&str>) -> String {
+        if self.model.is_some() {
+            return self.reason.clone();
+        }
+        let account = account.map(|a| format!(" on account {a}")).unwrap_or_default();
+        format!("{}: {}{account}", self.reason, model.unwrap_or("its provider's default"))
+    }
+
+    /// `given` instructions with the role's prompt after them.
+    fn instructions(&self, given: Option<String>) -> Option<String> {
+        let prompt = self.prompt.trim();
+        if prompt.is_empty() {
+            return given;
+        }
+        match given.filter(|g| !g.trim().is_empty()) {
+            Some(given) => Some(format!("{given}\n\n{prompt}")),
+            None => Some(prompt.to_owned()),
+        }
+    }
+
+    /// Tell the plugin thread `thread` was started with this role.
+    fn record(
+        &self,
+        thread: &str,
+        model: Option<&str>,
+        account: Option<&str>,
+        reason: &str,
+        cx: &mut App,
+    ) -> Result<String, String> {
+        let record = serde_json::json!({
+            "role": self.role,
+            "title": self.title,
+            "model": model,
+            "account": account,
+            "reason": reason,
+        });
+        call_orchestrator("record", &[thread.to_owned(), record.to_string()], cx)
+    }
+}
+
+/// `--role <role>`: what the orchestrator plugin gives a new thread with it
+/// now; `prompt_only` when the model was given.
+fn ask_role(role: &str, prompt_only: bool, cx: &mut App) -> Result<RoleAnswer, String> {
+    let mut args = vec![role.to_owned()];
+    if prompt_only {
+        args.push("--prompt-only".to_owned());
+    }
+    let answer = call_orchestrator("resolve", &args, cx)?;
+    serde_json::from_str(&answer).map_err(|e| format!("The Orchestrator plugin's answer: {e}"))
+}
+
+/// Call the orchestrator plugin, which must be on.
+fn call_orchestrator(method: &str, args: &[String], cx: &mut App) -> Result<String, String> {
+    #[cfg(test)]
+    if let Some(answer) = tests::FAKE_ORCHESTRATOR
+        .with_borrow_mut(|fake| fake.as_mut().map(|fake| fake(method, args)))
+    {
+        return answer;
+    }
+    if super::registry::instance(ORCHESTRATOR, cx).is_none() {
+        return Err("`--role` needs the Orchestrator plugin (hal.orchestrator), which isn't on. \
+                    Turn it on in Settings → Plugins, or start the thread without --role."
+            .to_owned());
+    }
+    super::registry::call_as_host_quiet(ORCHESTRATOR, method, args, cx)
 }
 
 async fn send(
@@ -1974,6 +2139,242 @@ mod tests {
         assert_eq!(opts.instructions_file.as_deref(), Some("notes.md"));
         assert_eq!(opts.text(), "fix the bug");
         assert!(Options::parse(&args("--deny")).is_err());
+    }
+
+    type Fake = Box<dyn FnMut(&str, &[String]) -> Result<String, String>>;
+
+    thread_local! {
+        /// Makes a new thread's first message fail (`new`).
+        pub(super) static SEND_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// Stands in for the orchestrator plugin (`call_orchestrator`).
+        pub(super) static FAKE_ORCHESTRATOR: std::cell::RefCell<Option<Fake>> =
+            std::cell::RefCell::new(None);
+    }
+
+    fn answer() -> RoleAnswer {
+        RoleAnswer {
+            role: "builder".into(),
+            title: "Builder".into(),
+            prompt: "Role: you are the builder.".into(),
+            model: Some("hal.claude:claude-opus-5-5".into()),
+            effort: Some("medium".into()),
+            account: Some("work".into()),
+            reason: "Opus 5.5 on Work (1st choice, 82% left)".into(),
+        }
+    }
+
+    /// `--role`'s choice is taken whole: model, effort and account.
+    #[test]
+    fn a_roles_choice_is_taken_whole() {
+        let answer = answer();
+        let mut opts = Options::parse(&args("--role builder go")).unwrap();
+        assert_eq!(opts.role.as_deref(), Some("builder"));
+        answer.apply(&mut opts).unwrap();
+        assert_eq!(opts.model.as_deref(), Some("hal.claude:claude-opus-5-5"));
+        assert_eq!(
+            (opts.effort.as_deref(), opts.account.as_deref()),
+            (Some("medium"), Some("work"))
+        );
+        // An effort or account given would split the choice: refused.
+        for given in ["--effort high", "--account personal"] {
+            let mut opts = Options::parse(&args(&format!("--role builder {given} go"))).unwrap();
+            let err = answer.apply(&mut opts).unwrap_err();
+            assert!(err.contains("Give --model too"), "{err}");
+        }
+        // A model given: the role gives only its prompt.
+        let mut opts =
+            Options::parse(&args("--role builder --model hal.codex:x --effort high go")).unwrap();
+        answer.apply(&mut opts).unwrap();
+        assert_eq!(opts.model.as_deref(), Some("hal.codex:x"));
+        assert_eq!((opts.effort.as_deref(), opts.account), (Some("high"), None));
+        assert_eq!(
+            answer.instructions(Some("Mine.".into())).as_deref(),
+            Some("Mine.\n\nRole: you are the builder.")
+        );
+        assert_eq!(answer.instructions(None).as_deref(), Some("Role: you are the builder."));
+        let blank = RoleAnswer { prompt: " ".into(), ..RoleAnswer::default() };
+        assert_eq!(blank.instructions(Some("Mine.".into())).as_deref(), Some("Mine."));
+        // A model the role didn't choose is named in the reason.
+        let inherited = RoleAnswer { model: None, reason: "it lists no models".into(), ..answer };
+        assert_eq!(
+            inherited.reason_for(Some("hal.claude:opus"), Some("personal")),
+            "it lists no models: hal.claude:opus on account personal"
+        );
+    }
+
+    /// A thread folder for one test, and the app with whatever it starts
+    /// with already there.
+    fn setting_up(app: &gpui::TestAppContext) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("hal-709-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        run_in(app, "list", &remote(true));
+        dir
+    }
+
+    /// With the orchestrator plugin off, `--role` says so and starts nothing;
+    /// without it, a thread starts as before.
+    #[test]
+    fn a_role_without_the_plugin_starts_nothing() {
+        let app = crate::plugins::registry::tests::bare_app();
+        let dir = setting_up(&app);
+        let caller = remote(true);
+        let count = || app.update(|cx| threads(cx).len());
+        let before = count();
+        let (ok, out) =
+            run_in(&app, &format!("new --cwd {} --role builder go", dir.display()), &caller);
+        assert!(!ok, "{out}");
+        assert!(out.contains("needs the Orchestrator plugin"), "{out}");
+        assert_eq!(count(), before, "no thread was started: {out}");
+        let (ok, out) = run_in(&app, &format!("new --cwd {}", dir.display()), &caller);
+        assert!(ok, "{out}");
+        assert_eq!(count(), before + 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The plugin refusing a role (unknown, or none of its models usable)
+    /// starts nothing and passes its reasons on.
+    #[test]
+    fn a_refused_role_starts_nothing() {
+        let app = crate::plugins::registry::tests::bare_app();
+        let dir = setting_up(&app);
+        let count = || app.update(|cx| threads(cx).len());
+        let before = count();
+        for refusal in [
+            "No role “nope”. The roles: coordinator, builder.",
+            "No model of role “Builder” can be used now:\n- 1st, Opus 5.5: its model isn't offered now",
+        ] {
+            FAKE_ORCHESTRATOR.set(Some(Box::new(move |_, _| Err(refusal.to_owned()))));
+            let (ok, out) =
+                run_in(&app, &format!("new --cwd {} --role nope go", dir.display()), &remote(true));
+            assert!(!ok && out.contains(refusal), "{out}");
+            assert_eq!(count(), before, "{out}");
+        }
+        FAKE_ORCHESTRATOR.set(None);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A started thread is recorded with what it really got, its message
+    /// sent or not, and the reason says it.
+    #[test]
+    fn a_started_thread_is_recorded() {
+        let app = crate::plugins::registry::tests::bare_app();
+        let dir = setting_up(&app);
+        let calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::<(String, Vec<String>)>::new()));
+        let seen = calls.clone();
+        FAKE_ORCHESTRATOR.set(Some(Box::new(move |method, args| {
+            seen.borrow_mut().push((method.to_owned(), args.to_vec()));
+            Ok(match method {
+                // A role with no models: the parent's.
+                "resolve" => r#"{"role":"builder","title":"Builder","prompt":"Build it.",
+                    "model":null,"effort":null,"account":null,
+                    "reason":"it lists no models: its parent's model"}"#
+                    .to_owned(),
+                _ => String::new(),
+            })
+        })));
+        // Its first message fails: it exists all the same, so it's recorded.
+        SEND_FAILS.set(true);
+        let (ok, out) =
+            run_in(&app, &format!("new --cwd {} --role builder go", dir.display()), &remote(true));
+        SEND_FAILS.set(false);
+        FAKE_ORCHESTRATOR.set(None);
+        assert!(!ok && out.contains("didn't go out"), "{out}");
+        let calls = calls.borrow();
+        let (method, args) = calls.last().expect("recorded");
+        assert_eq!(method, "record", "{out}");
+        let id = app.update(|cx| worker(cx).read(cx).id.clone());
+        assert_eq!(args[0], id);
+        let record: serde_json::Value = serde_json::from_str(&args[1]).unwrap();
+        assert_eq!(record["role"], "builder");
+        let reason = record["reason"].as_str().unwrap();
+        assert!(reason.starts_with("it lists no models: its parent's model: "), "{reason}");
+        // Its instructions carry the role's prompt.
+        let instructions = app.update(|cx| worker(cx).read(cx).instructions.clone());
+        assert_eq!(instructions.as_deref(), Some("Build it."));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// `hal thread <args>` run from no thread (a shell), to the end.
+    fn run_here(app: &gpui::TestAppContext, args_: &str) -> (bool, String) {
+        let out = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let (o, words) = (out.clone(), args(args_));
+        app.to_async()
+            .spawn(async move |cx| {
+                let reply =
+                    run(&words, Path::new(""), Caller::None, &Progress::default(), cx).await;
+                *o.borrow_mut() = Some((reply.ok, reply.output));
+            })
+            .detach();
+        app.run_until_parked();
+        out.borrow_mut().take().expect("it finished")
+    }
+
+    /// A model the role chose with no effort doesn't take its parent's
+    /// effort, and the record holds the model and account it got, also
+    /// when its first message didn't go out.
+    #[test]
+    fn a_role_chosen_model_keeps_its_own_effort() {
+        let app = crate::plugins::registry::tests::bare_app();
+        let dir = setting_up(&app);
+        // Two providers: the parent's model takes xhigh, the role's none.
+        let (big, small) = ("test.r709-big", "test.r709-small");
+        for (id, effort) in [(big, r#"["high","xhigh"]"#), (small, "[]")] {
+            let info = format!(
+                r#"{{"name":"{id}","available":true,"models":[{{"value":"m1",
+                    "display_name":"M1","description":"","effort_levels":{effort}}}]}}"#
+            );
+            crate::agent::plugins::provide(id, &info).unwrap();
+            crate::agent::plugins::load_for_test(id);
+        }
+        app.update(|cx| {
+            let json = r#"{"default":"main","list":[{"id":"main","name":"Main"},
+                {"id":"work","name":"Work"}]}"#;
+            crate::plugins::channels::publish_for_test(small, "hal.accounts/v1", "list", json, cx);
+        });
+        let (ok, out) =
+            run_here(&app, &format!("new --cwd {} --model {big}:m1 --effort xhigh", dir.display()));
+        assert!(ok, "{out}");
+        let parent = out.split_whitespace().nth(2).unwrap().trim_end_matches('.').to_owned();
+        let records = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+        let seen = records.clone();
+        FAKE_ORCHESTRATOR.set(Some(Box::new(move |method, args| {
+            if method == "record" {
+                seen.borrow_mut().push(args[1].clone());
+            }
+            Ok(format!(
+                r#"{{"role":"builder","title":"Builder","prompt":"Build it.",
+                    "model":"{small}:m1","effort":null,"account":"work",
+                    "reason":"M1 on Work (1st choice)"}}"#
+            ))
+        })));
+        SEND_FAILS.set(true);
+        let (ok, out) = run_here(
+            &app,
+            &format!("new --cwd {} --parent {parent} --role builder go", dir.display()),
+        );
+        SEND_FAILS.set(false);
+        FAKE_ORCHESTRATOR.set(None);
+        assert!(!ok && out.contains("didn't go out"), "{out}");
+        let (effort, model, account) = app.update(|cx| {
+            let mine = |t: &Entity<Thread>| {
+                t.read(cx).parent == Some(ThreadParent::Thread(parent.clone()))
+            };
+            let read = |child: Entity<Thread>| {
+                let t = child.read(cx);
+                (t.effort.clone(), t.effective_model(cx), t.account_id(cx))
+            };
+            threads(cx).into_iter().find(mine).map(read).expect("the role's thread")
+        });
+        assert_eq!(effort, None, "not the parent's xhigh");
+        assert_eq!(model.as_deref(), Some(format!("{small}:m1").as_str()));
+        assert_eq!(account.as_deref(), Some("work"));
+        let record: serde_json::Value = serde_json::from_str(&records.borrow()[0]).unwrap();
+        assert_eq!(record["model"], format!("{small}:m1"));
+        assert_eq!(record["account"], "work");
+        for id in [big, small] {
+            crate::agent::plugins::forget(id);
+        }
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

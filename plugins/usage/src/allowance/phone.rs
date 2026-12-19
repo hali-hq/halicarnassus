@@ -1350,6 +1350,7 @@ mod tests {
                         resets_at: Some(now + 8040),
                         resets_label: None,
                         detail: None,
+                        models: Vec::new(),
                     }],
                 }],
                 resets: Some(Resets {
@@ -1413,6 +1414,7 @@ mod tests {
                         resets_at: Some(now + 86400),
                         resets_label: None,
                         detail: None,
+                        models: Vec::new(),
                     }],
                 }],
                 resets: Some(Resets {

@@ -3,6 +3,8 @@
 One line per closed day, newest first. Open the day file for detail. How these files are
 kept is described in `AGENTS.md`.
 
+- [2026-12-18](2026-12-18.md): Remote threads keep message tags; quiet-mode folding and paging
+  fixes; answers to a question own the turn; list announcements; Codex question cards.
 - [2026-12-17](2026-12-17.md): Minimised panes; remote pane cursors and sizes; "Asked you" in
   thread status; conversation quiet mode (on by default), with subthreads' turns as lines.
 - [2026-12-16](2026-12-16.md): Sidebar archive scoped to workspace project tags; auto-archive spares threads open in hidden tabs and off-screen workspaces.

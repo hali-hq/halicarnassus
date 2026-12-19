@@ -161,10 +161,20 @@ fn account_source(
         None => base,
     };
     source.account = Some(account.name.clone());
+    source.account_id = Some(account.id.clone());
+    // A reading cached before buckets named their models gets them now.
+    usage::scope(&mut source);
     if usage.is_some_and(|u| u.run.is_some()) {
         source.state = allowance::State::Refreshing;
     } else if let Some(err) = usage.and_then(|u| u.error.as_ref()) {
         source.state = allowance::State::Error(err.clone());
+    }
+    // A sign-out, live or in a reading cached before this check, needs the
+    // user: not an error to try again.
+    if let allowance::State::Error(err) = &source.state
+        && usage::signed_out(err)
+    {
+        source.state = allowance::State::NeedsSetup(format!("Log in to {}: {err}", account.name));
     }
     source
 }
@@ -1405,6 +1415,31 @@ export_plugin!(Claude, worker: transcript::Reader);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A sign-out, live or cached from before the check, is published as
+    /// needing setup; a timeout stays an error. The account id goes along.
+    #[test]
+    fn a_signed_out_account_needs_setup() {
+        let account = accounts::Account {
+            id: "work".into(),
+            name: "Work".into(),
+            ..accounts::Account::default()
+        };
+        let live = |err: &str| AccountUsage { error: Some(err.into()), ..AccountUsage::default() };
+        let s = account_source(&account, None, Some(&live("Not logged in")));
+        assert!(
+            matches!(&s.state, allowance::State::NeedsSetup(m) if m.starts_with("Log in to Work"))
+        );
+        assert_eq!(s.account_id.as_deref(), Some("work"));
+        let cached = Source {
+            state: allowance::State::Error("Not logged in · Please run /login".into()),
+            ..Source::new(source_id("work"), "claude", "direct")
+        };
+        let s = account_source(&account, Some(&cached), None);
+        assert!(matches!(s.state, allowance::State::NeedsSetup(_)), "{:?}", s.state);
+        let s = account_source(&account, None, Some(&live("timed out")));
+        assert_eq!(s.state, allowance::State::Error("timed out".into()));
+    }
 
     #[test]
     fn thread_env_goes_into_the_settings_env_block() {

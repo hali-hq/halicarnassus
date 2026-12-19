@@ -137,6 +137,11 @@ pub struct Source {
     pub provider: String,
     /// The account: an email or a label. `None` while unknown.
     pub account: Option<String>,
+    /// The account's id as its provider lists it on `hal.accounts/v1`
+    /// (`sdk::accounts`), so a reader can tell which of the provider's
+    /// accounts this is. `None`: the provider lists no accounts (its only
+    /// one), or the emitter predates this field.
+    pub account_id: Option<String>,
     /// How it's reached: `direct` (the provider's own login), `cliproxyapi`, …
     pub origin: String,
     /// The subscription plan ("Pro", "Max 20x"), when known.
@@ -173,6 +178,7 @@ impl Default for Source {
             revision: 0,
             provider: String::new(),
             account: None,
+            account_id: None,
             origin: String::new(),
             plan: None,
             active_route: false,
@@ -373,9 +379,34 @@ pub struct Bucket {
     pub resets_label: Option<String>,
     /// More about it ("$4.20 of $50.00 extra spend").
     pub detail: Option<String>,
+    /// The models it limits, as the provider names them: an id
+    /// (`gpt-5.3-codex-spark`), a family (`opus`) or a name (`Gemini 4
+    /// Neon`). Empty: every model of its source. See [`Bucket::limits`].
+    pub models: Vec<String>,
 }
 
 impl Bucket {
+    /// Whether this window limits `model` (an id, bare or
+    /// `<provider>:<id>`): it lists no models, or one whose words
+    /// (split at `-`, `.`, `_` and spaces, any case) are all among the
+    /// model id's. So `opus` limits `claude-opus-5-5`, and `Gemini 4 Neon`
+    /// limits `gemini-4-neon` but not `gemini-4-carbon`.
+    pub fn limits(&self, model: &str) -> bool {
+        let bare = model.rsplit_once(':').map_or(model, |(_, id)| id);
+        let words = |s: &str| -> Vec<String> {
+            s.split(['-', '.', '_', ' ', '/'])
+                .filter(|w| !w.is_empty())
+                .map(str::to_ascii_lowercase)
+                .collect()
+        };
+        let have = words(bare);
+        self.models.is_empty()
+            || self.models.iter().any(|m| {
+                let want = words(m);
+                !want.is_empty() && want.iter().all(|w| have.contains(w))
+            })
+    }
+
     /// The reading (taken at `fetched_at`) is older than this window's reset:
     /// it has refilled since, by how much isn't known. Show "Window passed:
     /// refresh", not "Refilled".
@@ -399,6 +430,9 @@ impl Persist for Bucket {
         put("resets_at", self.resets_at.to_json());
         put("resets_label", self.resets_label.to_json());
         put("detail", self.detail.to_json());
+        if !self.models.is_empty() {
+            put("models", self.models.to_json());
+        }
         Value::Object(map)
     }
 
@@ -415,6 +449,7 @@ impl Persist for Bucket {
             resets_at: count(value.get("resets_at")),
             resets_label: s("resets_label"),
             detail: s("detail"),
+            models: list(value, "models"),
         })
     }
 }
@@ -785,6 +820,7 @@ impl Persist for Source {
         put("revision", self.revision.to_json());
         put("provider", self.provider.to_json());
         put("account", self.account.to_json());
+        put("account_id", self.account_id.to_json());
         put("origin", self.origin.to_json());
         put("plan", self.plan.to_json());
         put("active_route", self.active_route.to_json());
@@ -809,6 +845,7 @@ impl Persist for Source {
             revision: count(value.get("revision")).unwrap_or(0),
             provider: s("provider").filter(|p| !p.is_empty())?,
             account: s("account"),
+            account_id: s("account_id").filter(|id| !id.is_empty()),
             origin: s("origin").unwrap_or_default(),
             plan: s("plan"),
             active_route: value.get("active_route").and_then(Value::as_bool).unwrap_or(false),
@@ -964,11 +1001,42 @@ fn minutes(m: u64) -> String {
 mod tests {
     use super::*;
 
+    /// Which models a window limits, by the provider's names for them.
+    #[test]
+    fn a_bucket_limits_the_models_it_names() {
+        let all = Bucket { remaining: 0.5, ..Bucket::default() };
+        assert!(all.limits("hal.codex:gpt-6.3-astra"), "no list: every model");
+        let opus = Bucket { models: vec!["opus".into()], ..all.clone() };
+        assert!(opus.limits("hal.claude:claude-opus-5-5"));
+        assert!(opus.limits("opus"));
+        assert!(!opus.limits("hal.claude:claude-sonnet-5-5"));
+        let neon = Bucket { models: vec!["Gemini 4 Neon".into(), "GPT-OSS 120B".into()], ..all };
+        assert!(neon.limits("hal.antigravity:gemini-4-neon"));
+        assert!(neon.limits("gpt-oss-120b"));
+        assert!(!neon.limits("hal.antigravity:gemini-4-carbon"));
+        assert!(!neon.limits("hal.antigravity:gemini-pro-orchestrator-neon"));
+    }
+
+    /// A reading from an emitter that predates `models` and `account_id`
+    /// reads as before: every model, no account id. A reader that doesn't
+    /// know them ignores them (unknown fields are skipped).
+    #[test]
+    fn older_readings_have_no_models_or_account_id() {
+        let old = r#"{"schema_version":1,"id":"claude:work","provider":"claude","groups":[
+            {"id":"claude","label":"Claude","buckets":[{"id":"five_hour","remaining":0.4}]}]}"#;
+        let s = Source::decode(old).unwrap();
+        assert_eq!(s.account_id, None);
+        assert!(s.groups[0].buckets[0].models.is_empty());
+        // An empty list isn't written, so older readers see what they saw.
+        assert!(!s.encode().contains("\"models\""));
+    }
+
     /// A Codex account with a reset credit, as `hal.codex` would publish it.
     fn codex() -> Source {
         Source {
             revision: 7,
             account: Some("me@example.com".into()),
+            account_id: Some("work".into()),
             plan: Some("Plus".into()),
             active_route: true,
             fetched_at: Some(1_000),
@@ -993,6 +1061,7 @@ mod tests {
                         resets_at: Some(5_000),
                         resets_label: Some("Resets at 3pm".into()),
                         detail: Some("80% used".into()),
+                        models: Vec::new(),
                     },
                     Bucket {
                         id: "codex.secondary".into(),
@@ -1003,6 +1072,7 @@ mod tests {
                         resets_at: Some(600_000),
                         resets_label: None,
                         detail: None,
+                        models: vec!["GPT-5.5-Codex".into()],
                     },
                 ],
             }],

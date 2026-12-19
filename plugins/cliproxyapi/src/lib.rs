@@ -1055,6 +1055,7 @@ fn signal_buckets(cred: &Cred) -> Vec<Bucket> {
         resets_at: s.resets_at,
         resets_label: None,
         detail: None,
+        models: Vec::new(),
     };
     let mut out = Vec::new();
     if let Some(s) = cred.five_hour {

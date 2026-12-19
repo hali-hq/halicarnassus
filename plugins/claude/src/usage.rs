@@ -162,6 +162,45 @@ fn window_secs(id: &str) -> Option<u64> {
     }
 }
 
+/// The models a bucket limits, as `allowance::Bucket::models` wants them,
+/// from its id or else its label: a family for the per-family weeks
+/// ("Current week (Sonnet only)"), a model for a per-model window, every
+/// model for the session and "(all models)". A scope it can't name
+/// ("(OAuth apps)") is kept as written, which limits no model.
+fn bucket_models(id: &str, label: &str) -> Vec<String> {
+    match id {
+        "seven_day_opus" => return vec!["opus".to_owned()],
+        "seven_day_sonnet" => return vec!["sonnet".to_owned()],
+        _ => {}
+    }
+    if let Some(model) = id.strip_prefix("model:") {
+        return vec![model.to_owned()];
+    }
+    match label.split_once('(').and_then(|(_, rest)| rest.split_once(')')) {
+        Some((scope, _)) if !scope.trim().to_ascii_lowercase().starts_with("all") => {
+            vec![scope.trim().trim_end_matches(" only").to_owned()]
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Name the models of every window of `source`, also of a reading cached
+/// before buckets named them.
+pub fn scope(source: &mut Source) {
+    for group in &mut source.groups {
+        for b in &mut group.buckets {
+            b.models = bucket_models(&b.id, &b.label);
+        }
+    }
+}
+
+/// A usage error that means the account is signed out: it needs the user,
+/// not another try.
+pub fn signed_out(error: &str) -> bool {
+    let error = error.to_ascii_lowercase();
+    error.contains("not logged in") || error.contains("/login")
+}
+
 /// The offer: Claude Code's own `/limit-reset` screen, in a terminal.
 pub const LIMIT_RESET: &str = "limit-reset";
 
@@ -199,6 +238,7 @@ impl Report {
                     resets_at: b.resets_at,
                     resets_label: b.reset.clone(),
                     detail: None,
+                    models: bucket_models(&b.id, &b.label),
                 })
                 .collect(),
             ..allowance::Group::default()
@@ -394,6 +434,15 @@ mod tests {
         assert_eq!(allowance::percent(with_extra.buckets[1].remaining), "5%");
         assert_eq!(with_extra.buckets[1].reset, None);
         assert_eq!(with_extra.extra.as_deref(), Some("Extra usage: $4.20 / $50.00 spent"));
+        // From the text alone: the Sonnet week limits only Sonnet, so 5% left
+        // there doesn't stop Opus.
+        let s = with_extra.source(Source::new("claude", "claude", "direct"), 1);
+        let sonnet = &s.groups[0].buckets[1];
+        assert!(sonnet.limits("hal.claude:claude-sonnet-5-5"));
+        assert!(!sonnet.limits("hal.claude:claude-opus-5-5"));
+        assert!(s.groups[0].buckets[0].limits("hal.claude:claude-opus-5-5"), "the session");
+        assert!(bucket_models("x", "Current week (OAuth apps)") == ["OAuth apps"]);
+        assert!(bucket_models("seven_day", "Current week (all models)").is_empty());
 
         let api_key = parse_text("Usage limits are only available for Claude.ai subscribers.");
         assert!(api_key.buckets.is_empty());
@@ -417,6 +466,8 @@ mod tests {
             .unwrap()
             .unwrap_err();
         assert_eq!(err, "Not logged in");
+        assert!(signed_out(&err));
+        assert!(!signed_out("Couldn't read the usage allowance: timed out"));
         assert!(parse("plain text").is_none());
         assert_eq!(
             failure("warning\nclaude: command not found\n", Some(127)),
@@ -452,6 +503,12 @@ mod tests {
         let five = source.tightest().unwrap();
         assert_eq!((five.id.as_str(), five.window.as_deref()), ("five_hour", Some("5h")));
         assert_eq!(five.window_secs, Some(18_000));
+        // The session and week limit every model; a model's week only it.
+        assert!(five.limits("hal.claude:claude-opus-5-5"));
+        let fable = source.buckets().map(|(_, b)| b).find(|b| b.id == "model:Fable").unwrap();
+        assert!(fable.limits("hal.claude:claude-fable-5-2"));
+        assert!(!fable.limits("hal.claude:claude-opus-5-5"));
+        assert_eq!(bucket_models("seven_day_opus", ""), ["opus"]);
         assert_eq!(source.badges[0].label, "Extra usage on");
         let extra = &source.balances[0];
         assert_eq!(

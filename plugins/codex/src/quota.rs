@@ -209,6 +209,23 @@ fn parse_credits(credits: &Value) -> Option<String> {
     None
 }
 
+/// The models a limit group's windows limit: `codex` every model's;
+/// another its model's, by the name Codex gives it.
+fn group_models(id: &str, name: &str) -> Vec<String> {
+    if id == "codex" { Vec::new() } else { vec![name.to_owned()] }
+}
+
+/// Name the models of every window of `source`, also of a reading cached
+/// before buckets named them.
+pub fn scope(source: &mut Source) {
+    for g in &mut source.groups {
+        let models = group_models(&g.id, &g.label);
+        for b in &mut g.buckets {
+            b.models.clone_from(&models);
+        }
+    }
+}
+
 fn window_label(mins: u64) -> String {
     match mins {
         300 => "5-hour".to_owned(),
@@ -305,6 +322,7 @@ impl Quota {
                         window_secs: b.window_mins.map(|m| m * 60),
                         remaining: b.remaining,
                         resets_at: b.reset,
+                        models: group_models(&g.id, &g.name),
                         ..allowance::Bucket::default()
                     })
                     .collect(),
@@ -491,6 +509,18 @@ mod tests {
         assert_eq!(q.groups[1].name, "GPT-5.3-Codex-Spark");
         assert_eq!(q.groups[1].buckets.len(), 1);
         assert_eq!(allowance::percent(q.groups[1].buckets[0].remaining), "20%");
+        // `codex` limits every model; the extra bucket only its own.
+        let s = q.source(Source::new("codex", "codex", "direct"), 1);
+        assert!(s.groups[0].buckets[0].limits("hal.codex:gpt-6.3-astra"));
+        assert!(s.groups[1].buckets[0].limits("hal.codex:gpt-5.3-codex-spark"));
+        assert!(!s.groups[1].buckets[0].limits("hal.codex:gpt-6.3-astra"));
+        // A reading cached before buckets named their models.
+        let mut old = s.clone();
+        for g in &mut old.groups {
+            g.buckets.iter_mut().for_each(|b| b.models.clear());
+        }
+        scope(&mut old);
+        assert_eq!(old, s);
     }
 
     #[test]

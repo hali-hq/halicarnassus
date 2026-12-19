@@ -361,6 +361,7 @@ fn bucket(id: String, label: String, used: f64, resets_at: Option<u64>) -> Bucke
         resets_at,
         detail: None,
         resets_label: None,
+        models: Vec::new(),
         id,
         label,
     }

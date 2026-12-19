@@ -3183,6 +3183,7 @@ impl Antigravity {
             Some((quota, at)) => quota.source(base, *at),
             None => base,
         };
+        quota::scope(&mut source);
         if self.tier.is_some() {
             source.plan.clone_from(&self.tier);
         }

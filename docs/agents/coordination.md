@@ -11,8 +11,11 @@ Read this before you start or brief a worker or reviewer thread, and when you wo
   badges. One started in the foreground can be moved with `hal thread background <id>`, with
   the user's OK; a tab it already opened stays.
 - **File the issues first,** so each brief can name its issue.
-- **Pick models with `hal models`,** never from memory: ids go stale as providers ship new
-  models.
+- **Start workers by role:** `hal thread new --background --role <id>`. The app takes the
+  first model on the role's list (Settings → Roles) that can be used and has allowance left,
+  with its effort and account, and adds the role's prompt. The output says which model and
+  why. `hal call orchestrator roles` lists the roles. `--model` wins over the role's list;
+  the role then adds only its prompt.
 - **Start a fresh worker for a new task** once a worker's context is mostly full. `hal thread
   show <id>` says how full it is and how often it has compacted.
 
@@ -40,16 +43,17 @@ Read this before you start or brief a worker or reviewer thread, and when you wo
 ## Roles
 
 For work bigger than one thread, a coordinating thread plans, delegates, triages findings and
-merges. It doesn't write the code or review it itself. Each role is its own thread:
+merges. It doesn't write the code or review it itself. Each role is its own thread: builder,
+code reviewer, visual reviewer and design challenger (only when the user agrees). Their models
+and prompts are the user's, in Settings → Roles; start each with `--role` (above).
 
-| Role | Model family, effort | Job |
-|---|---|---|
-| Builder | Claude Opus, `medium` | Writes all the code, UI included |
-| Code reviewer | Claude Opus, `high` | Correctness, quality, performance (`rust-review` for Rust); signs off |
-| Visual reviewer | Gemini Neon (Antigravity), `high` | Runs the change and judges how it looks; signs off on screens |
-| Design challenger | GPT Astra (Codex), `high` | Attacks an architectural design before it's built; only when the user agrees |
+**When the Orchestrator plugin is off,** `--role` fails. Start a worker by hand instead: pick
+the model with `hal models` (never from memory), and give the role's job in the brief.
 
-Take the current model of each family from `hal models`.
+```sh
+hal thread new --background --model <id from hal models> --effort high \
+  --cwd <worktree> "Read /tmp/<brief>.md and do what it says."
+```
 
 ## Design challenge
 

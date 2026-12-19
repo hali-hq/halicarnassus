@@ -1,0 +1,15 @@
+[package]
+name = "orchestrator"
+description = "Roles for coordinated work: which model each role runs on, by allowance, and its prompt"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+hal-sdk = { path = "../sdk" }
+
+[lints]
+workspace = true

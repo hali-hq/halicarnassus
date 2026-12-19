@@ -122,6 +122,7 @@ impl Quota {
                             },
                             remaining: b.remaining,
                             resets_at: b.reset,
+                            models: group_models(&g.models, &g.name),
                             ..allowance::Bucket::default()
                         })
                         .collect(),
@@ -133,6 +134,26 @@ impl Quota {
             })
             .collect();
         base
+    }
+}
+
+/// The models a group's windows limit: those it lists, which share them.
+/// A group that lists none is named by itself, which limits no model: its
+/// windows stay out of model choice.
+fn group_models(models: &str, name: &str) -> Vec<String> {
+    let listed: Vec<String> =
+        models.split(',').map(str::trim).filter(|m| !m.is_empty()).map(str::to_owned).collect();
+    if listed.is_empty() { vec![format!("{name} group")] } else { listed }
+}
+
+/// Name the models of every window of `source`, also of a reading cached
+/// before buckets named them.
+pub fn scope(source: &mut Source) {
+    for g in &mut source.groups {
+        let models = group_models(g.subtitle.as_deref().unwrap_or_default(), &g.label);
+        for b in &mut g.buckets {
+            b.models.clone_from(&models);
+        }
     }
 }
 
@@ -247,5 +268,20 @@ mod tests {
         assert_eq!(five.resets_at, parse_time("2026-11-26T03:55:29Z"));
         assert_eq!(source.groups[1].id, "claude-and-gpt-models");
         assert_eq!(source.groups[1].buckets[0].resets_at, None);
+        // Each group's windows limit only its own models.
+        assert!(five.limits("hal.antigravity:gemini-4-neon"));
+        assert!(!five.limits("hal.antigravity:claude-opus-5-5"));
+        assert!(source.groups[1].buckets[0].limits("hal.antigravity:claude-opus-5-5"));
+        // A group with no model list limits no model.
+        let none = group_models("", "Gemini Models");
+        let b = allowance::Bucket { models: none, ..allowance::Bucket::default() };
+        assert!(!b.limits("hal.antigravity:gemini-4-neon"));
+        // A reading cached before buckets named their models.
+        let mut old = source.clone();
+        for g in &mut old.groups {
+            g.buckets.iter_mut().for_each(|b| b.models.clear());
+        }
+        scope(&mut old);
+        assert_eq!(old, source);
     }
 }

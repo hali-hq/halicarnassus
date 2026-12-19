@@ -36,6 +36,7 @@ const VALUE_OPTIONS: &[&str] = &[
     "--model",
     "--effort",
     "--account",
+    "--role",
     "--title",
     "--instructions",
     "--instructions-file",

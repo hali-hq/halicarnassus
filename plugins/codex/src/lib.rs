@@ -2119,6 +2119,7 @@ impl Codex {
             Some((quota, at)) => quota.source(base, *at),
             None => base,
         };
+        quota::scope(&mut source);
         if let Some(account) = &self.queries.account {
             source.account = Some(account.clone());
         }
