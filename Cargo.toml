@@ -107,7 +107,7 @@ ropey = { version = "1.6", default-features = false, features = ["simd"] }
 # own thread on mio, whose deps (mio, socket2) the tree has already. (`zeroconf` wraps
 # Avahi's C library, which a headless box may lack; `libmdns` pulls tokio.)
 [target.'cfg(any(target_os = "linux", windows))'.dependencies]
-mdns-sd = { version = "0.22", default-features = false }
+mdns-sd = { version = "0.23", default-features = false }
 
 # The `hal` socket (`src/plugins/cli.rs`): AF_UNIX, which Windows 10 has
 # but `std` doesn't expose there.
@@ -150,7 +150,7 @@ windows-sys = { version = "0.61", features = [
 # The updater's unzip, tested everywhere.
 zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 # A test advertises with it on the Mac and browses with Bonjour.
-mdns-sd = { version = "0.22", default-features = false }
+mdns-sd = { version = "0.23", default-features = false }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # The Dock icon when running as a bare binary (e.g. `cargo run`), and frosted
