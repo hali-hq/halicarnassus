@@ -16,6 +16,12 @@ Read this before you start or brief a worker or reviewer thread, and when you wo
   with its effort and account, and adds the role's prompt. The output says which model and
   why. `hal call orchestrator roles` lists the roles. `--model` wins over the role's list;
   the role then adds only its prompt.
+- **Status lines:** a worker says what it does with `hal call orchestrator status <text>`, and
+  `--done <result>` when its work is done. The Run section of the coordinator's drawer
+  shows it next to the worker's role, model and state; the worker's next turn clears it.
+- **Allowance alerts** come to the coordinator as a message from the Orchestrator plugin when
+  a bucket its run uses is low. Ask the user, then start that role's next workers with
+  `--role <id> --model <the model chosen>`.
 - **Start a fresh worker for a new task** once a worker's context is mostly full. `hal thread
   show <id>` says how full it is and how often it has compacted.
 

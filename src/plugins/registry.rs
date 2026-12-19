@@ -3440,9 +3440,21 @@ fn apply_effects_for(plugin_id: &str, effects: Vec<Effect>, thread: Option<&str>
                 }
             }
             Effect::OpenFolder => state.update(cx, |s, cx| s.open_folder(cx)),
-            Effect::Send { thread, text, attachments, envelope } => {
-                let attachments = attachments.iter().map(from_wit_attachment).collect();
-                with_thread(&thread, cx, |t, cx| t.send_with(text, attachments, envelope, cx));
+            Effect::Send { thread, text, attachments, mut envelope } => {
+                // The composer's Orchestrate toggle: the role, then the
+                // worktree, before the message goes out. A refusal sends
+                // nothing and puts the draft back.
+                let role = envelope.meta.remove(crate::thread::ROLE_META);
+                let worktree = envelope.meta.remove(crate::thread::ROLE_WORKTREE_META).is_some();
+                let started = role.map(|role| {
+                    super::cli_thread::start_with_role(&thread, &role, worktree, &text, cx)
+                });
+                if let Some(Err(err)) = started {
+                    super::cli_thread::refuse_first_send(&thread, &err, cx);
+                } else {
+                    let attachments = attachments.iter().map(from_wit_attachment).collect();
+                    with_thread(&thread, cx, |t, cx| t.send_with(text, attachments, envelope, cx));
+                }
             }
             Effect::Interrupt(id) => with_thread(&id, cx, |t, cx| {
                 if let Err(err) = t.interrupt(cx) {

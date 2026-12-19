@@ -203,11 +203,30 @@ pub fn parse(raw: Option<&str>) -> (Roles, bool) {
 
 pub fn load() -> Roles {
     let raw = host::kv_get(ROLES_KEY);
-    let (roles, unreadable) = parse(raw.as_deref());
+    let (mut roles, unreadable) = parse(raw.as_deref());
     if unreadable && host::kv_get(UNREADABLE_KEY).is_none() {
         host::kv_set(UNREADABLE_KEY, raw.as_deref());
     }
+    if upgrade_prompts(&mut roles) {
+        save(&roles);
+    }
     roles
+}
+
+/// Give a shipped role the prompt shipped now when it still has an older
+/// shipped one: a prompt the user edited is left alone. Whether any changed.
+pub fn upgrade_prompts(roles: &mut Roles) -> bool {
+    let mut changed = false;
+    for (id, old) in prompts::stage1::ALL {
+        if let (Some(role), Some(now)) = (roles.roles.iter_mut().find(|r| r.id == id), shipped(id))
+            && role.prompt == old
+            && old != now.prompt
+        {
+            now.prompt.clone_into(&mut role.prompt);
+            changed = true;
+        }
+    }
+    changed
 }
 
 pub fn save(roles: &Roles) {
@@ -230,6 +249,49 @@ persist!(Record { role, title, model, account, reason });
 /// Keep `thread`'s record. One key per thread: none is ever dropped.
 pub fn save_record(thread: &str, record: &Record) {
     host::kv_set(&format!("{RECORD_KEY}{thread}"), Some(&record.to_json().to_string()));
+}
+
+/// `thread`'s record, if it was started with a role.
+pub fn record(thread: &str) -> Option<Record> {
+    let raw = host::kv_get(&format!("{RECORD_KEY}{thread}"))?;
+    Record::from_json(&Value::parse(&raw)?)
+}
+
+/// What a worker says of itself (`hal call orchestrator status`), until
+/// its next turn starts.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Status {
+    pub text: String,
+    /// It said it's done (`--done`).
+    pub done: bool,
+}
+persist!(Status { text, done });
+
+const STATUS_KEY: &str = "status:";
+
+pub fn status(thread: &str) -> Option<Status> {
+    let raw = host::kv_get(&format!("{STATUS_KEY}{thread}"))?;
+    Status::from_json(&Value::parse(&raw)?)
+}
+
+/// Set `thread`'s status, or clear it (`None`). Whether it changed.
+pub fn set_status(thread: &str, status: Option<&Status>) -> bool {
+    let key = format!("{STATUS_KEY}{thread}");
+    let raw = status.map(|s| s.to_json().to_string());
+    if host::kv_get(&key) == raw {
+        return false;
+    }
+    host::kv_set(&key, raw.as_deref());
+    true
+}
+
+/// Whether an alert under `key` was sent (`alerts::warned_key`).
+pub fn warned(key: &str) -> bool {
+    host::kv_get(key).is_some()
+}
+
+pub fn set_warned(key: &str) {
+    host::kv_set(key, Some("1"));
 }
 
 #[cfg(test)]
@@ -297,6 +359,26 @@ mod tests {
         let old = r#"{"role":"removed","title":"Old role","model":"hal.claude:opus","reason":"r"}"#;
         let back = Record::from_json(&Value::parse(old).unwrap()).unwrap();
         assert_eq!((back.title.as_str(), back.account), ("Old role", None));
+    }
+
+    #[test]
+    fn older_shipped_prompts_are_upgraded_and_edited_ones_kept() {
+        let mut roles = Roles::default();
+        for (id, old) in prompts::stage1::ALL {
+            old.clone_into(&mut roles.get_mut(id).unwrap().prompt);
+        }
+        roles.get_mut("builder").unwrap().prompt = "My own builder prompt.".into();
+        assert!(upgrade_prompts(&mut roles));
+        assert_eq!(roles.get("builder").unwrap().prompt, "My own builder prompt.");
+        for id in ["coordinator", "code-reviewer", "visual-reviewer", "design-challenger"] {
+            assert_eq!(roles.get(id).unwrap().prompt, shipped(id).unwrap().prompt, "{id}");
+        }
+        assert!(!upgrade_prompts(&mut roles), "once");
+        let reviewer = &roles.get("code-reviewer").unwrap().prompt;
+        assert!(reviewer.contains("hal call orchestrator status --done"));
+        let coordinator = &roles.get(COORDINATOR).unwrap().prompt;
+        assert!(coordinator.contains("--role <id> --model <the model chosen>"));
+        assert!(coordinator.contains("no agent files"));
     }
 
     #[test]

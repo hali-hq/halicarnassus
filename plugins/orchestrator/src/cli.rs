@@ -3,7 +3,10 @@
 
 use std::fmt::Write as _;
 
-use hal_sdk::json::{Persist, Value};
+use hal_sdk::{
+    Caller, host,
+    json::{Persist, Value},
+};
 
 use crate::{
     Orchestrator,
@@ -19,10 +22,17 @@ hal call orchestrator <method> [args…]: roles for coordinated work (Settings �
                             --role` uses). --prompt-only skips choosing: only the prompt.
                             Fails, with each model's reason, when none can be used
   record <thread> <json>    note that a thread was started with a role (the host does this)
+  status [--done] <text>    the calling thread's one-line status in its coordinator's run
+                            pane; --done says its work is done. Its next turn clears both
   help                      this text
 <role> is a role's id (`roles` lists them). Start a worker with `hal thread new --background --role <id>`.";
 
-pub fn call(p: &mut Orchestrator, method: &str, args: &[String]) -> Result<String, String> {
+pub fn call(
+    p: &mut Orchestrator,
+    method: &str,
+    args: &[String],
+    caller: &Caller,
+) -> Result<String, String> {
     let arg = |i: usize| args.get(i).map(String::as_str);
     match method {
         "help" | "--help" | "-h" => Ok(HELP.to_owned()),
@@ -34,6 +44,7 @@ pub fn call(p: &mut Orchestrator, method: &str, args: &[String]) -> Result<Strin
             (Some(thread), Some(json)) => record(thread, json),
             _ => Err("Usage: record <thread> <json>".to_owned()),
         },
+        "status" => status(caller.thread.as_deref(), args),
         other => Err(format!("Unknown method “{other}”.\n\n{HELP}")),
     }
 }
@@ -95,7 +106,32 @@ fn record(thread: &str, json: &str) -> Result<String, String> {
         .filter(|r| !thread.is_empty() && !r.role.is_empty())
         .ok_or("record takes a thread id and {\"role\", \"title\", \"model\", \"account\", \"reason\"}.")?;
     store::save_record(thread, &record);
+    host::request_render();
     Ok(String::new())
+}
+
+/// `status [--done] <text>` from `thread`, the thread that ran it.
+fn status(thread: Option<&str>, args: &[String]) -> Result<String, String> {
+    let (text, done) = parse_status(thread, args)?;
+    let thread = thread.unwrap_or_default();
+    store::set_status(thread, Some(&store::Status { text, done }));
+    host::request_render();
+    Ok(if done { "Status set, marked done." } else { "Status set." }.to_owned())
+}
+
+/// The status's text and done mark, or why the call is refused.
+fn parse_status(thread: Option<&str>, args: &[String]) -> Result<(String, bool), String> {
+    if thread.is_none_or(str::is_empty) {
+        return Err("`status` sets the status of the thread that runs it: run it from a \
+                    thread of the app."
+            .to_owned());
+    }
+    let done = args.first().is_some_and(|a| a == "--done");
+    let text = args[usize::from(done)..].join(" ").trim().to_owned();
+    if text.is_empty() {
+        return Err("Usage: status [--done] <text>".to_owned());
+    }
+    Ok((text, done))
 }
 
 /// How a candidate stands, for Settings: (text, theme color).
@@ -105,5 +141,32 @@ pub fn standing(v: &Verdict, warn: u32) -> (String, &'static str) {
         Verdict::Left(share, _) if *share * 100. < f64::from(warn) => (resolve::says(v), "warning"),
         Verdict::Left(..) => (resolve::says(v), "text-muted"),
         Verdict::Unknown(_) => ("allowance unknown".to_owned(), "text-faint"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(s: &str) -> Vec<String> {
+        s.split_whitespace().map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn status_needs_a_calling_thread_and_text() {
+        assert!(parse_status(None, &args("Building")).unwrap_err().contains("thread of the app"));
+        assert!(parse_status(Some(""), &args("Building")).is_err());
+        assert_eq!(
+            parse_status(Some("t"), &args("--done")).unwrap_err(),
+            "Usage: status [--done] <text>"
+        );
+        assert_eq!(
+            parse_status(Some("t"), &args("Fixes 2 findings")).unwrap(),
+            ("Fixes 2 findings".into(), false)
+        );
+        assert_eq!(
+            parse_status(Some("t"), &args("--done Signed off")).unwrap(),
+            ("Signed off".into(), true)
+        );
     }
 }

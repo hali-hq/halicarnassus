@@ -1220,6 +1220,19 @@ async fn new(
         if role.as_ref().is_some_and(RoleAnswer::clears_effort) {
             thread.update(cx, |t, _| t.effort = None);
         }
+        // Recorded in the update that makes it, before plugins hear of the
+        // thread (a worker start is a checkpoint for allowance alerts), with
+        // the model and account it really got, whether its message goes out
+        // or not.
+        let recorded = role.as_ref().map(|role| {
+            let (id, model, account) = {
+                let t = thread.read(cx);
+                (t.id.clone(), t.effective_model(cx), t.account_id(cx))
+            };
+            let (model, account) = (model.as_deref(), account.as_deref());
+            let reason = role.reason_for(model, account);
+            (role.record(&id, model, account, &reason, cx), reason)
+        });
         if !prompt.trim().is_empty() {
             thread.update(cx, |t, cx| t.send_initial(prompt.clone(), Vec::new(), sender, cx));
         }
@@ -1227,10 +1240,10 @@ async fn new(
         if opts.focus && !targeted && near.is_none() && route.is_none() {
             state.update(cx, |state, cx| state.activate(thread.clone(), cx));
         }
-        Ok::<_, String>(thread)
+        Ok::<_, String>((thread, recorded))
     });
-    let thread = match thread {
-        Ok(thread) => thread,
+    let (thread, recorded) = match thread {
+        Ok(made) => made,
         Err(err) => return fail(err),
     };
     let (id, started, folder, worktree) = cx.update(|cx| {
@@ -1246,19 +1259,6 @@ async fn new(
     #[cfg(test)]
     let started = started.or_else(|| tests::SEND_FAILS.get().then(|| "refused".to_owned()));
     let shown_id = caller.q(&id);
-    // Recorded once the thread exists, also when its message didn't go out,
-    // with the model and account it really got.
-    let recorded = role.as_ref().map(|role| {
-        cx.update(|cx| {
-            let (model, account) = {
-                let t = thread.read(cx);
-                (t.effective_model(cx), t.account_id(cx))
-            };
-            let (model, account) = (model.as_deref(), account.as_deref());
-            let reason = role.reason_for(model, account);
-            (role.record(&id, model, account, &reason, cx), reason)
-        })
-    });
     if let Some(err) = started {
         return fail(format!("Created thread {shown_id}, but its message didn't go out:\n{err}"));
     }
@@ -1350,6 +1350,8 @@ impl RoleAnswer {
             return given;
         }
         match given.filter(|g| !g.trim().is_empty()) {
+            // Given again after a refused first send: once is enough.
+            Some(given) if given.ends_with(prompt) => Some(given),
             Some(given) => Some(format!("{given}\n\n{prompt}")),
             None => Some(prompt.to_owned()),
         }
@@ -1375,6 +1377,94 @@ impl RoleAnswer {
     }
 }
 
+/// The composer's Orchestrate first send ([`crate::thread::ROLE_META`]) on
+/// thread `id`, before its message goes out: role `role` applied as `--role`
+/// applies it (the model, effort and account it chose, its prompt after the
+/// thread's instructions, the record), then, with `worktree`, the move to a
+/// new worktree named from `text`. A thread that has started is left alone.
+/// An error leaves the thread unsent, to send again.
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "a false positive: the app state's read is a borrow that ends with the statement"
+)]
+pub(crate) fn start_with_role(
+    id: &str,
+    role: &str,
+    worktree: bool,
+    text: &str,
+    cx: &mut App,
+) -> Result<(), String> {
+    let found = app_state::get(cx).read(cx).thread(id, cx);
+    let thread = found.ok_or_else(|| format!("There's no thread {id}."))?;
+    if thread.read(cx).item_count() != 0 || thread.read(cx).has_started() {
+        return Ok(());
+    }
+    // The repository from what the thread knows already: no git on this
+    // thread, and nothing applied when there's none.
+    let main = match worktree {
+        true => Some(thread.read(cx).checkout.as_ref().and_then(|c| c.main.clone()).ok_or(
+            "Its folder isn't in a git repository with a main checkout, so it can't start in \
+             a new worktree. Choose Main checkout, or try again in a repository.",
+        )?),
+        false => None,
+    };
+    let answer = ask_role(role, false, cx)?;
+    let (model, account) = thread.update(cx, |t, cx| {
+        if let Some(model) = &answer.model {
+            t.set_model_and_account(model.clone(), answer.account.clone(), cx)?;
+            t.set_effort(answer.effort.clone(), cx)?;
+        }
+        t.set_instructions(answer.instructions(t.instructions.clone()));
+        Ok::<_, String>((t.effective_model(cx), t.account_id(cx)))
+    })?;
+    let reason = answer.reason_for(model.as_deref(), account.as_deref());
+    if let Err(err) = answer.record(id, model.as_deref(), account.as_deref(), &reason, cx) {
+        log::warn!("[orchestrate] thread {id}: the role wasn't recorded: {err}");
+    }
+    if let Some(main) = main {
+        thread.update(cx, |t, cx| t.move_to_titled_worktree_in(main, text, cx))?;
+    }
+    Ok(())
+}
+
+/// [`start_with_role`] refused `thread`'s first message (`why`): say so, and
+/// put the draft back in the composer.
+pub(crate) fn refuse_first_send(thread: &str, why: &str, cx: &mut App) {
+    // A toast that opens nothing: one that opens the thread on screen is
+    // held back as seen already.
+    let spec = super::runtime::t::NotificationSpec {
+        key: format!("orchestrate-{thread}"),
+        kind: "orchestrate".into(),
+        level: super::runtime::t::NotificationLevel::Error,
+        title: "The message wasn't sent".into(),
+        body: Some(format!("The thread couldn't start as the coordinator: {why}")),
+        open: None,
+        actions: Vec::new(),
+        sticky: false,
+    };
+    if let Err(err) = super::notifications::notify_from_hal(spec, cx) {
+        log::warn!("[orchestrate] {err}");
+    }
+    let back = [thread.to_owned()];
+    if let Err(err) = call_composer("restore-draft", &back, cx) {
+        log::warn!("[orchestrate] restore-draft: {err}");
+    }
+}
+
+/// Call the composer plugin (tests see the call: `tests::COMPOSER_CALLS`).
+fn call_composer(method: &str, args: &[String], cx: &mut App) -> Result<String, String> {
+    #[cfg(test)]
+    if let Some(answer) = tests::COMPOSER_CALLS.with_borrow_mut(|calls| {
+        calls
+            .as_mut()
+            .map(|calls| calls.push((method.to_owned(), args.to_vec())))
+            .map(|()| Ok(String::new()))
+    }) {
+        return answer;
+    }
+    super::registry::call_as_host_quiet("hal.composer", method, args, cx)
+}
+
 /// `--role <role>`: what the orchestrator plugin gives a new thread with it
 /// now; `prompt_only` when the model was given.
 fn ask_role(role: &str, prompt_only: bool, cx: &mut App) -> Result<RoleAnswer, String> {
@@ -1395,8 +1485,8 @@ fn call_orchestrator(method: &str, args: &[String], cx: &mut App) -> Result<Stri
         return answer;
     }
     if super::registry::instance(ORCHESTRATOR, cx).is_none() {
-        return Err("`--role` needs the Orchestrator plugin (hal.orchestrator), which isn't on. \
-                    Turn it on in Settings → Plugins, or start the thread without --role."
+        return Err("Roles need the Orchestrator plugin (hal.orchestrator), which isn't on. Turn \
+                    it on in Settings → Plugins."
             .to_owned());
     }
     super::registry::call_as_host_quiet(ORCHESTRATOR, method, args, cx)
@@ -2143,9 +2233,15 @@ mod tests {
 
     type Fake = Box<dyn FnMut(&str, &[String]) -> Result<String, String>>;
 
+    /// A call to the composer: (method, args).
+    pub(super) type ComposerCall = (String, Vec<String>);
+
     thread_local! {
         /// Makes a new thread's first message fail (`new`).
         pub(super) static SEND_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// The composer's calls, instead of making them, while set.
+        pub(super) static COMPOSER_CALLS: std::cell::RefCell<Option<Vec<ComposerCall>>> =
+            const { std::cell::RefCell::new(None) };
         /// Stands in for the orchestrator plugin (`call_orchestrator`).
         pub(super) static FAKE_ORCHESTRATOR: std::cell::RefCell<Option<Fake>> =
             std::cell::RefCell::new(None);
@@ -2223,7 +2319,7 @@ mod tests {
         let (ok, out) =
             run_in(&app, &format!("new --cwd {} --role builder go", dir.display()), &caller);
         assert!(!ok, "{out}");
-        assert!(out.contains("needs the Orchestrator plugin"), "{out}");
+        assert!(out.contains("need the Orchestrator plugin"), "{out}");
         assert_eq!(count(), before, "no thread was started: {out}");
         let (ok, out) = run_in(&app, &format!("new --cwd {}", dir.display()), &caller);
         assert!(ok, "{out}");
@@ -2465,5 +2561,216 @@ mod tests {
         let args = serde_json::json!({"args": ["thread", "list"]});
         assert_eq!(tool_summary("mcp__hal__hal", &args), "hal thread list");
         assert_eq!(tool_summary("mcp__other__run", &args), r#"{"args":["thread","list"]}"#);
+    }
+    /// A fresh thread with Orchestrate on, as `hal.composer` sends it.
+    fn first_send(app: &gpui::TestAppContext, dir: &Path) -> String {
+        run_in(app, &format!("new --cwd {}", dir.display()), &remote(true));
+        app.update(|cx| threads(cx)[0].read(cx).id.clone())
+    }
+
+    fn orchestrate(app: &gpui::TestAppContext, id: &str, worktree: bool) {
+        let mut envelope = crate::thread::Envelope::default();
+        envelope.meta.insert(crate::thread::ROLE_META.to_owned(), "coordinator".to_owned());
+        if worktree {
+            envelope.meta.insert(crate::thread::ROLE_WORKTREE_META.to_owned(), String::new());
+        }
+        let attachment = super::super::runtime::t::Attachment {
+            path: "/tmp/example-mock.png".to_owned(),
+            media_type: "image/png".to_owned(),
+            name: "example-mock.png".to_owned(),
+        };
+        let send = super::super::runtime::Effect::Send {
+            thread: id.to_owned(),
+            text: "Add a CSV export.".to_owned(),
+            attachments: vec![attachment],
+            envelope,
+        };
+        app.update(|cx| super::super::registry::apply_effects("hal.composer", vec![send], cx));
+    }
+
+    fn find(app: &gpui::TestAppContext, id: &str) -> Entity<Thread> {
+        app.update(|cx| app_state::get(cx).read(cx).thread(id, cx).expect("the thread"))
+    }
+
+    /// The composer's Orchestrate toggle: the host applies the role to the
+    /// draft thread at its first send, records it, then sends.
+    #[test]
+    fn the_first_send_applies_the_role() {
+        let app = crate::plugins::registry::tests::bare_app();
+        let dir = setting_up(&app);
+        let id = first_send(&app, &dir);
+        let calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::<(String, Vec<String>)>::new()));
+        let seen = calls.clone();
+        FAKE_ORCHESTRATOR.set(Some(Box::new(move |method, args| {
+            seen.borrow_mut().push((method.to_owned(), args.to_vec()));
+            Ok(match method {
+                "resolve" => r#"{"role":"coordinator","title":"Coordinator","prompt":"Coordinate.",
+                    "model":"hal.claude:sonnet","effort":"high","account":null,
+                    "reason":"Sonnet (1st choice, 80% left)"}"#
+                    .to_owned(),
+                _ => String::new(),
+            })
+        })));
+        let draft = find(&app, &id);
+        app.update(|cx| find_mut_instructions(&draft, cx));
+        orchestrate(&app, &id, false);
+        FAKE_ORCHESTRATOR.set(None);
+        let thread = find(&app, &id);
+        let (model, effort, instructions, sent) = app.update(|cx| {
+            let t = thread.read(cx);
+            (
+                t.model.clone(),
+                t.effort.clone(),
+                t.instructions.clone(),
+                t.item_count() > 0 || !t.outbox.is_empty(),
+            )
+        });
+        assert_eq!(model.as_deref(), Some("hal.claude:sonnet"));
+        assert_eq!(effort.as_deref(), Some("high"));
+        assert_eq!(instructions.as_deref(), Some("Mine.\n\nCoordinate."));
+        assert!(sent, "the message went out");
+        let calls = calls.borrow();
+        assert_eq!(calls[0], ("resolve".to_owned(), vec!["coordinator".to_owned()]));
+        let (method, args) = &calls[1];
+        assert_eq!((method.as_str(), args[0].as_str()), ("record", id.as_str()));
+        assert!(args[1].contains("\"role\":\"coordinator\""), "{}", args[1]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    fn find_mut_instructions(thread: &Entity<Thread>, cx: &mut App) {
+        thread.update(cx, |t, _| t.set_instructions(Some("Mine.".into())));
+    }
+
+    /// Notifications as `hal notifications` lists them.
+    fn toasts(app: &gpui::TestAppContext) -> String {
+        app.update(|cx| super::super::notifications::describe(cx))
+    }
+
+    /// A role the plugin refuses (or the plugin off): nothing is sent, the
+    /// thread stays as it was, no worktree is started, the composer gets its
+    /// draft back (text and attachment) and a toast says why, opening
+    /// nothing, so it shows on the thread on screen too.
+    #[test]
+    fn a_refused_role_sends_nothing_and_leaves_the_draft() {
+        let app = crate::plugins::registry::tests::bare_app();
+        let dir = setting_up(&app);
+        let id = first_send(&app, &dir);
+        let snapshot = |app: &gpui::TestAppContext| {
+            let thread = find(app, &id);
+            app.update(|cx| {
+                let t = thread.read(cx);
+                (
+                    t.model.clone(),
+                    t.instructions.clone(),
+                    t.item_count(),
+                    t.outbox.len(),
+                    t.cwd.clone(),
+                )
+            })
+        };
+        let before = snapshot(&app);
+        COMPOSER_CALLS.set(Some(Vec::new()));
+        // The plugin isn't on in this app: refused with that reason.
+        orchestrate(&app, &id, false);
+        assert_eq!(snapshot(&app), before);
+        let shown = toasts(&app);
+        assert!(shown.contains("need the Orchestrator plugin"), "{shown}");
+        assert!(!shown.contains("opens"), "it opens nothing: {shown}");
+        FAKE_ORCHESTRATOR.set(Some(Box::new(|_, _| {
+            Err("No model of role “Coordinator” can be used now".to_owned())
+        })));
+        orchestrate(&app, &id, false);
+        FAKE_ORCHESTRATOR.set(None);
+        assert_eq!(snapshot(&app), before, "still a draft: no items, nothing queued, same folder");
+        assert!(toasts(&app).contains("can be used now"));
+        let back = ("restore-draft".to_owned(), vec![id.clone()]);
+        let calls = COMPOSER_CALLS.take().expect("spied");
+        assert_eq!(calls, [back.clone(), back], "the draft went back to the composer");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A new worktree chosen in a folder with no git checkout: refused
+    /// before the role is asked for, so nothing changes and nothing is sent.
+    #[test]
+    fn a_missing_checkout_refuses_before_the_role() {
+        let app = crate::plugins::registry::tests::bare_app();
+        let dir = setting_up(&app);
+        let id = first_send(&app, &dir);
+        let asked = std::rc::Rc::new(std::cell::Cell::new(false));
+        let seen = asked.clone();
+        FAKE_ORCHESTRATOR.set(Some(Box::new(move |_, _| {
+            seen.set(true);
+            Ok(r#"{"role":"coordinator","title":"Coordinator","prompt":"Coordinate.",
+                "model":null,"effort":null,"account":null,"reason":"r"}"#
+                .to_owned())
+        })));
+        COMPOSER_CALLS.set(Some(Vec::new()));
+        orchestrate(&app, &id, true);
+        FAKE_ORCHESTRATOR.set(None);
+        assert!(!asked.get(), "the role wasn't applied");
+        let thread = find(&app, &id);
+        let (instructions, sent) =
+            app.update(|cx| (thread.read(cx).instructions.clone(), thread.read(cx).item_count()));
+        assert_eq!((instructions, sent), (None, 0));
+        let calls = COMPOSER_CALLS.take().expect("spied");
+        assert_eq!(calls, [("restore-draft".to_owned(), vec![id])]);
+        assert!(toasts(&app).contains("main checkout"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// `--role` records the worker before plugins hear it was made: its
+    /// first checkpoint knows its role.
+    #[test]
+    fn a_worker_is_recorded_before_it_is_announced() {
+        let app = crate::plugins::registry::tests::bare_app();
+        let dir = setting_up(&app);
+        let order = std::rc::Rc::new(std::cell::RefCell::new(Vec::<&str>::new()));
+        let seen = order.clone();
+        app.update(|cx| {
+            cx.subscribe(&app_state::get(cx), move |_, event, _| {
+                if matches!(event, app_state::AppEvent::ThreadCreated(_)) {
+                    seen.borrow_mut().push("created");
+                }
+            })
+            .detach();
+        });
+        let seen = order.clone();
+        FAKE_ORCHESTRATOR.set(Some(Box::new(move |method, _| {
+            seen.borrow_mut().push(if method == "record" { "recorded" } else { "resolved" });
+            Ok(match method {
+                "resolve" => r#"{"role":"builder","title":"Builder","prompt":"Build it.",
+                    "model":null,"effort":null,"account":null,"reason":"r"}"#
+                    .to_owned(),
+                _ => String::new(),
+            })
+        })));
+        let (ok, out) =
+            run_in(&app, &format!("new --cwd {} --role builder", dir.display()), &remote(true));
+        FAKE_ORCHESTRATOR.set(None);
+        assert!(ok, "{out}");
+        assert_eq!(*order.borrow(), ["resolved", "recorded", "created"]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The toggle on a thread that has started does nothing: the message
+    /// goes as it would, and the plugin isn't asked.
+    #[test]
+    fn a_started_thread_keeps_its_model() {
+        let app = crate::plugins::registry::tests::bare_app();
+        let dir = setting_up(&app);
+        let id = first_send(&app, &dir);
+        let thread = find(&app, &id);
+        app.update(|cx| thread.update(cx, |t, _| t.session_id = Some("s".into())));
+        let asked = std::rc::Rc::new(std::cell::Cell::new(false));
+        let seen = asked.clone();
+        FAKE_ORCHESTRATOR.set(Some(Box::new(move |_, _| {
+            seen.set(true);
+            Err("asked".to_owned())
+        })));
+        let applied = app.update(|cx| start_with_role(&id, "coordinator", true, "go", cx));
+        FAKE_ORCHESTRATOR.set(None);
+        assert_eq!(applied, Ok(()));
+        assert!(!asked.get());
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

@@ -995,11 +995,15 @@ impl Host for HostState {
             (self.sender(), false)
         };
         // The app's own keys are dropped, but for the composer's worktree
-        // request in a project with extra folders.
+        // request in a project with extra folders and its Orchestrate role.
         let meta = options
             .meta
             .into_iter()
-            .filter(|(key, _)| !key.starts_with("hal.") || key == thread::WORKTREE_NOTE_META)
+            .filter(|(key, _)| {
+                !key.starts_with("hal.")
+                    || [thread::WORKTREE_NOTE_META, thread::ROLE_META, thread::ROLE_WORKTREE_META]
+                        .contains(&key.as_str())
+            })
             .collect();
         let envelope = thread::Envelope { sender, meta, trusted, quiet: options.quiet };
         self.effects.push(Effect::Send { thread, text, attachments, envelope });

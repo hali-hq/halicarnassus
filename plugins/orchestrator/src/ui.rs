@@ -586,7 +586,7 @@ mod tests {
     /// A remove armed by one click is disarmed by anything else done first.
     #[test]
     fn another_action_disarms_remove() {
-        let mut p = Orchestrator { roles: store::Roles::default(), ui: Ui::default() };
+        let mut p = Orchestrator::default();
         p.ui.confirm_remove = true;
         act(&mut p, "menu:add");
         assert!(!p.ui.confirm_remove);

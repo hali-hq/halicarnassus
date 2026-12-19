@@ -465,7 +465,7 @@ impl Plugin for Conversation {
                     // Nothing unread: its first rows are read as they come.
                     self.visits.visit(view.id, &info.id, u64::MAX, 0, false);
                     self.ensure_worktree_synced();
-                    return div()
+                    let greeting = div()
                         .size_full()
                         .flex_col()
                         .items_center()
@@ -475,6 +475,8 @@ impl Plugin for Conversation {
                         // The composer pads its own sides.
                         .child(div().px(24.).child(greeting(Some(&info), self.worktree_new())))
                         .child(div().w_full().max_w(760.).child(composer));
+                    // A new thread's drawer docks beside its greeting too.
+                    return self.with_drawer(view, &info.id, greeting);
                 }
                 // A new remote thread before its first message starts the
                 // thread on the remote machine: centered greeting naming the
@@ -530,26 +532,7 @@ impl Plugin for Conversation {
                         d.child(place_line(thread, view.width))
                     });
                 let Some(thread) = thread else { return conversation };
-                // Wide enough, the drawer docks here; else the header hangs it
-                // from its button. The header of the same pane asks which, so
-                // it draws again when that changes.
-                let docked = view.width >= drawer::DOCK_MIN_W;
-                if view.width > 0.
-                    && self.docked.insert(dock_key(view, &thread), docked) != Some(docked)
-                {
-                    host::request_render();
-                }
-                // The tiling layout mounts island panes with
-                // `{"chrome":"islands"}`: no line under their header to meet.
-                let island = prop(view, "chrome").as_deref() == Some("islands");
-                match self.drawers.get(&thread) {
-                    Some(picked) if docked => div()
-                        .size_full()
-                        .flex_row()
-                        .child(div().flex_1().min_w_0().h_full().child(conversation))
-                        .child(drawer::docked(&thread, picked, island)),
-                    _ => conversation,
-                }
+                self.with_drawer(view, &thread, conversation)
             }
             _ => {
                 self.subscribe(thread.as_deref());
@@ -929,12 +912,48 @@ impl Plugin for Conversation {
                 }
                 Ok(String::new())
             }
+            // `drawer-open <thread> <section panel>`: open the thread's drawer at
+            // a plugin's section (its "Show …" command).
+            "drawer-open" => {
+                let [thread, section] = args.as_slice() else {
+                    return Err("Usage: drawer-open <thread> <section panel>".into());
+                };
+                self.drawers.insert(thread.clone(), section.clone());
+                self.want_drawer_focus(thread);
+                host::request_render();
+                Ok(String::new())
+            }
             _ => Err(format!("The conversation has no method \"{method}\".")),
         }
     }
 }
 
 impl Conversation {
+    /// `conversation` with `thread`'s drawer docked beside it, when it's
+    /// open and the view is wide enough; else the header hangs it from its
+    /// button. The header of the same pane asks which, so it draws again
+    /// when that changes.
+    fn with_drawer(&mut self, view: &ViewInfo, thread: &str, conversation: El) -> El {
+        let docked = view.width >= drawer::DOCK_MIN_W;
+        if view.width > 0.
+            && self.docked.insert(dock_key(view, thread), docked) != Some(docked)
+            && self.drawers.contains_key(thread)
+        {
+            host::request_render();
+        }
+        // The tiling layout mounts island panes with
+        // `{"chrome":"islands"}`: no line under their header to meet.
+        let island = prop(view, "chrome").as_deref() == Some("islands");
+        match self.drawers.get(thread) {
+            Some(picked) if docked => div()
+                .size_full()
+                .flex_row()
+                .child(div().flex_1().min_w_0().h_full().child(conversation))
+                .child(drawer::docked(thread, picked, island)),
+            _ => conversation,
+        }
+    }
+
     fn worktree_new(&self) -> bool {
         self.worktree_default.unwrap_or(true)
     }

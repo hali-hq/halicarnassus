@@ -239,7 +239,29 @@ struct Composer {
     /// In-memory attachments remembered for outgoing remote sends so a failed
     /// send can restore both text and images into the composer. Never persisted.
     sent_images: remote::SentImageCache,
+    /// New threads whose first message starts them as the coordinator (the
+    /// Orchestrate toggle), and what each sent that way: the host puts it
+    /// back (`restore-draft`) when it can't apply the role.
+    orchestrate: HashSet<String>,
+    orchestrated: HashMap<String, Orchestrated>,
 }
+
+/// A first message sent with Orchestrate, until its turn starts: what to
+/// put back if the host can't apply the role.
+#[derive(Clone, Debug, Default)]
+struct Orchestrated {
+    text: String,
+    mentions: HashMap<String, String>,
+    attachments: Vec<Att>,
+}
+
+/// The plugin that owns roles: the Orchestrate toggle needs it.
+const ORCHESTRATOR: &str = "hal.orchestrator";
+/// A first message's role (`meta`): the host applies it before the message
+/// goes out, as `hal thread new --role` does.
+const ROLE_META: &str = "hal.role";
+/// With it: the thread starts in a new worktree once the role is applied.
+const ROLE_WORKTREE_META: &str = "hal.role-worktree";
 persist!(Composer { threads, next_import });
 
 /// The composer's own keys, as bound now (`host::keys_for`). Read on first
@@ -633,6 +655,18 @@ impl Plugin for Composer {
             set_model_shown(id, method == "show-model");
             return Ok(String::new());
         }
+        // The host couldn't apply the Orchestrate role to a new thread's
+        // first message, which didn't go out: put it back in the composer.
+        if method == "restore-draft" {
+            let [thread] = args.as_slice() else {
+                return Err("Usage: restore-draft <thread>".into());
+            };
+            if let Some(text) = self.restore_orchestrated(thread) {
+                host::set_input_text(&input_id(thread), &text);
+            }
+            host::focus_input(&input_id(thread));
+            return Ok(String::new());
+        }
         // The greeting's project name was clicked (`conversation`).
         if method == "project-menu" {
             let [thread] = args.as_slice() else {
@@ -978,6 +1012,7 @@ impl Plugin for Composer {
                 self.delete_thread_state(&id);
                 self.flush_dirty();
             }
+            HostEvent::TurnStarted(id) => self.orchestrated_started(&id),
             HostEvent::ProcessExited((id, _)) if id.starts_with(worktree::JOB_PREFIX) => {
                 self.worktree_job_exited(&id);
             }
@@ -1004,7 +1039,27 @@ impl Composer {
         self.persistence.dirty.insert(thread.to_owned());
     }
 
+    /// Put back the first message the host refused to send with Orchestrate:
+    /// its attachments and mentions, and the text to set when the input is
+    /// empty (else what's typed now stays).
+    fn restore_orchestrated(&mut self, thread: &str) -> Option<String> {
+        let sent = self.orchestrated.remove(thread)?;
+        let st = self.threads.entry(thread.to_owned()).or_default();
+        st.attachments.extend(sent.attachments);
+        st.mentions.extend(sent.mentions);
+        let empty = st.text.trim().is_empty();
+        self.mark_dirty(thread);
+        empty.then_some(sent.text)
+    }
+
+    /// Its first message went out: the toggle and what it kept are done.
+    fn orchestrated_started(&mut self, thread: &str) {
+        self.orchestrate.remove(thread);
+        self.orchestrated.remove(thread);
+    }
+
     fn delete_thread_state(&mut self, id: &str) {
+        self.orchestrated_started(id);
         self.threads.remove(id);
         self.sent_images.remove_thread(id);
         if self.setup_drafts.remove(id).is_some() {
@@ -1753,6 +1808,12 @@ impl Composer {
             }
             "send" => self.submit(arg, false),
             "queue" => self.submit(arg, true),
+            "orchestrate" => {
+                if !self.orchestrate.remove(arg) {
+                    self.orchestrate.insert(arg.to_owned());
+                }
+                self.mark_dirty(arg);
+            }
             // "unqueue:<thread>:<id>[:edit|:send]": drop a queued message, put
             // it back in the input to edit, or send it now (steering).
             "unqueue" => {
@@ -2101,6 +2162,9 @@ impl Composer {
         }
         let mut text = std::mem::take(&mut st.text);
         let mentions = std::mem::take(&mut st.mentions);
+        // Orchestrate: what was typed, before contexts are added to it.
+        let typed = (!remote && self.orchestrate.contains(thread))
+            .then(|| (text.clone(), mentions.clone()));
         // Nothing of this computer goes to another one's thread with it:
         // no mentioned thread's context, no file's.
         let mut contexts: Vec<String> = if remote {
@@ -2130,8 +2194,13 @@ impl Composer {
         // with the message.
         let worktree_note =
             new_worktree && !hal_sdk::workspace::extra_folders_of(thread).is_empty();
+        // Orchestrate: the host applies the role first, then starts the
+        // worktree, so a role it can't apply leaves the draft as it was.
+        let orchestrate =
+            typed.is_some() && host::thread(thread).is_some_and(|info| is_fresh(&info));
         if new_worktree
             && !worktree_note
+            && !orchestrate
             && let Err(err) = host::move_to_new_worktree(thread, &text)
         {
             host::log(&format!("couldn't start in a worktree: {err}"));
@@ -2143,14 +2212,33 @@ impl Composer {
         st.dismissed = None;
         st.hovered_attachment = None;
         self.mark_dirty(thread);
-        if remote {
+        let sent_atts = if remote {
             self.sent_images.record(thread, text.clone(), queue, sent_atts);
+            Vec::new()
         } else {
             self.pin_effort(thread);
-        }
+            sent_atts
+        };
         // The note goes with the message, queued or not: a fresh thread is
         // idle, so it's sent at once either way.
-        if worktree_note {
+        if orchestrate {
+            let mut meta = vec![(ROLE_META.to_owned(), "coordinator".to_owned())];
+            if worktree_note {
+                meta.push((hal_sdk::workspace::WORKTREE_NOTE_META.to_owned(), String::new()));
+            } else if new_worktree {
+                meta.push((ROLE_WORKTREE_META.to_owned(), String::new()));
+            }
+            if let Some((text, mentions)) = typed {
+                let sent = Orchestrated { text, mentions, attachments: sent_atts };
+                self.orchestrated.insert(thread.to_owned(), sent);
+            }
+            host::send_with(
+                thread,
+                &text,
+                &attachments,
+                &SendOptions { meta, ..Default::default() },
+            );
+        } else if worktree_note {
             let meta = vec![(hal_sdk::workspace::WORKTREE_NOTE_META.to_owned(), String::new())];
             host::send_with(
                 thread,
@@ -2163,7 +2251,7 @@ impl Composer {
         } else {
             host::send(thread, &text, &attachments);
         }
-        if !queue || worktree_note {
+        if !queue || worktree_note || orchestrate {
             // Scrolled up, the transcript would stay put: bring it down to
             // what was just sent, and follow the reply. (In quiet mode it
             // does stay, with a pill for the message.)
@@ -3288,6 +3376,13 @@ impl Composer {
                         .flex_none(),
                 )
             })
+            // Also when the plugin went off with it on: it can be turned off.
+            .when(fresh && !is_remote, |d| {
+                let on = self.orchestrate.contains(thread);
+                d.when(on || hal_sdk::plugin_loaded(ORCHESTRATOR), |d| {
+                    d.child(orchestrate_chip(thread, on, tight))
+                })
+            })
             .child(div().flex_1().min_w(4.))
             .when_some(cache.as_ref().filter(|_| !compact || info.context.is_none()), |d, c| {
                 d.child(cache_indicator(c))
@@ -4295,6 +4390,25 @@ fn pinned_effort(info: &ThreadInfo, models: &[ModelInfo]) -> Option<String> {
     levels.last().cloned()
 }
 
+/// The Orchestrate toggle: the new thread starts as the coordinator.
+fn orchestrate_chip(thread: &str, on: bool, tight: bool) -> El {
+    let tip = if on {
+        "Orchestrate is on: this thread starts as the coordinator. Click to turn it off."
+    } else {
+        "Orchestrate: start this thread as the coordinator, with the role's model and prompt \
+         (Settings → Roles)."
+    };
+    let chip = ui::menu_trigger(if tight { String::new() } else { "Orchestrate".to_owned() })
+        .icon("rows")
+        .color(if on { "accent" } else { "text-muted" })
+        .chevron(false);
+    if on { chip.bordered() } else { chip }
+        .tooltip(tip)
+        .on_click(action("orchestrate", thread))
+        .into_el()
+        .flex_none()
+}
+
 /// A thread that hasn't started: nothing sent, nothing waiting. On another
 /// computer, a new thread's draft whose first message hasn't gone.
 fn is_fresh(info: &ThreadInfo) -> bool {
@@ -4721,6 +4835,35 @@ mod tests {
             readonly_message(false, None),
             "Read-only — sending messages isn't available for this thread."
         );
+    }
+
+    /// A refused Orchestrate send comes back whole: text, mentions and
+    /// attachments; once its turn starts nothing is kept.
+    #[test]
+    fn a_refused_orchestrate_send_is_put_back() {
+        let mut composer = Composer::default();
+        composer.orchestrate.insert("t".into());
+        let sent = Orchestrated {
+            text: "Add a CSV export, see @thread:plan".into(),
+            mentions: HashMap::from([("plan".to_owned(), "thread-1".to_owned())]),
+            attachments: vec![att("mock.png")],
+        };
+        composer.orchestrated.insert("t".into(), sent.clone());
+        assert_eq!(composer.restore_orchestrated("t").as_deref(), Some(sent.text.as_str()));
+        let st = &composer.threads["t"];
+        assert_eq!(names(&st.attachments), ["mock.png"]);
+        assert_eq!(st.mentions.get("plan").map(String::as_str), Some("thread-1"));
+        assert!(composer.orchestrate.contains("t"), "the toggle stays on");
+        assert_eq!(composer.restore_orchestrated("t"), None, "once");
+        // Typed meanwhile: the text stays, the attachment comes back.
+        composer.orchestrated.insert("t".into(), sent);
+        composer.threads.get_mut("t").unwrap().text = "new words".into();
+        assert_eq!(composer.restore_orchestrated("t"), None);
+        assert_eq!(composer.threads["t"].attachments.len(), 2);
+        // Sent and started: the toggle and the copy go.
+        composer.orchestrated.insert("t".into(), Orchestrated::default());
+        composer.orchestrated_started("t");
+        assert!(composer.orchestrated.is_empty() && composer.orchestrate.is_empty());
     }
 
     #[test]

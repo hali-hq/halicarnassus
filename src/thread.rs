@@ -328,6 +328,13 @@ pub const DIVIDER_META: &str = "hal.divider";
 /// project with extra folders, where the app doesn't pick the repository:
 /// the agent gets [`WORKTREE_NOTE`] with it.
 pub const WORKTREE_NOTE_META: &str = "hal.worktree-note";
+/// Meta on a new thread's first message (the composer's Orchestrate toggle):
+/// the role the host applies before the message goes out
+/// (`crate::plugins::cli_thread::apply_role`).
+pub const ROLE_META: &str = "hal.role";
+/// With [`ROLE_META`]: start the thread in a new worktree once the role is
+/// applied.
+pub const ROLE_WORKTREE_META: &str = "hal.role-worktree";
 const WORKTREE_NOTE: &str = "The user asked for this work to happen in a new git worktree. This \
      project spans several folders, so decide whether to make one, and in which repositories, \
      before you change files.";
@@ -5154,6 +5161,12 @@ impl Thread {
     /// Its next start forks its session rather than resuming it in place.
     fn forks_on_start(&self) -> bool {
         self.fork_pending && self.session_id.is_some()
+    }
+
+    /// Set what's appended to the system prompt of the sessions it starts.
+    pub fn set_instructions(&mut self, instructions: Option<String>) {
+        self.instructions = instructions;
+        self.persist_dirty = true;
     }
 
     /// It has had an agent, so its provider is settled until it's handed

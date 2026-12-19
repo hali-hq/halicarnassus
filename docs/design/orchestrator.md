@@ -168,7 +168,8 @@ owns the policy; the host has a thin adapter. This section is the design after t
   only when its worker said so. Role, model and reason come from the plugin's record; a worker
   without one shows its current model and no role, after the others.
 - Workers are grouped by role, in the order of the role list, as a line of stages. A stage's
-  mark is the most urgent of its workers': waits for you, working, done, idle, not started.
+  mark is the most urgent of its workers': waits for you, working, idle, done, not started.
+  A stage is done only when each of its live workers said so (the user's choice, 2026-12-19).
   Workers that wait for the user are also listed first, above the line. No row is hidden for
   being idle, and a row whose thread is archived keeps its saved label.
 - `hal call orchestrator status [--done] <text>` sets the calling thread's one-line status;
