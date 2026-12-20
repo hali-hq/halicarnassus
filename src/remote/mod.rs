@@ -66,6 +66,8 @@ mod projectless_tests;
 #[cfg(test)]
 mod projects_tests;
 #[cfg(test)]
+mod roles_tests;
+#[cfg(test)]
 mod secret_tests;
 #[cfg(test)]
 mod terminals_bench;
@@ -4446,13 +4448,21 @@ async fn new_thread(
     // Refused, not dropped: the Mac's default mode may allow more than the
     // phone asked for.
     let mode = new_thread_mode(new.mode)?;
+    // The role first: before the model is checked, the uploads are taken
+    // or the thread or its worktree is made, so one it can't give leaves
+    // nothing behind.
+    let role = match new.role.take() {
+        Some(role) => Some(cx.update(|cx| new_thread_role(&role, &mut new, conn, device, cx))?),
+        None => None,
+    };
+    let role = role.as_ref();
     if new.projectless {
         projectless_request(&new)?;
         return cx.update(|cx| {
             if !granted(conn, cx).projectless {
                 return Err(NO_PROJECTLESS.to_owned());
             }
-            start_new_thread(&mut new, Place::Projectless, mode, conn, device, cx)
+            start_new_thread(&mut new, Place::Projectless, mode, role, conn, device, cx)
         });
     }
     let (cwd, worktree, auto_worktree) = (new.cwd.clone(), new.worktree.clone(), new.new_worktree);
@@ -4463,11 +4473,51 @@ async fn new_thread(
         .await;
     cx.update(|cx| {
         let folder = folder?;
-        start_new_thread(&mut new, Place::Folder(folder), mode, conn, device, cx)
+        start_new_thread(&mut new, Place::Folder(folder), mode, role, conn, device, cx)
     })
 }
 
 const NO_PROJECTLESS: &str = "This connection didn't ask for conversations with no project.";
+
+/// [`proto::NewThread::role`] `role`, as the Orchestrator plugin gives it
+/// now (as `hal thread new --role` asks it): the new thread takes its
+/// model, effort and account together, or the request's when it lists no
+/// models. An error (the plugin off, no such role, no model of it usable
+/// here) refuses the request with the reasons.
+fn new_thread_role(
+    role: &str,
+    new: &mut proto::NewThread,
+    conn: u64,
+    device: &str,
+    cx: &mut App,
+) -> Result<crate::plugins::cli_thread::RoleAnswer, String> {
+    allowed(conn, device, cx)?;
+    if !granted(conn, cx).roles {
+        return Err("This connection didn't ask for roles.".to_owned());
+    }
+    // Said on the computer that asked: the Settings are this one's.
+    let answer = crate::plugins::cli_thread::ask_role(role, false, cx).map_err(|err| {
+        if err == crate::plugins::cli_thread::PLUGIN_OFF {
+            "Roles need the Orchestrator plugin on that computer, which isn't on there. Turn it \
+             on in that computer's Settings → Plugins."
+                .to_owned()
+        } else {
+            err
+        }
+    })?;
+    take_role_choice(&answer, new);
+    Ok(answer)
+}
+
+/// The model, effort and account `new` starts on: the role's, together,
+/// when it chose a model; else the request's, as they are.
+fn take_role_choice(answer: &crate::plugins::cli_thread::RoleAnswer, new: &mut proto::NewThread) {
+    if answer.model.is_some() {
+        new.model.clone_from(&answer.model);
+        new.effort.clone_from(&answer.effort);
+        new.account.clone_from(&answer.account);
+    }
+}
 
 /// A new conversation with no project names no folder and no worktree: the
 /// host makes its folder.
@@ -4530,6 +4580,7 @@ fn start_new_thread(
     new: &mut proto::NewThread,
     place: Place,
     mode: Option<crate::agent::PermissionMode>,
+    role: Option<&crate::plugins::cli_thread::RoleAnswer>,
     conn: u64,
     device: &str,
     cx: &mut App,
@@ -4541,14 +4592,20 @@ fn start_new_thread(
         .map(|model| crate::agent::plugins::check_new_model(model, effort.as_deref(), cx))
         .transpose()?;
     let attachments = take_uploads(device, &new.images, cx)?;
-    let setup =
-        app_state::NewThread { model, effort, mode, title: new.title.take(), ..Default::default() };
+    let setup = app_state::NewThread {
+        model,
+        effort,
+        mode,
+        title: new.title.take(),
+        instructions: role.and_then(|r| r.instructions(None)),
+        ..Default::default()
+    };
     let folder = match place {
         Place::Folder(folder) => folder,
         Place::Projectless => {
             let thread =
                 app_state::get(cx).update(cx, |s, cx| s.start_projectless_with(None, setup, cx));
-            return Ok(send_first(new, &thread, attachments, false, conn, device, cx));
+            return Ok(send_first(new, &thread, attachments, false, role, conn, device, cx));
         }
     };
     // A project with extra folders: the agent decides on a worktree.
@@ -4568,23 +4625,31 @@ fn start_new_thread(
         (None, None) => app_state::get(cx)
             .update(cx, |s, cx| s.start_thread_placed(folder.placed, None, setup, cx)),
     };
-    Ok(send_first(new, &thread, attachments, note, conn, device, cx))
+    Ok(send_first(new, &thread, attachments, note, role, conn, device, cx))
 }
 
-/// Puts a new thread on its account (its model's provider's), then sends
-/// its first message, if it has one; with `worktree_note`, asking the agent
-/// to decide on a worktree (see [`crate::thread::WORKTREE_NOTE_META`]).
+/// Puts a new thread on its account (its model's provider's), records its
+/// `role` with what it got, then sends its first message, if it has one;
+/// with `worktree_note`, asking the agent to decide on a worktree (see
+/// [`crate::thread::WORKTREE_NOTE_META`]).
+#[expect(clippy::too_many_arguments, reason = "one request's parts, passed on as they are")]
 fn send_first(
     new: &mut proto::NewThread,
     thread: &gpui::Entity<crate::thread::Thread>,
     attachments: Vec<crate::attachments::Attachment>,
     worktree_note: bool,
+    role: Option<&crate::plugins::cli_thread::RoleAnswer>,
     conn: u64,
     device: &str,
     cx: &mut App,
 ) -> Response {
     if let Some(account) = new.account.take() {
         thread.update(cx, |t, cx| t.set_account(Some(account), cx));
+    }
+    if let Some(role) = role
+        && let (Err(err), _) = role.record_thread(thread, cx)
+    {
+        log::warn!("[remote] thread {}: its role wasn't recorded: {err}", thread.read(cx).id);
     }
     if !new.prompt.trim().is_empty() || !attachments.is_empty() {
         let mut envelope = from_device(device, granted(conn, cx).computer);

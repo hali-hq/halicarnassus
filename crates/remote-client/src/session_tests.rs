@@ -2540,6 +2540,34 @@ fn reconnect_open_thread_diffs_forward_shifted_window_without_reset() {
     assert_eq!(patched_ixs, vec![99, 100, 101, 102, 103]);
 }
 
+/// A new thread with a role goes only to a host that granted roles: after
+/// a reconnect to an older one, one never sent fails with the reason (it
+/// never starts without its role), and one that went is unconfirmed.
+#[test]
+fn a_role_never_goes_to_a_host_without_roles() {
+    let mut s = Session::new(Options { features: vec![Feature::Roles], ..options() }, ());
+    let mut mac = connected_with(&mut s, &[Feature::Roles]);
+    let new = |op: &str| {
+        Request::NewThread(proto::NewThread {
+            prompt: "Plan it".into(),
+            op: Some(op.into()),
+            role: Some("coordinator".into()),
+            ..Default::default()
+        })
+    };
+    let (tx, mut sent) = futures_channel::oneshot::channel();
+    s.call(new("a"), Some(tx)).unwrap();
+    assert_eq!(mac.read(&s.take_effects())[0].1["role"], "coordinator");
+    let conn = reconnect(&mut s, mac.conn);
+    let (tx, mut held) = futures_channel::oneshot::channel();
+    s.call(new("b"), Some(tx)).unwrap();
+    let (mut old, effects) = handshake(&mut s, conn, TOKEN, welcome(None));
+    assert!(old.read(&effects).is_empty(), "nothing goes to the older host");
+    assert_eq!(sent.try_recv().unwrap(), Some(Err(Error::Unconfirmed)));
+    let Some(Err(Error::NotGranted { reason })) = held.try_recv().unwrap() else { panic!("refused") };
+    assert!(reason.contains("Update the app"), "{reason}");
+}
+
 #[test]
 fn selected_messages_never_downgrade_to_plain_text_after_reconnect() {
     let mut s = Session::new(Options { features: vec![Feature::Mentions], ..options() }, ());
@@ -2575,5 +2603,5 @@ fn selected_messages_never_downgrade_to_plain_text_after_reconnect() {
     let (mut old, effects) = handshake(&mut s, conn, TOKEN, welcome(None));
     assert!(old.read(&effects).is_empty());
     assert_eq!(sent.try_recv().unwrap(), Some(Err(Error::Unconfirmed)));
-    assert!(matches!(held.try_recv().unwrap(), Some(Err(Error::Host { .. }))));
+    assert!(matches!(held.try_recv().unwrap(), Some(Err(Error::NotGranted { .. }))));
 }

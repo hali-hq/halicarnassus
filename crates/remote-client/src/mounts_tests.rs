@@ -534,3 +534,29 @@ fn phone_lazy_list_caps_retained_and_reconnected_rows() {
     assert!(asked_set.contains("r172"), "newest 128 rows start at r172");
     assert!(asked_set.contains("r299"), "newest row is retained");
 }
+
+/// The plugin setting an input's text (its reset moving) is told to the
+/// caller once, with the tree it came in: that text replaces what the
+/// input shows, even focused. An edit's echo isn't a reset.
+#[test]
+fn a_plugins_reset_is_handed_over_once() {
+    let mut m = Mounts::new(Policy::DESKTOP);
+    let (view, _) = m.mount(panel("panel:p/a"));
+    m.welcome(Some(offering(&[("p", "a")])));
+    let with_reset = |text: &str, reset: u64| {
+        let mut nodes = tree(&[], text);
+        if let NodeKind::TextInput { reset: r, .. } = &mut nodes[1].kind {
+            *r = reset;
+        }
+        nodes
+    };
+    m.tree(view, 1, "p".into(), with_reset("", 0));
+    assert!(m.take().trees[0].resets.is_empty());
+    m.input(view, "q".into(), "draft".into(), 5, InputEvent::Focus);
+    m.tree(view, 2, "p".into(), with_reset("Saved prompt", 1));
+    let taken = m.take();
+    assert_eq!(taken.trees[0].resets, ["q"]);
+    assert_eq!(taken.trees[0].inputs["q"], "Saved prompt");
+    m.tree(view, 3, "p".into(), with_reset("Saved prompt", 1));
+    assert!(m.take().trees[0].resets.is_empty(), "once");
+}

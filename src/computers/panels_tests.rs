@@ -277,6 +277,7 @@ fn a_remote_view_never_reaches_the_local_plugin_of_the_same_id(cx: &mut gpui::Te
             plugin: "hal.palette".into(),
             nodes: super::super::panel_nodes::tree(S, &[button], false),
             inputs: HashMap::new(),
+            resets: Vec::new(),
         };
         apply(
             S,
@@ -446,6 +447,7 @@ fn a_server_only_plugin_draws_from_its_mount_and_forgetting_clears_it(
                 plugin: remote.panel().unwrap().0.into(),
                 nodes: super::super::panel_nodes::tree(S, &nodes, false),
                 inputs: HashMap::new(),
+                resets: Vec::new(),
             };
             apply(
                 S,
@@ -543,6 +545,14 @@ fn bare_computer_place_lists_only_app_panels_and_keeps_last_list_offline(
         scoped_app.project = Some("/srv/site".into());
         let mut ext_app = offer("hal.mini-agent", "days");
         ext_app.extension_point = Some("hal.sidebar/sections".into());
+        // A thread's own drawer section (the run), and a folder panel there.
+        let mut run = offer("hal.orchestrator", "run");
+        run.extension_point = Some("hal.conversation/drawer".into());
+        run.scope = proto::PanelScope::Thread;
+        run.summary = Some("run-summary".into());
+        let mut changes = offer("hal.changes", "drawer");
+        changes.extension_point = Some("hal.conversation/drawer".into());
+        changes.scope = proto::PanelScope::Project;
 
         apply(
             S,
@@ -554,6 +564,8 @@ fn bare_computer_place_lists_only_app_panels_and_keeps_last_list_offline(
                     proj_files,
                     scoped_app,
                     ext_app,
+                    run,
+                    changes,
                 ]))),
                 ..Drained::default()
             },
@@ -593,14 +605,15 @@ fn bare_computer_place_lists_only_app_panels_and_keeps_last_list_offline(
         apply(S, Drained::default(), cx);
         assert_eq!(computer_panels(&bare, "", cx).expect("still kept").len(), 2);
 
-        // That computer's "No project" group (and a chat in it, a draft's
-        // place among them): its own refusal, before anything is mounted.
+        // That computer's "No project" group (and a draft's place in it):
+        // its own refusal, before anything is mounted.
         let group = format!("remote:{S}:{}", proto::PROJECTLESS_KEY);
         let refused = crate::remote::views::NO_PROJECT_PANELS;
         assert_eq!(computer_panels(&group, "", cx).unwrap_err(), refused);
         assert!(computer_panels(&group, "hal.conversation/drawer", cx).is_err());
-        // A chat in the group (its summary's project is the group's key),
-        // and a draft there, are refused the same way.
+        // A chat in the group (its summary's project is the group's key):
+        // its own sections only, with no project; a draft there, which has
+        // no thread yet, is refused.
         let key = proto::PROJECTLESS_KEY;
         let mut chat = crate::computers::mirror::tests::summary("chat-1", key);
         chat.cwd = "/scratch/chat-1".into();
@@ -608,8 +621,30 @@ fn bare_computer_place_lists_only_app_panels_and_keeps_last_list_offline(
         remotes.mirror.apply(S, crate::computers::mirror::tests::synced(Vec::new(), vec![chat]));
         let draft = remotes.acting.sends.new_draft(S, key);
         let chat = format!("remote:{S}:chat-1");
-        assert_eq!(computer_panels(&chat, "hal.conversation/drawer", cx).unwrap_err(), refused);
+        let sections = computer_panels(&chat, "hal.conversation/drawer", cx).expect("its run");
+        let plugins: Vec<&str> = sections.iter().map(|s| s.plugin.as_str()).collect();
+        assert_eq!(plugins, ["hal.orchestrator"], "no folder panel");
+        assert!(sections[0].summary.contains("run-summary"), "{}", sections[0].summary);
+        assert!(!sections[0].panel.contains(key), "{}", sections[0].panel);
+        assert_eq!(computer_panels(&chat, "", cx).unwrap_err(), refused);
+        assert_eq!(computer_entries(&chat, cx).unwrap_err(), refused);
         assert_eq!(computer_panels(&draft, "hal.conversation/drawer", cx).unwrap_err(), refused);
+
+        // Orchestrate on a draft there: only when that computer grants roles
+        // and its Orchestrator plugin is on (its catalog offers the run).
+        use crate::plugins::runtime::wit::hal::plugin::host::OperationSupport as S_;
+        let remotes = cx.global_mut::<super::super::Remotes>();
+        let folder_draft = remotes.acting.sends.new_draft(S, "/srv/app");
+        let orchestrate =
+            |cx: &App| super::super::routing::support(&folder_draft, "orchestrate", cx);
+        assert_eq!(orchestrate(cx), S_::Unavailable, "no roles granted");
+        let mut granted = crate::computers::mirror::tests::synced(Vec::new(), Vec::new());
+        granted.granted = Some(vec![proto::Feature::Roles]);
+        cx.global_mut::<super::super::Remotes>().mirror.apply(S, granted);
+        assert_eq!(orchestrate(cx), S_::Supported);
+        let off = Some(Arc::new(catalog(vec![offer("hal.usage", "pane")])));
+        apply(S, Drained { catalog: off, ..Drained::default() }, cx);
+        assert_eq!(orchestrate(cx), S_::Unavailable, "its plugin is off there");
 
         // Older computer: returns an error (sidebar shows nothing).
         apply(S, Drained { access: Some(Access::Older), ..Drained::default() }, cx);
@@ -1139,6 +1174,7 @@ fn file_tree(view: u64, files: &[u32]) -> Tree {
         plugin: "p".into(),
         nodes: super::super::panel_nodes::tree(S, &nodes, false),
         inputs: HashMap::new(),
+        resets: Vec::new(),
     }
 }
 

@@ -466,10 +466,24 @@ async fn forwarded(
         }
         ["project", "remove", _] => super::cli_server::project(&args[1..], cwd, cx).await,
         ["project", ..] => fail("Another computer may list, add and remove projects here."),
-        ["models", ..] => fail("`hal models` takes no arguments."),
-        _ => {
-            fail("Another computer may run only `hal thread`, `hal models` and `hal project` here.")
+        // The Orchestrator's roles: read and changed here, as Settings → Roles does.
+        ["call", "orchestrator" | crate::computers::forward::ORCHESTRATOR, method, ..]
+            if crate::computers::forward::ROLE_METHODS.contains(method) =>
+        {
+            let caller = super::runtime::t::Caller {
+                plugin: None,
+                thread: None,
+                cwd: super::paths::PluginPath::plugin_path(cwd),
+            };
+            let plugin = crate::computers::forward::ORCHESTRATOR;
+            cx.update(|cx| super::registry::call_method(plugin, method, &args[3..], &caller, cx))
+                .map_or_else(fail, ok)
         }
+        ["models", ..] => fail("`hal models` takes no arguments."),
+        _ => fail(
+            "Another computer may run only `hal thread`, `hal models`, `hal project` and \
+                 the role methods of `hal call orchestrator` here.",
+        ),
     }
 }
 

@@ -651,6 +651,7 @@ impl From<NewThreadOptions> for proto::NewThread {
             title: None,
             projectless,
             op: Some(o.op),
+            role: None,
         }
     }
 }

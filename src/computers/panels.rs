@@ -881,8 +881,13 @@ fn converted(server: &str, tree: TakenTree, events: bool) -> Tree {
         plugin: tree.plugin,
         nodes: super::panel_nodes::tree(server, &tree.nodes, events),
         inputs: tree.inputs,
+        resets: tree.resets,
     }
 }
+
+/// A view's inputs' text from a new tree, and those its plugin set
+/// ([`Tree::resets`]).
+type Texts = (u64, HashMap<String, String>, Vec<String>);
 
 /// A view's new tree, as this app draws it.
 #[derive(Debug)]
@@ -895,6 +900,8 @@ pub struct Tree {
     pub nodes: Vec<t::Node>,
     /// Its inputs' text as the store merged it.
     pub inputs: HashMap<String, String>,
+    /// Those whose plugin set their text: shown even while focused.
+    pub resets: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -2162,7 +2169,13 @@ fn older(server: &str, cx: &App) -> String {
 /// last sent: its views stay, greyed, rather than this Mac's taking their
 /// place.
 pub fn computer_panels(place: &str, point: &str, cx: &App) -> Result<Vec<t::ExtensionRef>, String> {
-    let Place { server, catalog, thread, project, app_only } = place_catalog(place, cx)?;
+    let Place { server, catalog, thread, project, app_only, projectless } =
+        place_catalog(place, cx)?;
+    // A thread with no project there: only its own sections (the Run
+    // section), never a folder's panels. That computer refuses the rest.
+    if projectless && point.is_empty() {
+        return Err(crate::remote::views::NO_PROJECT_PANELS.to_owned());
+    }
     // A thread's extensions (its drawer's sections and their summaries) are
     // mounted with `{"thread": "<id>"}` as the point's own are, in that
     // computer's id; its panes take none.
@@ -2183,6 +2196,7 @@ pub fn computer_panels(place: &str, point: &str, cx: &App) -> Result<Vec<t::Exte
     };
     Ok(offers
         .into_iter()
+        .filter(|o| !projectless || o.scope == proto::PanelScope::Thread)
         .filter(|o| {
             catalog.offers_desktop(&format!("{PANEL}{}/{}", o.plugin, o.panel), project.as_deref())
         })
@@ -2202,7 +2216,11 @@ pub fn computer_panels(place: &str, point: &str, cx: &App) -> Result<Vec<t::Exte
 /// picker, for a pane about `place`, each opening as a remote reference
 /// with `place`'s context (as [`computer_panels`]' panes have it).
 pub fn computer_entries(place: &str, cx: &App) -> Result<Vec<t::CatalogItem>, String> {
-    let Place { server, catalog, thread, project, app_only } = place_catalog(place, cx)?;
+    let Place { server, catalog, thread, project, app_only, projectless } =
+        place_catalog(place, cx)?;
+    if projectless {
+        return Err(crate::remote::views::NO_PROJECT_PANELS.to_owned());
+    }
     if app_only {
         return Err("A computer's own place has no pane picker entries.".to_owned());
     }
@@ -2344,6 +2362,8 @@ struct Place<'a> {
     /// True when `place` named the computer itself (`remote:<server>`), so
     /// [`computer_panels`] with an empty `point` returns only app-wide panels.
     app_only: bool,
+    /// A thread with no project there: only its own sections mount.
+    projectless: bool,
 }
 
 /// For `place` (a qualified remote thread, project, or bare computer
@@ -2360,7 +2380,9 @@ fn place_catalog<'a>(place: &'a str, cx: &App) -> Result<Place<'a>, String> {
     }
     let catalog = catalog(server, cx).ok_or_else(|| "That computer has no panels.".to_owned())?;
     let Some(remote) = remote else {
-        return Ok(Place { server, catalog, thread: None, project: None, app_only: true });
+        let app_only = true;
+        let (thread, project, projectless) = (None, None, false);
+        return Ok(Place { server, catalog, thread, project, app_only, projectless });
     };
     // A thread's id, or a project's (a path): the context its panels get,
     // in that computer's own ids.
@@ -2376,12 +2398,21 @@ fn place_catalog<'a>(place: &'a str, cx: &App) -> Result<Place<'a>, String> {
         let project = super::mirror(cx).and_then(|m| m.summary(remote)).map(|s| s.project.clone());
         (Some(remote.id.to_owned()), project)
     };
-    // That computer refuses them (`views::mount`): say so before asking.
-    if remote.id == proto::PROJECTLESS_KEY || project.as_deref() == Some(proto::PROJECTLESS_KEY) {
+    // That computer refuses all but a thread's own sections (`views::mount`):
+    // say so before asking.
+    let projectless = project.as_deref() == Some(proto::PROJECTLESS_KEY);
+    if remote.id == proto::PROJECTLESS_KEY || (projectless && thread.is_none()) {
         // The other computer's own refusal, word for word.
         return Err(crate::remote::views::NO_PROJECT_PANELS.to_owned());
     }
-    Ok(Place { server, catalog, thread, project, app_only: false })
+    let project = project.filter(|_| !projectless);
+    Ok(Place { server, catalog, thread, project, app_only: false, projectless })
+}
+
+/// Whether `server`'s computer catalog lists a panel of `plugin`: the
+/// plugin is on there, and shares its panels with this computer.
+pub fn offers_plugin(server: &str, plugin: &str, cx: &App) -> bool {
+    catalog(server, cx).is_some_and(|c| c.panels.iter().any(|p| p.plugin == plugin))
 }
 
 /// The computer catalog of `server`, when it shares its panels.
@@ -3081,10 +3112,11 @@ pub fn apply(server: &str, drained: Drained, cx: &mut App) {
     for view in key_views {
         sync_keybindings(view, cx);
     }
-    for (view, texts) in inputs {
+    for (view, texts, resets) in inputs {
         let key = scope_key(server, view);
         for (input, text) in texts {
-            crate::plugins::inputs::set_text_unless_focused(&key, &input, &text, cx);
+            let forced = resets.contains(&input);
+            crate::plugins::inputs::take_remote_text(&key, &input, &text, forced, cx);
         }
     }
     for effect in drained.effects {
@@ -3116,7 +3148,7 @@ impl Panels {
         trees: Vec<Tree>,
         rows: Vec<Rows>,
         touched: &mut HashSet<u64>,
-    ) -> Vec<(u64, HashMap<String, String>)> {
+    ) -> Vec<Texts> {
         self.release(server, released);
         self.keep_views(server, trees, rows, touched)
     }
@@ -3128,7 +3160,7 @@ impl Panels {
         trees: Vec<Tree>,
         rows: Vec<Rows>,
         touched: &mut HashSet<u64>,
-    ) -> Vec<(u64, HashMap<String, String>)> {
+    ) -> Vec<Texts> {
         let mut inputs = Vec::new();
         for tree in trees {
             let Some(held) = self.mine(server, tree.view) else { continue };
@@ -3155,7 +3187,7 @@ impl Panels {
             held.nodes = Some(tree.nodes);
             held.gone = None;
             held.version += 1;
-            inputs.push((tree.view, tree.inputs));
+            inputs.push((tree.view, tree.inputs, tree.resets));
             touched.insert(tree.view);
         }
         for rows in rows {

@@ -146,6 +146,7 @@ impl From<client::Error> for crate::ClientError {
             client::Error::ProjectGone => {
                 E::Host { reason: client::Error::ProjectGone.to_string() }
             }
+            client::Error::NotGranted { reason } => E::Host { reason },
         }
     }
 }

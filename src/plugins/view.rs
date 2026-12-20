@@ -6246,6 +6246,7 @@ mod tests {
                             plugin: "p".into(),
                             nodes: vec![],
                             inputs: HashMap::new(),
+                            resets: Vec::new(),
                         }],
                         ..Default::default()
                     },

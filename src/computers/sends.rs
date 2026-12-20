@@ -62,6 +62,9 @@ pub struct Image {
     pub name: String,
     pub media_type: String,
     pub bytes: Arc<[u8]>,
+    /// The composer's handle for it (`outgoing`), if it came from there:
+    /// a failed send that's put back to edit holds it there again.
+    pub handle: Option<String>,
 }
 
 /// Where a send stands.
@@ -99,8 +102,10 @@ pub enum What {
     Message { thread: String, queue: bool },
     /// A draft's first message, which starts its thread; `new_worktree`:
     /// in a new git worktree (the draft's choice, taken when it was sent,
-    /// so a later send makes its own).
-    NewThread { draft: String, new_worktree: bool },
+    /// so a later send makes its own); `role`: as this role of that
+    /// computer's (the composer's Orchestrate). Both stay with it through
+    /// a retry.
+    NewThread { draft: String, new_worktree: bool, role: Option<String> },
 }
 
 #[derive(Debug)]
@@ -109,6 +114,9 @@ pub enum What {
     reason = "independent facts about one send, each changing on its own: not one state"
 )]
 pub struct Send {
+    /// Its id for the composer: its first op, kept when a retry takes a
+    /// new one.
+    pub id: String,
     pub op: String,
     pub server: String,
     pub what: What,
@@ -486,6 +494,11 @@ impl Sends {
         self.sends.iter().find(|s| s.op == op)
     }
 
+    /// The op send `id` ([`Send::id`]) goes under now.
+    pub fn op_of(&self, id: &str) -> Option<&str> {
+        self.sends.iter().find(|s| s.id == id).map(|s| s.op.as_str())
+    }
+
     fn get_mut(&mut self, op: &str) -> Option<&mut Send> {
         self.sends.iter_mut().find(|s| s.op == op)
     }
@@ -513,6 +526,7 @@ impl Sends {
     /// A message for `target` (a qualified thread, or a draft) of `server`,
     /// made at `now_ms`, with `images` images whose bytes come with
     /// [`Sends::read`] (none: it has none). Its op.
+    #[cfg(test)]
     pub fn add(
         &mut self,
         server: &str,
@@ -520,6 +534,22 @@ impl Sends {
         text: String,
         images: u32,
         queue: bool,
+        now_ms: u64,
+    ) -> Result<String, String> {
+        self.add_as(server, target_id, text, images, queue, None, now_ms)
+    }
+
+    /// [`Sends::add`], a draft's first message starting its thread as
+    /// `role` of that computer's, if given.
+    #[expect(clippy::too_many_arguments, reason = "one message's parts, as the user sent it")]
+    pub fn add_as(
+        &mut self,
+        server: &str,
+        target_id: &str,
+        text: String,
+        images: u32,
+        queue: bool,
+        role: Option<String>,
         now_ms: u64,
     ) -> Result<String, String> {
         let qualified = qualify(server, target_id);
@@ -548,7 +578,7 @@ impl Sends {
                     .drafts
                     .get_mut(&qualified)
                     .is_some_and(|d| std::mem::take(&mut d.new_worktree));
-                What::NewThread { draft: qualified, new_worktree }
+                What::NewThread { draft: qualified, new_worktree, role }
             }
             None if is_draft(target_id) => {
                 return Err("That new thread is gone: start another.".into());
@@ -557,6 +587,7 @@ impl Sends {
         };
         let op = new_op();
         self.sends.push(Send {
+            id: op.clone(),
             op: op.clone(),
             server: server.to_owned(),
             what,
@@ -714,8 +745,8 @@ impl Sends {
                 queue: *queue,
                 op: Some(send.op.clone()),
             },
-            What::NewThread { draft, new_worktree } => {
-                let new_worktree = *new_worktree;
+            What::NewThread { draft, new_worktree, role } => {
+                let (new_worktree, role) = (*new_worktree, role.clone());
                 let draft = self.drafts.get(draft)?;
                 // The "No project" group isn't a folder: the computer makes
                 // one for the chat.
@@ -731,6 +762,7 @@ impl Sends {
                     effort: draft.effort.clone(),
                     mode: draft.mode,
                     op: Some(send.op.clone()),
+                    role,
                     ..proto::NewThread::default()
                 })
             }

@@ -188,6 +188,7 @@ fn run() -> Result<(), String> {
                 title: None,
                 projectless: false,
                 op: args.op.clone(),
+                role: None,
             }))
         }
         ["send", thread, text @ ..] => {

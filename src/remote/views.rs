@@ -577,8 +577,19 @@ fn resolve_root(m: &mut Mount, cx: &App) -> Result<Child, Refused> {
     }
     // The "No project" group isn't a folder: no panel shows it as a
     // project, nor its threads' (their folders aren't a device's to browse).
+    // A thread's own sections (its run) mount for it on a computer, with no
+    // project.
     if m.project.as_deref() == Some(proto::PROJECTLESS_KEY) {
-        return Err(Refused::Error(NO_PROJECT_PANELS.into()));
+        let catalog = &cx.global::<RemoteViews>().computer_catalog;
+        let own = desktop
+            && m.thread.is_some()
+            && catalog
+                .desktop_offer(&m.show, None)
+                .is_some_and(|(offer, _)| offer.scope == proto::PanelScope::Thread);
+        if !own {
+            return Err(Refused::Error(NO_PROJECT_PANELS.into()));
+        }
+        m.project = None;
     }
     let remote = cx.global::<RemoteViews>();
     if m.show.split_once(':').is_none_or(|(kind, _)| kind.is_empty()) {

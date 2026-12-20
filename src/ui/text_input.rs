@@ -667,6 +667,18 @@ impl TextInput {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.set_text_quietly(text, window, cx);
+        cx.emit(TextInputEvent::Changed);
+    }
+
+    /// [`Self::set_text`] without a `Changed` event: text its owner has
+    /// already (another computer's view taking its own merged text).
+    pub fn set_text_quietly(
+        &mut self,
+        text: impl Into<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.content = text.into();
         self.spans.clear();
         self.bump_text_version();
@@ -680,7 +692,6 @@ impl TextInput {
         self.scroll_left = px(0.);
         self.revealed = None;
         window.notify_text_input_changed(&self.focus_handle);
-        cx.emit(TextInputEvent::Changed);
         cx.notify();
     }
 

@@ -17,8 +17,19 @@ struct SentImages {
     text: String,
     queue: bool,
     images: Vec<Att>,
-    /// Matched to a [`RemoteSend::id`] once observed in `host::remote_sends`.
+    /// Matched to a [`RemoteSend::id`] once observed in `host::remote_sends`:
+    /// it stays through retries, whatever op the send goes under.
     send_id: Option<String>,
+}
+
+impl SentImages {
+    /// Whether `send` carries this payload. A new thread's first message is
+    /// never queued, whatever key sent it.
+    fn matches(&self, send: &RemoteSend) -> bool {
+        u32::try_from(self.images.len()).unwrap_or(u32::MAX) == send.images
+            && self.text == send.text
+            && (self.queue == send.queue || send.new_thread)
+    }
 }
 
 /// Per-thread in-memory tracker of images attached to outgoing remote sends.
@@ -46,24 +57,18 @@ impl SentImageCache {
     /// or was cancelled/dismissed.
     pub(crate) fn sync(&mut self, thread: &str, sends: &[RemoteSend]) {
         let Some(entries) = self.by_thread.get_mut(thread) else { return };
-        // Drop entries bound to sends that are no longer in `sends`.
-        entries.retain(|e| match &e.send_id {
-            Some(id) => sends.iter().any(|s| s.id == *id),
-            None => true,
-        });
+        // An entry bound to a send that's gone: it finished or was
+        // dismissed, and the entry goes.
+        entries.retain(|e| e.send_id.as_ref().is_none_or(|id| sends.iter().any(|s| s.id == *id)));
         // Bind unmatched entries to unbound sends with matching payload in FIFO order.
         let mut bound_ids: Vec<String> = entries.iter().filter_map(|e| e.send_id.clone()).collect();
         for entry in entries.iter_mut() {
             if entry.send_id.is_some() {
                 continue;
             }
-            let count = u32::try_from(entry.images.len()).unwrap_or(u32::MAX);
-            if let Some(found) = sends.iter().find(|s| {
-                s.images == count
-                    && s.text == entry.text
-                    && s.queue == entry.queue
-                    && !bound_ids.contains(&s.id)
-            }) {
+            if let Some(found) =
+                sends.iter().find(|s| entry.matches(s) && !bound_ids.contains(&s.id))
+            {
                 entry.send_id = Some(found.id.clone());
                 bound_ids.push(found.id.clone());
             }
@@ -85,14 +90,7 @@ impl SentImageCache {
         let ix = entries
             .iter()
             .position(|e| e.send_id.as_deref() == Some(send.id.as_str()))
-            .or_else(|| {
-                entries.iter().position(|e| {
-                    e.send_id.is_none()
-                        && u32::try_from(e.images.len()).unwrap_or(u32::MAX) == send.images
-                        && e.text == send.text
-                        && e.queue == send.queue
-                })
-            });
+            .or_else(|| entries.iter().position(|e| e.send_id.is_none() && e.matches(send)));
         let images = ix.map(|i| entries.remove(i).images).unwrap_or_default();
         if entries.is_empty() {
             self.by_thread.remove(thread);
@@ -390,6 +388,51 @@ pub(crate) mod tests {
             error: None,
             at: 1000,
         }
+    }
+
+    /// A new thread's first message with a picture, sent with Cmd-Enter
+    /// (queue): refused, retried (the host keeps its id, whatever op it
+    /// goes under), refused again, then put back to edit. Its picture
+    /// comes back each time.
+    #[test]
+    fn a_first_messages_picture_survives_a_retry_and_cmd_enter() {
+        let mut cache = SentImageCache::default();
+        let thread = "remote:0123456789abcdef:new-1";
+        let first = |id: &str| RemoteSend {
+            new_thread: true,
+            ..send(id, "plan", 1, RemoteSendState::Failed)
+        };
+        cache.record(thread, "plan".into(), true, vec![att("mock.png")]);
+        cache.sync(thread, &[first("op-1")]);
+        cache.sync(thread, &[RemoteSend { state: RemoteSendState::Waiting, ..first("op-1") }]);
+        cache.sync(thread, &[first("op-1")]);
+        let back = cache.take_for(thread, &first("op-1"));
+        assert_eq!(back.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["mock.png"]);
+        // Sent again and gone (it started): nothing is kept.
+        cache.record(thread, "plan".into(), false, back);
+        cache.sync(thread, &[first("op-3")]);
+        cache.sync(thread, &[]);
+        assert!(cache.by_thread.is_empty());
+    }
+
+    /// A send retried, then finished between two renders, isn't taken
+    /// for a new one that looks the same: Edit on the new one gets its own
+    /// picture back, never the finished one's.
+    #[test]
+    fn a_finished_sends_picture_never_goes_to_a_look_alike() {
+        let mut cache = SentImageCache::default();
+        let thread = "remote:0123456789abcdef:t1";
+        cache.record(thread, String::new(), false, vec![att("a.png")]);
+        cache.sync(thread, &[send("op-1", "", 1, RemoteSendState::Failed)]);
+        // Retried: the same id goes again.
+        cache.sync(thread, &[send("op-1", "", 1, RemoteSendState::Waiting)]);
+        cache.record(thread, String::new(), false, vec![att("b.png")]);
+        // op-1 finished before this render: only op-2 is left, and it failed.
+        let second = send("op-2", "", 1, RemoteSendState::Failed);
+        cache.sync(thread, std::slice::from_ref(&second));
+        let back = cache.take_for(thread, &second);
+        assert_eq!(back.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["b.png"]);
+        assert!(cache.by_thread.is_empty(), "a.png went with its send");
     }
 
     fn att(name: &str) -> Att {

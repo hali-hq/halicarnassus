@@ -71,6 +71,9 @@ const COMPACT_BELOW: f32 = 480.;
 const TIGHT_BELOW: f32 = 340.;
 /// Below this card width the model shows only its icon.
 const ICONS_ONLY_BELOW: f32 = 270.;
+/// The Orchestrate chip's width with its name, and with its icon only.
+const CHIP_W: f32 = 120.;
+const CHIP_ICON_W: f32 = 32.;
 
 /// Padding either side of the card: less in narrow panes.
 fn side_padding(width: f32) -> f32 {
@@ -1345,6 +1348,10 @@ fn subscribe_view_composer(view_id: u64, thread: Option<&str>, reads_items: bool
     if reads_items && let Some(thread) = thread {
         list.push(Interest::threads(Topic::ThreadItems, [thread]));
     }
+    // A remote draft's Orchestrate toggle goes by that computer's catalog.
+    if thread.is_some_and(hal_sdk::remote::is_draft) {
+        list.push(Interest::all(Topic::Catalog));
+    }
     interests::subscribe_view(view_id, &list);
 }
 
@@ -2198,6 +2205,11 @@ impl Composer {
         // worktree, so a role it can't apply leaves the draft as it was.
         let orchestrate =
             typed.is_some() && host::thread(thread).is_some_and(|info| is_fresh(&info));
+        // On another computer: that computer gives the role, and refuses the
+        // first message, which comes back as a failed send, when it can't.
+        let remote_role = remote
+            && self.orchestrate.contains(thread)
+            && host::thread(thread).is_some_and(|info| is_fresh(&info));
         if new_worktree
             && !worktree_note
             && !orchestrate
@@ -2238,6 +2250,14 @@ impl Composer {
                 &attachments,
                 &SendOptions { meta, ..Default::default() },
             );
+        } else if remote_role {
+            let meta = vec![(ROLE_META.to_owned(), "coordinator".to_owned())];
+            host::send_with(
+                thread,
+                &text,
+                &attachments,
+                &SendOptions { meta, ..Default::default() },
+            );
         } else if worktree_note {
             let meta = vec![(hal_sdk::workspace::WORKTREE_NOTE_META.to_owned(), String::new())];
             host::send_with(
@@ -2251,7 +2271,7 @@ impl Composer {
         } else {
             host::send(thread, &text, &attachments);
         }
-        if !queue || worktree_note || orchestrate {
+        if !queue || worktree_note || orchestrate || remote_role {
             // Scrolled up, the transcript would stay put: bring it down to
             // what was just sent, and follow the reply. (In quiet mode it
             // does stay, with a pill for the message.)
@@ -3307,11 +3327,29 @@ impl Composer {
         // the mode shows only its icon and the chip drops its bar; below
         // ICONS_ONLY_BELOW the model does too. In between, the model label
         // truncates.
+        // The Orchestrate chip shows its name only when the card isn't
+        // compact; what it takes counts against the others.
         let inner = (width - 2. * side_padding(width)).min(CONTENT_MAX_W) - 26.;
         let compact = width > 0. && inner < COMPACT_BELOW;
-        let tight = width > 0. && inner < TIGHT_BELOW;
+        let on = self.orchestrate.contains(thread);
+        let chip = fresh
+            && (on
+                || if is_remote {
+                    hal_sdk::remote::supports(thread, "orchestrate")
+                } else {
+                    hal_sdk::plugin_loaded(ORCHESTRATOR)
+                });
+        let room = inner
+            - if !chip {
+                0.
+            } else if compact {
+                CHIP_ICON_W
+            } else {
+                CHIP_W
+            };
+        let tight = width > 0. && room < TIGHT_BELOW;
         // Too little room for even "Opus…": the model shows only its icon.
-        let icons_only = width > 0. && inner < ICONS_ONLY_BELOW;
+        let icons_only = width > 0. && room < ICONS_ONLY_BELOW;
         let cache =
             info.cache_expires_at.map(|at| CacheStatus::new(at, info.cache_ttl.unwrap_or(300)));
         let toolbar = div()
@@ -3377,12 +3415,9 @@ impl Composer {
                 )
             })
             // Also when the plugin went off with it on: it can be turned off.
-            .when(fresh && !is_remote, |d| {
-                let on = self.orchestrate.contains(thread);
-                d.when(on || hal_sdk::plugin_loaded(ORCHESTRATOR), |d| {
-                    d.child(orchestrate_chip(thread, on, tight))
-                })
-            })
+            // On another computer, when that one takes roles and its own
+            // Orchestrator plugin is on, whatever this one's is.
+            .when(chip, |d| d.child(orchestrate_chip(thread, on, compact)))
             .child(div().flex_1().min_w(4.))
             .when_some(cache.as_ref().filter(|_| !compact || info.context.is_none()), |d, c| {
                 d.child(cache_indicator(c))
@@ -4391,14 +4426,14 @@ fn pinned_effort(info: &ThreadInfo, models: &[ModelInfo]) -> Option<String> {
 }
 
 /// The Orchestrate toggle: the new thread starts as the coordinator.
-fn orchestrate_chip(thread: &str, on: bool, tight: bool) -> El {
+fn orchestrate_chip(thread: &str, on: bool, icon_only: bool) -> El {
     let tip = if on {
         "Orchestrate is on: this thread starts as the coordinator. Click to turn it off."
     } else {
         "Orchestrate: start this thread as the coordinator, with the role's model and prompt \
          (Settings → Roles)."
     };
-    let chip = ui::menu_trigger(if tight { String::new() } else { "Orchestrate".to_owned() })
+    let chip = ui::menu_trigger(if icon_only { String::new() } else { "Orchestrate".to_owned() })
         .icon("rows")
         .color(if on { "accent" } else { "text-muted" })
         .chevron(false);

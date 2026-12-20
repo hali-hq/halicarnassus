@@ -121,6 +121,9 @@ struct LocalInput {
     focused: bool,
     /// The plugin's last `reset` taken.
     reset: u64,
+    /// That reset came with a tree the caller hasn't taken yet: its text
+    /// replaces what the input shows, focused or not.
+    reset_new: bool,
 }
 
 #[derive(Debug)]
@@ -161,6 +164,9 @@ pub struct TakenTree {
     pub versions: HashMap<String, u64>,
     /// Its inputs' text as the store merged it.
     pub inputs: HashMap<String, String>,
+    /// The inputs whose plugin set their text since the last tree taken:
+    /// that text replaces what they show, focused or not.
+    pub resets: Vec<String>,
 }
 
 /// Rows of a view's list that arrived ([`Taken::rows`]).
@@ -861,8 +867,11 @@ impl Mounts {
         let trees = std::mem::take(&mut self.dirty)
             .into_iter()
             .filter_map(|id| {
-                let v = self.views.get(&id)?;
+                let v = self.views.get_mut(&id)?;
                 let tree = v.tree.as_ref()?;
+                let resets = (v.inputs.iter_mut())
+                    .filter_map(|(id, i)| std::mem::take(&mut i.reset_new).then(|| id.clone()))
+                    .collect();
                 let versions =
                     versions_of(&self.scenes, &tree.plugin, &mut scene_names(&tree.nodes));
                 Some(TakenTree {
@@ -873,6 +882,7 @@ impl Mounts {
                     nodes: tree.nodes.clone(),
                     versions,
                     inputs: v.inputs.iter().map(|(id, i)| (id.clone(), i.text.clone())).collect(),
+                    resets,
                 })
             })
             .collect();
@@ -1007,6 +1017,7 @@ impl View {
             let local = self.inputs.entry(id.clone()).or_default();
             if *reset > local.reset {
                 local.reset = *reset;
+                local.reset_new = true;
                 local.text.clone_from(value);
             } else if self.remounted && local.text != *value {
                 // The host lost it with the old connection.

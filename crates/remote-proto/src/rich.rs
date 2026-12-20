@@ -142,6 +142,10 @@ pub enum Feature {
     ThreadsListed,
     /// Selected references on both send paths and project issue search.
     Mentions,
+    /// [`crate::NewThread::role`]. Granted to any client that asks; an
+    /// older host never grants it, so a client offers no role for a new
+    /// thread there.
+    Roles,
     /// One this peer doesn't know (from a newer one): never granted.
     #[serde(other)]
     Unknown,
@@ -149,7 +153,7 @@ pub enum Feature {
 
 impl Feature {
     /// Every feature this build knows, which a host grants when asked.
-    pub const ALL: [Feature; 22] = [
+    pub const ALL: [Feature; 23] = [
         Feature::RichItems,
         Feature::ItemDetail,
         Feature::SeenApart,
@@ -172,6 +176,7 @@ impl Feature {
         Feature::ThreadsListed,
         Feature::Mentions,
         Feature::AgentPanes,
+        Feature::Roles,
     ];
 
     /// The features of `asked` that `known` has too, once each, in

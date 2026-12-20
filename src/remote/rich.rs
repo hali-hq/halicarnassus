@@ -76,6 +76,8 @@ pub(super) struct Granted {
     /// ([`Feature::ThreadsListed`]).
     pub threads_listed: bool,
     pub mentions: bool,
+    /// A new thread's role ([`Feature::Roles`]).
+    pub roles: bool,
 }
 
 impl Granted {
@@ -102,6 +104,7 @@ impl Granted {
             documents: features.contains(&Feature::Documents),
             threads_listed: features.contains(&Feature::ThreadsListed),
             mentions: features.contains(&Feature::Mentions),
+            roles: features.contains(&Feature::Roles),
         }
     }
 

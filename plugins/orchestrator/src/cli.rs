@@ -9,7 +9,7 @@ use hal_sdk::{
 };
 
 use crate::{
-    Orchestrator,
+    Orchestrator, edit,
     resolve::{self, Verdict},
     store::{self, Record},
 };
@@ -17,6 +17,17 @@ use crate::{
 pub const HELP: &str = "\
 hal call orchestrator <method> [args…]: roles for coordinated work (Settings → Roles).
   roles                     every role: id, title and the model a thread would get now
+  role <role>               one role whole: its models in order, how each stands, its prompt
+  set-title <role> <name>   rename a role (its id stays)
+  set-prompt <role> <text>  set a role's prompt to the text (the rest of the line)
+  set-models <role> [<model> [--effort <level>] [--account <id>]]…
+                            set a role's models, in order (`hal models` lists them); each
+                            option is about the model before it. None: the role takes the
+                            model the thread is started with
+  add-role <name>           add a role; its id is made from the name
+  remove-role <role>        remove a role (not the coordinator)
+  set-floor <0-100>         skip a model at or under this share left (every role)
+  set-warn <0-100>          warn the coordinator under this share left (every role)
   resolve <role> [--prompt-only]  the model, effort and account a new thread with the role
                             gets now, its prompt and why, as JSON (what `hal thread new
                             --role` uses). --prompt-only skips choosing: only the prompt.
@@ -25,7 +36,9 @@ hal call orchestrator <method> [args…]: roles for coordinated work (Settings �
   status [--done] <text>    the calling thread's one-line status in its coordinator's run
                             pane; --done says its work is done. Its next turn clears both
   help                      this text
-<role> is a role's id (`roles` lists them). Start a worker with `hal thread new --background --role <id>`.";
+<role> is a role's id (`roles` lists them). Start a worker with `hal thread new --background --role <id>`.
+roles and the role methods (role to set-warn) take --on <computer> (`hal computers`): they run on that
+computer, with its roles and models.";
 
 pub fn call(
     p: &mut Orchestrator,
@@ -45,6 +58,17 @@ pub fn call(
             _ => Err("Usage: record <thread> <json>".to_owned()),
         },
         "status" => status(caller.thread.as_deref(), args),
+        m if edit::METHODS.contains(&m) => {
+            let world = p.world();
+            let done = edit::run(m, args, &mut p.roles, &world)?;
+            if done.changed {
+                store::save(&p.roles);
+                // An open Roles page shows the change.
+                p.ui.refill();
+                host::request_render();
+            }
+            Ok(done.said)
+        }
         other => Err(format!("Unknown method “{other}”.\n\n{HELP}")),
     }
 }

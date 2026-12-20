@@ -141,35 +141,41 @@ pub fn summary(view: &ViewInfo) -> El {
     )
 }
 
+/// A view with no thread (another computer's new thread, not started)
+/// has no run either.
 pub fn section(p: &Orchestrator, view: &ViewInfo) -> El {
-    let Some(thread) = thread_of(view) else { return div() };
-    let run = run_of(p, &thread, view);
+    let thread = thread_of(view);
+    let run = thread.as_deref().map(|thread| run_of(p, thread, view));
+    let Some(run) = run.filter(|run| {
+        !run.stages.is_empty()
+            && (run.workers > 0 || thread.as_deref().and_then(store::record).is_some())
+    }) else {
+        return roles_and(vec![no_run()]);
+    };
     let mut body: Vec<El> = Vec::new();
-    if run.stages.is_empty() || (run.workers == 0 && store::record(&thread).is_none()) {
-        body.push(
-            div()
-                .flex_col()
-                .gap(6.)
-                .p(6.)
-                .child(text("No run").text_sm().text_color("text-muted"))
-                .child(
-                    text(
-                        "A coordinator's workers show here by role. Turn on Orchestrate in a \
-                         new thread's composer to start one as the coordinator.",
-                    )
-                    .text_xs()
-                    .text_color("text-faint"),
-                ),
-        );
-    } else {
-        if !run.waiting.is_empty() {
-            body.push(heading("Needs you", run.waiting.len().to_string()));
-            body.extend(run.waiting.iter().map(|r| card(r, true)));
-        }
-        let n = run.workers;
-        body.push(heading("Stages", format!("{n} worker{}", if n == 1 { "" } else { "s" })));
-        body.extend(run.stages.iter().map(stage));
+    if !run.waiting.is_empty() {
+        body.push(heading("Needs you", run.waiting.len().to_string()));
+        body.extend(run.waiting.iter().map(|r| card(r, true)));
     }
+    let n = run.workers;
+    body.push(heading("Stages", format!("{n} worker{}", if n == 1 { "" } else { "s" })));
+    body.extend(run.stages.iter().map(stage));
+    roles_and(body)
+}
+
+fn no_run() -> El {
+    div().flex_col().gap(6.).p(6.).child(text("No run").text_sm().text_color("text-muted")).child(
+        text(
+            "A coordinator's workers show here by role. Turn on Orchestrate in a new \
+                 thread's composer to start one as the coordinator.",
+        )
+        .text_xs()
+        .text_color("text-faint"),
+    )
+}
+
+/// The section: the Roles… button over `body`.
+fn roles_and(body: Vec<El>) -> El {
     div()
         .size_full()
         .flex_col()

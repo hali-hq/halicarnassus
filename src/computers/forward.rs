@@ -51,11 +51,32 @@ const VALUE_OPTIONS: &[&str] = &[
     "--last",
 ];
 
+/// The methods of `hal call orchestrator` that `--on` forwards: those that
+/// read or change roles (`roles` and `plugins/orchestrator/src/edit.rs`'s).
+/// Not `status`, `record` or `resolve`, which are about a thread here.
+pub const ROLE_METHODS: [&str; 9] = [
+    "roles",
+    "role",
+    "set-title",
+    "set-prompt",
+    "set-models",
+    "add-role",
+    "remove-role",
+    "set-floor",
+    "set-warn",
+];
+
+/// The Orchestrator plugin, whose role methods are forwarded.
+pub const ORCHESTRATOR: &str = "hal.orchestrator";
+
 /// Whether `args` are for another computer, and how. `Ok(None)`: they run
 /// here. Only parsed target operands are unwrapped (a thread id, `--cwd`,
 /// `--parent`, a move's folder), never message text or what follows `--`.
 pub fn plan(args: &[String]) -> Result<Option<Plan>, String> {
     let Some((command, rest)) = args.split_first() else { return Ok(None) };
+    if command == "call" {
+        return plan_call(rest);
+    }
     if !matches!(command.as_str(), "thread" | "models" | "project") {
         return Ok(None);
     }
@@ -134,6 +155,42 @@ pub fn plan(args: &[String]) -> Result<Option<Plan>, String> {
     Ok(Some(plan))
 }
 
+/// `hal call <plugin> <method> … --on <computer>`: forwarded for the
+/// Orchestrator's role methods only. Another plugin's call runs here, as it
+/// always has, `--on` and all.
+fn plan_call(rest: &[String]) -> Result<Option<Plan>, String> {
+    if !matches!(rest.first().map(String::as_str), Some("orchestrator" | ORCHESTRATOR)) {
+        return Ok(None);
+    }
+    let mut on = None;
+    let mut args = vec!["call".to_owned()];
+    let mut it = rest.iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--" => {
+                args.push(arg.clone());
+                args.extend(it.by_ref().cloned());
+            }
+            "--on" => {
+                let computer = it
+                    .next()
+                    .ok_or("`--on` needs a computer's id (`hal computers` lists them).")?;
+                on = Some(computer.clone());
+            }
+            _ => args.push(arg.clone()),
+        }
+    }
+    let Some(on) = on else { return Ok(None) };
+    if !args.get(2).is_some_and(|m| ROLE_METHODS.contains(&m.as_str())) {
+        return Err(format!(
+            "`--on` runs only the role methods of `hal call orchestrator` on another computer: \
+             {}.",
+            ROLE_METHODS.join(", ")
+        ));
+    }
+    Ok(Some(Plan { on: Some(on), args, ..Plan::default() }))
+}
+
 /// Which paired computer `on` names: its id, or a unique prefix of it of
 /// 4 or more characters. Never its name, so saved commands outlive a rename.
 fn find_server(on: &str, cx: &App) -> Result<(String, String), String> {
@@ -183,6 +240,7 @@ async fn send(
     caller: Option<&str>,
     cx: &mut AsyncApp,
 ) -> Result<(bool, String), String> {
+    let call = plan.args.first().is_some_and(|c| c == "call");
     let (name, rx) = cx.update(|cx| {
         let (server, name) = match (&plan.on, &plan.server) {
             (Some(on), named) => {
@@ -238,6 +296,11 @@ async fn send(
         Ok(Err(Error::NotConnected)) | Err(oneshot::Canceled) => {
             Err(format!("{name} isn't connected."))
         }
+        Ok(Err(Error::Disconnected)) if call => Err(format!(
+            "The connection to {name} was lost before it answered: the change may or may not \
+             have been made there. Read the roles there before you repeat it (`hal call \
+             orchestrator roles --on …`, or `role <role> --on …`)."
+        )),
         Ok(Err(Error::Disconnected)) => Err(format!(
             "The connection to {name} was lost before it answered: the command may or may not \
              have run there. Look before running it again (`hal thread list --on …`)."
@@ -387,6 +450,30 @@ mod tests {
         // Text that looks like an id isn't one.
         assert_eq!(plan(&args(&format!("thread send abcd remote:{SERVER}:x"))), Ok(None));
         assert_eq!(plan(&args(&format!("thread new remote:{SERVER}:x go"))), Ok(None));
+    }
+
+    /// `hal call orchestrator <role method> --on` goes; another plugin's call
+    /// runs here as before; the other methods with `--on` are refused.
+    #[test]
+    fn only_the_role_methods_of_call_go() {
+        let p = planned("call orchestrator set-floor 15 --on box");
+        assert_eq!(
+            (p.on.as_deref(), p.args),
+            (Some("box"), args("call orchestrator set-floor 15"))
+        );
+        let p = planned("call hal.orchestrator set-prompt builder --on box -- Build it --on x");
+        assert_eq!(p.args, args("call hal.orchestrator set-prompt builder -- Build it --on x"));
+        assert_eq!(p.on.as_deref(), Some("box"), "after `--` it's text");
+        assert_eq!(plan(&args("call orchestrator roles")), Ok(None));
+        assert_eq!(plan(&args("call github-pr issue-list --on box")), Ok(None));
+        assert_eq!(plan(&args("call github-pr issue-list --on")), Ok(None), "its own text");
+        let p = planned("call orchestrator roles --on box");
+        assert_eq!(p.args, args("call orchestrator roles"));
+        for here in ["status Building", "record t {}", "resolve builder", "help"] {
+            let err = plan(&args(&format!("call orchestrator {here} --on box"))).unwrap_err();
+            assert!(err.contains("only the role methods"), "{here}: {err}");
+        }
+        assert!(plan(&args("call orchestrator role builder --on")).is_err());
     }
 
     #[test]

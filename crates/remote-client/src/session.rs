@@ -1424,7 +1424,23 @@ impl<E: Extension> Session<E> {
             let error = if held.sent {
                 Error::Unconfirmed
             } else {
-                Error::Host { reason: "Update the computer to send mentions.".into() }
+                Error::NotGranted { reason: "Update the computer to send mentions.".into() }
+            };
+            let _ = held.responder.send(Err(error));
+            self.wake();
+            return;
+        }
+        // A role never goes to a host that would start the thread without it.
+        let role = matches!(&held.request, Request::NewThread(new) if new.role.is_some());
+        if role && !self.granted(Feature::Roles) {
+            let error = if held.sent {
+                Error::Unconfirmed
+            } else {
+                Error::NotGranted {
+                    reason: "Update the app on that computer to start a thread there as the \
+                             coordinator."
+                        .into(),
+                }
             };
             let _ = held.responder.send(Err(error));
             self.wake();

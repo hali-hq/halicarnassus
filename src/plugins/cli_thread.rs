@@ -1224,15 +1224,7 @@ async fn new(
         // thread (a worker start is a checkpoint for allowance alerts), with
         // the model and account it really got, whether its message goes out
         // or not.
-        let recorded = role.as_ref().map(|role| {
-            let (id, model, account) = {
-                let t = thread.read(cx);
-                (t.id.clone(), t.effective_model(cx), t.account_id(cx))
-            };
-            let (model, account) = (model.as_deref(), account.as_deref());
-            let reason = role.reason_for(model, account);
-            (role.record(&id, model, account, &reason, cx), reason)
-        });
+        let recorded = role.as_ref().map(|role| role.record_thread(&thread, cx));
         if !prompt.trim().is_empty() {
             thread.update(cx, |t, cx| t.send_initial(prompt.clone(), Vec::new(), sender, cx));
         }
@@ -1298,13 +1290,13 @@ const ORCHESTRATOR: &str = "hal.orchestrator";
 
 /// What a role gives a new thread: `hal call orchestrator resolve`'s answer.
 #[derive(Debug, Default, serde::Deserialize)]
-struct RoleAnswer {
+pub(crate) struct RoleAnswer {
     role: String,
     title: String,
     prompt: String,
-    model: Option<String>,
-    effort: Option<String>,
-    account: Option<String>,
+    pub(crate) model: Option<String>,
+    pub(crate) effort: Option<String>,
+    pub(crate) account: Option<String>,
     reason: String,
 }
 
@@ -1344,7 +1336,7 @@ impl RoleAnswer {
     }
 
     /// `given` instructions with the role's prompt after them.
-    fn instructions(&self, given: Option<String>) -> Option<String> {
+    pub(crate) fn instructions(&self, given: Option<String>) -> Option<String> {
         let prompt = self.prompt.trim();
         if prompt.is_empty() {
             return given;
@@ -1355,6 +1347,22 @@ impl RoleAnswer {
             Some(given) => Some(format!("{given}\n\n{prompt}")),
             None => Some(prompt.to_owned()),
         }
+    }
+
+    /// Tell the plugin `thread` was started with this role, on the model and
+    /// account it got: whether it was recorded, and the reason recorded.
+    pub(crate) fn record_thread(
+        &self,
+        thread: &Entity<Thread>,
+        cx: &mut App,
+    ) -> (Result<String, String>, String) {
+        let (id, model, account) = {
+            let t = thread.read(cx);
+            (t.id.clone(), t.effective_model(cx), t.account_id(cx))
+        };
+        let (model, account) = (model.as_deref(), account.as_deref());
+        let reason = self.reason_for(model, account);
+        (self.record(&id, model, account, &reason, cx), reason)
     }
 
     /// Tell the plugin thread `thread` was started with this role.
@@ -1409,16 +1417,15 @@ pub(crate) fn start_with_role(
         false => None,
     };
     let answer = ask_role(role, false, cx)?;
-    let (model, account) = thread.update(cx, |t, cx| {
+    thread.update(cx, |t, cx| {
         if let Some(model) = &answer.model {
             t.set_model_and_account(model.clone(), answer.account.clone(), cx)?;
             t.set_effort(answer.effort.clone(), cx)?;
         }
         t.set_instructions(answer.instructions(t.instructions.clone()));
-        Ok::<_, String>((t.effective_model(cx), t.account_id(cx)))
+        Ok::<_, String>(())
     })?;
-    let reason = answer.reason_for(model.as_deref(), account.as_deref());
-    if let Err(err) = answer.record(id, model.as_deref(), account.as_deref(), &reason, cx) {
+    if let (Err(err), _) = answer.record_thread(&thread, cx) {
         log::warn!("[orchestrate] thread {id}: the role wasn't recorded: {err}");
     }
     if let Some(main) = main {
@@ -1467,7 +1474,7 @@ fn call_composer(method: &str, args: &[String], cx: &mut App) -> Result<String, 
 
 /// `--role <role>`: what the orchestrator plugin gives a new thread with it
 /// now; `prompt_only` when the model was given.
-fn ask_role(role: &str, prompt_only: bool, cx: &mut App) -> Result<RoleAnswer, String> {
+pub(crate) fn ask_role(role: &str, prompt_only: bool, cx: &mut App) -> Result<RoleAnswer, String> {
     let mut args = vec![role.to_owned()];
     if prompt_only {
         args.push("--prompt-only".to_owned());
@@ -1475,6 +1482,11 @@ fn ask_role(role: &str, prompt_only: bool, cx: &mut App) -> Result<RoleAnswer, S
     let answer = call_orchestrator("resolve", &args, cx)?;
     serde_json::from_str(&answer).map_err(|e| format!("The Orchestrator plugin's answer: {e}"))
 }
+
+/// Why a role can't be had here: the Orchestrator plugin is off.
+pub(crate) const PLUGIN_OFF: &str =
+    "Roles need the Orchestrator plugin (hal.orchestrator), which isn't on. Turn it on in \
+     Settings → Plugins.";
 
 /// Call the orchestrator plugin, which must be on.
 fn call_orchestrator(method: &str, args: &[String], cx: &mut App) -> Result<String, String> {
@@ -1485,9 +1497,7 @@ fn call_orchestrator(method: &str, args: &[String], cx: &mut App) -> Result<Stri
         return answer;
     }
     if super::registry::instance(ORCHESTRATOR, cx).is_none() {
-        return Err("Roles need the Orchestrator plugin (hal.orchestrator), which isn't on. Turn \
-                    it on in Settings → Plugins."
-            .to_owned());
+        return Err(PLUGIN_OFF.to_owned());
     }
     super::registry::call_as_host_quiet(ORCHESTRATOR, method, args, cx)
 }
@@ -2016,7 +2026,7 @@ enum Where {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn args(s: &str) -> Vec<String> {
@@ -2231,7 +2241,7 @@ mod tests {
         assert!(Options::parse(&args("--deny")).is_err());
     }
 
-    type Fake = Box<dyn FnMut(&str, &[String]) -> Result<String, String>>;
+    pub(crate) type Fake = Box<dyn FnMut(&str, &[String]) -> Result<String, String>>;
 
     /// A call to the composer: (method, args).
     pub(super) type ComposerCall = (String, Vec<String>);
@@ -2243,7 +2253,7 @@ mod tests {
         pub(super) static COMPOSER_CALLS: std::cell::RefCell<Option<Vec<ComposerCall>>> =
             const { std::cell::RefCell::new(None) };
         /// Stands in for the orchestrator plugin (`call_orchestrator`).
-        pub(super) static FAKE_ORCHESTRATOR: std::cell::RefCell<Option<Fake>> =
+        pub(crate) static FAKE_ORCHESTRATOR: std::cell::RefCell<Option<Fake>> =
             std::cell::RefCell::new(None);
     }
 

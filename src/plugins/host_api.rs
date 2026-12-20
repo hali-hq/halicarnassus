@@ -2588,7 +2588,13 @@ impl Host for HostState {
     }
 
     fn thread_support(&mut self, thread: String, operation: String) -> h::OperationSupport {
-        self.reads("thread-support", &[Topic::Threads], Read::List);
+        // "orchestrate" also goes by that computer's catalog (its plugin on).
+        let topics: &[Topic] = if operation == "orchestrate" {
+            &[Topic::Threads, Topic::Catalog]
+        } else {
+            &[Topic::Threads]
+        };
+        self.reads("thread-support", topics, Read::List);
         routing::support(&thread, &operation, self.app())
     }
 

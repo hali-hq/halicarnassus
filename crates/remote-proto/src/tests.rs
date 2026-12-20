@@ -1566,7 +1566,8 @@ fn another_computer_says_so_and_older_peers_take_it_for_a_phone() {
             "documents",
             "threads_listed",
             "mentions",
-            "agent_panes"
+            "agent_panes",
+            "roles"
         ])
     );
     // An older host reads it as a feature it doesn't know, and grants it
@@ -2717,6 +2718,19 @@ fn archive_requests_and_replies_on_the_wire() {
     // An older client reads the new event as one it doesn't know.
     let unknown: Event = serde_json::from_value(json!({"event": "archived_changed_v9"})).unwrap();
     assert_eq!(unknown, Event::Unknown);
+}
+
+/// A role is left off the wire without one, and an older host's
+/// request (with none) reads as none.
+#[test]
+fn a_new_threads_role_is_left_out_without_one() {
+    let plain = NewThread { cwd: "/w/app".into(), ..Default::default() };
+    assert!(round_trip(&plain).get("role").is_none());
+    let with = NewThread { role: Some("coordinator".into()), ..plain };
+    assert_eq!(round_trip(&with)["role"], "coordinator");
+    let old: NewThread = serde_json::from_value(json!({"cwd": "/w/app", "prompt": ""})).unwrap();
+    assert_eq!(old.role, None);
+    assert_eq!(Feature::granted(&[Feature::Roles], &Feature::ALL), [Feature::Roles]);
 }
 
 #[test]

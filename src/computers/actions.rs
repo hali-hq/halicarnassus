@@ -239,19 +239,22 @@ pub(super) fn tell(server: &str, request: Request, what: &'static str, cx: &mut 
 // ---- Sends ---------------------------------------------------------------------------------
 
 /// A message to remote thread (or draft) `thread`, from `plugin` for the
-/// user. `user`: a built-in sends it for the user (a plugin can't send on
-/// its own behalf to another computer, which would show it as the user's).
+/// user, in `envelope`: with no sender, a built-in sends it for the user (a
+/// plugin can't send on its own behalf to another computer, which would
+/// show it as the user's); a draft's first message starts its thread as
+/// the role its [`crate::thread::ROLE_META`] names (the composer's
+/// Orchestrate), as that computer gives it.
 pub fn send(
     plugin: &str,
     thread: Remote,
     text: String,
     attachments: &[t::Attachment],
     queue: bool,
-    user: bool,
+    envelope: &crate::thread::Envelope,
     cx: &mut App,
 ) {
     let qualified = thread.qualified();
-    if !user {
+    if envelope.sender.is_some() {
         plugin_log!(plugin, "[remote] send: only the user sends to another computer ({qualified})");
         return;
     }
@@ -271,7 +274,9 @@ pub fn send(
     };
     let count = u32::try_from(images.len()).unwrap_or(u32::MAX);
     let Some(acting) = acting_of(cx) else { return };
-    let op = match acting.sends.add(thread.server, thread.id, text, count, queue, now_ms()) {
+    let role = envelope.meta.get(crate::thread::ROLE_META).cloned();
+    let op = match acting.sends.add_as(thread.server, thread.id, text, count, queue, role, now_ms())
+    {
         Ok(op) => op,
         Err(why) => return toast(thread.server, "Couldn't send that".into(), Some(why), cx),
     };
@@ -303,7 +308,13 @@ pub fn send(
 enum ToSend {
     /// Held in memory (`outgoing`): its bytes are copied for the send off
     /// the main thread.
-    Held { image: std::sync::Arc<gpui::Image>, media_type: String, name: String },
+    /// `handle`: the composer's (`outgoing`), if it came from there.
+    Held {
+        image: std::sync::Arc<gpui::Image>,
+        media_type: String,
+        name: String,
+        handle: Option<String>,
+    },
     /// The app's own imported file: its path, type and name.
     File { path: std::path::PathBuf, media_type: String, name: String },
 }
@@ -324,6 +335,7 @@ fn images_to_send(attachments: &[t::Attachment], cx: &App) -> Result<Vec<ToSend>
                     image: held.image.clone(),
                     media_type: held.media_type.clone(),
                     name: held.name.clone(),
+                    handle: Some(a.path.clone()),
                 });
             }
             // A picture of a message on another computer (a fork's draft):
@@ -332,7 +344,7 @@ fn images_to_send(attachments: &[t::Attachment], cx: &App) -> Result<Vec<ToSend>
                 let gone = || format!("{} is no longer held: attach it again.", a.name);
                 let image = super::images::held(&a.path, cx).ok_or_else(gone)?;
                 let media_type = image.format.mime_type().to_owned();
-                return Ok(ToSend::Held { image, media_type, name: a.name.clone() });
+                return Ok(ToSend::Held { image, media_type, name: a.name.clone(), handle: None });
             }
             let path = std::path::PathBuf::from(&a.path);
             let ours = path.parent() == Some(dir.as_path())
@@ -353,10 +365,11 @@ fn read_images(images: &[ToSend]) -> Result<Vec<Image>, String> {
     images
         .iter()
         .map(|picture| match picture {
-            ToSend::Held { image, media_type, name } => Ok(Image {
+            ToSend::Held { image, media_type, name, handle } => Ok(Image {
                 name: name.clone(),
                 media_type: media_type.clone(),
                 bytes: image.bytes.as_slice().into(),
+                handle: handle.clone(),
             }),
             ToSend::File { path, media_type, name } => {
                 let (file, meta) = crate::plugins::fs::open_regular_file(path)
@@ -372,6 +385,7 @@ fn read_images(images: &[ToSend]) -> Result<Vec<Image>, String> {
                     name: name.clone(),
                     media_type: media_type.clone(),
                     bytes: bytes.into(),
+                    handle: None,
                 })
             }
         })
@@ -615,14 +629,13 @@ fn arm(cx: &mut App) {
     }
 }
 
-/// Cancel, retry or forget send `op`.
-pub fn act_on_send(op: &str, action: h::RemoteSendAction, cx: &mut App) -> Result<(), String> {
-    acting_of(cx).ok_or("No computers are paired.")?.sends.check(
-        op,
-        send_action(action),
-        now_ms(),
-    )?;
+/// Cancel, retry or forget send `id` ([`sends::Send::id`]), under the op
+/// it goes under now.
+pub fn act_on_send(id: &str, action: h::RemoteSendAction, cx: &mut App) -> Result<(), String> {
     let acting = acting_of(cx).ok_or("No computers are paired.")?;
+    let op = acting.sends.op_of(id).ok_or("That send is gone.")?.to_owned();
+    let op = op.as_str();
+    acting.sends.check(op, send_action(action), now_ms())?;
     let target = acting.sends.get(op).map(sends::Send::target).ok_or("That send is gone.")?;
     match action {
         h::RemoteSendAction::Cancel => {
@@ -631,7 +644,18 @@ pub fn act_on_send(op: &str, action: h::RemoteSendAction, cx: &mut App) -> Resul
             }
         }
         h::RemoteSendAction::Retry => acting.sends.retry(op, now_ms())?,
-        h::RemoteSendAction::Dismiss => acting.sends.dismiss(op)?,
+        h::RemoteSendAction::Dismiss => {
+            // Put back to edit (the composer's Edit dismisses it): its
+            // pictures are the composer's again, so they can still be sent.
+            let images = acting.sends.get(op).map(|s| s.images.clone()).unwrap_or_default();
+            acting.sends.dismiss(op)?;
+            let outgoing = cx.default_global::<outgoing::Outgoing>();
+            for image in images {
+                if let Some(handle) = image.handle {
+                    outgoing.hold_at(handle, image.bytes.to_vec(), image.media_type, image.name);
+                }
+            }
+        }
     }
     touch(&target, cx);
     pump(cx);
@@ -646,9 +670,11 @@ fn send_action(action: h::RemoteSendAction) -> sends::Action {
     }
 }
 
-/// Whether `action` can be done to send `op` now (for the host call).
-pub fn check_send(op: &str, action: h::RemoteSendAction, cx: &App) -> Result<(), String> {
+/// Whether `action` can be done to send `id` ([`sends::Send::id`]) now
+/// (for the host call).
+pub fn check_send(id: &str, action: h::RemoteSendAction, cx: &App) -> Result<(), String> {
     let remotes = cx.try_global::<Remotes>().ok_or("No computers are paired.")?;
+    let op = remotes.acting.sends.op_of(id).ok_or("That send is gone.")?;
     remotes.acting.sends.check(op, send_action(action), now_ms())
 }
 
@@ -660,7 +686,7 @@ pub fn sends_of(thread: &str, cx: &App) -> Vec<h::RemoteSend> {
         .sends
         .of(thread)
         .map(|s| h::RemoteSend {
-            id: s.op.clone(),
+            id: s.id.clone(),
             thread: s.target(),
             new_thread: matches!(s.what, sends::What::NewThread { .. }),
             queue: matches!(s.what, sends::What::Message { queue: true, .. }),

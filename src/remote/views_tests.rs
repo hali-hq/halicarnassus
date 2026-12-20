@@ -2664,6 +2664,56 @@ fn no_panel_mounts_for_the_no_project_group() {
     });
 }
 
+/// A chat with no project, on a computer: its own drawer sections (its
+/// run) mount, with no project; a folder's panel stays refused.
+#[test]
+fn a_chat_with_no_project_mounts_only_its_own_sections_for_a_computer() {
+    let (app, _rx) = app();
+    app.update(|cx| {
+        offer_panels(cx);
+        let section = |plugin: &str, panel: &str, scope| proto::PanelOffer {
+            plugin: plugin.into(),
+            panel: panel.into(),
+            title: panel.into(),
+            project: None,
+            scope,
+            icon: None,
+            extension_point: Some(DRAWER_POINT.into()),
+            summary: None,
+            order: None,
+        };
+        cx.global_mut::<RemoteViews>().computer_catalog.panels = vec![
+            section("hal.orchestrator", "run", proto::PanelScope::Thread),
+            section("hal.changes", "drawer", proto::PanelScope::Project),
+        ];
+        let mut chat = thread("t-2");
+        chat.project = proto::PROJECTLESS_KEY.into();
+        cx.global_mut::<Remote>().sent_threads.insert("t-2".into(), chat);
+        let desktop = |show: &str| {
+            let mut m = mounting(show, None);
+            m.form_factor = proto::FormFactor::Desktop;
+            m.thread = Some("t-2".into());
+            m
+        };
+        let mut run = desktop("panel:hal.orchestrator/run");
+        let child = resolve_root(&mut run, cx).map_err(|e| format!("{e:?}")).expect("mounts");
+        assert_eq!((child.plugin.as_str(), child.surface.as_str()), ("hal.orchestrator", "run"));
+        assert_eq!(run.project, None, "no project is told");
+        let mut folder = desktop("panel:hal.changes/drawer");
+        assert!(matches!(
+            resolve_root(&mut folder, cx),
+            Err(Refused::Error(e)) if e == NO_PROJECT_PANELS
+        ));
+        // A phone's mount of it stays refused.
+        let mut phone = desktop("panel:hal.orchestrator/run");
+        phone.form_factor = proto::FormFactor::Phone;
+        assert!(matches!(
+            resolve_root(&mut phone, cx),
+            Err(Refused::Error(e)) if e == NO_PROJECT_PANELS
+        ));
+    });
+}
+
 #[test]
 fn a_desktop_view_swapping_its_own_pane_swaps_it_on_its_computer() {
     let (app, rx) = app();

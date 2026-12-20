@@ -179,6 +179,9 @@ pub fn existence(id: &str, cx: &App) -> h::Existence {
     }
 }
 
+/// The plugin whose roles a new thread there can start as.
+const ORCHESTRATOR: &str = "hal.orchestrator";
+
 /// The operations [`support`] knows, for local threads all supported.
 const OPERATIONS: &[&str] = &[
     "read",
@@ -203,6 +206,7 @@ const OPERATIONS: &[&str] = &[
     "mark-seen",
     "commands",
     "files",
+    "orchestrate",
 ];
 
 /// Whether `operation` works on thread `id` (see the WIT's `thread-support`).
@@ -247,6 +251,14 @@ fn remote_support(remote: Remote, operation: &str, cx: &App) -> h::OperationSupp
         }
         return match operation {
             "read" | "select" | "send" | "attach" | "settings" => S::Supported,
+            // Its first message can start it as the coordinator: that
+            // computer takes roles, and its Orchestrator plugin is on.
+            "orchestrate"
+                if server.grants(proto::Feature::Roles)
+                    && super::panels::offers_plugin(remote.server, ORCHESTRATOR, cx) =>
+            {
+                S::Supported
+            }
             _ => S::Unavailable,
         };
     }
@@ -1003,8 +1015,7 @@ pub fn apply(plugin: &str, effect: &Effect, cx: &mut App) {
         Effect::Send { text, attachments, envelope, .. }
         | Effect::QueueMessage { text, attachments, envelope, .. } => {
             let queue = matches!(effect, Effect::QueueMessage { .. });
-            let user = envelope.sender.is_none();
-            actions::send(plugin, remote, text.clone(), attachments, queue, user, cx);
+            actions::send(plugin, remote, text.clone(), attachments, queue, envelope, cx);
         }
         Effect::AnswerPermission { tool, allow, always, .. } => {
             let answer = Answer::Permission { allow: *allow, always: *always };

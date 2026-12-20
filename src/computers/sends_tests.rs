@@ -7,7 +7,12 @@ const S: &str = "0123456789abcdef";
 const NOW: u64 = 1_000_000_000;
 
 fn image(len: usize) -> Image {
-    Image { name: "a.png".into(), media_type: "image/png".into(), bytes: vec![7; len].into() }
+    Image {
+        name: "a.png".into(),
+        media_type: "image/png".into(),
+        bytes: vec![7; len].into(),
+        handle: None,
+    }
 }
 
 /// Hand out what can go, every new thread's project listed (the gate has
@@ -154,6 +159,30 @@ fn a_disconnect_between_upload_and_send_uploads_again_without_sending_twice() {
     assert_eq!(sent_op, new_op);
     assert!(sends.answered(&new_op, attempt, Ok(Response::Done)).is_none());
     assert_eq!(sends.held_bytes(), 0, "the bytes go once it's done");
+}
+
+/// The composer knows a send by its id: an automatic retry after a lost
+/// upload takes a new op but keeps the id, so when that retry fails, Edit
+/// finds the send and its picture.
+#[test]
+fn a_send_keeps_its_id_and_picture_through_an_automatic_retry() {
+    let mut sends = Sends::default();
+    let id = sends.add(S, "t1", "look".into(), 1, false, NOW).unwrap();
+    sends.read(&id, Ok(vec![Image { handle: Some("h1".into()), ..image(10) }]));
+    let ups = uploads(&pump(&mut sends, true));
+    let (_, attempt, _) = call(&sends.uploaded(&id, ups[0].1, 0, Ok(proto::Upload("u".into()))));
+    let lost = Error::Host { reason: proto::UPLOAD_LOST.into() };
+    assert!(sends.answered(&id, attempt, Err(lost)).is_none());
+    let ups = uploads(&pump(&mut sends, true));
+    let op = ups[0].0.clone();
+    assert_ne!(op, id);
+    assert_eq!(sends.op_of(&id), Some(op.as_str()));
+    let (_, attempt, _) = call(&sends.uploaded(&op, ups[0].1, 0, Ok(proto::Upload("u2".into()))));
+    let refused = Error::Host { reason: "No such thread.".into() };
+    assert!(sends.answered(&op, attempt, Err(refused)).is_none());
+    let send = sends.get(&op).unwrap();
+    assert_eq!((send.id.as_str(), send.state), (id.as_str(), State::Failed));
+    assert_eq!(send.images[0].handle.as_deref(), Some("h1"), "Edit puts this picture back");
 }
 
 #[test]
@@ -887,6 +916,53 @@ fn a_draft_keeps_its_model_and_account_as_a_pair_until_it_goes() {
     let (op, attempt, _) = call(&pump(&mut sends, true));
     sends.answered(&op, attempt, Ok(Response::ThreadStarted { thread: "t9".into() }));
     assert!(sends.editable_draft(&draft).is_none());
+}
+
+/// The composer's Orchestrate on a draft: the role and the worktree choice
+/// go with the first message and stay with it through a retry, after a
+/// lost answer (the same op) and after a refusal (a new one).
+#[test]
+fn a_drafts_role_and_worktree_stay_with_its_first_message() {
+    let mut sends = Sends::default();
+    let draft = sends.new_draft(S, "/srv/project");
+    let inner = draft.strip_prefix(&format!("remote:{S}:")).unwrap().to_owned();
+    sends.draft_mut(&draft).unwrap().new_worktree = true;
+    let role = Some("coordinator".to_owned());
+    let op = sends.add_as(S, &inner, "plan".into(), 0, false, role, NOW).unwrap();
+    let asked = |request: &Request| match request {
+        Request::NewThread(n) => (n.role.clone(), n.new_worktree, n.op.clone()),
+        _ => panic!("not a new thread"),
+    };
+    let (_, attempt, request) = call(&pump(&mut sends, true));
+    assert_eq!(asked(&request), (Some("coordinator".into()), true, Some(op.clone())));
+    // The link dropped before the answer: unconfirmed, then the same op.
+    sends.answered(&op, attempt, Err(Error::Unconfirmed));
+    assert_eq!(sends.get(&op).unwrap().state, State::Unconfirmed);
+    sends.retry(&op, NOW).unwrap();
+    let (_, attempt, request) = call(&pump(&mut sends, true));
+    assert_eq!(asked(&request), (Some("coordinator".into()), true, Some(op.clone())));
+    // Reconnected to an older build: refused on this side. It may have run
+    // there before, so it stays unconfirmed, and goes again with its op.
+    let older = Error::NotGranted { reason: "Update the app on that computer".into() };
+    sends.answered(&op, attempt, Err(older));
+    assert_eq!(sends.get(&op).unwrap().state, State::Unconfirmed);
+    sends.retry(&op, NOW).unwrap();
+    let (_, attempt, request) = call(&pump(&mut sends, true));
+    assert_eq!(asked(&request), (Some("coordinator".into()), true, Some(op.clone())));
+    // Refused there (the plugin off): a retry is a new op, still the same ask.
+    let refused = Error::Host { reason: "Roles need the Orchestrator plugin".into() };
+    sends.answered(&op, attempt, Err(refused));
+    assert_eq!(sends.get(&op).unwrap().state, State::Failed);
+    sends.retry(&op, NOW).unwrap();
+    let (again, _, request) = call(&pump(&mut sends, true));
+    assert_ne!(again, op);
+    assert_eq!(asked(&request), (Some("coordinator".into()), true, Some(again)));
+    // Without one, none goes.
+    let other = sends.new_draft(S, "/srv/project");
+    let other = other.strip_prefix(&format!("remote:{S}:")).unwrap().to_owned();
+    sends.add(S, &other, "hi".into(), 0, false, NOW).unwrap();
+    let (_, _, request) = call(&pump(&mut sends, true));
+    assert_eq!(asked(&request).0, None);
 }
 
 /// The composer's "New worktree" on a draft goes with its first message.

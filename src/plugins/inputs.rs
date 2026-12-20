@@ -587,22 +587,24 @@ pub fn set_text(plugin: &str, id: &str, text: &str, cx: &mut App) {
     });
 }
 
-/// [`set_text`], unless the input has the keyboard (the user is typing in
-/// it) or has that text already: a remote view's input taking its merged
-/// text from a new tree (`computers::panels`).
-pub fn set_text_unless_focused(plugin: &str, id: &str, text: &str, cx: &mut App) {
+/// A remote view's input taking its merged text from a new tree
+/// (`computers::panels`). Nothing changes when it has that text already.
+/// One the user is typing in keeps their text unless `forced` (its
+/// plugin set it). No edit goes back: the computer has this text. One not
+/// drawn yet starts with it.
+pub fn take_remote_text(plugin: &str, id: &str, text: &str, forced: bool, cx: &mut App) {
     let Some(input) = entity(plugin, id, cx) else {
-        return;
+        return set_text(plugin, id, text, cx);
     };
     if input.read(cx).text() == text {
         return;
     }
     let text = text.to_owned();
     with_window(cx, move |window, cx| {
-        if input.focus_handle(cx).is_focused(window) {
+        if !forced && input.focus_handle(cx).is_focused(window) {
             return;
         }
-        input.update(cx, |input, cx| input.set_text(text, window, cx));
+        input.update(cx, |input, cx| input.set_text_quietly(text, window, cx));
     });
 }
 
@@ -736,6 +738,55 @@ mod tests {
             ids.sort();
             assert_eq!(ids, ["composer:5d2c-local", &format!("composer:remote:{server}:t1")]);
         });
+    }
+
+    /// A remote view's input text that comes before the input is drawn is
+    /// what it starts with.
+    #[gpui::test]
+    fn a_remote_inputs_text_waits_for_the_input(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let mount = crate::computers::panels::scope_key("0123456789abcdef", 41);
+            super::take_remote_text(&mount, "prompt", "Saved prompt", false, cx);
+            let key = (mount.clone(), "prompt".to_owned());
+            let held = with_restored(|restored| restored.remove(&key));
+            assert_eq!(held.map(|(text, ..)| text).as_deref(), Some("Saved prompt"));
+        });
+    }
+
+    /// A drawn remote input takes its computer's text, forced or not,
+    /// without an edit going back to that computer; the same text again
+    /// changes nothing.
+    #[gpui::test]
+    fn a_remote_inputs_new_text_sends_no_edit_back(cx: &mut gpui::TestAppContext) {
+        use std::cell::Cell;
+        use std::rc::Rc;
+        let _window = cx.add_empty_window();
+        let edits = Rc::new(Cell::new(0));
+        let mount = crate::computers::panels::scope_key("0123456789abcdef", 42);
+        let input = cx.update(|cx| {
+            let entity = cx.new(|cx| TextInput::new("", cx));
+            let counted = Rc::clone(&edits);
+            let subscription = cx.subscribe(&entity, move |_, event: &TextInputEvent, _| {
+                if matches!(event, TextInputEvent::Changed) {
+                    counted.set(counted.get() + 1);
+                }
+            });
+            let entry = InputEntry {
+                entity: entity.clone(),
+                view: None,
+                last_seen: Instant::now(),
+                focused: false,
+                _subscription: subscription,
+            };
+            cx.default_global::<Inputs>().map.insert(&mount, "prompt".to_owned(), entry);
+            entity
+        });
+        for (text, forced) in [("Saved prompt", true), ("Saved prompt", true), ("Next", false)] {
+            cx.update(|cx| super::take_remote_text(&mount, "prompt", text, forced, cx));
+            cx.run_until_parked();
+            assert_eq!(cx.read(|cx| input.read(cx).text().to_owned()), text);
+        }
+        assert_eq!(edits.get(), 0, "no edit goes back to the computer");
     }
 
     #[gpui::test]

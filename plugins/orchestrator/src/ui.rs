@@ -2,6 +2,8 @@
 //! right, with its models in order (and how each stands now), the two
 //! thresholds and its prompt. Every change is saved at once.
 
+use std::collections::HashMap;
+
 use hal_sdk::{
     allowance,
     ui::{self, MenuTrigger},
@@ -19,9 +21,15 @@ const PROMPT: &str = "prompt";
 const FLOOR: &str = "floor";
 const WARN: &str = "warn";
 const NEW_ROLE: &str = "new-role";
+/// In `Ui::bad_thresholds`: the floor typed is above the warn level.
+const ORDER: &str = "order";
 /// The inputs in tab order.
 const TAB_ORDER: [&str; 5] = [NEW_ROLE, TITLE, FLOOR, WARN, PROMPT];
 const TAB_KEYS: [&str; 2] = ["tab", "shift-tab"];
+/// Below this page width the role list stacks over the role.
+const NARROW_BELOW: f32 = 560.;
+/// Below this page width a model row puts the model on a line of its own.
+const ONE_LINE_ROW_FROM: f32 = 760.;
 
 #[derive(Default)]
 pub struct Ui {
@@ -31,10 +39,31 @@ pub struct Ui {
     menu: Option<String>,
     /// Remove was pressed once for the selected role.
     confirm_remove: bool,
-    /// The role whose text the inputs hold.
-    filled: Option<String>,
-    /// The thresholds whose typed text isn't a whole number from 0 to 100.
-    bad_thresholds: Vec<&'static str>,
+    /// Each view's page: a new mount (the Settings window opened again,
+    /// or a page on another computer) starts with empty inputs.
+    pages: HashMap<u64, Page>,
+}
+
+/// What one view's page holds apart from the saved roles.
+#[derive(Default)]
+struct Page {
+    /// The role whose text its inputs were filled with, once.
+    role: String,
+    /// The floor and warn text typed since.
+    shown: Shown,
+    /// The thresholds typed wrong (`FLOOR`, `WARN`, or [`ORDER`]).
+    bad: Vec<&'static str>,
+}
+
+/// The floor's and the warn level's typed text (none: the saved value).
+type Shown = [Option<String>; 2];
+
+impl Ui {
+    /// Fill the inputs again at the next draw: the roles changed elsewhere
+    /// (`hal call orchestrator`).
+    pub fn refill(&mut self) {
+        self.pages.clear();
+    }
 }
 
 fn selected(p: &Orchestrator) -> Option<&Role> {
@@ -42,10 +71,15 @@ fn selected(p: &Orchestrator) -> Option<&Role> {
     id.and_then(|id| p.roles.get(id)).or_else(|| p.roles.roles.first())
 }
 
-pub fn handle(p: &mut Orchestrator, event: UiEvent) {
+/// An event from `view`'s page.
+pub fn handle(p: &mut Orchestrator, view: Option<u64>, event: UiEvent) {
     match event {
         UiEvent::Action(action) => act(p, &action),
-        UiEvent::InputChanged(state) => typed(p, &state.id, &state.text),
+        UiEvent::InputChanged(state) => {
+            if typed(p, view.unwrap_or_default(), &state.id, &state.text) {
+                store::save(&p.roles);
+            }
+        }
         UiEvent::InputKey((input, key)) if TAB_KEYS.contains(&key.as_str()) => {
             host::focus_input(next_input(&input.id, key == "tab"));
         }
@@ -72,12 +106,13 @@ fn select(p: &mut Orchestrator, id: String) {
     p.ui.selected = Some(id);
     p.ui.menu = None;
     p.ui.confirm_remove = false;
-    p.ui.filled = None;
+    p.ui.refill();
 }
 
-fn typed(p: &mut Orchestrator, input: &str, text: &str) {
+/// Text typed into `input` on `view`'s page: whether the roles changed.
+fn typed(p: &mut Orchestrator, view: u64, input: &str, text: &str) -> bool {
     p.ui.confirm_remove = false;
-    let Some(id) = selected(p).map(|r| r.id.clone()) else { return };
+    let Some(id) = selected(p).map(|r| r.id.clone()) else { return false };
     match input {
         TITLE if !text.trim().is_empty() => {
             if let Some(r) = p.roles.get_mut(&id) {
@@ -90,37 +125,49 @@ fn typed(p: &mut Orchestrator, input: &str, text: &str) {
             }
         }
         FLOOR | WARN => {
-            if !set_threshold(&mut p.roles, &mut p.ui.bad_thresholds, input, text) {
-                return;
+            let page = p.ui.pages.entry(view).or_default();
+            let saved = set_threshold(&mut p.roles, &mut page.bad, &mut page.shown, input, text);
+            // Other pages show the saved pair at their next draw.
+            if saved {
+                p.ui.pages.retain(|v, _| *v == view);
             }
+            return saved;
         }
-        _ => return,
+        _ => return false,
     }
-    store::save(&p.roles);
+    true
 }
 
-/// A threshold typed into `input` (`FLOOR` or `WARN`): kept when it's a
-/// whole number from 0 to 100, else noted in `bad` (each input apart) and
-/// the last good value stays. Whether a value changed.
+/// A threshold typed into `input` (`FLOOR` or `WARN`). The pair on the
+/// page is saved: each typed value that is a whole number from 0 to 100,
+/// else the saved one. An unreadable value is noted in `bad`, and a floor
+/// above the warn level as [`ORDER`]; then the last good pair stays.
+/// Whether the saved pair changed.
 fn set_threshold(
     roles: &mut store::Roles,
     bad: &mut Vec<&'static str>,
+    shown: &mut Shown,
     input: &str,
     text: &str,
 ) -> bool {
-    let key = if input == FLOOR { FLOOR } else { WARN };
-    let value = text.trim().trim_end_matches('%').parse::<u32>().ok().filter(|n| *n <= 100);
-    bad.retain(|b| *b != key);
-    let Some(n) = value else {
-        bad.push(key);
-        return false;
+    shown[usize::from(input != FLOOR)] = Some(text.to_owned());
+    let read = |t: &Option<String>| {
+        let t = t.as_deref()?.trim().trim_end_matches('%');
+        t.parse::<u32>().ok().filter(|n| *n <= 100)
     };
-    if key == FLOOR {
-        roles.floor = n
-    } else {
-        roles.warn = n
+    let typed = [read(&shown[0]), read(&shown[1])];
+    bad.clear();
+    for (key, (text, value)) in [FLOOR, WARN].into_iter().zip(shown.iter().zip(typed)) {
+        if text.is_some() && value.is_none() {
+            bad.push(key);
+        }
     }
-    true
+    let (floor, warn) = (typed[0].unwrap_or(roles.floor), typed[1].unwrap_or(roles.warn));
+    let before = (roles.floor, roles.warn);
+    if roles.set_thresholds(floor, warn).is_err() {
+        bad.push(ORDER);
+    }
+    (roles.floor, roles.warn) != before
 }
 
 fn act(p: &mut Orchestrator, action: &str) {
@@ -187,23 +234,29 @@ fn act(p: &mut Orchestrator, action: &str) {
 pub fn render(p: &mut Orchestrator, world: &World, view: &ViewInfo) -> El {
     let Some(role) = selected(p).cloned() else { return div() };
     // The inputs keep text set before they're drawn.
-    if p.ui.filled.as_deref() != Some(role.id.as_str()) {
+    let page = p.ui.pages.entry(view.id).or_default();
+    if page.role != role.id {
         host::set_input_text(TITLE, &role.title);
         host::set_input_text(PROMPT, &role.prompt);
         host::set_input_text(FLOOR, &p.roles.floor.to_string());
         host::set_input_text(WARN, &p.roles.warn.to_string());
-        p.ui.filled = Some(role.id.clone());
+        *page = Page { role: role.id.clone(), ..Page::default() };
     }
+    let bad = page.bad.clone();
     let hl = highlighted_setting(view);
-    div().size_full().flex_row().child(role_list(p, world, &role.id)).child(detail(
-        p,
-        world,
-        &role,
-        hl.as_deref(),
-    ))
+    // A narrow page (another computer's Settings in a pane) stacks the
+    // role list over the role.
+    let narrow = view.width > 0. && view.width < NARROW_BELOW;
+    let two_lines = view.width > 0. && view.width < ONE_LINE_ROW_FROM;
+    div()
+        .size_full()
+        .flex_row()
+        .when(narrow, |d| d.flex_col())
+        .child(role_list(p, world, &role.id, narrow))
+        .child(detail(p, world, &role, hl.as_deref(), &bad, narrow, two_lines))
 }
 
-fn role_list(p: &Orchestrator, world: &World, current: &str) -> El {
+fn role_list(p: &Orchestrator, world: &World, current: &str, narrow: bool) -> El {
     let rows = p.roles.roles.iter().map(|r| {
         let on = r.id == current;
         let (first, color) = match r.candidates.first() {
@@ -234,30 +287,35 @@ fn role_list(p: &Orchestrator, world: &World, current: &str) -> El {
                     .truncate(),
             )
     });
-    div()
-        .flex_none()
-        .w(170.)
-        .h_full()
-        .flex_col()
-        .gap(2.)
-        .p(12.)
-        .border_r(1.)
-        .border_color("border")
-        .scroll_y()
-        .child(div().px(10.).pb(6.).child(ui::section_heading("Roles")))
-        .children(rows)
-        .child(div().mt(6.).child(field(
-            NEW_ROLE,
-            "New role name ⏎",
-            1,
-            &["enter", "tab", "shift-tab"],
-        )))
+    let list = div().flex_none().flex_col().gap(2.).p(12.).border_color("border").scroll_y();
+    (if narrow {
+        list.w_full().max_h(220.).border_b(1.)
+    } else {
+        list.w(170.).h_full().border_r(1.)
+    })
+    .child(div().px(10.).pb(6.).child(ui::section_heading("Roles")))
+    .children(rows)
+    .child(div().mt(6.).child(field(
+        NEW_ROLE,
+        "New role name ⏎",
+        1,
+        &["enter", "tab", "shift-tab"],
+    )))
 }
 
-fn detail(p: &Orchestrator, world: &World, role: &Role, hl: Option<&str>) -> El {
+fn detail(
+    p: &Orchestrator,
+    world: &World,
+    role: &Role,
+    hl: Option<&str>,
+    bad: &[&str],
+    narrow: bool,
+    two_lines: bool,
+) -> El {
     let shipped = store::shipped(&role.id);
     let resolved = resolve::resolve(role, &p.roles, world);
-    let rows = role.candidates.iter().enumerate().map(|(i, c)| candidate_row(p, world, i, c));
+    let rows =
+        role.candidates.iter().enumerate().map(|(i, c)| candidate_row(p, world, i, c, two_lines));
     let empty = role.candidates.is_empty().then(|| empty_note(world, role));
     let next = match &resolved {
         Ok(resolve::Choice { candidate: None, .. }) => div(),
@@ -275,7 +333,8 @@ fn detail(p: &Orchestrator, world: &World, role: &Role, hl: Option<&str>) -> El 
     div()
         .flex_1()
         .min_w_0()
-        .h_full()
+        .min_h_0()
+        .when(!narrow, |d| d.h_full())
         .id(format!("detail:{}", role.id))
         .scroll_y()
         .flex_col()
@@ -319,16 +378,18 @@ fn detail(p: &Orchestrator, world: &World, role: &Role, hl: Option<&str>) -> El 
             div()
                 .flex_row()
                 .items_center()
+                .when(narrow, |d| d.flex_col().items_start())
                 .gap(10.)
                 .child(add)
                 .child(div().flex_1().min_w_0().child(next)),
         )
         .child(div().h(4.))
-        .child(thresholds(p, hl))
+        .child(thresholds(bad, hl, narrow))
         .child(div().h(4.))
         .child(
             div()
                 .flex_row()
+                .flex_wrap()
                 .items_center()
                 .child(
                     div()
@@ -369,7 +430,7 @@ fn empty_note(world: &World, role: &Role) -> El {
     .text_color("text-faint")
 }
 
-fn candidate_row(p: &Orchestrator, world: &World, i: usize, c: &Candidate) -> El {
+fn candidate_row(p: &Orchestrator, world: &World, i: usize, c: &Candidate, two_lines: bool) -> El {
     let open = |what: &str| p.ui.menu.as_deref() == Some(format!("{what}:{i}").as_str());
     // The provider goes on the line below, so the model's name fits.
     let model = MenuTrigger::new(world.model_name(&c.model, false))
@@ -423,43 +484,65 @@ fn candidate_row(p: &Orchestrator, world: &World, i: usize, c: &Candidate) -> El
     if let Some(p) = c.model.split_once(':').and_then(|(p, _)| world.providers.name(p)) {
         standing = format!("{p} · {standing}");
     }
+    let buttons = row_buttons(i);
+    let choices = [Some(effort), account]
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .map(|(n, m)| div().flex_none().when(n > 0, |d| d.max_w(160.)).child(m));
+    let number = text(format!("{}", i + 1)).flex_none().text_xs().text_color("text-faint").w(14.);
+    let line = div().flex_row().items_center().gap(8.).child(number);
+    // Below ONE_LINE_ROW_FROM, the model has the first line to itself and the rest wraps
+    // below it. The one line wraps too, for large text.
+    let lines = if two_lines {
+        vec![
+            line.child(div().flex_1().min_w_0().child(model)),
+            div()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(8.)
+                .pl(22.)
+                .children(choices)
+                .child(buttons),
+        ]
+    } else {
+        vec![
+            line.flex_wrap()
+                .child(div().flex_1().min_w(140.).child(model))
+                .children(choices)
+                .child(buttons),
+        ]
+    };
     div()
         .flex_col()
         .gap(4.)
         .px(10.)
         .py(8.)
         .when(i > 0, |d| d.border_t(1.).border_color("border"))
-        .child(
-            div()
-                .flex_row()
-                .items_center()
-                .gap(8.)
-                .child(
-                    text(format!("{}", i + 1))
-                        .flex_none()
-                        .text_xs()
-                        .text_color("text-faint")
-                        .w(14.),
-                )
-                .child(div().flex_1().min_w(140.).child(model))
-                .child(div().flex_none().child(effort))
-                .children(account.map(|a| div().flex_none().max_w(160.).child(a)))
-                .child(
-                    icon_button("arrow-up")
-                        .flex_none()
-                        .when(i == 0, |d| d.opacity(0.))
-                        .when(i > 0, |d| {
-                            d.on_click(format!("up:{i}")).tooltip("Move up".to_owned())
-                        }),
-                )
-                .child(
-                    icon_button("x")
-                        .flex_none()
-                        .on_click(format!("drop:{i}"))
-                        .tooltip("Remove this model".to_owned()),
-                ),
-        )
+        .children(lines)
         .child(div().pl(22.).child(text(standing).text_xs().text_color(color)))
+}
+
+/// A model row's move-up and remove buttons; the first row's move-up keeps its place unseen.
+fn row_buttons(i: usize) -> El {
+    div()
+        .flex_none()
+        .flex_row()
+        .items_center()
+        .gap(8.)
+        .child(
+            icon_button("arrow-up")
+                .flex_none()
+                .when(i == 0, |d| d.opacity(0.))
+                .when(i > 0, |d| d.on_click(format!("up:{i}")).tooltip("Move up".to_owned())),
+        )
+        .child(
+            icon_button("x")
+                .flex_none()
+                .on_click(format!("drop:{i}"))
+                .tooltip("Remove this model".to_owned()),
+        )
 }
 
 /// The models to pick from, by provider; `then` is the action prefix.
@@ -514,15 +597,27 @@ fn menu(rows: impl IntoIterator<Item = El>, anchor: OverlayAnchor, w: f32, max_h
 }
 
 /// The floor and warn rows, shared by every role, and an error for a bad one.
-fn thresholds(p: &Orchestrator, hl: Option<&str>) -> El {
-    let floor =
-        threshold(FLOOR, "Skip a model at or under", "% left (every role)", hl == Some("floor"));
+fn thresholds(bad: &[&str], hl: Option<&str>, narrow: bool) -> El {
+    let floor = threshold(
+        FLOOR,
+        "Skip a model at or under",
+        "% left (every role)",
+        hl == Some("floor"),
+        narrow,
+    );
     div()
         .flex_col()
         .gap(10.)
         .child(floor)
-        .child(threshold(WARN, "Warn under", "% left (alerts, every role)", false))
-        .when(!p.ui.bad_thresholds.is_empty(), |d| {
+        .child(threshold(WARN, "Warn under", "% left (alerts, every role)", false, narrow))
+        .when(bad.contains(&ORDER), |d| {
+            d.child(
+                text("The floor can't be above the warn level. The last good pair is kept.")
+                    .text_xs()
+                    .text_color("danger"),
+            )
+        })
+        .when(bad.iter().any(|b| *b != ORDER), |d| {
             d.child(
                 text("A threshold is a whole number from 0 to 100. The last good one is kept.")
                     .text_xs()
@@ -531,18 +626,38 @@ fn thresholds(p: &Orchestrator, hl: Option<&str>) -> El {
         })
 }
 
-fn threshold(id: &str, label: &str, after: &str, highlighted: bool) -> El {
-    div()
+/// One threshold; a narrow page puts the label above the input.
+fn threshold(id: &str, label: &str, after: &str, highlighted: bool, narrow: bool) -> El {
+    let label = text(label.to_owned()).text_sm().flex_none().text_color(if highlighted {
+        "accent"
+    } else {
+        "text"
+    });
+    let input = div()
         .flex_row()
         .items_center()
         .gap(10.)
-        .child(text(label.to_owned()).text_sm().flex_none().w(165.).text_color(if highlighted {
-            "accent"
-        } else {
-            "text"
-        }))
         .child(div().flex_none().w(64.).child(field(id, "", 1, &TAB_KEYS)))
-        .child(text(after.to_owned()).flex_1().min_w_0().text_sm().text_color("text-muted"))
+        .when(narrow, |d| d.flex_wrap())
+        .child(
+            text(after.to_owned())
+                .flex_1()
+                // Narrow, the unit goes below the input rather than a word per line.
+                .when(narrow, |d| d.min_w(120.))
+                .when(!narrow, |d| d.min_w_0())
+                .text_sm()
+                .text_color("text-muted"),
+        );
+    if narrow {
+        div().flex_col().gap(4.).child(label).child(input)
+    } else {
+        div()
+            .flex_row()
+            .items_center()
+            .gap(10.)
+            .child(label.w(165.))
+            .child(input.flex_1().min_w_0())
+    }
 }
 
 fn field(id: &str, placeholder: &str, lines: u32, keys: &[&str]) -> El {
@@ -562,17 +677,44 @@ mod tests {
     use super::*;
 
     /// Each threshold keeps its own error: a good value typed in one
-    /// doesn't hide a bad one in the other.
+    /// doesn't hide a bad one in the other. What's saved is the pair on the
+    /// page, or nothing while the page shows a pair in the wrong order.
     #[test]
     fn thresholds_are_checked_apart() {
-        let (mut roles, mut bad) = (store::Roles::default(), Vec::new());
-        assert!(!set_threshold(&mut roles, &mut bad, FLOOR, "101"));
-        assert!(set_threshold(&mut roles, &mut bad, WARN, "30"));
-        assert_eq!((roles.floor, roles.warn), (10, 30), "the last good floor stays");
-        assert_eq!(bad, [FLOOR], "the floor's error stays");
-        assert!(set_threshold(&mut roles, &mut bad, FLOOR, "15%"));
-        assert!(bad.is_empty());
-        assert_eq!(roles.floor, 15);
+        let mut page = (store::Roles::default(), Vec::new(), Shown::default());
+        let mut set = |input, text| {
+            let changed = set_threshold(&mut page.0, &mut page.1, &mut page.2, input, text);
+            (changed, (page.0.floor, page.0.warn), page.1.clone())
+        };
+        assert_eq!(set(FLOOR, "101"), (false, (10, 20), vec![FLOOR]));
+        // The warn level is saved; the floor's error and last good value stay.
+        assert_eq!(set(WARN, "30"), (true, (10, 30), vec![FLOOR]));
+        assert_eq!(set(FLOOR, "15%"), (true, (15, 30), vec![]));
+        // A floor above the warn level: refused, the last good pair kept.
+        assert_eq!(set(FLOOR, "40"), (false, (15, 30), vec![ORDER]));
+        // A warn level above the floor shown: the pair shown, 40/50, is saved.
+        assert_eq!(set(WARN, "50"), (true, (40, 50), vec![]));
+        // Under the floor shown again: refused while the page shows 40/35.
+        assert_eq!(set(WARN, "35"), (false, (40, 50), vec![ORDER]));
+    }
+
+    /// Two pages (two views) keep their own typed thresholds: a floor one
+    /// refused doesn't go with a warn level the other saves.
+    #[test]
+    fn two_pages_keep_their_own_thresholds() {
+        let mut p = Orchestrator::default();
+        p.roles.set_thresholds(15, 30).unwrap();
+        assert!(!typed(&mut p, 1, FLOOR, "40"));
+        assert_eq!((p.roles.floor, p.roles.warn), (15, 30));
+        assert!(typed(&mut p, 2, WARN, "50"));
+        assert_eq!((p.roles.floor, p.roles.warn), (15, 50), "page 2 shows floor 15");
+        assert!(p.ui.pages[&2].bad.is_empty());
+        // Page 1 is filled again with the saved pair, 15/50, so an edit
+        // there goes with what it shows.
+        assert!(!p.ui.pages.contains_key(&1), "page 1 refills");
+        assert!(typed(&mut p, 1, FLOOR, "35"));
+        assert_eq!((p.roles.floor, p.roles.warn), (35, 50));
+        assert!(p.ui.pages[&1].bad.is_empty());
     }
 
     #[test]

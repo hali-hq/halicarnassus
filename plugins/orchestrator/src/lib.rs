@@ -10,6 +10,7 @@
 
 mod alerts;
 mod cli;
+mod edit;
 mod pane;
 mod prompts;
 mod resolve;
@@ -248,7 +249,7 @@ impl Plugin for Orchestrator {
         ui::render(self, &world, view)
     }
 
-    fn handle(&mut self, _view: Option<&ViewInfo>, event: UiEvent) {
+    fn handle(&mut self, view: Option<&ViewInfo>, event: UiEvent) {
         match &event {
             UiEvent::Action(a) if let Some(thread) = a.strip_prefix("open:") => {
                 host::open(&Ref::thread(thread.to_owned()).as_string(), Placement::Auto);
@@ -262,9 +263,12 @@ impl Plugin for Orchestrator {
                 open_settings(Some(&format!("{ID}/{SETTINGS}")));
             }
             UiEvent::Command(c) if c == "open-run" => {
-                if let Some(thread) = host::active_thread() {
-                    let section = format!("{ID}/{}", pane::SECTION);
-                    host::call_plugin("hal.conversation", "drawer-open", &[thread, section]);
+                let Some(thread) = host::active_thread() else { return };
+                match run_section(&thread) {
+                    Ok(section) => {
+                        host::call_plugin("hal.conversation", "drawer-open", &[thread, section]);
+                    }
+                    Err(why) => no_run(why),
                 }
             }
             UiEvent::Timer(t) if self.again_timer.as_ref() == Some(t) => {
@@ -273,7 +277,7 @@ impl Plugin for Orchestrator {
                     self.check(&coordinator);
                 }
             }
-            _ => ui::handle(self, event),
+            _ => ui::handle(self, view.map(|v| v.id), event),
         }
     }
 
@@ -306,4 +310,65 @@ impl Plugin for Orchestrator {
     }
 }
 
+/// The Run section of `thread`'s drawer: this plugin's own, or for a
+/// thread on another computer that computer's, by the reference its drawer
+/// lists. Why there's none, if there isn't.
+fn run_section(thread: &str) -> Result<String, String> {
+    if !hal_sdk::is_remote(thread) {
+        return Ok(format!("{ID}/{}", pane::SECTION));
+    }
+    let sections = host::computer_panels(thread, DRAWER)?;
+    remote_section(&sections).ok_or_else(|| {
+        "That computer's drawer has no Run section: its Orchestrator plugin is off, or its \
+         app is older than this one."
+            .to_owned()
+    })
+}
+
+/// The Run section among another computer's drawer sections.
+fn remote_section(sections: &[ExtensionRef]) -> Option<String> {
+    sections.iter().find(|s| s.plugin == ID).map(|s| s.panel.clone())
+}
+
+/// "Show the run" found nothing to show: say why.
+fn no_run(why: String) {
+    let spec = NotificationSpec {
+        key: "orchestrator.no-run".into(),
+        kind: "orchestrator.no-run".into(),
+        title: "No run to show".into(),
+        body: Some(why),
+        ..Default::default()
+    };
+    if let Err(err) = host::notify(&spec) {
+        host::log(&format!("couldn't say why there's no run: {err}"));
+    }
+}
+
 export_plugin!(Orchestrator);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn section(plugin: &str, panel: &str) -> ExtensionRef {
+        ExtensionRef {
+            plugin: plugin.into(),
+            plugin_name: plugin.into(),
+            panel: panel.into(),
+            title: String::new(),
+            icon: String::new(),
+            summary: String::new(),
+            order: 0,
+        }
+    }
+
+    /// Another computer's Run section is found by its plugin, whatever the
+    /// reference: none when its plugin is off there.
+    #[test]
+    fn the_remote_run_section_is_found_by_its_plugin() {
+        let run = "remote:0123456789abcdef:panel:hal.orchestrator/run?thread=t";
+        let listed = [section("hal.conversation", "hal.conversation/session"), section(ID, run)];
+        assert_eq!(remote_section(&listed).as_deref(), Some(run));
+        assert_eq!(remote_section(&listed[..1]), None);
+    }
+}

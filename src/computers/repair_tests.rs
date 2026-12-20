@@ -46,6 +46,7 @@ fn app(paired_again: bool) -> (gpui::TestAppContext, String) {
             name: "a.png".into(),
             media_type: "image/png".into(),
             bytes: vec![7; 4].into(),
+            handle: None,
         };
         sends.read(&op, Ok(vec![image]));
         cx.set_global(remotes);

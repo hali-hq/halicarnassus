@@ -51,6 +51,23 @@ impl Outgoing {
     /// attached as. `None` if it alone is past [`MAX_BYTES`], or isn't a
     /// picture type this app draws.
     pub fn hold(&mut self, bytes: Vec<u8>, media_type: String, name: String) -> Option<Attachment> {
+        let handle = format!(
+            "{PREFIX}{}.{}",
+            uuid::Uuid::new_v4().simple(),
+            crate::attachments::extension_for(&media_type)
+        );
+        self.hold_at(handle, bytes, media_type, name)
+    }
+
+    /// [`Outgoing::hold`] under `handle`: a picture a failed send gives
+    /// back, under the handle the composer still has.
+    pub fn hold_at(
+        &mut self,
+        handle: String,
+        bytes: Vec<u8>,
+        media_type: String,
+        name: String,
+    ) -> Option<Attachment> {
         if bytes.len() > MAX_BYTES {
             log!("[computers] {name} is too big to hold for sending ({} bytes)", bytes.len());
             return None;
@@ -59,11 +76,7 @@ impl Outgoing {
             log!("[computers] {name}: can't hold a {media_type} picture for sending");
             return None;
         };
-        let handle = format!(
-            "{PREFIX}{}.{}",
-            uuid::Uuid::new_v4().simple(),
-            crate::attachments::extension_for(&media_type)
-        );
+        self.remove(&handle);
         self.clock += 1;
         self.bytes += bytes.len();
         let held = Held {
@@ -144,6 +157,22 @@ mod tests {
         out.remove(&path);
         assert!(out.get(&path).is_none());
         assert_eq!(out.bytes(), 0);
+    }
+
+    /// A picture given back under its handle draws and sends again.
+    #[test]
+    fn a_picture_comes_back_under_its_handle() {
+        let mut out = Outgoing::default();
+        let a = out.hold(vec![1, 2, 3], "image/png".into(), "shot.png".into()).unwrap();
+        let handle = a.path.to_string_lossy().into_owned();
+        out.remove(&handle);
+        let back =
+            out.hold_at(handle.clone(), vec![1, 2, 3], "image/png".into(), "shot.png".into());
+        assert_eq!(back.map(|b| b.path.to_string_lossy().into_owned()), Some(handle.clone()));
+        assert_eq!(out.get(&handle).map(|h| h.name.as_str()), Some("shot.png"));
+        // Twice: held once.
+        out.hold_at(handle.clone(), vec![1, 2, 3], "image/png".into(), "shot.png".into());
+        assert_eq!(out.bytes(), 3);
     }
 
     #[test]

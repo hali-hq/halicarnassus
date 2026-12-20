@@ -334,7 +334,7 @@ pub fn newest<'m>(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use hal_sdk::allowance::{Bucket, Group, Unavailable};
 
     use super::*;
@@ -428,7 +428,12 @@ mod tests {
         (c.model, c.account)
     }
 
-    const OPUS: &str = "hal.claude:claude-opus-5-5";
+    /// The test catalog and accounts, with no allowance readings.
+    pub(crate) fn test_world() -> World {
+        world(catalog(), accounts(), &[])
+    }
+
+    pub(crate) const OPUS: &str = "hal.claude:claude-opus-5-5";
     const ASTRA: &str = "hal.codex:gpt-6.3-astra";
 
     #[test]

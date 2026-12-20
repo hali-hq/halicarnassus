@@ -99,6 +99,11 @@ pub enum Error {
     /// connection: nothing went out ([`Session::offers_project`]).
     #[error("That project isn't on that computer any more: nothing was sent")]
     ProjectGone,
+    /// Refused on this side, before it went out: the host didn't grant
+    /// what the request needs (an older build). Not the host's answer, so
+    /// a request that may have reached it before isn't settled by it.
+    #[error("{reason}")]
+    NotGranted { reason: String },
 }
 
 #[cfg(test)]

@@ -224,6 +224,9 @@
 //!   ([`Tool::documents`]), served whole with [`Request::Document`].
 //! - [`Feature::Mentions`]: issue search and selected thread and issue ranges
 //!   on sends. Never send selections to a peer that has not granted this.
+//! - [`Feature::Roles`]: a new thread starts as a role of the host's
+//!   Orchestrator plugin ([`NewThread::role`]). Never send a role to a peer
+//!   that has not granted this.
 //! - [`Feature::ThreadsListed`]: [`Event::ThreadsListed`] follows the last
 //!   [`Event::Thread`] a full connection's start sends, so the client drops
 //!   the threads it held that weren't sent again.
@@ -1223,6 +1226,13 @@ pub struct NewThread {
     /// reply, so a retry can't start a second turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub op: Option<String>,
+    /// Start it as this role of the host's Orchestrator plugin (an id of
+    /// its Settings → Roles, as `hal thread new --role`): the role's model,
+    /// effort and account, unless it lists none, and its prompt
+    /// ([`Feature::Roles`]: only to a host that granted it). A host that
+    /// can't give the role refuses the request and starts nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

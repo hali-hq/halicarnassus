@@ -164,6 +164,23 @@ impl Roles {
         Some(id)
     }
 
+    /// Set the floor and the warn level (whole percents, each at most 100),
+    /// the floor no higher than the warn level: else a model would be
+    /// skipped before anyone is warned. On an error nothing changes.
+    pub fn set_thresholds(&mut self, floor: u32, warn: u32) -> Result<(), String> {
+        if floor > 100 || warn > 100 {
+            return Err("A threshold is a whole number from 0 to 100.".to_owned());
+        }
+        if floor > warn {
+            return Err(format!(
+                "The floor ({floor}%) can't be above the warn level ({warn}%): a model would be \
+                 skipped before anyone is warned."
+            ));
+        }
+        (self.floor, self.warn) = (floor, warn);
+        Ok(())
+    }
+
     /// Remove a role; the coordinator stays.
     pub fn remove(&mut self, id: &str) -> bool {
         let before = self.roles.len();
