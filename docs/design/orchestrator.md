@@ -223,53 +223,92 @@ computer shows the run and sends what the user does. Every orchestrator screen a
 works for a local thread works the same for a thread on a paired computer. A run with workers
 on more than one computer isn't asked for.
 
-What is there already (read from the code on 2026-12-19, not yet tried between two computers):
+What is there already (read from the code on 2026-12-19 and checked by the design challenger,
+not yet tried between two computers):
 
 - The drawer of a thread on another computer lists that computer's drawer sections, drawn by
   it (`plugins/conversation/src/drawer.rs`, `host.computer-panels`,
-  `docs/design/desktop-remote-panels.md`). Nothing keeps the Run section and its summary from
-  computers, and the section reads its mount's thread, so the other computer's Run section
-  should show here once that computer runs a build with stage 2.
+  `docs/design/desktop-remote-panels.md`). The Run section and its summary aren't kept from
+  computers. A mount gets the other computer's own thread id, which is the id its records use
+  (`src/computers/panels.rs`, `plugins/orchestrator/src/pane.rs`), and a click on a worker row
+  opens that worker here as a thread on that computer (`src/remote/views.rs`).
 - A paired computer's Settings open here as a window, and Roles isn't one of the sections kept
-  from computers (`NOT_ON_COMPUTERS`, `plugins/settings/src/lib.rs`), so its roles should be
-  editable from here.
+  from computers (`NOT_ON_COMPUTERS`, `plugins/settings/src/lib.rs`). The page reads that
+  computer's models and accounts.
 - Plugins load on a computer without a window (init, host events, timers, `call`), so roles,
   records and alerts work there. An alert goes to the coordinator there, and its question
   reaches this computer as any remote thread's question does.
-- `hal thread new --on <computer> --role <id>` is forwarded and resolved there.
+- `hal thread new --on <computer> --role <id> --cwd <absolute path there>` is forwarded and
+  resolved there.
 
 What is missing:
 
 1. **Orchestrate on a new thread on another computer.** `NewThread` (`crates/remote-proto`)
-   carries no role, and the composer hides the toggle for a remote thread. `NewThread` gets
-   `role: Option<String>`, with a new feature so an older computer isn't sent it (the toggle
-   stays hidden for that computer). The other computer applies the role with the helper the
-   local first send uses (`cli_thread::start_with_role`) before the prompt goes out. A role it
-   can't apply fails the request with the reason: the send shows as failed with that reason and
-   the draft stays, so nothing is lost and the user can turn Orchestrate off and send again.
-2. **Roles through `hal`.** `hal call orchestrator` gets methods that change roles: show one
-   role whole, set its title, its prompt (from a file) and its model list, add a role, remove
-   one, and set the floor and the warn level. They check what the Settings page checks. They
-   are for a computer without a window and for agents.
-3. **`hal call orchestrator … --on <computer>`**, forwarded as `thread`, `models` and `project`
-   are (`src/computers/forward.rs`, and the accepted list in `src/plugins/cli.rs`). Each
-   forwarded command group needs the user's OK (`docs/design/agents-on-remote-threads.md`).
-4. **A trial between two computers,** and fixes for what the reading above got wrong: the Run
-   section and its header summary on a remote thread, opening a worker from it, the other
-   computer's Settings → Roles, an alert and its question, and "Orchestrator: Show the run" on
-   a remote thread.
+   carries no role, a remote send drops the role metadata (`src/computers/routing.rs`), and the
+   composer hides the toggle for a remote thread.
+   - `NewThread` gets `role: Option<String>`, defaulted and left off the wire when it is
+     `None`, with a new feature so an older computer isn't sent it. The phone core sets `None`
+     (`mobile/core/src/views.rs` builds the struct field by field).
+   - The composer shows the toggle for a new thread on a computer that grants the feature and
+     offers the Orchestrator plugin, whatever the state of this computer's own plugin.
+   - The role and the worktree choice both go with the first send and stay with it through a
+     retry. The session checks the feature again when it admits the request, as it does for
+     mentions: after a reconnect to an older build the send fails with the reason, and never
+     starts a thread without its role. A request that was already sent keeps its op and shows
+     as unconfirmed.
+   - The other computer resolves the role first: before it checks the draft's model, takes the
+     uploads or makes the thread or its worktree. It uses the role's model, effort and account
+     together, and the draft's when the role lists no models. A role that can't be resolved
+     fails the request with the reasons and leaves no thread or worktree behind. The record is
+     written before the prompt goes out.
+   - A refused send keeps the draft whole: the text, and a pasted picture that can still be
+     sent. Today the picture's handle is dead after Edit.
+2. **"Orchestrator: Show the run" on a remote thread.** The command passes this computer's
+   panel name, which matches none of the remote references in that drawer, so the drawer opens
+   its first section. It opens the other computer's Run section, by the reference the drawer
+   lists, or says why there is none.
+3. **A thread without a project on another computer.** Both ends refuse every mount for it, and
+   the drawer falls back to this computer's sections, which know nothing of that run.
+   Thread-scoped sections (the Run section and its summary) mount without a project; folder
+   panels stay refused. Roles opens from such a thread with the app as its context.
+4. **Roles in a Settings window opened again.** A new mount has empty inputs, but the page
+   fills them once per role, not per mount, so typing can overwrite the saved prompt. Fill per
+   mount, and again after a change made through `hal`.
+5. **Roles through `hal`.** `hal call orchestrator` gets methods that change roles: show one
+   role whole, set its title, its prompt and its model list, add a role, remove one, and set
+   the floor and the warn level. They check what the Settings page checks. The prompt is passed
+   as text, not as a path, so a forwarded call needs no file on the other computer. They are
+   for a computer without a window and for agents.
+6. **`hal call orchestrator … --on <computer>`** for the role methods only, forwarded as
+   `thread`, `models` and `project` are (`src/computers/forward.rs`, and the accepted list in
+   `src/plugins/cli.rs`). `status`, `record` and `resolve` aren't forwarded: a forwarded
+   `status` has no calling thread there. When the answer is lost, the output says to read the
+   roles there before repeating the change. The user approved this command group on
+   2026-12-19 (`docs/design/agents-on-remote-threads.md` asks for that).
+7. **A trial between two computers,** one of them without a window, and fixes for what it
+   finds: the Run section and its header summary on a remote thread, opening a worker from it,
+   the other computer's Settings → Roles, one alert and its question, and "Orchestrator: Show
+   the run".
 
-No run data crosses the link, and this computer's plugin keeps nothing about another
-computer's run.
+The records stay on the computer of the run; only its views cross the link. This computer's
+plugin keeps nothing about another computer's run.
 
 Failure paths to test: an older computer (no feature) shows no toggle; the Orchestrator plugin
-off there, or a role removed there between the toggle and the send, fails the first send with
-the reason and keeps the draft; the link dropping before the answer leaves the send
-unconfirmed, as for any new thread there.
+off there, or every model of the role unusable there, fails the first send with the reasons,
+leaves no thread or worktree there, and keeps the draft with its text and picture; a reconnect
+to an older build between the toggle and the send; the link dropping before the answer leaves
+the send unconfirmed, as for any new thread there; a role method with `--on` whose answer is
+lost.
 
 Security: nothing changes in pairing or the transport. The new field and the forwarded command
 are for an authenticated, paired computer, which can already start threads and run `hal thread`
 there.
+
+Challenge of this stage (2026-12-19): a GPT Astra thread challenged the section at 4e6bc584b
+by reading the code, with no trial: seven must-fix findings, two should-fix and a nit, all
+taken (the bullets under item 1, and items 2, 3, 4 and the limits in 5 and 6). Not taken: its
+advice to leave role changes through `hal` and their forwarding for a later stage, because
+the user asked for both.
 
 ## Design challenge outcome (2026-12-19)
 
@@ -326,3 +365,9 @@ about 2,500. Each stage is its own issue, builder, review and merge.
 Stage 5 (other computers, #713), a guess made on 2026-12-19: about 500 lines. The role on
 `NewThread`, both ends and the composer about 200; the role methods of `hal call orchestrator`
 about 200; forwarding about 50; fixes from the trial between two computers unknown, say 50.
+
+After the challenge of stage 5, still a guess: about 800 lines, approved by the user as one
+stage on 2026-12-19. The role on `NewThread` with
+its gate, retry, the resolve before the thread is made and the kept draft about 300; "Show the
+run", the mounts for a thread without a project and the Roles inputs about 130; the role
+methods about 200; forwarding about 60; fixes from the trial about 100.
