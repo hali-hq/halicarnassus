@@ -232,6 +232,12 @@ a nested project never gets the notes of the project around it. It adds them und
 approved notes is published before it's saved: a refusal (a value over 64 KiB, a folder path over
 256 bytes) leaves the note as it was, and the panel says why.
 
+Built and merged on 2026-12-20 (b480d3dc0), about 680 lines against the 550 guessed. The Run
+section's "Notes…" opens the project's panel beside the conversation, or brings the open one
+into focus. On a phone the Notes panel is a tab of the Project Hub, and the Run tab only counts
+the notes that wait. Checked on the desktop and on Android; not checked on iOS (#717) or with a
+thread on a paired computer.
+
 ### Other computers (stage 5, #713)
 
 The rule (the user, 2026-12-19): a mainframe and a terminal. A run on a paired computer happens
