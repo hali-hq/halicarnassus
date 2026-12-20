@@ -3,6 +3,9 @@
 One line per closed day, newest first. Open the day file for detail. How these files are
 kept is described in `AGENTS.md`.
 
+- [2026-12-19](2026-12-19.md): Orchestrator (#709–#713): roles and model choice by allowance,
+  the run pane and Orchestrate toggle, a run on a paired computer; how to pair two test
+  instances; Roles prompt box fix; a message never folds the turn it answers.
 - [2026-12-18](2026-12-18.md): Remote threads keep message tags; quiet-mode folding and paging
   fixes; answers to a question own the turn; list announcements; Codex question cards.
 - [2026-12-17](2026-12-17.md): Minimised panes; remote pane cursors and sizes; "Asked you" in

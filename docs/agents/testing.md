@@ -90,6 +90,24 @@ What it can't drive: `hal focus` doesn't reach an input in a mounted remote view
 click in a background instance doesn't move the keyboard there. Check typed input on a local
 view of the same plugin, and the remote side through `hal`.
 
+## An Android emulator paired with a test instance
+
+For a change to what a phone shows. The same rule as above: the user's OK each time, loopback
+and demo data only, and adb only ever on the emulator (`ANDROID_SERIAL=emulator-<port>`), never
+on the user's phone. `mobile/android/README.md` has the emulator itself.
+
+1. Start the test instance with `HAL_REMOTE_TCP=<port> HAL_REMOTE_LINK_HOST=10.0.2.2` next to
+   the usual variables: the emulator reaches the Mac's loopback as `10.0.2.2`.
+2. `hal run hal.remote/pair` on that data dir. It turns remote access on too (`hal remote on`
+   refuses on an instance with a window).
+3. Take the link from `hal log` (the line with `test pairing link`) and type it into the
+   app's paste field with adb.
+4. Compare the digits, tap "Codes match" on the emulator, then on the instance:
+   `hal click pair-allow:<id> hal.remote`.
+
+A read-only emulator loses its pairing when it restarts. The iOS simulator takes the same link
+with `lan=127.0.0.1:<port>`, but only a UI test can type it there.
+
 ## Flaky tests
 
 Find the race first, then make it happen on purpose (a delay or a held reply in the code or

@@ -199,6 +199,9 @@ owns the policy; the host has a thin adapter. This section is the design after t
 The run pane's phone form: the same groups and rows, read-only; a row opens its thread.
 Question cards from the coordinator already reach phones.
 
+Built and merged on 2026-12-20 (bbb634e85). The Run section is a tab of the phone's Panels pane
+on every thread. The phone apps did not change. Checked on Android; the iOS check is #717.
+
 ### Notes (stage 4, #712)
 
 - `hal call orchestrator note-propose <text>` from any thread records a pending note with the
