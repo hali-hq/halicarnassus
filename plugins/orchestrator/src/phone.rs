@@ -24,9 +24,17 @@ pub fn is_touch(ff: FormFactor) -> bool {
     matches!(ff, FormFactor::Phone | FormFactor::Tablet)
 }
 
-/// The section for a phone: `run`, or that there's none.
-pub fn section(run: Option<&Run>) -> El {
+/// The section for a phone: how many of the project's notes wait (the
+/// phone opens them from its project panels), then `run` or that there's
+/// none.
+pub fn section(run: Option<&Run>, waiting: usize) -> El {
     let mut body = div().id(pane::ROWS).size_full().scroll_y().flex_col().p(12.).gap(10.);
+    if let Some(line) = pane::notes_waiting(waiting) {
+        let line = format!("{line}: Notes, in this project's panels.");
+        body = body.child(
+            text(line).text_size(13.).text_color("warning").when(run.is_none(), |t| t.mb(6.)),
+        );
+    }
     let Some(run) = run else {
         return body
             .gap(6.)
@@ -135,7 +143,7 @@ fn row(r: &Row, needs_you: bool) -> El {
 }
 
 /// `s` cut to `max` characters, with an ellipsis when cut.
-fn clip(s: &str, max: usize) -> String {
+pub fn clip(s: &str, max: usize) -> String {
     match s.char_indices().nth(max) {
         Some((cut, _)) => format!("{}…", s.get(..cut).unwrap_or(s).trim_end()),
         None => s.to_owned(),
@@ -244,7 +252,7 @@ mod tests {
 
     #[test]
     fn no_run_says_so_and_where_to_start_one_with_nothing_to_tap() {
-        let el = section(None);
+        let el = section(None, 0);
         assert_eq!(
             texts(el.clone()),
             [
@@ -260,7 +268,7 @@ mod tests {
 
     #[test]
     fn what_waits_comes_first_then_the_stages_and_each_row_opens_its_thread() {
-        let el = section(Some(&sample()));
+        let el = section(Some(&sample()), 0);
         assert_touch(el.clone());
         let texts = texts(el.clone());
         let at = |s: &str| texts.iter().position(|t| t == s).unwrap_or_else(|| panic!("{s}"));
@@ -280,6 +288,17 @@ mod tests {
         );
     }
 
+    /// The Run tab only counts the notes that wait: the phone opens them
+    /// from the project's panels.
+    #[test]
+    fn waiting_notes_are_counted_with_nothing_to_tap() {
+        let el = section(None, 2);
+        assert_eq!(texts(el.clone())[0], "2 notes wait for you: Notes, in this project's panels.");
+        assert!(actions(el.clone()).is_empty());
+        assert_touch(el);
+        assert!(!texts(section(Some(&sample()), 0)).iter().any(|t| t.contains("wait for you")));
+    }
+
     #[test]
     fn long_text_is_cut_by_length() {
         let mut long = row("l", State::Idle);
@@ -295,7 +314,7 @@ mod tests {
             workers: 1,
             ..Run::default()
         };
-        for t in texts(section(Some(&run))) {
+        for t in texts(section(Some(&run), 0)) {
             assert!(t.chars().count() <= TITLE_CHARS.max(LINE_CHARS) + 1, "{} chars", t.len());
         }
         assert_eq!(clip("short", 10), "short");

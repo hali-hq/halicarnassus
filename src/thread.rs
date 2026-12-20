@@ -725,6 +725,8 @@ pub struct Thread {
     /// Its project's extra folders that the same check found there, for the
     /// session about to start (see [`Thread::prepare_folder`]).
     extra_dirs: Vec<PathBuf>,
+    /// Its project then, whose approved notes the session gets.
+    notes_project: Option<PathBuf>,
     /// `cwd` is gone: the notice that says so, which offers what can be
     /// done ([`crate::folder_gone`]). Messages wait until one is picked.
     folder_gone: Option<FolderGone>,
@@ -1192,6 +1194,7 @@ impl Thread {
             folder_pending: None,
             folder_checked: false,
             extra_dirs: Vec::new(),
+            notes_project: None,
             folder_gone: None,
             #[cfg(test)]
             check_folder: false,
@@ -4160,13 +4163,18 @@ impl Thread {
         self.folder_pending = Some(id);
         let cwd = self.cwd.clone();
         cx.spawn(async move |this, cx| {
-            // Its project's extra folders, looked up here rather than in the
-            // caller, which may be inside an update of the app state.
-            let Ok(folders) = this.update(cx, |_, cx| {
+            // Its project and the project's extra folders, looked up here
+            // rather than in the caller, which may be inside an update of the
+            // app state.
+            let Ok(folders) = this.update(cx, |thread, cx| {
                 let me = cx.entity();
-                cx.try_global::<crate::app_state::AppStateHandle>()
-                    .and_then(|state| state.0.read(cx).project_of(&me))
-                    .map(|project| crate::settings::project_folders(&project))
+                thread.notes_project = cx
+                    .try_global::<crate::app_state::AppStateHandle>()
+                    .and_then(|state| state.0.read(cx).project_of(&me));
+                thread
+                    .notes_project
+                    .as_ref()
+                    .map(|project| crate::settings::project_folders(project))
                     .unwrap_or_default()
             }) else {
                 return;
@@ -5222,6 +5230,7 @@ impl Thread {
         self.resume_prepared = None;
         let skills = self.take_prepared_skills(&provider);
         let dirs = std::mem::take(&mut self.extra_dirs);
+        let notes_project = self.notes_project.take();
         let config = StartConfig {
             provider,
             cwd: self.cwd.clone(),
@@ -5247,6 +5256,7 @@ impl Thread {
                             .map(|id| crate::plugins::manager::plugin_thread_prompt(id, &self.cwd)),
                     )
                     .chain(self.instructions.clone().filter(|i| !i.trim().is_empty()))
+                    .chain(notes_project.and_then(|p| project_notes(&p, cx)))
                     .chain(self.began_in.as_deref().map(|from| move_note(from, &self.cwd)))
                     .chain(self.scratch_folder().map(|f| crate::scratch::agent_note(&f)))
                     .chain(extra_dirs_note(&dirs))
@@ -6754,6 +6764,41 @@ fn existing(folders: Vec<PathBuf>) -> Vec<PathBuf> {
     folders.into_iter().filter(|f| f.is_dir()).collect()
 }
 
+/// The Orchestrator plugin's channel of approved project notes: one value
+/// per project, keyed by its folder, `{"notes": ["<text>", …]}`
+/// (`docs/design/orchestrator.md`, stage 4).
+const NOTES_CHANNEL: &str = "hal.orchestrator.notes/v1";
+const NOTES_PLUGIN: &str = "hal.orchestrator";
+
+/// The notes the user approved for `project`, the session's own project
+/// (by its exact folder: another project's, even one around it, isn't
+/// its), for a new session's appended system prompt. None without any (the
+/// plugin off, an unreadable value).
+fn project_notes(project: &Path, cx: &App) -> Option<String> {
+    use crate::plugins::paths::PluginPath as _;
+    #[derive(serde::Deserialize)]
+    struct Published {
+        notes: Vec<String>,
+    }
+    let key = project.plugin_path();
+    let values = crate::plugins::channels::published(NOTES_CHANNEL, None, cx);
+    let value = values.iter().find(|v| v.plugin == NOTES_PLUGIN && v.key == key)?;
+    let notes: Vec<String> = serde_json::from_str::<Published>(&value.value)
+        .ok()?
+        .notes
+        .iter()
+        .map(|n| n.trim())
+        .filter(|n| !n.is_empty())
+        .map(|n| format!("- {}", n.replace('\n', "\n  ")))
+        .collect();
+    (!notes.is_empty()).then(|| {
+        format!(
+            "# Project notes\n\nThe user approved these notes for this project. Follow them:\n\n{}",
+            notes.join("\n")
+        )
+    })
+}
+
 /// What the agent is told about its project's extra folders (`dirs`; none:
 /// nothing).
 fn extra_dirs_note(dirs: &[PathBuf]) -> Option<String> {
@@ -6927,6 +6972,74 @@ mod tests {
         let env: BTreeMap<_, _> = t.launch_env().into_iter().collect();
         assert_eq!(env["EXAMPLE_FLAG"], "1");
         assert_eq!(env["HAL_THREAD"], t.id);
+    }
+
+    /// A session gets the approved notes of its own project, by its exact
+    /// folder: not those of a project around it (a nested project without
+    /// notes gets none), nor another plugin's; a worktree's thread, whose
+    /// project is its main checkout's, gets that project's. A disabled
+    /// plugin or an unreadable value adds nothing.
+    #[test]
+    fn a_session_gets_its_own_projects_approved_notes() {
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            cx.set_global(crate::plugins::config::UiConfig::default());
+            let repo = Path::new("/me/app");
+            assert_eq!(project_notes(repo, cx), None, "nothing published");
+            let publish = |plugin: &str, key: &str, value: &str, cx: &mut App| {
+                crate::plugins::channels::publish_for_test(plugin, NOTES_CHANNEL, key, value, cx);
+            };
+            let notes = r#"{"notes":["Use the plain version.","Two\nlines"," "]}"#;
+            publish(NOTES_PLUGIN, "/me/app", notes, cx);
+            publish(NOTES_PLUGIN, "/me/apple", r#"{"notes":["Another project's."]}"#, cx);
+            publish(
+                "other.plugin",
+                "/me/app/service",
+                r#"{"notes":["Not the orchestrator's."]}"#,
+                cx,
+            );
+            let want = "# Project notes\n\nThe user approved these notes for this project. Follow \
+                        them:\n\n- Use the plain version.\n- Two\n  lines";
+            assert_eq!(project_notes(repo, cx).as_deref(), Some(want));
+            assert_eq!(project_notes(Path::new("/me/app/service"), cx), None, "a nested project");
+            assert_eq!(project_notes(Path::new("/me/ap"), cx), None, "by folder, not by text");
+
+            publish(NOTES_PLUGIN, "/me/app", r#"{"notes":"not a list"}"#, cx);
+            assert_eq!(project_notes(repo, cx), None, "unreadable");
+            publish(NOTES_PLUGIN, "/me/app", r#"{"notes":["Back."]}"#, cx);
+            let mut config = cx.global::<crate::plugins::config::UiConfig>().clone();
+            config.disabled.insert(NOTES_PLUGIN.to_owned());
+            cx.set_global(config);
+            assert_eq!(project_notes(repo, cx), None, "the plugin off");
+        });
+    }
+
+    /// Before a session starts, the thread takes its project from the app
+    /// state, the group it's in, whatever its folder: a linked worktree
+    /// outside the project's folder gets that project's notes.
+    #[gpui::test]
+    fn the_session_takes_the_project_its_thread_is_in(cx: &mut gpui::TestAppContext) {
+        let repo = std::env::temp_dir().join(format!("hal-notes-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        let thread = cx.update(|cx| {
+            cx.default_global::<crate::plugins::config::UiConfig>();
+            let state = cx.new(|cx| {
+                crate::app_state::AppState::new(None, crate::store::Index::default(), cx)
+            });
+            cx.set_global(crate::app_state::AppStateHandle(state.clone()));
+            let thread = state.update(cx, |s, cx| {
+                s.start_thread_with(repo.clone(), None, Default::default(), cx)
+            });
+            thread.update(cx, |t, cx| {
+                t.cwd = PathBuf::from("/elsewhere/app-fix");
+                t.prepare_folder(0, cx);
+            });
+            thread
+        });
+        cx.run_until_parked();
+        let project = cx.update(|cx| thread.update(cx, |t, _| t.notes_project.clone())).unwrap();
+        assert_eq!(project.canonicalize().unwrap(), repo.canonicalize().unwrap());
+        std::fs::remove_dir_all(&repo).unwrap();
     }
 
     /// A hal.claude that prepares records its own folder at start; an older

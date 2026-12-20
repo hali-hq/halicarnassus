@@ -11,7 +11,7 @@ use hal_sdk::{
 use hal_sdk::{accounts::Accounts, models::Providers};
 
 use crate::{
-    Orchestrator,
+    Orchestrator, notes,
     resolve::World,
     run::{self, Member, Row, Run, Stage, State},
     store,
@@ -156,11 +156,13 @@ pub fn section(p: &Orchestrator, view: &ViewInfo) -> El {
         !run.stages.is_empty()
             && (run.workers > 0 || thread.as_deref().and_then(store::record).is_some())
     });
+    let project = view.project.clone().or_else(|| thread.as_deref().and_then(notes::project_of));
+    let waiting = project.as_deref().map_or(0, |project| p.notes.pending(project));
     if crate::phone::is_touch(view.form_factor) {
-        return crate::phone::section(run.as_ref());
+        return crate::phone::section(run.as_ref(), waiting);
     }
     let Some(run) = run else {
-        return roles_and(vec![no_run()]);
+        return roles_and(vec![no_run()], project.as_deref(), waiting);
     };
     let mut body: Vec<El> = Vec::new();
     if !run.waiting.is_empty() {
@@ -170,7 +172,7 @@ pub fn section(p: &Orchestrator, view: &ViewInfo) -> El {
     let n = run.workers;
     body.push(heading("Stages", format!("{n} worker{}", if n == 1 { "" } else { "s" })));
     body.extend(run.stages.iter().map(stage));
-    roles_and(body)
+    roles_and(body, project.as_deref(), waiting)
 }
 
 fn no_run() -> El {
@@ -183,17 +185,42 @@ fn no_run() -> El {
         .child(text(line).text_xs().text_color("text-faint"))
 }
 
-/// The section: the Roles… button over `body`.
-fn roles_and(body: Vec<El>) -> El {
-    div()
-        .size_full()
-        .flex_col()
-        .child(div().flex_none().flex_row().items_center().justify_end().px(10.).pt(8.).child(
-            ghost_button("Roles…").tooltip("Settings → Roles").on_click(action("roles", "")),
-        ))
+/// The section: how many notes wait, and the Notes… and Roles… buttons,
+/// over `body`.
+fn roles_and(body: Vec<El>, project: Option<&str>, waiting: usize) -> El {
+    let bar = div()
+        .flex_none()
+        .flex_row()
+        .items_center()
+        .gap(4.)
+        .px(10.)
+        .pt(8.)
         .child(
-            div().id(ROWS).flex_1().min_h_0().scroll_y().flex_col().p(10.).gap(8.).children(body),
+            text(notes_waiting(waiting).unwrap_or_default())
+                .text_xs()
+                .text_color("warning")
+                .flex_1()
+                .min_w_0()
+                .truncate(),
         )
+        .child(
+            ghost_button("Notes…")
+                .tooltip("The project's notes")
+                .on_click(action("notes", project.unwrap_or_default())),
+        )
+        .child(ghost_button("Roles…").tooltip("Settings → Roles").on_click(action("roles", "")));
+    div().size_full().flex_col().child(bar).child(
+        div().id(ROWS).flex_1().min_h_0().scroll_y().flex_col().p(10.).gap(8.).children(body),
+    )
+}
+
+/// How many of the project's notes wait for the user, if any.
+pub fn notes_waiting(n: usize) -> Option<String> {
+    match n {
+        0 => None,
+        1 => Some("1 note waits for you".to_owned()),
+        n => Some(format!("{n} notes wait for you")),
+    }
 }
 
 fn heading(label: &str, count: String) -> El {

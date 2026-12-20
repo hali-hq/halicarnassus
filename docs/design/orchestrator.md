@@ -218,6 +218,20 @@ on every thread. The phone apps did not change. Checked on Android; the iOS chec
   `src/thread.rs:5227`. **A new session gets the current notes; a running one keeps what it
   started with.** Antigravity doesn't get appended text on resume (#405).
 
+**Persisted format (as built, 2026-12-20).** Kept in the plugin's kv under the key `notes`, one
+JSON object: `{"notes": [Note…], "next": <the last id given>}`, where a Note is `{"id": n,
+"project": "<the project's folder, as host::projects gives it>", "text": "…", "approved": bool,
+"thread": "<the proposing thread's id>", "by": "<its title then>", "provider": "<its provider
+plugin's id>"}`. A field missing reads as its default. The channel is
+`hal.orchestrator.notes/v1`: one value per project with approved notes, the key the project's
+folder, the value `{"notes": ["<text>", …]}` in the order they were proposed. The host takes the
+value whose key is exactly the thread's own project (the group the thread is in, looked up with
+its extra folders before each session starts), so a worktree's thread gets its project's notes and
+a nested project never gets the notes of the project around it. It adds them under the heading
+"# Project notes". A change to a project's
+approved notes is published before it's saved: a refusal (a value over 64 KiB, a folder path over
+256 bytes) leaves the note as it was, and the panel says why.
+
 ### Other computers (stage 5, #713)
 
 The rule (the user, 2026-12-19): a mainframe and a terminal. A run on a paired computer happens

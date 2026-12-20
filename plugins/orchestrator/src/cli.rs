@@ -9,7 +9,7 @@ use hal_sdk::{
 };
 
 use crate::{
-    Orchestrator, edit,
+    Orchestrator, edit, notes,
     resolve::{self, Verdict},
     store::{self, Record},
 };
@@ -35,6 +35,9 @@ hal call orchestrator <method> [argsâ€¦]: roles for coordinated work (Settings â
   record <thread> <json>    note that a thread was started with a role (the host does this)
   status [--done] <text>    the calling thread's one-line status in its coordinator's run
                             pane; --done says its work is done. Its next turn clears both
+  note-propose <text>       propose a note for the calling thread's project; once the user
+                            approves it (the project's Notes panel), every new session there
+                            gets it. The same text twice is one note
   help                      this text
 <role> is a role's id (`roles` lists them). Start a worker with `hal thread new --background --role <id>`.
 roles and the role methods (role to set-warn) take --on <computer> (`hal computers`): they run on that
@@ -58,6 +61,9 @@ pub fn call(
             _ => Err("Usage: record <thread> <json>".to_owned()),
         },
         "status" => status(caller.thread.as_deref(), args),
+        "note-propose" => {
+            notes::propose(&mut p.notes, caller.thread.as_deref(), args, notes::project_of)
+        }
         m if edit::METHODS.contains(&m) => {
             let world = p.world();
             let done = edit::run(m, args, &mut p.roles, &world)?;

@@ -11,6 +11,8 @@
 mod alerts;
 mod cli;
 mod edit;
+mod notes;
+mod notes_pane;
 mod pane;
 mod phone;
 mod prompts;
@@ -55,6 +57,8 @@ pub struct Orchestrator {
     again_timer: Option<String>,
     /// When each source was last asked for a fresh reading.
     asked: HashMap<String, u64>,
+    notes: notes::Notes,
+    notes_ui: notes_pane::Ui,
 }
 
 impl Orchestrator {
@@ -211,6 +215,17 @@ impl Plugin for Orchestrator {
             .panel(pane::SUMMARY, "Run: summary")
             // Drawn in the conversation's drawer, for its thread.
             .embedded(pane::SECTION)
+            .panel(notes_pane::PANEL, "Notes")
+            .on_phone(notes_pane::PANEL)
+            .panel_icon(notes_pane::PANEL, "pencil")
+            // The panel bound to one project, as the Run section opens it.
+            .panel(notes_pane::BOUND, "Notes")
+            .viewer(notes_pane::KIND, notes_pane::BOUND)
+            .command(notes_pane::COMMAND, "Orchestrator: Project notes", None)
+            .command_keywords(
+                notes_pane::COMMAND,
+                &["notes", "project", "approve", "proposed", "memory", "instructions", "prompt"],
+            )
             .command("open-run", "Orchestrator: Show the run", None)
             .command_keywords(
                 "open-run",
@@ -222,6 +237,10 @@ impl Plugin for Orchestrator {
     fn init(&mut self, _previous: Option<String>) {
         self.roles = store::load();
         self.world();
+        // The approved notes again: channel values don't outlive a run.
+        self.notes = notes::load();
+        self.notes_ui.errors =
+            notes::publish_all(&self.notes, &notes::publish).into_iter().collect();
         host::extend(&[Extension {
             point: DRAWER.into(),
             panel: pane::SECTION.into(),
@@ -238,6 +257,7 @@ impl Plugin for Orchestrator {
         match view.surface.as_str() {
             pane::SECTION => return pane::section(self, view),
             pane::SUMMARY => return pane::summary(view),
+            notes_pane::PANEL | notes_pane::BOUND => return notes_pane::render(self, view),
             SETTINGS => {}
             _ => return div(),
         }
@@ -264,6 +284,13 @@ impl Plugin for Orchestrator {
             }
             UiEvent::Action(a) if a.starts_with("roles:") => {
                 open_settings(Some(&format!("{ID}/{SETTINGS}")));
+            }
+            UiEvent::Action(a) if notes_pane::act(self, view.map_or(0, |v| v.id), a) => {}
+            UiEvent::InputChanged(s) if s.id.starts_with(notes_pane::INPUT) => {
+                notes_pane::typed(self, &s.id, &s.text);
+            }
+            UiEvent::Command(c) if c == notes_pane::COMMAND => {
+                host::open(&notes_pane::reference(), Placement::Auto);
             }
             UiEvent::Command(c) if c == "open-run" => {
                 let Some(thread) = host::active_thread() else { return };
