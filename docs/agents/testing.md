@@ -62,6 +62,34 @@ Screenshots for issues and the user still come from demo data, never the user's 
 - Kill only instances you started; other threads' test copies aren't yours to stop.
 - Remove the data dirs, target dirs and copies you made.
 
+## Two paired test instances
+
+For a change that crosses the link between two computers. **Pairing test instances needs the
+user's OK each time:** the pairing commands of `hal` refuse a call from an agent's thread, and
+going around that (running them without `HAL_THREAD`) is the user's decision, not yours. Ask
+first, with `AskUserQuestion`. Loopback only, demo data only. Never pair with the real data
+dir, the user's app, their computers or their phone. Every pairing command names its
+`HAL_DATA_DIR=/tmp/<name>` on its own line.
+
+1. Start B without a window, with a TCP port:
+   `HAL_DATA_DIR=/tmp/<b> HAL_REMOTE_TCP=47791 HAL_SECRETS_FILE=1 HAL_SKIP_ONBOARDING=1
+   HAL_GRANT_ALL=1 HAL_EXIT_AFTER=5400 ./target/debug/halicarnassus --headless /tmp/<b>/demo-app`
+2. Start A in the background:
+   `HAL_DATA_DIR=/tmp/<a> HAL_BACKGROUND=1 HAL_DEV_COMPUTERS=1 HAL_SECRETS_FILE=1
+   HAL_SKIP_ONBOARDING=1 HAL_GRANT_ALL=1 HAL_EXIT_AFTER=5400 ./target/debug/halicarnassus
+   /tmp/<a>/project`
+3. On B (the `hal` CLI with B's `HAL_DATA_DIR`): `hal remote on`, then `hal remote
+   pair-offer`, which writes a link file.
+4. On A: `hal computers add <link file>`. Compare the digits both sides show.
+5. On B: `hal remote pair-wait`, then `hal remote pair-answer <id> allow`.
+6. On A: `hal computers confirm <id> "<the digits, with the space>" yes`.
+7. Give B a demo name ("Demo server"). The pairing stays across a restart of either instance.
+8. After the trial, shut both instances down and remove both data dirs.
+
+What it can't drive: `hal focus` doesn't reach an input in a mounted remote view, and a mouse
+click in a background instance doesn't move the keyboard there. Check typed input on a local
+view of the same plugin, and the remote side through `hal`.
+
 ## Flaky tests
 
 Find the race first, then make it happen on purpose (a delay or a held reply in the code or

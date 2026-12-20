@@ -310,6 +310,16 @@ taken (the bullets under item 1, and items 2, 3, 4 and the limits in 5 and 6). N
 advice to leave role changes through `hal` and their forwarding for a later stage, because
 the user asked for both.
 
+Built and merged on 2026-12-19 (d2d66fb0b). Where it differs from the list above: the
+read-only `roles` list is forwarded with `--on` too, so a lost answer can be checked in one
+call; a send has one id for the composer while its op on the wire changes, which is what keeps
+a picture with its send through a retry; a mounted input takes its computer's text without
+sending an edit back; and the Roles page got a layout for narrow panes, because a paired
+computer's Settings open in a pane. Tried between two paired test instances, one without a
+window (`docs/agents/testing.md`, "Two paired test instances"). Not tried: typing into a
+focused input of a remote view after a change through `hal` (only its unit test), and an
+allowance alert sent on a computer without a window (the existing paths, read in the code).
+
 ## Design challenge outcome (2026-12-19)
 
 A GPT Astra thread challenged the design at f59ad4ebd: seven must-fix and five should-fix
