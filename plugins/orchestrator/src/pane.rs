@@ -20,7 +20,13 @@ use crate::{
 /// The drawer section's panel, and its summary in the conversation header.
 pub const SECTION: &str = "run";
 pub const SUMMARY: &str = "run-summary";
-const ROWS: &str = "run-rows";
+pub const ROWS: &str = "run-rows";
+/// What the section says without a run.
+pub const NO_RUN: (&str, &str) = (
+    "No run",
+    "A coordinator's workers show here by role. Turn on Orchestrate in a new thread's composer \
+     to start one as the coordinator.",
+);
 
 /// The thread a view shows the run of.
 pub fn thread_of(view: &ViewInfo) -> Option<String> {
@@ -146,10 +152,14 @@ pub fn summary(view: &ViewInfo) -> El {
 pub fn section(p: &Orchestrator, view: &ViewInfo) -> El {
     let thread = thread_of(view);
     let run = thread.as_deref().map(|thread| run_of(p, thread, view));
-    let Some(run) = run.filter(|run| {
+    let run = run.filter(|run| {
         !run.stages.is_empty()
             && (run.workers > 0 || thread.as_deref().and_then(store::record).is_some())
-    }) else {
+    });
+    if crate::phone::is_touch(view.form_factor) {
+        return crate::phone::section(run.as_ref());
+    }
+    let Some(run) = run else {
         return roles_and(vec![no_run()]);
     };
     let mut body: Vec<El> = Vec::new();
@@ -164,14 +174,13 @@ pub fn section(p: &Orchestrator, view: &ViewInfo) -> El {
 }
 
 fn no_run() -> El {
-    div().flex_col().gap(6.).p(6.).child(text("No run").text_sm().text_color("text-muted")).child(
-        text(
-            "A coordinator's workers show here by role. Turn on Orchestrate in a new \
-                 thread's composer to start one as the coordinator.",
-        )
-        .text_xs()
-        .text_color("text-faint"),
-    )
+    let (title, line) = NO_RUN;
+    div()
+        .flex_col()
+        .gap(6.)
+        .p(6.)
+        .child(text(title).text_sm().text_color("text-muted"))
+        .child(text(line).text_xs().text_color("text-faint"))
 }
 
 /// The section: the Roles… button over `body`.
@@ -197,7 +206,7 @@ fn heading(label: &str, count: String) -> El {
         .child(text(count).text_xs().text_color("text-faint"))
 }
 
-fn mark(state: Option<State>) -> El {
+pub fn mark(state: Option<State>) -> El {
     let (name, color) = match state {
         Some(State::Waits) => ("alert", "warning"),
         Some(State::Working) => return thread_working_mark(),
@@ -209,11 +218,7 @@ fn mark(state: Option<State>) -> El {
 }
 
 fn stage(s: &Stage) -> El {
-    let meta = match (s.rows.len(), s.mark) {
-        (0, _) => "not started".to_owned(),
-        (1, Some(state)) => state.label().to_owned(),
-        (n, _) => format!("{n} workers"),
-    };
+    let meta = stage_meta(s);
     let head = div()
         .flex_row()
         .items_center()
@@ -242,11 +247,7 @@ fn stage(s: &Stage) -> El {
 
 fn card(r: &Row, needs_you: bool) -> El {
     let title = text(r.title.clone()).text_sm().semibold().text_color("text").flex_1().min_w_0();
-    // Under Needs you, the role goes with the model: the title keeps its room.
-    let model = match (&r.role_title, needs_you) {
-        (Some(role), true) => format!("{role} · {}", r.model),
-        _ => r.model.clone(),
-    };
+    let model = model_line(r, needs_you);
     let state = if r.archived { "archived".to_owned() } else { r.state.label().to_owned() };
     let mut card = div()
         .flex_col()
@@ -275,11 +276,7 @@ fn card(r: &Row, needs_you: bool) -> El {
         card = card
             .child(text(format!("Under {under}")).text_xs().text_color("text-faint").truncate());
     }
-    if let Some(reason) = &r.reason {
-        // A later choice is a warning; a given or inherited model isn't, and
-        // the model line names it already: not its id again.
-        let color = if reason.contains(" choice") { "warning" } else { "text-muted" };
-        let reason = reason.split(": hal.").next().unwrap_or(reason);
+    if let Some((reason, color)) = reason_line(r) {
         card = card.child(text(reason.to_owned()).text_xs().text_color(color).line_clamp(2));
     }
     if let Some(status) = &r.status {
@@ -288,7 +285,35 @@ fn card(r: &Row, needs_you: bool) -> El {
     card
 }
 
-fn state_color(r: &Row) -> &'static str {
+/// A stage's line beside its title: not started, its one worker's state,
+/// or how many it has.
+pub fn stage_meta(s: &Stage) -> String {
+    match (s.rows.len(), s.mark) {
+        (0, _) => "not started".to_owned(),
+        (1, Some(state)) => state.label().to_owned(),
+        (n, _) => format!("{n} workers"),
+    }
+}
+
+/// A row's model line. Under Needs you, the role goes with the model: the
+/// title keeps its room.
+pub fn model_line(r: &Row, needs_you: bool) -> String {
+    match (&r.role_title, needs_you) {
+        (Some(role), true) => format!("{role} · {}", r.model),
+        _ => r.model.clone(),
+    }
+}
+
+/// Why a row got its model, and its color. A later choice is a warning; a
+/// given or inherited model isn't, and the model line names it already: not
+/// its id again.
+pub fn reason_line(r: &Row) -> Option<(&str, &'static str)> {
+    let reason = r.reason.as_deref()?;
+    let color = if reason.contains(" choice") { "warning" } else { "text-muted" };
+    Some((reason.split(": hal.").next().unwrap_or(reason), color))
+}
+
+pub fn state_color(r: &Row) -> &'static str {
     match r.state {
         _ if r.archived => "text-faint",
         State::Waits => "warning",

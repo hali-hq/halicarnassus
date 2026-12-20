@@ -12,6 +12,7 @@ mod alerts;
 mod cli;
 mod edit;
 mod pane;
+mod phone;
 mod prompts;
 mod resolve;
 mod run;
@@ -205,6 +206,8 @@ impl Plugin for Orchestrator {
             .setting("prompt", "Role prompt", "prompt instructions system reset default")
             .capability("threads")
             .panel(pane::SECTION, "Run")
+            .on_phone_in(pane::SECTION, PanelScope::Thread)
+            .panel_icon(pane::SECTION, ICON)
             .panel(pane::SUMMARY, "Run: summary")
             // Drawn in the conversation's drawer, for its thread.
             .embedded(pane::SECTION)

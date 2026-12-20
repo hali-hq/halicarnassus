@@ -2219,6 +2219,8 @@ pub fn phone_effects(
     // view went meanwhile; a phone's go as they always have.
     let view = remote.mount.as_ref().map(|_| origin.view);
     let mut kept = Vec::new();
+    // Threads a phone's tap asked back that couldn't be: not opened there.
+    let mut not_back: Vec<String> = Vec::new();
     for effect in effects {
         if let Some(mount) = &remote.mount {
             // Gone to in that view, so its next match is found from there,
@@ -2301,15 +2303,30 @@ pub fn phone_effects(
             }
             continue;
         }
+        // A phone's tap brings a thread of this Mac back without showing it
+        // on its screen; the phone opens it (below) only once it's back.
+        // Another computer's goes on to it, as before.
+        if remote.mount.is_none()
+            && let Effect::UnarchiveThread(id) = &effect
+            && !crate::computers::ids::is_remote(id)
+        {
+            let state = crate::app_state::get(cx);
+            if let Err(err) = state.update(cx, |s, cx| s.unarchive_thread_showing(id, false, cx)) {
+                plugin_log!(plugin, "[remote] a phone's unarchive-thread: {err}");
+                not_back.push(id.clone());
+            }
+            continue;
+        }
         match on_phone(&effect) {
             OnPhone::Keep => kept.push(effect),
             OnPhone::Drop => {}
             OnPhone::CopyText(text) => {
                 send(proto::Event::CopyText { text: text.to_owned(), view }, cx);
             }
-            OnPhone::OpenThread(thread) => {
+            OnPhone::OpenThread(thread) if !not_back.iter().any(|t| t == thread) => {
                 send(proto::Event::OpenThread { thread: thread.to_owned(), view }, cx);
             }
+            OnPhone::OpenThread(_) => {}
             OnPhone::OpenUrl(url, browser) => {
                 send(proto::Event::OpenUrl { url: url.to_owned(), browser, view }, cx);
             }

@@ -440,6 +440,77 @@ fn a_phones_copy_reaches_the_phone_and_nothing_lands_on_the_macs_screen() {
     );
 }
 
+/// A phone's tap on an archived thread brings it back without switching
+/// this Mac's conversation, and opens it on the phone only once it's back.
+#[test]
+fn a_phones_unarchive_keeps_the_macs_conversation_and_opens_only_what_came_back() {
+    use gpui::AppContext as _;
+    let tmp = std::env::temp_dir().join(format!("hal-phone-unarchive-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let (app, rx) = app();
+    let phone = RemoteOrigin { origin: PhoneOrigin { conn: 1, view: 5 }, mount: None };
+    let tap = |id: &str| {
+        vec![
+            Effect::UnarchiveThread(id.into()),
+            Effect::Open(format!("thread:{id}"), t::Placement::Auto),
+        ]
+    };
+    let opened = || -> Vec<serde_json::Value> {
+        sent(&rx).into_iter().filter(|m| m["event"] == "open_thread").collect()
+    };
+    let (state, worker, shown) = app.update(|cx| {
+        let state =
+            cx.new(|cx| crate::app_state::AppState::new(None, crate::store::Index::default(), cx));
+        cx.set_global(crate::app_state::AppStateHandle(state.clone()));
+        cx.global_mut::<RemoteViews>().views.insert((1, 5), view("p"));
+        // A background one: archiving an empty foreground thread deletes it.
+        let [worker, shown] = ["Worker", "Shown"].map(|title| {
+            let setup = crate::app_state::NewThread {
+                title: Some(title.into()),
+                background: true,
+                ..Default::default()
+            };
+            state.update(cx, |s, cx| s.start_thread_with(tmp.clone(), None, setup, cx))
+        });
+        let worker = worker.read(cx).id.clone();
+        state.update(cx, |s, cx| s.activate(shown.clone(), cx));
+        let shown = shown.read(cx).id.clone();
+        state.update(cx, |s, cx| s.archive_thread(&worker, cx)).unwrap();
+        assert!(state.read(cx).archived.iter().any(|a| a.id == worker));
+        assert!(phone_effects("p", &phone, tap(&worker), cx).is_empty());
+        (state, worker, shown)
+    });
+    app.update(|cx| {
+        assert!(!state.read(cx).archived.iter().any(|a| a.id == worker), "it's back");
+        assert_eq!(
+            state.read(cx).active_id(cx).as_deref(),
+            Some(shown.as_str()),
+            "the Mac still shows its own conversation"
+        );
+    });
+    assert_eq!(
+        opened(),
+        [serde_json::json!({"message": "event", "event": "open_thread", "thread": worker})]
+    );
+    // Not archived (any more, or ever): nothing comes back, nothing opens.
+    app.update(|cx| {
+        assert!(phone_effects("p", &phone, tap("missing"), cx).is_empty());
+        assert!(phone_effects("p", &phone, tap(&worker), cx).is_empty());
+        assert_eq!(state.read(cx).active_id(cx).as_deref(), Some(shown.as_str()));
+    });
+    assert!(opened().is_empty(), "no open for a failed restore");
+    // Another computer's thread goes on to it unchanged, as before.
+    let theirs = crate::computers::ids::qualify("0123456789abcdef", "t");
+    app.update(|cx| {
+        let kept = phone_effects("p", &phone, tap(&theirs), cx);
+        assert!(
+            matches!(kept.as_slice(), [Effect::UnarchiveThread(id)] if *id == theirs),
+            "{kept:?}"
+        );
+    });
+    std::fs::remove_dir_all(&tmp).unwrap();
+}
+
 #[test]
 fn the_layout_is_out_of_a_remote_views_reach_however_it_is_spelled() {
     let (app, _rx) = app();

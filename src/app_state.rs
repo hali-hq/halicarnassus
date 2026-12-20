@@ -2071,11 +2071,22 @@ impl AppState {
         id: &str,
         cx: &mut Context<Self>,
     ) -> Result<Entity<Thread>, String> {
+        self.unarchive_thread_showing(id, true, cx)
+    }
+
+    /// Bring an archived thread back into its project, showing it if
+    /// `activate` (not for a paired phone's tap: see [`Self::restore_archived`]).
+    pub fn unarchive_thread_showing(
+        &mut self,
+        id: &str,
+        activate: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<Entity<Thread>, String> {
         if !self.archived.iter().any(|a| a.id == id) {
             return Err(format!("No archived thread {id}."));
         }
         let snapshot = read_archived(id, self.archived_bytes(id))?;
-        self.restore_archived(id, snapshot, true, cx)
+        self.restore_archived(id, snapshot, activate, cx)
     }
 
     /// Bring archived thread `id` back into its project from `snapshot`
