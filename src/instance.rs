@@ -489,6 +489,83 @@ fn format_drawing_note(ours: bool, charts: bool, skill: Option<&str>) -> String 
     )
 }
 
+/// What the app gives every agent through `hal`, so it needn't run `hal
+/// help` to learn it: skills don't reach every provider. A plugin's line
+/// shows only while that plugin is loaded.
+pub fn capabilities_note(cx: &gpui::App) -> String {
+    let registry = cx.try_global::<crate::plugins::registry::PluginRegistry>();
+    let config = cx.try_global::<crate::plugins::config::UiConfig>();
+    let has = |id: &str| {
+        // `hal browser` reads the pages only a Mac's window has.
+        (id != "hal.browser" || cfg!(target_os = "macos"))
+            && registry.zip(config).is_some_and(|(r, c)| r.active(id, c).is_some())
+    };
+    format_capabilities(has, !crate::headless())
+}
+
+/// The capabilities block. Without a window (`--headless`), only `hal
+/// open` reaches the user, routed to the paired computer their turn came
+/// from: a preview, a toast and the browser's pages stay on this one.
+fn format_capabilities(has: impl Fn(&str) -> bool, window: bool) -> String {
+    let orchestrator = has("hal.orchestrator");
+    let mut show = String::from("- Show the user something: ");
+    if window && has("hal.preview") {
+        show.push_str("`hal call preview show <file>` for a picture, PDF or video. ");
+    }
+    // Headless, `hal open` reaches only the paired computer a turn came
+    // from (a phone's turn has no pane). A kind of reference with its
+    // plugin off finds nothing to show it.
+    if !window {
+        show.push_str("for a turn from a paired computer, ");
+    }
+    show.push_str("`hal open <ref>` puts a ");
+    if has("hal.viewer") {
+        show.push_str("file, ");
+    }
+    if has("hal.browser") {
+        show.push_str("web page, ");
+    }
+    show.push_str("thread or panel beside the conversation.");
+    if window {
+        show.push_str(" `hal notify <title>` tells them.");
+    }
+    let lines = [
+        Some(
+            "- Threads: the user sees each thread in the sidebar. `hal thread new --background \
+             <prompt>` starts a worker that reports to you. `hal thread send <id> <text>` sends a \
+             message, `hal thread show <id>` reads a thread."
+                .to_owned(),
+        ),
+        orchestrator.then(|| {
+            "- Roles: `hal call orchestrator roles` lists the roles and the model that each gets \
+             now, `hal thread new --role <id> <prompt>` starts a thread with one. When the user asks, add \
+             and change roles, their prompts and their models (`hal call orchestrator help`)."
+                .to_owned()
+        }),
+        Some("- Models and allowance: `hal models`, `hal quota`.".to_owned()),
+        Some(show),
+        (window && has("hal.browser"))
+            .then(|| "- Web pages: `hal browser` reads and captures pages in the app.".to_owned()),
+        has("hal.github-pr")
+            .then(|| "- Issues and pull requests: `hal call github-pr help`.".to_owned()),
+        orchestrator.then(|| {
+            "- Project notes: `hal call orchestrator note-propose <text>` proposes a note that \
+             stays for this project. The user approves it."
+                .to_owned()
+        }),
+        Some(
+            "- Other computers: `hal computers`. Many commands take `--on <computer>`.".to_owned(),
+        ),
+        Some("- Saved conversations: `hal query` (read `hal query --help` first).".to_owned()),
+    ];
+    let list = lines.into_iter().flatten().collect::<Vec<_>>().join("\n");
+    format!(
+        "What the app gives you through `hal` (`hal <command> --help` has the details):\n{list}\n\n\
+         The user reads your replies in the app, on a computer or a phone. Other threads can work \
+         in the same folder."
+    )
+}
+
 /// Environment for each thread's agent process (and so its tools).
 pub fn env() -> Vec<(String, String)> {
     vec![
@@ -506,7 +583,10 @@ mod tests {
     use std::path::Path;
     use std::process::Command;
 
-    use super::{HOST_PATHS, changed_host_files_since, format_drawing_note, host_summary};
+    use super::{
+        HOST_PATHS, changed_host_files_since, format_capabilities, format_drawing_note,
+        host_summary,
+    };
 
     fn git(dir: &Path, args: &[&str]) -> String {
         let out = Command::new("git")
@@ -686,6 +766,59 @@ mod tests {
         let custom = format_drawing_note(false, false, Some("halicarnassus:diagrams"));
         assert!(!custom.contains("skill"));
         assert!(!custom.contains("vega-lite"));
+    }
+
+    #[test]
+    fn capabilities_name_a_plugins_lines_only_while_it_is_loaded() {
+        let all = format_capabilities(|_| true, true);
+        for part in [
+            "hal call orchestrator roles",
+            "--role <id> <prompt>` starts a thread with one",
+            "note-propose",
+            "hal call preview show",
+            "hal notify",
+            "hal browser",
+            "hal call github-pr help",
+            "hal open <ref>` puts a file, web page, thread",
+            "hal query --help",
+        ] {
+            assert!(all.contains(part), "{part} missing:\n{all}");
+        }
+
+        let no_orchestrator = format_capabilities(|id| id != "hal.orchestrator", true);
+        assert!(!no_orchestrator.contains("orchestrator"), "{no_orchestrator}");
+        assert!(!no_orchestrator.contains("--role"), "{no_orchestrator}");
+        assert!(no_orchestrator.contains("hal call github-pr help"));
+
+        // No plugin of the list: the host's lines still read whole.
+        let none = format_capabilities(|_| false, true);
+        for gone in ["orchestrator", "preview", "hal browser", "github-pr"] {
+            assert!(!none.contains(gone), "{gone}:\n{none}");
+        }
+        assert!(
+            none.contains(
+                "- Show the user something: `hal open <ref>` puts a thread or panel beside"
+            ),
+            "{none}"
+        );
+        assert!(none.contains("`hal notify <title>` tells them."), "{none}");
+        assert!(none.ends_with("in the same folder."), "{none}");
+        assert!(!none.contains("\n\n- ") && !none.contains("  "), "{none}");
+    }
+
+    /// A headless server: only `hal open` reaches the user (on the paired
+    /// computer that sent the turn); a preview, a toast and the browser don't.
+    #[test]
+    fn without_a_window_only_hal_open_shows_the_user_something() {
+        let headless = format_capabilities(|_| true, false);
+        for gone in ["preview", "hal notify", "hal browser"] {
+            assert!(!headless.contains(gone), "{gone}:\n{headless}");
+        }
+        let open = "- Show the user something: for a turn from a paired computer, `hal open <ref>` \
+                    puts a file, web page, thread or panel beside the conversation.";
+        assert!(headless.contains(open), "{headless}");
+        assert!(!format_capabilities(|_| true, true).contains("paired computer,"));
+        assert!(headless.contains("hal call orchestrator roles"), "{headless}");
     }
 
     #[test]

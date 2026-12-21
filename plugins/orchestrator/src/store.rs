@@ -234,7 +234,8 @@ pub fn load() -> Roles {
 /// shipped one: a prompt the user edited is left alone. Whether any changed.
 pub fn upgrade_prompts(roles: &mut Roles) -> bool {
     let mut changed = false;
-    for (id, old) in prompts::stage1::ALL {
+    let older = prompts::stage1::ALL.into_iter().chain([("coordinator", prompts::stage2::COORDINATOR)]);
+    for (id, old) in older {
         if let (Some(role), Some(now)) = (roles.roles.iter_mut().find(|r| r.id == id), shipped(id))
             && role.prompt == old
             && old != now.prompt
@@ -396,6 +397,26 @@ mod tests {
         let coordinator = &roles.get(COORDINATOR).unwrap().prompt;
         assert!(coordinator.contains("--role <id> --model <the model chosen>"));
         assert!(coordinator.contains("no agent files"));
+    }
+
+    #[test]
+    fn the_stage2_coordinator_gets_the_first_run_step_and_an_edited_one_is_kept() {
+        let mut roles = Roles::default();
+        prompts::stage2::COORDINATOR.clone_into(&mut roles.get_mut(COORDINATOR).unwrap().prompt);
+        assert!(upgrade_prompts(&mut roles));
+        let now = &roles.get(COORDINATOR).unwrap().prompt;
+        assert_eq!(now, shipped(COORDINATOR).unwrap().prompt);
+        assert!(now.contains("On the first run in a project"), "{now}");
+        assert!(now.contains("set-models"), "{now}");
+
+        // Already current: nothing to save.
+        assert!(!upgrade_prompts(&mut roles));
+        assert!(!upgrade_prompts(&mut Roles::default()), "a fresh install");
+
+        let edited = format!("{}\n- My own rule.", prompts::stage2::COORDINATOR);
+        roles.get_mut(COORDINATOR).unwrap().prompt.clone_from(&edited);
+        assert!(!upgrade_prompts(&mut roles));
+        assert_eq!(roles.get(COORDINATOR).unwrap().prompt, edited);
     }
 
     #[test]

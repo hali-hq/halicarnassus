@@ -3,6 +3,8 @@
 One line per closed day, newest first. Open the day file for detail. How these files are
 kept is described in `AGENTS.md`.
 
+- [2026-12-20](2026-12-20.md): Orchestrator stage 3, the Run section on phones (#711); stage
+  4, shared project notes with approval (#712).
 - [2026-12-19](2026-12-19.md): Orchestrator (#709–#713): roles and model choice by allowance,
   the run pane and Orchestrate toggle, a run on a paired computer; how to pair two test
   instances; Roles prompt box fix; a message never folds the turn it answers.

@@ -1484,8 +1484,7 @@ pub(crate) fn ask_role(role: &str, prompt_only: bool, cx: &mut App) -> Result<Ro
 }
 
 /// Why a role can't be had here: the Orchestrator plugin is off.
-pub(crate) const PLUGIN_OFF: &str =
-    "Roles need the Orchestrator plugin (hal.orchestrator), which isn't on. Turn it on in \
+pub(crate) const PLUGIN_OFF: &str = "Roles need the Orchestrator plugin (hal.orchestrator), which isn't on. Turn it on in \
      Settings → Plugins.";
 
 /// Call the orchestrator plugin, which must be on.

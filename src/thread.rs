@@ -5227,6 +5227,7 @@ impl Thread {
         let claude_dir = host_records_folder(&provider, agent::plugins::prepares(&provider))
             .then(|| self.claude_dir(cx));
         let drawing_note = crate::instance::drawing_note(&provider, cx);
+        let capabilities = crate::instance::capabilities_note(cx);
         self.resume_prepared = None;
         let skills = self.take_prepared_skills(&provider);
         let dirs = std::mem::take(&mut self.extra_dirs);
@@ -5249,6 +5250,7 @@ impl Thread {
             append_system_prompt: Some(
                 std::iter::once(crate::instance::prompt())
                     .chain(drawing_note)
+                    .chain(std::iter::once(capabilities))
                     .chain(self.worker_prompt())
                     .chain(
                         self.plugin_source
