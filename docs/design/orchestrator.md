@@ -392,6 +392,10 @@ found a problem.
   run's project selected (a `project` property that Settings passes on to the page). The Roles
   page of a paired computer lists that computer's projects.
 
+Built and merged on 2026-12-21 (9e6d39b1d), 595 production lines against the 470 guessed (the
+user accepted the size). Checked on a test instance with two projects; not checked with a
+paired computer or on Windows.
+
 ## Design challenge outcome (2026-12-19)
 
 A GPT Astra thread challenged the design at f59ad4ebd: seven must-fix and five should-fix
