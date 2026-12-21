@@ -351,6 +351,9 @@ pub enum Icon {
     Monitor,
     /// A key: a stored secret.
     Key,
+    /// A conductor (the ring) and the players in two arcs before them: the
+    /// orchestrator.
+    Orchestra,
 }
 
 impl Icon {
@@ -421,6 +424,7 @@ impl Icon {
             Icon::Image => "image",
             Icon::Monitor => "monitor",
             Icon::Key => "key",
+            Icon::Orchestra => "orchestra",
         }
     }
 
@@ -517,6 +521,10 @@ impl Icon {
             }
             Icon::Grip => {
                 r#"<path d="M9 6h.01M15 6h.01M9 12h.01M15 12h.01M9 18h.01M15 18h.01" stroke-width="3"/>"#
+            }
+            // Dots as wide as the grip's, so they stay apart at 12 px.
+            Icon::Orchestra => {
+                r#"<circle cx="12" cy="17.5" r="2.5"/><path d="M6.5 13h.01M12 10.5h.01M17.5 13h.01M3.5 7.5h.01M8.5 4.5h.01M15.5 4.5h.01M20.5 7.5h.01" stroke-width="3"/>"#
             }
             Icon::Code => r#"<path d="M8 7l-5 5 5 5M16 7l5 5-5 5M14 4l-4 16"/>"#,
             Icon::Archive => {
@@ -677,7 +685,7 @@ pub fn check_plugin_icon(name: &str, svg: &str) -> Result<(), String> {
 }
 
 impl Icon {
-    const ALL: [Icon; 65] = [
+    const ALL: [Icon; 66] = [
         Icon::Plus,
         Icon::ArrowUp,
         Icon::Stop,
@@ -743,6 +751,7 @@ impl Icon {
         Icon::Image,
         Icon::Monitor,
         Icon::Key,
+        Icon::Orchestra,
     ];
 }
 
@@ -878,6 +887,17 @@ mod tests {
         let bad_path =
             r#"<svg xmlns="http://www.w3.org/2000/svg"><path d="oops" stroke="black"/></svg>"#;
         assert_eq!(refused(bad_path), "The SVG draws nothing.");
+    }
+
+    #[test]
+    fn every_icon_is_found_by_its_name_and_draws() {
+        for icon in Icon::ALL {
+            assert_eq!(Icon::from_name(icon.name()), Some(icon));
+            let bytes = Assets.load(icon.path().as_ref()).expect("asset load").expect("svg");
+            let svg = std::str::from_utf8(&bytes).expect("utf-8 svg");
+            assert_eq!(check_plugin_icon(icon.name(), svg), Ok(()), "{}", icon.name());
+        }
+        assert_eq!(Icon::from_name("orchestra"), Some(Icon::Orchestra));
     }
 
     #[test]

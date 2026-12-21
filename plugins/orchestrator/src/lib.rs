@@ -37,8 +37,8 @@ const ID: &str = "hal.orchestrator";
 /// The Settings section's panel.
 const SETTINGS: &str = "roles";
 
-/// The run's icon: stages in rows (Agents has the robot).
-const ICON: &str = "rows";
+/// The run's icon: a conductor and the players (Agents has the robot).
+const ICON: &str = "orchestra";
 /// The conversation's drawer, where the run pane is a section.
 const DRAWER: &str = "hal.conversation/drawer";
 /// A reading older than this is asked for again at a checkpoint.

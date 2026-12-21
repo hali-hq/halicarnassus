@@ -4433,11 +4433,13 @@ fn orchestrate_chip(thread: &str, on: bool, icon_only: bool) -> El {
         "Orchestrate: start this thread as the coordinator, with the role's model and prompt \
          (Settings → Roles)."
     };
-    let chip = ui::menu_trigger(if icon_only { String::new() } else { "Orchestrate".to_owned() })
-        .icon("rows")
+    // On is the open look (a filled background), not `bordered`: that one has
+    // a border, more padding and larger text, so the chip grew when clicked.
+    ui::menu_trigger(if icon_only { String::new() } else { "Orchestrate".to_owned() })
+        .icon("orchestra")
         .color(if on { "accent" } else { "text-muted" })
-        .chevron(false);
-    if on { chip.bordered() } else { chip }
+        .chevron(false)
+        .open(on)
         .tooltip(tip)
         .on_click(action("orchestrate", thread))
         .into_el()
@@ -4661,6 +4663,35 @@ mod tests {
         assert_eq!(absolute("/p", "src/a.rs"), "/p/src/a.rs");
         assert_eq!(absolute("C:/p", r"src\a.rs"), "C:/p/src/a.rs");
         assert_eq!(absolute("C:/p", "D:/x"), "D:/x");
+    }
+
+    #[test]
+    fn the_orchestrate_chip_keeps_its_size_when_on() {
+        // Everything but the colors, node by node: padding, gap, text and icon size.
+        let layout = |on: bool, icon_only: bool| -> Vec<String> {
+            orchestrate_chip("t1", on, icon_only)
+                .into_nodes()
+                .into_iter()
+                .map(|node| {
+                    let kept = node.style.iter().map(|s| format!("{s:?}"));
+                    let kept = kept.filter(|s| {
+                        !s.starts_with("Style::Bg(") && !s.starts_with("Style::TextColor(")
+                    });
+                    format!("{:?} {:?}", node.kind, kept.collect::<Vec<_>>())
+                })
+                .collect()
+        };
+        for icon_only in [false, true] {
+            assert_eq!(layout(true, icon_only), layout(false, icon_only), "icon only: {icon_only}");
+        }
+        // The root is the last node; its hover style has a background either way.
+        let root = |on: bool| orchestrate_chip("t1", on, false).into_nodes().pop().expect("root");
+        let has_bg = |on: bool| root(on).style.iter().any(|s| matches!(s, Style::Bg(_)));
+        assert!(has_bg(true), "on has a background");
+        assert!(!has_bg(false), "off has none");
+        let on = format!("{:?}", root(true).style);
+        assert!(on.contains("accent"), "on is in the accent color: {on}");
+        assert!(!on.contains("Border"), "no border: it would add a pixel each side");
     }
 
     use super::*;
