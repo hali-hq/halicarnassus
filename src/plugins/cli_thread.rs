@@ -998,21 +998,7 @@ async fn new(
         Some(Err(err)) => return fail(err),
         None => cwd.to_path_buf(),
     };
-    // A role, asked about before anything else is checked: what it gives
-    // goes through the same checks as what was typed.
     opts.model = opts.model.take().filter(|m| !m.trim().is_empty());
-    let role = match opts.role.take() {
-        Some(role) => {
-            let answer = cx
-                .update(|cx| ask_role(&role, opts.model.is_some(), cx))
-                .and_then(|answer| answer.apply(opts).map(|()| answer));
-            match answer {
-                Ok(answer) => Some(answer),
-                Err(err) => return fail(err),
-            }
-        }
-        None => None,
-    };
     let worktree = opts.worktree.take();
     let given = (opts.instructions.take(), opts.instructions_file.take());
     // The folder and the instructions file are on the disk: not on the main
@@ -1029,6 +1015,16 @@ async fn new(
         // the main thread stays in memory (as `models` does).
         let project = app_state::project_folder_for(dir.clone(), &projects);
         let _ = crate::settings::project_settings(&project);
+        // Where it goes, checked once, and the project it's filed under,
+        // whose roles it takes.
+        let place = match worktree {
+            Some(name) => Where::Worktree(crate::git::new_worktree(&dir, &name)?),
+            None => Where::Folder(app_state::place(dir, &projects)),
+        };
+        let role_project = match &place {
+            Where::Worktree(w) => app_state::role_project(None, Some(w.main.clone()), &projects),
+            Where::Folder(placed) => app_state::role_project(Some(placed), None, &projects),
+        };
         let instructions = match given {
             (Some(_), Some(_)) => {
                 return Err("Give --instructions or --instructions-file, not both.".to_owned());
@@ -1043,11 +1039,25 @@ async fn new(
             },
             (None, None) => None,
         };
-        Ok((dir, instructions, project))
+        Ok((instructions, project, place, role_project))
     });
-    let (dir, instructions, project) = match read.await {
+    let (instructions, project, place, role_project) = match read.await {
         Ok(read) => read,
         Err(err) => return fail(err),
+    };
+    // A role, asked about before anything else is checked: what it gives
+    // goes through the same checks as what was typed.
+    let role = match opts.role.take() {
+        Some(role) => {
+            let answer = cx
+                .update(|cx| ask_role(&role, opts.model.is_some(), role_project.as_deref(), cx))
+                .and_then(|answer| answer.apply(opts).map(|()| answer));
+            match answer {
+                Ok(answer) => Some(answer),
+                Err(err) => return fail(err),
+            }
+        }
+        None => None,
     };
     let instructions = match &role {
         Some(role) => role.instructions(instructions),
@@ -1180,31 +1190,9 @@ async fn new(
     } else if let Err(err) = cx.update(|cx| super::cli::check_target(&show, cx)) {
         return fail(err);
     }
-    // Where it goes, worked out off the main thread.
-    let worktree = match worktree {
-        Some(name) => {
-            let from = dir.clone();
-            let checked = cx
-                .background_executor()
-                .spawn(async move { crate::git::new_worktree(&from, &name) });
-            match checked.await {
-                Ok(worktree) => Where::Worktree(worktree),
-                Err(err) => return fail(err),
-            }
-        }
-        None => {
-            let (from, projects) =
-                (dir.clone(), cx.update(|cx| app_state::get(cx).read(cx).project_paths()));
-            Where::Folder(
-                cx.background_executor()
-                    .spawn(async move { app_state::place(from, &projects) })
-                    .await,
-            )
-        }
-    };
     let thread = cx.update(|cx| {
         let state = app_state::get(cx);
-        let thread = match worktree {
+        let thread = match place {
             Where::Worktree(worktree) => {
                 state.update(cx, |state, cx| state.start_in_worktree(worktree, None, setup, cx))?
             }
@@ -1416,7 +1404,8 @@ pub(crate) fn start_with_role(
         )?),
         false => None,
     };
-    let answer = ask_role(role, false, cx)?;
+    let project = app_state::get(cx).read(cx).project_of(&thread);
+    let answer = ask_role(role, false, project.as_deref(), cx)?;
     thread.update(cx, |t, cx| {
         if let Some(model) = &answer.model {
             t.set_model_and_account(model.clone(), answer.account.clone(), cx)?;
@@ -1473,11 +1462,21 @@ fn call_composer(method: &str, args: &[String], cx: &mut App) -> Result<String, 
 }
 
 /// `--role <role>`: what the orchestrator plugin gives a new thread with it
-/// now; `prompt_only` when the model was given.
-pub(crate) fn ask_role(role: &str, prompt_only: bool, cx: &mut App) -> Result<RoleAnswer, String> {
+/// now, from the roles of `project` (the one the thread is filed under;
+/// `None`: the computer's); `prompt_only` when the model was given.
+pub(crate) fn ask_role(
+    role: &str,
+    prompt_only: bool,
+    project: Option<&Path>,
+    cx: &mut App,
+) -> Result<RoleAnswer, String> {
     let mut args = vec![role.to_owned()];
     if prompt_only {
         args.push("--prompt-only".to_owned());
+    }
+    // As plugins see project folders (`host::projects`).
+    if let Some(project) = project {
+        args.extend(["--project".to_owned(), super::paths::PluginPath::plugin_path(project)]);
     }
     let answer = call_orchestrator("resolve", &args, cx)?;
     serde_json::from_str(&answer).map_err(|e| format!("The Orchestrator plugin's answer: {e}"))
@@ -2027,6 +2026,7 @@ enum Where {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::plugins::paths::PluginPath as _;
 
     fn args(s: &str) -> Vec<String> {
         s.split_whitespace().map(str::to_owned).collect()
@@ -2059,6 +2059,73 @@ pub(crate) mod tests {
             }),
             server: SERVER.into(),
         }
+    }
+
+    /// A git repository at `repo` with one commit, and its folder `sub`.
+    pub(crate) fn repo_with_sub(repo: &Path) {
+        std::fs::create_dir_all(repo.join("sub")).unwrap();
+        for git in [
+            &["init", "-q"][..],
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "x",
+            ],
+        ] {
+            let ok =
+                std::process::Command::new("git").args(git).current_dir(repo).status().unwrap();
+            assert!(ok.success());
+        }
+    }
+
+    /// With /repo and /repo/sub both open, a named worktree started from
+    /// /repo/sub is filed under /repo, so its role comes from /repo's
+    /// roles; a thread in /repo/sub itself takes /repo/sub's.
+    #[test]
+    fn a_named_worktree_takes_the_roles_of_its_main_checkouts_project() {
+        let app = crate::plugins::registry::tests::bare_app();
+        let base = setting_up(&app);
+        repo_with_sub(&base.join("repo"));
+        let repo = dunce::canonicalize(base.join("repo")).unwrap();
+        let sub = repo.join("sub");
+        app.update(|cx| {
+            app_state::get(cx).update(cx, |s, cx| {
+                s.add_project_now(repo.clone(), cx);
+                s.add_project_now(sub.clone(), cx);
+            });
+        });
+        let calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::<Vec<String>>::new()));
+        let seen = calls.clone();
+        FAKE_ORCHESTRATOR.set(Some(Box::new(move |method, args| {
+            if method == "resolve" {
+                seen.borrow_mut().push(args.to_vec());
+            }
+            Ok(r#"{"role":"builder","title":"Builder","prompt":"Build it.","model":null,
+                "effort":null,"account":null,"reason":"it lists no models"}"#
+                .to_owned())
+        })));
+        let new = |extra: &str| {
+            run_in(
+                &app,
+                &format!("new --cwd {} {extra} --role builder", sub.display()),
+                &remote(true),
+            )
+        };
+        let (ok, out) = new("--worktree w1");
+        assert!(ok, "{out}");
+        let (ok, out) = new("");
+        assert!(ok, "{out}");
+        FAKE_ORCHESTRATOR.set(None);
+        let calls = calls.borrow();
+        assert_eq!(calls[0], ["builder", "--project", &repo.plugin_path()]);
+        assert_eq!(calls[1], ["builder", "--project", &sub.plugin_path()]);
+        std::fs::remove_dir_all(&base).ok();
     }
 
     /// `hal thread <args>` run for `caller` in a bare app, to the end.
@@ -2385,6 +2452,9 @@ pub(crate) mod tests {
         FAKE_ORCHESTRATOR.set(None);
         assert!(!ok && out.contains("didn't go out"), "{out}");
         let calls = calls.borrow();
+        // The role from the roles of the project it's filed under.
+        let project = dunce::canonicalize(&dir).unwrap().plugin_path();
+        assert_eq!(calls[0], ("resolve".to_owned(), args(&format!("builder --project {project}"))));
         let (method, args) = calls.last().expect("recorded");
         assert_eq!(method, "record", "{out}");
         let id = app.update(|cx| worker(cx).read(cx).id.clone());
@@ -2639,7 +2709,9 @@ pub(crate) mod tests {
         assert_eq!(instructions.as_deref(), Some("Mine.\n\nCoordinate."));
         assert!(sent, "the message went out");
         let calls = calls.borrow();
-        assert_eq!(calls[0], ("resolve".to_owned(), vec!["coordinator".to_owned()]));
+        let project = app.update(|cx| app_state::get(cx).read(cx).project_of(&thread)).unwrap();
+        let project = project.plugin_path();
+        assert_eq!(calls[0].1, ["coordinator", "--project", &project], "its project's roles");
         let (method, args) = &calls[1];
         assert_eq!((method.as_str(), args[0].as_str()), ("record", id.as_str()));
         assert!(args[1].contains("\"role\":\"coordinator\""), "{}", args[1]);

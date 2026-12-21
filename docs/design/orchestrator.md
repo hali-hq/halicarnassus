@@ -343,6 +343,55 @@ window (`docs/agents/testing.md`, "Two paired test instances"). Not tried: typin
 focused input of a remote view after a change through `hal` (only its unit test), and an
 allowance alert sent on a computer without a window (the existing paths, read in the code).
 
+### Roles for each project (stage 6, #720)
+
+Decided with the user on 2026-12-21, then challenged (read only) and changed where the challenge
+found a problem.
+
+- **A whole list per project.** A project with no list of its own uses the computer's list. The
+  first change for a project copies the computer's list (its roles and `filled`), applies the
+  change to the copy, and keeps the copy only if the change is valid. "Use the roles of this
+  computer" removes the project's list. A later change to the computer's list does not reach a
+  project that has its own. Single roles that follow the computer are not in scope.
+- **Saved format.** `roles` stays the computer's list, with floor and warn. A project with its
+  own list has one more kv value, `roles:<project folder>`, holding `{"roles": [Role…],
+  "filled": [id…]}`: no floor or warn. The folder is the project's folder as `host::projects`
+  gives it (the key the notes use). There is no index: a project's list is read on its first
+  lookup, and hits and misses are remembered. A value whose `roles` is not an array (for
+  example `{"roles":false}`) or that does not parse is kept once under
+  `roles-unreadable:<folder>`, and the project uses the computer's list. An older version
+  ignores the new keys. A project whose folder moves loses its list, as its notes do.
+- **Shipped prompts and default models** go to every list: a project's list is upgraded when it
+  is read, and `fill_defaults` runs on it when it is used.
+- **The two allowance levels stay with the computer.** `set-floor` and `set-warn` always change
+  the computer's values, also from a thread in a project, and never make a project's copy; with
+  `--project` they are refused. Every list, the alerts included, reads the computer's values.
+- **Which list a method uses.** The role methods of `hal call orchestrator` (`roles`/`list`,
+  `role`, the edit methods and the new `use-computer-roles`) use the project of the calling
+  thread (`notes::project_of`). `--computer` means the computer's list; `--project <folder>`
+  names a project and takes only a folder that `host::projects` lists. No thread, or a thread
+  in no project, means the computer's list. Each answer names the list it read or changed.
+- **`--on <computer>`** has no calling thread there: it means that computer's list, unless
+  `--project` names a folder there. The option goes through the forwarding that is there, with
+  no guard for an older version on the other computer (the user's decision: no other computer
+  runs an older orchestrator). The text after `--` is passed on as it is, and the text after a
+  lost connection names the project to read back.
+- **`resolve`** takes `--project <folder>` (with `--prompt-only` or without) from the host,
+  which may name a project that is about to be added. The host names the project it files the
+  thread under, so it works the project out before it asks: a named worktree goes to its main
+  checkout's project, a folder to `place(..).project()`, a thread that exists (the composer's
+  Orchestrate) to `AppState::project_of`. A scratch folder and a thread with no project resolve
+  from the computer's list. On another computer the resolve still comes before the uploads.
+- **The Run section and the alerts** use the list of the coordinator's project.
+- **Settings → Roles** has a selector at the top: "This computer" and each project. Each view
+  keeps its own state (the list shown, the selected role, the open menu, the confirmations) and
+  its own inputs, which are filled again when the list shown changes. A project with no list
+  shows the computer's roles and says that a change gives it its own list. A project with its
+  own list has "Use the roles of this computer", which asks once more. The allowance levels
+  show only for "This computer". The "Roles…" button of a Run section opens Settings with the
+  run's project selected (a `project` property that Settings passes on to the page). The Roles
+  page of a paired computer lists that computer's projects.
+
 ## Design challenge outcome (2026-12-19)
 
 A GPT Astra thread challenged the design at f59ad4ebd: seven must-fix and five should-fix
@@ -404,3 +453,8 @@ stage on 2026-12-19. The role on `NewThread` with
 its gate, retry, the resolve before the thread is made and the kept draft about 300; "Show the
 run", the mounts for a thread without a project and the Roles inputs about 130; the role
 methods about 200; forwarding about 60; fixes from the trial about 100.
+
+Stage 6 (roles for each project, #720): about 470 lines after its challenge, approved by the
+user on 2026-12-21. The store and the lookup, the methods and their scope, the host's resolve
+after the project is known, the Run section and the alerts, and the Roles page with its state
+for each view.

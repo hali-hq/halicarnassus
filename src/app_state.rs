@@ -3640,6 +3640,23 @@ pub fn place(path: PathBuf, projects: &[PathBuf]) -> Placed {
     Placed { folder, project }
 }
 
+/// The project a new thread is filed under, for its role (`hal call
+/// orchestrator resolve --project`): in a new worktree of the repository
+/// whose main checkout is `worktree_main`, that checkout's project (as
+/// [`AppState::start_in_worktree`] files it); else `placed`'s. `None` in
+/// the scratch root. Reads the disk: not on the main thread.
+pub fn role_project(
+    placed: Option<&Placed>,
+    worktree_main: Option<PathBuf>,
+    projects: &[PathBuf],
+) -> Option<PathBuf> {
+    let project = match worktree_main {
+        Some(main) => project_folder_for(main, projects),
+        None => placed?.project.clone(),
+    };
+    (!crate::scratch::is_inside(&project)).then_some(project)
+}
+
 /// The folder of the project a new thread in `path` goes to, among
 /// `projects` ([`AppState::project_paths`]), known or about to be added.
 /// Reads the disk: not on the main thread.
@@ -4310,6 +4327,31 @@ mod tests {
         assert!(worktree_project_candidates(&main.join("sub")).is_empty());
         assert!(same_path(&main, &main_c));
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// The project a role comes from is the one the thread is filed under:
+    /// with /repo and /repo/sub both open, a named worktree started from
+    /// /repo/sub goes to /repo, a thread in /repo/sub to /repo/sub, a new
+    /// folder to the project it makes, the scratch root to none.
+    #[test]
+    fn a_role_comes_from_the_project_the_thread_is_filed_under() {
+        let tmp = std::env::temp_dir().join(format!("hal-role-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(tmp.join("repo/sub")).unwrap();
+        std::fs::create_dir_all(tmp.join("other")).unwrap();
+        git(&tmp.join("repo"), &["init", "-q"]);
+        let tmp = dunce::canonicalize(&tmp).unwrap();
+        let (main, sub, other) = (tmp.join("repo"), tmp.join("repo/sub"), tmp.join("other"));
+        let projects = [main.clone(), sub.clone()];
+        let placed = place(sub.clone(), &projects);
+        assert_eq!(role_project(Some(&placed), None, &projects), Some(sub.clone()));
+        let worktree_main = crate::git::checkout(&sub).and_then(|c| c.main);
+        assert_eq!(worktree_main.as_deref(), Some(main.as_path()));
+        assert_eq!(role_project(Some(&placed), worktree_main, &projects), Some(main));
+        let placed = place(other.clone(), &projects);
+        assert_eq!(role_project(Some(&placed), None, &projects), Some(other));
+        let scratch = place(crate::scratch::root().join(crate::scratch::new_id()), &projects);
+        assert_eq!(role_project(Some(&scratch), None, &projects), None);
+        drop(std::fs::remove_dir_all(&tmp));
     }
 
     #[test]

@@ -135,10 +135,48 @@ fn a_role_with_no_models_keeps_the_drafts_model_and_records_the_thread() {
         t.read(cx).instructions.clone()
     });
     assert_eq!(instructions.as_deref(), Some("Coordinate."));
-    assert_eq!(calls[0], ("resolve".to_owned(), vec!["coordinator".to_owned()]));
+    // From the roles of the project the thread is filed under.
+    let project = crate::plugins::paths::PluginPath::plugin_path(
+        dunce::canonicalize(&setup.project.0).unwrap().as_path(),
+    );
+    assert_eq!(calls[0].1, ["coordinator", "--project", &project]);
     let (method, args) = &calls[1];
     assert_eq!((method.as_str(), args[0].as_str()), ("record", thread.as_str()));
     assert!(args[1].contains(r#""role":"coordinator""#), "{}", args[1]);
+}
+
+/// A start with no project resolves from the computer's roles; a named
+/// worktree started from a nested project's folder resolves from the
+/// project of its main checkout, which it's filed under.
+#[test]
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "a false positive: the setup (its pairing) and the spy outlive the requests"
+)]
+fn the_role_comes_from_the_project_the_thread_is_filed_under() {
+    use crate::plugins::paths::PluginPath as _;
+    let setup = Setup::new();
+    let spied = fake(Ok(NO_MODELS));
+    let projectless = |n: &mut proto::NewThread| {
+        n.projectless = true;
+        n.cwd.clear();
+    };
+    // Refused afterwards: this connection didn't ask for that.
+    assert!(setup.ask(NEW, setup.new_thread(projectless)).is_err());
+    crate::plugins::cli_thread::tests::repo_with_sub(&setup.project.0);
+    let repo = dunce::canonicalize(&setup.project.0).unwrap();
+    let sub = repo.join("sub");
+    setup.app.update(|cx| setup.state.update(cx, |s, cx| s.add_project_now(sub.clone(), cx)));
+    let in_worktree = |n: &mut proto::NewThread| {
+        n.cwd = sub.display().to_string();
+        n.worktree = Some("w1".into());
+    };
+    let reply = setup.ask(NEW, setup.new_thread(in_worktree));
+    FAKE_ORCHESTRATOR.set(None);
+    assert!(reply.is_ok(), "{reply:?}");
+    let calls = spied.take();
+    assert_eq!(calls[0], ("resolve".to_owned(), vec!["coordinator".to_owned()]));
+    assert_eq!(calls[1].1, ["coordinator", "--project", &repo.plugin_path()]);
 }
 
 /// A role it can't give (none of its models usable here, the plugin off,
@@ -149,7 +187,7 @@ fn a_role_that_cant_be_given_starts_nothing() {
     let setup = Setup::new();
     let before = setup.thread_count();
     fake(Err("No model of role “Coordinator” can be used now:\n- 1st, Opus 5.5: signed out"));
-    let err = setup.ask(NEW, setup.new_thread(|n| n.new_worktree = true)).unwrap_err();
+    let err = setup.ask(NEW, setup.new_thread(|_| {})).unwrap_err();
     assert!(err.contains("can be used now") && err.contains("signed out"), "{err}");
     FAKE_ORCHESTRATOR.set(None);
     let err = setup.ask(NEW, setup.new_thread(|_| {})).unwrap_err();

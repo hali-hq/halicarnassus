@@ -48,7 +48,11 @@ const LOOK_AGAIN_MS: u32 = 45_000;
 
 #[derive(Default)]
 pub struct Orchestrator {
+    /// The computer's roles, with the two thresholds every list uses.
     roles: Roles,
+    /// Projects' own roles by folder, as read on first use (`None`: it
+    /// has none, and uses the computer's).
+    projects: HashMap<String, Option<Roles>>,
     ui: ui::Ui,
     /// Coordinators with an alert held until they stop asking the user.
     held: HashSet<String>,
@@ -63,8 +67,9 @@ pub struct Orchestrator {
 
 impl Orchestrator {
     /// What the app knows now. Shipped roles get their default models the
-    /// first time the catalog has them.
-    fn world(&mut self) -> World {
+    /// first time the catalog has them, in the computer's list and in
+    /// `project`'s own.
+    fn world(&mut self, project: Option<&str>) -> World {
         let sources = channels::published(allowance::CHANNEL, None)
             .into_iter()
             .filter_map(|v| Emitted::decode(&v.plugin, &v.key, &v.value))
@@ -77,10 +82,80 @@ impl Orchestrator {
             sources,
             now: host::now(),
         };
-        if resolve::fill_defaults(&mut self.roles, &world) {
+        self.fill(project, &world);
+        world
+    }
+
+    /// Give shipped roles their default models from `world`'s catalog, in
+    /// the computer's list and in `project`'s own.
+    fn fill(&mut self, project: Option<&str>, world: &World) {
+        if resolve::fill_defaults(&mut self.roles, world) {
             store::save(&self.roles);
         }
-        world
+        if let Some(project) = project
+            && self.has_own(project)
+            && let Some(Some(own)) = self.projects.get_mut(project)
+            && resolve::fill_defaults(own, world)
+        {
+            store::save_project(project, Some(own));
+        }
+    }
+
+    /// Whether `project` has roles of its own (read on first use).
+    fn has_own(&mut self, project: &str) -> bool {
+        if !self.projects.contains_key(project) {
+            self.projects.insert(project.to_owned(), store::load_project(project));
+        }
+        matches!(self.projects.get(project), Some(Some(_)))
+    }
+
+    /// The roles `project` uses (`None`: the computer's): its own, else
+    /// the computer's. The thresholds are always the computer's.
+    fn list(&mut self, project: Option<&str>) -> &mut Roles {
+        let (floor, warn) = (self.roles.floor, self.roles.warn);
+        if let Some(project) = project
+            && self.has_own(project)
+            && let Some(Some(own)) = self.projects.get_mut(project)
+        {
+            (own.floor, own.warn) = (floor, warn);
+            return own;
+        }
+        &mut self.roles
+    }
+
+    /// Keep `roles` as `project`'s own (`None`: as the computer's).
+    fn keep(&mut self, project: Option<&str>, roles: Roles) {
+        match project {
+            Some(project) => {
+                store::save_project(project, Some(&roles));
+                self.projects.insert(project.to_owned(), Some(roles));
+            }
+            None => {
+                self.roles = roles;
+                store::save(&self.roles);
+            }
+        }
+    }
+
+    /// Pages that show `project`'s roles (`None`: the computer's, and
+    /// those of every project that uses them), but `except`'s, fill their
+    /// inputs again at their next draw.
+    fn refill_pages(&mut self, project: Option<&str>, except: Option<u64>) {
+        let projects = &self.projects;
+        let inherits = |f: &str| !matches!(projects.get(f), Some(Some(_)));
+        self.ui.refill_where(except, |s| {
+            s == project || (project.is_none() && s.is_some_and(inherits))
+        });
+    }
+
+    /// `project` goes back to the computer's roles. Whether it had its own.
+    fn drop_own(&mut self, project: &str) -> bool {
+        if !self.has_own(project) {
+            return false;
+        }
+        store::save_project(project, None);
+        self.projects.insert(project.to_owned(), None);
+        true
     }
 
     /// The coordinator of the run `thread` is in: itself or the nearest
@@ -150,8 +225,11 @@ impl Orchestrator {
                 }
             })
             .collect();
-        let world = self.world();
-        match alerts::plan(coordinator, &members, &world, &self.roles, store::warned) {
+        // The roles of the coordinator's project.
+        let project = notes::project_of(coordinator);
+        let world = self.world(project.as_deref());
+        let roles = self.list(project.as_deref());
+        match alerts::plan(coordinator, &members, &world, roles, store::warned) {
             alerts::Plan::Nothing => {
                 self.held.remove(coordinator);
             }
@@ -236,7 +314,7 @@ impl Plugin for Orchestrator {
 
     fn init(&mut self, _previous: Option<String>) {
         self.roles = store::load();
-        self.world();
+        self.world(None);
         // The approved notes again: channel values don't outlive a run.
         self.notes = notes::load();
         self.notes_ui.errors =
@@ -266,10 +344,11 @@ impl Plugin for Orchestrator {
             &[
                 interests::Interest::all(interests::Topic::Models),
                 interests::Interest::channels([allowance::CHANNEL, hal_sdk::accounts::CHANNEL]),
+                // The project list, for the selector: no thread's own changes.
+                interests::Interest::threads(Topic::Threads, std::iter::empty::<&str>()),
             ],
         );
-        let world = self.world();
-        ui::render(self, &world, view)
+        ui::render(self, view)
     }
 
     fn handle(&mut self, view: Option<&ViewInfo>, event: UiEvent) {
@@ -282,8 +361,13 @@ impl Plugin for Orchestrator {
                 host::unarchive_thread(thread);
                 host::open(&Ref::thread(thread.to_owned()).as_string(), Placement::Auto);
             }
-            UiEvent::Action(a) if a.starts_with("roles:") => {
-                open_settings(Some(&format!("{ID}/{SETTINGS}")));
+            // The Run section's Roles…: the page shows the run's project.
+            UiEvent::Action(a) if let Some(project) = a.strip_prefix("roles:") => {
+                let section = format!("{ID}/{SETTINGS}");
+                host::open_modal(
+                    hal_sdk::SETTINGS,
+                    &props(&[("section", &section), ("project", project)]),
+                );
             }
             UiEvent::Action(a) if notes_pane::act(self, view.map_or(0, |v| v.id), a) => {}
             UiEvent::InputChanged(s) if s.id.starts_with(notes_pane::INPUT) => {
@@ -390,6 +474,43 @@ mod tests {
             summary: String::new(),
             order: 0,
         }
+    }
+
+    /// A run in project A while Settings shows project B: the run's stages
+    /// come from A's roles (`list` of the coordinator's project, as
+    /// `pane::section` and `check` ask), not from the list on screen.
+    #[test]
+    fn a_run_reads_its_projects_roles_whatever_settings_shows() {
+        let mut p = Orchestrator::default();
+        let mut a = p.roles.clone();
+        a.add("Docs writer");
+        p.keep(Some("/work/a"), a);
+        let mut b = p.roles.clone();
+        b.remove("design-challenger");
+        p.keep(Some("/work/b"), b);
+        ui::handle(&mut p, Some(1), UiEvent::Action("scope:/work/b".into()));
+        let coordinator = run::Member {
+            id: "c".into(),
+            title: "Plan".into(),
+            parent: None,
+            archived: false,
+            record: Some(store::Record { role: "coordinator".into(), ..Default::default() }),
+            status: None,
+            running: false,
+            waits: false,
+            model: String::new(),
+        };
+        let stages = |roles: &Roles| {
+            let run = run::build("c", roles, std::slice::from_ref(&coordinator), |_| String::new());
+            run.stages.into_iter().map(|s| s.title).collect::<Vec<_>>()
+        };
+        let in_a = stages(p.list(Some("/work/a")));
+        assert!(in_a.contains(&"Docs writer".to_owned()), "{in_a:?}");
+        assert!(in_a.contains(&"Design challenger".to_owned()), "{in_a:?}");
+        // The alerts read the same list, with the computer's levels.
+        p.roles.set_thresholds(5, 40).unwrap();
+        let a = p.list(Some("/work/a"));
+        assert_eq!((a.floor, a.warn, a.get("docs-writer").is_some()), (5, 40, true));
     }
 
     /// Another computer's Run section is found by its plugin, whatever the

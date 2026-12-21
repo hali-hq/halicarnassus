@@ -131,6 +131,10 @@ struct Settings {
     selected: usize,
     /// The setting search opened the section at (passed to it as a prop).
     highlight: Option<String>,
+    /// The project Settings was opened for (`project` prop), passed on to
+    /// the section it was opened at (Roles shows that project's roles)
+    /// until another section is picked.
+    project: String,
     /// Settings → Keybindings.
     kb: keys::Keybindings,
     /// Settings → Projects.
@@ -147,6 +151,8 @@ struct Settings {
     computer_highlight: Option<String>,
     /// Why [`COMPUTER`] doesn't show the section it was opened at.
     computer_note: Option<String>,
+    /// [`COMPUTER`]'s `project`, as `project` is.
+    computer_project: String,
     /// What's typed in [`COMPUTER`]'s search box.
     computer_query: String,
 }
@@ -390,6 +396,7 @@ impl Plugin for Settings {
                 self.projects_ui.flush_inputs();
                 arg.clone_into(&mut self.section);
                 self.highlight = None;
+                self.project.clear();
                 if !self.query.is_empty() {
                     self.query.clear();
                     host::set_input_text(SEARCH_INPUT, "");
@@ -400,6 +407,7 @@ impl Plugin for Settings {
                 arg.clone_into(&mut self.computer_section);
                 self.computer_highlight = None;
                 self.computer_note = None;
+                self.computer_project.clear();
                 if !self.computer_query.is_empty() {
                     self.computer_query.clear();
                     host::set_input_text(COMPUTER_SEARCH, "");
@@ -470,6 +478,7 @@ impl Settings {
                 // Opened at one of its settings (say, from a notification).
                 self.highlight = highlighted_setting(view);
             }
+            self.project = prop(view, "project").unwrap_or_default();
             if let Some(project) = initial_project(
                 prop(view, "project"),
                 || workspace::here().or_active_thread().local_project(),
@@ -498,7 +507,7 @@ impl Settings {
         }
         let highlight = self.highlight.clone().unwrap_or_default();
         let Shown { top, title, tabs, body } =
-            Shown::of(&sections, &self.section, &highlight, "section");
+            Shown::of(&sections, &self.section, &highlight, &self.project, "section");
         let nav = sections.top().map(|s| nav_entry(s, top.as_ref() == Some(&s.panel), "section"));
         shell(search, nav, title, tabs, body)
     }
@@ -530,6 +539,7 @@ impl Settings {
                 }
             }
             // Opened for a project (`open_project_settings`): that project.
+            self.computer_project = prop(view, "project").unwrap_or_default();
             if let Some(project) = prop(view, "project").filter(|p| !p.is_empty()) {
                 self.projects_ui.select(project);
             }
@@ -548,8 +558,13 @@ impl Settings {
             return shell(search, nav, "Search".to_owned(), None, results);
         }
         let setting = self.computer_highlight.as_deref().unwrap_or_default();
-        let Shown { top, title, tabs, body } =
-            Shown::of(&sections, &self.computer_section, setting, COMPUTER_SECTION);
+        let Shown { top, title, tabs, body } = Shown::of(
+            &sections,
+            &self.computer_section,
+            setting,
+            &self.computer_project,
+            COMPUTER_SECTION,
+        );
         let on = |s: &SettingsSection| top.as_ref() == Some(&s.panel);
         let nav = sections.top().map(|s| nav_entry(s, on(s), COMPUTER_SECTION));
         // Why it shows another section than asked, above its tabs.
@@ -841,14 +856,21 @@ struct Shown {
 
 impl Shown {
     /// What `sections` shows for `picked`, the section mounted with
-    /// `setting` highlighted; its tabs pick with `action`.
-    fn of(sections: &Sections, picked: &str, setting: &str, action_name: &str) -> Self {
+    /// `setting` highlighted and for `project` (empty: none); its tabs
+    /// pick with `action`.
+    fn of(
+        sections: &Sections,
+        picked: &str,
+        setting: &str,
+        project: &str,
+        action_name: &str,
+    ) -> Self {
         let current = sections.shown(picked);
         let top = current.map(|c| sections.top_of(c));
         let tabs = top.map(|t| sections.tabs(t)).unwrap_or_default();
         let body = match current {
             Some(s) => {
-                let props = props(&[("setting", setting)]);
+                let props = props(&[("setting", setting), ("project", project)]);
                 mount(Ref::panel(s.panel.clone()).as_string(), "section", props)
             }
             None => div()

@@ -4448,21 +4448,17 @@ async fn new_thread(
     // Refused, not dropped: the Mac's default mode may allow more than the
     // phone asked for.
     let mode = new_thread_mode(new.mode)?;
-    // The role first: before the model is checked, the uploads are taken
-    // or the thread or its worktree is made, so one it can't give leaves
-    // nothing behind.
-    let role = match new.role.take() {
-        Some(role) => Some(cx.update(|cx| new_thread_role(&role, &mut new, conn, device, cx))?),
-        None => None,
-    };
-    let role = role.as_ref();
+    // The role before the model is checked, the uploads are taken or the
+    // thread or its worktree is made, so one it can't give leaves nothing
+    // behind; from the roles of the project the thread is filed under.
     if new.projectless {
         projectless_request(&new)?;
         return cx.update(|cx| {
+            let role = new_thread_role(&mut new, None, conn, device, cx)?;
             if !granted(conn, cx).projectless {
                 return Err(NO_PROJECTLESS.to_owned());
             }
-            start_new_thread(&mut new, Place::Projectless, mode, role, conn, device, cx)
+            start_new_thread(&mut new, Place::Projectless, mode, role.as_ref(), conn, device, cx)
         });
     }
     let (cwd, worktree, auto_worktree) = (new.cwd.clone(), new.worktree.clone(), new.new_worktree);
@@ -4473,30 +4469,32 @@ async fn new_thread(
         .await;
     cx.update(|cx| {
         let folder = folder?;
-        start_new_thread(&mut new, Place::Folder(folder), mode, role, conn, device, cx)
+        let role = new_thread_role(&mut new, folder.role_project.as_deref(), conn, device, cx)?;
+        start_new_thread(&mut new, Place::Folder(folder), mode, role.as_ref(), conn, device, cx)
     })
 }
 
 const NO_PROJECTLESS: &str = "This connection didn't ask for conversations with no project.";
 
-/// [`proto::NewThread::role`] `role`, as the Orchestrator plugin gives it
-/// now (as `hal thread new --role` asks it): the new thread takes its
-/// model, effort and account together, or the request's when it lists no
-/// models. An error (the plugin off, no such role, no model of it usable
-/// here) refuses the request with the reasons.
+/// [`proto::NewThread::role`], if any, as the Orchestrator plugin gives it
+/// now from the roles of `project` (as `hal thread new --role` asks it):
+/// the new thread takes its model, effort and account together, or the
+/// request's when it lists no models. An error (the plugin off, no such
+/// role, no model of it usable here) refuses the request with the reasons.
 fn new_thread_role(
-    role: &str,
     new: &mut proto::NewThread,
+    project: Option<&Path>,
     conn: u64,
     device: &str,
     cx: &mut App,
-) -> Result<crate::plugins::cli_thread::RoleAnswer, String> {
+) -> Result<Option<crate::plugins::cli_thread::RoleAnswer>, String> {
+    let Some(role) = new.role.take() else { return Ok(None) };
     allowed(conn, device, cx)?;
     if !granted(conn, cx).roles {
         return Err("This connection didn't ask for roles.".to_owned());
     }
     // Said on the computer that asked: the Settings are this one's.
-    let answer = crate::plugins::cli_thread::ask_role(role, false, cx).map_err(|err| {
+    let answer = crate::plugins::cli_thread::ask_role(&role, false, project, cx).map_err(|err| {
         if err == crate::plugins::cli_thread::PLUGIN_OFF {
             "Roles need the Orchestrator plugin on that computer, which isn't on there. Turn it \
              on in that computer's Settings → Plugins."
@@ -4506,7 +4504,7 @@ fn new_thread_role(
         }
     })?;
     take_role_choice(&answer, new);
-    Ok(answer)
+    Ok(Some(answer))
 }
 
 /// The model, effort and account `new` starts on: the role's, together,
@@ -4545,6 +4543,8 @@ struct ThreadFolder {
     /// Where it starts when not in a named worktree: `auto_main`, else the
     /// folder asked for.
     placed: app_state::Placed,
+    /// The project it is filed under, whose roles it takes.
+    role_project: Option<PathBuf>,
 }
 
 /// Where a new thread in `cwd` starts: any folder of this computer, as the
@@ -4573,7 +4573,9 @@ fn thread_folder(
         None
     };
     let placed = app_state::place(auto_main.clone().unwrap_or(dir), projects);
-    Ok(ThreadFolder { named, auto_main, placed })
+    let main = named.as_ref().and_then(|n| n.as_ref().ok()).map(|n| n.main.clone());
+    let role_project = app_state::role_project(Some(&placed), main, projects);
+    Ok(ThreadFolder { named, auto_main, placed, role_project })
 }
 
 fn start_new_thread(

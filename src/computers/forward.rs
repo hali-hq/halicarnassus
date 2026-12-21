@@ -54,8 +54,9 @@ const VALUE_OPTIONS: &[&str] = &[
 /// The methods of `hal call orchestrator` that `--on` forwards: those that
 /// read or change roles (`roles` and `plugins/orchestrator/src/edit.rs`'s).
 /// Not `status`, `record` or `resolve`, which are about a thread here.
-pub const ROLE_METHODS: [&str; 9] = [
+pub const ROLE_METHODS: [&str; 11] = [
     "roles",
+    "list",
     "role",
     "set-title",
     "set-prompt",
@@ -64,6 +65,7 @@ pub const ROLE_METHODS: [&str; 9] = [
     "remove-role",
     "set-floor",
     "set-warn",
+    "use-computer-roles",
 ];
 
 /// The Orchestrator plugin, whose role methods are forwarded.
@@ -191,6 +193,13 @@ fn plan_call(rest: &[String]) -> Result<Option<Plan>, String> {
     Ok(Some(Plan { on: Some(on), args, ..Plan::default() }))
 }
 
+/// ` --project <folder>` when a role method's `args` name a project
+/// (before `--`), for the text that says how to read its roles again.
+fn project_option(args: &[String]) -> String {
+    let mut it = args.iter().take_while(|a| *a != "--").skip_while(|a| *a != "--project");
+    it.nth(1).map(|folder| format!(" --project {folder}")).unwrap_or_default()
+}
+
 /// Which paired computer `on` names: its id, or a unique prefix of it of
 /// 4 or more characters. Never its name, so saved commands outlive a rename.
 fn find_server(on: &str, cx: &App) -> Result<(String, String), String> {
@@ -241,6 +250,7 @@ async fn send(
     cx: &mut AsyncApp,
 ) -> Result<(bool, String), String> {
     let call = plan.args.first().is_some_and(|c| c == "call");
+    let project = project_option(&plan.args);
     let (name, rx) = cx.update(|cx| {
         let (server, name) = match (&plan.on, &plan.server) {
             (Some(on), named) => {
@@ -299,7 +309,7 @@ async fn send(
         Ok(Err(Error::Disconnected)) if call => Err(format!(
             "The connection to {name} was lost before it answered: the change may or may not \
              have been made there. Read the roles there before you repeat it (`hal call \
-             orchestrator roles --on …`, or `role <role> --on …`)."
+             orchestrator roles --on …{project}`, or `role <role> --on …{project}`)."
         )),
         Ok(Err(Error::Disconnected)) => Err(format!(
             "The connection to {name} was lost before it answered: the command may or may not \
@@ -469,6 +479,16 @@ mod tests {
         assert_eq!(plan(&args("call github-pr issue-list --on")), Ok(None), "its own text");
         let p = planned("call orchestrator roles --on box");
         assert_eq!(p.args, args("call orchestrator roles"));
+        // A project there goes as it is, and is named again after a lost
+        // connection; text after `--` names none.
+        let p = planned("call orchestrator set-models builder --project /work/a --on box");
+        assert_eq!(p.args, args("call orchestrator set-models builder --project /work/a"));
+        assert_eq!(project_option(&p.args), " --project /work/a");
+        assert_eq!(project_option(&args("call orchestrator roles")), "");
+        let text = args("call orchestrator set-prompt builder -- --project /x");
+        assert_eq!(project_option(&text), "");
+        let p = planned("call orchestrator use-computer-roles --project /work/a --on box");
+        assert_eq!(p.args[2], "use-computer-roles");
         for here in ["status Building", "record t {}", "resolve builder", "help"] {
             let err = plan(&args(&format!("call orchestrator {here} --on box"))).unwrap_err();
             assert!(err.contains("only the role methods"), "{here}: {err}");

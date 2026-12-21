@@ -68,8 +68,8 @@ fn subscribe(view: &ViewInfo, ids: &[String]) {
     );
 }
 
-/// `root`'s run as it is now.
-pub fn run_of(p: &Orchestrator, root: &str, view: &ViewInfo) -> Run {
+/// `root`'s run as it is now, its stages from `project`'s roles.
+pub fn run_of(p: &mut Orchestrator, root: &str, project: Option<&str>, view: &ViewInfo) -> Run {
     let family = family_of(root);
     let ids: Vec<String> = family.iter().map(|(id, ..)| id.clone()).collect();
     subscribe(view, &ids);
@@ -105,7 +105,7 @@ pub fn run_of(p: &Orchestrator, root: &str, view: &ViewInfo) -> Run {
         accounts: Accounts::load_all(),
         ..World::default()
     };
-    run::build(root, &p.roles, &members, |r| match &r.model {
+    run::build(root, p.list(project), &members, |r| match &r.model {
         Some(model) => {
             let name = world.model_name(model, false);
             match world.account_name(model, r.account.as_deref()) {
@@ -149,14 +149,15 @@ pub fn summary(view: &ViewInfo) -> El {
 
 /// A view with no thread (another computer's new thread, not started)
 /// has no run either.
-pub fn section(p: &Orchestrator, view: &ViewInfo) -> El {
+pub fn section(p: &mut Orchestrator, view: &ViewInfo) -> El {
     let thread = thread_of(view);
-    let run = thread.as_deref().map(|thread| run_of(p, thread, view));
+    // The project as `host::projects` keys it, which the roles and notes use.
+    let project = thread.as_deref().and_then(notes::project_of).or_else(|| view.project.clone());
+    let run = thread.as_deref().map(|thread| run_of(p, thread, project.as_deref(), view));
     let run = run.filter(|run| {
         !run.stages.is_empty()
             && (run.workers > 0 || thread.as_deref().and_then(store::record).is_some())
     });
-    let project = view.project.clone().or_else(|| thread.as_deref().and_then(notes::project_of));
     let waiting = project.as_deref().map_or(0, |project| p.notes.pending(project));
     if crate::phone::is_touch(view.form_factor) {
         return crate::phone::section(run.as_ref(), waiting);
@@ -208,7 +209,11 @@ fn roles_and(body: Vec<El>, project: Option<&str>, waiting: usize) -> El {
                 .tooltip("The project's notes")
                 .on_click(action("notes", project.unwrap_or_default())),
         )
-        .child(ghost_button("Roles…").tooltip("Settings → Roles").on_click(action("roles", "")));
+        .child(
+            ghost_button("Roles…")
+                .tooltip("Settings → Roles, for this project")
+                .on_click(action("roles", project.unwrap_or_default())),
+        );
     div().size_full().flex_col().child(bar).child(
         div().id(ROWS).flex_1().min_h_0().scroll_y().flex_col().p(10.).gap(8.).children(body),
     )

@@ -1,6 +1,7 @@
-//! Settings → Roles: the role list on the left; the selected role on the
-//! right, with its models in order (and how each stands now), the two
-//! thresholds and its prompt. Every change is saved at once.
+//! Settings → Roles: which roles at the top (this computer's or a
+//! project's); the role list on the left; the selected role on the right,
+//! with its models in order (and how each stands now), the two thresholds
+//! (this computer's) and its prompt. Every change is saved at once.
 
 use std::collections::HashMap;
 
@@ -13,7 +14,7 @@ use hal_sdk::{
 use crate::{
     Orchestrator, cli,
     resolve::{self, World},
-    store::{self, Candidate, Role},
+    store::{self, Candidate, Role, Roles},
 };
 
 const TITLE: &str = "title";
@@ -21,7 +22,7 @@ const PROMPT: &str = "prompt";
 const FLOOR: &str = "floor";
 const WARN: &str = "warn";
 const NEW_ROLE: &str = "new-role";
-/// In `Ui::bad_thresholds`: the floor typed is above the warn level.
+/// In `Page::bad`: the floor typed is above the warn level.
 const ORDER: &str = "order";
 /// The inputs in tab order.
 const TAB_ORDER: [&str; 5] = [NEW_ROLE, TITLE, FLOOR, WARN, PROMPT];
@@ -33,22 +34,32 @@ const ONE_LINE_ROW_FROM: f32 = 760.;
 
 #[derive(Default)]
 pub struct Ui {
-    /// The selected role's id.
-    selected: Option<String>,
-    /// The open menu: `model:<i>`, `effort:<i>`, `account:<i>` or `add`.
-    menu: Option<String>,
-    /// Remove was pressed once for the selected role.
-    confirm_remove: bool,
     /// Each view's page: a new mount (the Settings window opened again,
-    /// or a page on another computer) starts with empty inputs.
+    /// or a page on another computer) starts afresh.
     pages: HashMap<u64, Page>,
 }
 
-/// What one view's page holds apart from the saved roles.
-#[derive(Default)]
+/// What one view's page holds apart from the saved roles. Its inputs are
+/// its own too ([`input_id`]): two pages can show two lists.
+#[derive(Clone, Default)]
 struct Page {
-    /// The role whose text its inputs were filled with, once.
-    role: String,
+    /// The roles shown: `None` this computer's, else a project's folder.
+    scope: Option<String>,
+    /// The `project` property taken (a Run section's Roles…).
+    took: Option<String>,
+    /// The selected role's id.
+    selected: Option<String>,
+    /// The open menu: `scope`, `model:<i>`, `effort:<i>`, `account:<i>` or `add`.
+    menu: Option<String>,
+    /// Remove was pressed once for the selected role.
+    confirm_remove: bool,
+    /// "Use the roles of this computer" was pressed once.
+    confirm_drop: bool,
+    /// The list and role its inputs were filled with: what typing there
+    /// changes, also before the next draw fills them for another.
+    filled: Option<(Option<String>, String)>,
+    /// Its list changed elsewhere: the inputs are filled at the next draw.
+    stale: bool,
     /// The floor and warn text typed since.
     shown: Shown,
     /// The thresholds typed wrong (`FLOOR`, `WARN`, or [`ORDER`]).
@@ -59,83 +70,114 @@ struct Page {
 type Shown = [Option<String>; 2];
 
 impl Ui {
-    /// Fill the inputs again at the next draw: the roles changed elsewhere
-    /// (`hal call orchestrator`).
-    pub fn refill(&mut self) {
-        self.pages.clear();
+    /// Fill the inputs of the pages that show a list `shows` takes (but
+    /// `except`'s) again at their next draw: it changed elsewhere.
+    pub fn refill_where(&mut self, except: Option<u64>, shows: impl Fn(Option<&str>) -> bool) {
+        for (view, page) in &mut self.pages {
+            if Some(*view) != except && shows(page.scope.as_deref()) {
+                page.stale = true;
+            }
+        }
+    }
+
+    fn page(&mut self, view: u64) -> &mut Page {
+        self.pages.entry(view).or_default()
     }
 }
 
-fn selected(p: &Orchestrator) -> Option<&Role> {
-    let id = p.ui.selected.as_deref();
-    id.and_then(|id| p.roles.get(id)).or_else(|| p.roles.roles.first())
+/// Input `id` of `view`'s page.
+fn input_id(id: &str, view: u64) -> String {
+    format!("{id}:{view}")
+}
+
+/// The input an id of [`input_id`] is.
+fn input_of(id: &str) -> &str {
+    id.rsplit_once(':').map_or(id, |(input, _)| input)
+}
+
+fn selected<'a>(roles: &'a Roles, id: Option<&str>) -> Option<&'a Role> {
+    id.and_then(|id| roles.get(id)).or_else(|| roles.roles.first())
 }
 
 /// An event from `view`'s page.
 pub fn handle(p: &mut Orchestrator, view: Option<u64>, event: UiEvent) {
+    let view = view.unwrap_or_default();
     match event {
-        UiEvent::Action(action) => act(p, &action),
+        UiEvent::Action(action) => act(p, view, &action),
         UiEvent::InputChanged(state) => {
-            if typed(p, view.unwrap_or_default(), &state.id, &state.text) {
-                store::save(&p.roles);
-            }
+            typed(p, view, input_of(&state.id), &state.text);
         }
         UiEvent::InputKey((input, key)) if TAB_KEYS.contains(&key.as_str()) => {
-            host::focus_input(next_input(&input.id, key == "tab"));
+            let levels = p.ui.page(view).scope.is_none();
+            let next = next_input(input_of(&input.id), key == "tab", levels);
+            host::focus_input(&input_id(next, view));
         }
-        UiEvent::InputKey((input, key)) if input.id == NEW_ROLE && key == "enter" => {
-            p.ui.confirm_remove = false;
-            if let Some(id) = p.roles.add(&input.text) {
-                host::set_input_text(NEW_ROLE, "");
-                select(p, id);
-                store::save(&p.roles);
+        UiEvent::InputKey((input, key)) if input_of(&input.id) == NEW_ROLE && key == "enter" => {
+            let scope = p.ui.page(view).scope.clone();
+            let mut list = p.list(scope.as_deref()).clone();
+            if let Some(id) = list.add(&input.text) {
+                host::set_input_text(&input.id, "");
+                p.keep(scope.as_deref(), list);
+                p.refill_pages(scope.as_deref(), Some(view));
+                select(p.ui.page(view), id);
             }
         }
         _ => {}
     }
 }
 
-/// The input after (or before) `id` in tab order, wrapping around.
-fn next_input(id: &str, forward: bool) -> &'static str {
-    let at = TAB_ORDER.iter().position(|i| *i == id).unwrap_or(0);
-    let step = if forward { 1 } else { TAB_ORDER.len() - 1 };
-    TAB_ORDER[(at + step) % TAB_ORDER.len()]
+/// The input after (or before) `id` in tab order, wrapping around; the
+/// thresholds only with `levels` (this computer's roles shown).
+fn next_input(id: &str, forward: bool, levels: bool) -> &'static str {
+    let order: Vec<&'static str> =
+        TAB_ORDER.into_iter().filter(|i| levels || ![FLOOR, WARN].contains(i)).collect();
+    let at = order.iter().position(|i| *i == id).unwrap_or(0);
+    let step = if forward { 1 } else { order.len() - 1 };
+    order[(at + step) % order.len()]
 }
 
-fn select(p: &mut Orchestrator, id: String) {
-    p.ui.selected = Some(id);
-    p.ui.menu = None;
-    p.ui.confirm_remove = false;
-    p.ui.refill();
+fn select(page: &mut Page, id: String) {
+    page.selected = Some(id);
+    page.menu = None;
+    page.confirm_remove = false;
 }
 
 /// Text typed into `input` on `view`'s page: whether the roles changed.
+/// A title or prompt goes to the list and role its inputs were filled
+/// with, not to one chosen since and not drawn yet. A project with no
+/// roles of its own gets a copy of this computer's on its first change;
+/// text that changes nothing makes no copy.
 fn typed(p: &mut Orchestrator, view: u64, input: &str, text: &str) -> bool {
-    p.ui.confirm_remove = false;
-    let Some(id) = selected(p).map(|r| r.id.clone()) else { return false };
+    let page = p.ui.page(view);
+    (page.confirm_remove, page.confirm_drop) = (false, false);
     match input {
-        TITLE if !text.trim().is_empty() => {
-            if let Some(r) = p.roles.get_mut(&id) {
-                text.trim().clone_into(&mut r.title);
-            }
-        }
-        PROMPT => {
-            if let Some(r) = p.roles.get_mut(&id) {
-                text.clone_into(&mut r.prompt);
-            }
-        }
         FLOOR | WARN => {
-            let page = p.ui.pages.entry(view).or_default();
             let saved = set_threshold(&mut p.roles, &mut page.bad, &mut page.shown, input, text);
             // Other pages show the saved pair at their next draw.
             if saved {
-                p.ui.pages.retain(|v, _| *v == view);
+                store::save(&p.roles);
+                p.refill_pages(None, Some(view));
             }
-            return saved;
+            saved
         }
-        _ => return false,
+        TITLE | PROMPT => {
+            let Some((scope, id)) = page.filled.clone() else { return false };
+            let mut list = p.list(scope.as_deref()).clone();
+            let Some(r) = list.get_mut(&id) else { return false };
+            let (field, new) = match input {
+                TITLE => (&mut r.title, text.trim()),
+                _ => (&mut r.prompt, text),
+            };
+            if new == field.as_str() || (input == TITLE && new.is_empty()) {
+                return false;
+            }
+            new.clone_into(field);
+            p.keep(scope.as_deref(), list);
+            p.refill_pages(scope.as_deref(), Some(view));
+            true
+        }
+        _ => false,
     }
-    true
 }
 
 /// A threshold typed into `input` (`FLOOR` or `WARN`). The pair on the
@@ -144,7 +186,7 @@ fn typed(p: &mut Orchestrator, view: u64, input: &str, text: &str) -> bool {
 /// above the warn level as [`ORDER`]; then the last good pair stays.
 /// Whether the saved pair changed.
 fn set_threshold(
-    roles: &mut store::Roles,
+    roles: &mut Roles,
     bad: &mut Vec<&'static str>,
     shown: &mut Shown,
     input: &str,
@@ -170,24 +212,51 @@ fn set_threshold(
     (roles.floor, roles.warn) != before
 }
 
-fn act(p: &mut Orchestrator, action: &str) {
+/// An action on `view`'s page.
+fn act(p: &mut Orchestrator, view: u64, action: &str) {
     let (name, arg) = action.split_once(':').unwrap_or((action, ""));
+    let page = p.ui.page(view);
     if name != "remove" {
-        p.ui.confirm_remove = false;
+        page.confirm_remove = false;
     }
-    if name == "select" {
-        return select(p, arg.to_owned());
+    if name != "use-computer" {
+        page.confirm_drop = false;
     }
-    if name == "menu" {
-        p.ui.menu = (p.ui.menu.as_deref() != Some(arg)).then(|| arg.to_owned());
-        return;
+    match name {
+        "select" => return select(page, arg.to_owned()),
+        "menu" => {
+            page.menu = (page.menu.as_deref() != Some(arg)).then(|| arg.to_owned());
+            return;
+        }
+        // The selected role stays when the other list has it.
+        "scope" => {
+            page.scope = Some(arg.to_owned()).filter(|a| !a.is_empty());
+            (page.menu, page.confirm_remove) = (None, false);
+            return;
+        }
+        "use-computer" => {
+            if !page.confirm_drop {
+                page.confirm_drop = true;
+                return;
+            }
+            page.confirm_drop = false;
+            if let Some(project) = page.scope.clone()
+                && p.drop_own(&project)
+            {
+                p.refill_pages(Some(&project), None);
+            }
+            return;
+        }
+        _ => {}
     }
-    p.ui.menu = None;
-    let Some(id) = selected(p).map(|r| r.id.clone()) else { return };
+    page.menu = None;
+    let (scope, id) = (page.scope.clone(), page.selected.clone());
+    let mut list = p.list(scope.as_deref()).clone();
+    let Some(id) = selected(&list, id.as_deref()).map(|r| r.id.clone()) else { return };
     let (index, value) = arg.split_once(':').unwrap_or((arg, ""));
     let index = index.parse::<usize>().ok();
     let value = Some(value.to_owned()).filter(|v| !v.is_empty());
-    let Some(role) = p.roles.get_mut(&id) else { return };
+    let Some(role) = list.get_mut(&id) else { return };
     let at = index.filter(|i| *i < role.candidates.len());
     match (name, at) {
         ("add", _) => {
@@ -210,59 +279,168 @@ fn act(p: &mut Orchestrator, action: &str) {
             role.candidates.remove(i);
         }
         ("reset-prompt", _) => {
-            if let Some(s) = store::shipped(&id) {
-                s.prompt.clone_into(&mut role.prompt);
-                host::set_input_text(PROMPT, s.prompt);
-            }
+            let Some(s) = store::shipped(&id).filter(|s| s.prompt != role.prompt) else { return };
+            s.prompt.clone_into(&mut role.prompt);
+            p.keep(scope.as_deref(), list);
+            return p.refill_pages(scope.as_deref(), None);
         }
         ("remove", _) => {
-            if !p.ui.confirm_remove {
-                p.ui.confirm_remove = true;
+            let page = p.ui.page(view);
+            if !page.confirm_remove {
+                page.confirm_remove = true;
                 return;
             }
-            p.roles.remove(&id);
-            let first = p.roles.roles.first().map(|r| r.id.clone()).unwrap_or_default();
-            select(p, first);
+            list.remove(&id);
+            let first = list.roles.first().map(|r| r.id.clone()).unwrap_or_default();
+            select(page, first);
         }
         _ => return,
     }
-    store::save(&p.roles);
+    p.keep(scope.as_deref(), list);
 }
 
 // ---- Drawing --------------------------------------------------------------------
 
-pub fn render(p: &mut Orchestrator, world: &World, view: &ViewInfo) -> El {
-    let Some(role) = selected(p).cloned() else { return div() };
-    // The inputs keep text set before they're drawn.
-    let page = p.ui.pages.entry(view.id).or_default();
-    if page.role != role.id {
-        host::set_input_text(TITLE, &role.title);
-        host::set_input_text(PROMPT, &role.prompt);
-        host::set_input_text(FLOOR, &p.roles.floor.to_string());
-        host::set_input_text(WARN, &p.roles.warn.to_string());
-        *page = Page { role: role.id.clone(), ..Page::default() };
+pub fn render(p: &mut Orchestrator, view: &ViewInfo) -> El {
+    let page = p.ui.page(view.id);
+    take(page, prop(view, "project"));
+    let (scope, id) = (page.scope.clone(), page.selected.clone());
+    let world = p.world(scope.as_deref());
+    let own = scope.as_deref().is_some_and(|f| p.has_own(f));
+    let roles = p.list(scope.as_deref()).clone();
+    let Some(role) = selected(&roles, id.as_deref()) else { return div() };
+    // The inputs keep text set before they're drawn; filled again when
+    // the list or the role shown changes, or the list changed elsewhere.
+    let page = p.ui.page(view.id);
+    let filled = (scope, role.id.clone());
+    if page.stale || page.filled.as_ref() != Some(&filled) {
+        host::set_input_text(&input_id(TITLE, view.id), &role.title);
+        host::set_input_text(&input_id(PROMPT, view.id), &role.prompt);
+        host::set_input_text(&input_id(FLOOR, view.id), &roles.floor.to_string());
+        host::set_input_text(&input_id(WARN, view.id), &roles.warn.to_string());
+        (page.shown, page.stale) = (Shown::default(), false);
+        page.bad.clear();
+        page.filled = Some(filled);
     }
-    let bad = page.bad.clone();
+    let page = &*page;
     let hl = highlighted_setting(view);
     // A narrow page (another computer's Settings in a pane) stacks the
     // role list over the role.
     let narrow = view.width > 0. && view.width < NARROW_BELOW;
     let two_lines = view.width > 0. && view.width < ONE_LINE_ROW_FROM;
-    div()
-        .size_full()
-        .flex_row()
-        .when(narrow, |d| d.flex_col())
-        .child(role_list(p, world, &role.id, narrow))
-        .child(detail(p, world, &role, hl.as_deref(), &bad, narrow, two_lines))
+    let at = Drawn { roles: &roles, page, world: &world, view: view.id };
+    div().size_full().flex_col().child(scope_bar(page, own)).child(
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex_row()
+            .when(narrow, |d| d.flex_col())
+            .child(role_list(&at, &role.id, narrow))
+            .child(detail(&at, role, hl.as_deref(), narrow, two_lines)),
+    )
 }
 
-fn role_list(p: &Orchestrator, world: &World, current: &str, narrow: bool) -> El {
-    let rows = p.roles.roles.iter().map(|r| {
+/// Opened from a Run section's Roles…: the page shows that project,
+/// once; the user can choose another after.
+fn take(page: &mut Page, project: Option<String>) {
+    if let Some(project) = project.filter(|f| !f.is_empty())
+        && page.took.as_ref() != Some(&project)
+    {
+        page.took = Some(project.clone());
+        page.scope = Some(project);
+        (page.menu, page.confirm_remove, page.confirm_drop) = (None, false, false);
+    }
+}
+
+/// What a page draws from.
+struct Drawn<'a> {
+    roles: &'a Roles,
+    page: &'a Page,
+    world: &'a World,
+    view: u64,
+}
+
+/// Whose roles the page shows, with a menu of this computer and each
+/// project, and what that means.
+fn scope_bar(page: &Page, own: bool) -> El {
+    let projects = host::projects();
+    let label = match &page.scope {
+        None => "This computer".to_owned(),
+        Some(f) => projects
+            .iter()
+            .find(|p| &p.path == f)
+            .map_or_else(|| cli::project_name(f).to_owned(), |p| p.name.clone()),
+    };
+    let current = page.scope.as_deref().unwrap_or_default();
+    let menu = (page.menu.as_deref() == Some("scope")).then(|| {
+        let item = |folder: &str, name: &str| {
+            ui::menu_item(name.to_owned())
+                .selected(folder == current)
+                .on_click(format!("scope:{folder}"))
+                .into_el()
+        };
+        // This computer, then the projects under a line.
+        let rows = std::iter::once(item("", "This computer"))
+            .chain((!projects.is_empty()).then(ui::menu_separator))
+            .chain(projects.iter().map(|p| item(&p.path, &p.name)));
+        menu(rows, OverlayAnchor::BelowLeft, 260., 320.)
+    });
+    let trigger = MenuTrigger::new(label).bordered().on_click("menu:scope").menu_opt(menu);
+    let note = match (&page.scope, own) {
+        (None, _) => "Every project with no roles of its own uses these.",
+        (Some(_), false) => {
+            "This project uses the roles of this computer. A change here gives it its own list."
+        }
+        (Some(_), true) => "This project has its own roles.",
+    };
+    let drop = own.then(|| {
+        let label = if page.confirm_drop {
+            "Click again to use the roles of this computer"
+        } else {
+            "Use the roles of this computer"
+        };
+        // A bordered button that wraps its label rather than leave the bar.
+        let color = if page.confirm_drop { "danger" } else { "text" };
+        div()
+            .min_w_0()
+            .px(10.)
+            .py(4.)
+            .rounded(ui::CONTROL_RADIUS)
+            .bg("surface")
+            .border_1()
+            .border_color(if page.confirm_drop { "danger" } else { "border" })
+            .text_xs()
+            .text_color(color)
+            .hover(|s| s.bg("surface-hover"))
+            .on_click("use-computer")
+            .tooltip("Removes this project's own roles".to_owned())
+            .child(text(label))
+    });
+    div()
+        .flex_none()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(10.)
+        .px(18.)
+        .py(10.)
+        .border_b(1.)
+        .border_color("border")
+        .child(text("Roles of").text_sm().text_color("text-muted").flex_none())
+        // Never wider than the bar: a long name truncates, the chevron stays.
+        .child(div().min_w_0().max_w(260.).child(trigger))
+        .child(text(note).text_xs().text_color("text-muted").flex_1().min_w(160.))
+        .children(drop)
+}
+
+fn role_list(at: &Drawn<'_>, current: &str, narrow: bool) -> El {
+    let world = at.world;
+    let rows = at.roles.roles.iter().map(|r| {
         let on = r.id == current;
         let (first, color) = match r.candidates.first() {
             Some(c) => {
                 let v = world.judge(c);
-                let (said, color) = cli::standing(&v, p.roles.warn);
+                let (said, color) = cli::standing(&v, at.roles.warn);
                 let said = if color == "warning" { format!(" · {said}") } else { String::new() };
                 (format!("{}{said}", world.model_name(&c.model, false)), color)
             }
@@ -296,26 +474,18 @@ fn role_list(p: &Orchestrator, world: &World, current: &str, narrow: bool) -> El
     .child(div().px(10.).pb(6.).child(ui::section_heading("Roles")))
     .children(rows)
     .child(div().mt(6.).child(field(
-        NEW_ROLE,
+        &input_id(NEW_ROLE, at.view),
         "New role name ⏎",
         1,
         &["enter", "tab", "shift-tab"],
     )))
 }
 
-fn detail(
-    p: &Orchestrator,
-    world: &World,
-    role: &Role,
-    hl: Option<&str>,
-    bad: &[&str],
-    narrow: bool,
-    two_lines: bool,
-) -> El {
+fn detail(at: &Drawn<'_>, role: &Role, hl: Option<&str>, narrow: bool, two_lines: bool) -> El {
+    let (world, page) = (at.world, at.page);
     let shipped = store::shipped(&role.id);
-    let resolved = resolve::resolve(role, &p.roles, world);
-    let rows =
-        role.candidates.iter().enumerate().map(|(i, c)| candidate_row(p, world, i, c, two_lines));
+    let resolved = resolve::resolve(role, at.roles, world);
+    let rows = role.candidates.iter().enumerate().map(|(i, c)| candidate_row(at, i, c, two_lines));
     let empty = role.candidates.is_empty().then(|| empty_note(world, role));
     let next = match &resolved {
         Ok(resolve::Choice { candidate: None, .. }) => div(),
@@ -326,7 +496,7 @@ fn detail(
     };
     let add =
         MenuTrigger::new("+ Add a model").bordered().chevron(false).on_click("menu:add").menu_opt(
-            (p.ui.menu.as_deref() == Some("add"))
+            (page.menu.as_deref() == Some("add"))
                 .then(|| model_menu(world, None, "add", OverlayAnchor::AboveLeft, 240.)),
         );
     let prompt_changed = shipped.is_some_and(|s| s.prompt != role.prompt);
@@ -345,10 +515,15 @@ fn detail(
                 .flex_row()
                 .items_center()
                 .gap(8.)
-                .child(div().flex_1().child(field(TITLE, "Role name", 1, &TAB_KEYS)))
+                .child(div().flex_1().child(field(
+                    &input_id(TITLE, at.view),
+                    "Role name",
+                    1,
+                    &TAB_KEYS,
+                )))
                 .when(role.id != store::COORDINATOR, |d| {
                     let label =
-                        if p.ui.confirm_remove { "Click again to remove" } else { "Remove role" };
+                        if page.confirm_remove { "Click again to remove" } else { "Remove role" };
                     d.child(ghost_button(label).text_xs().text_color("danger").on_click("remove"))
                 }),
         )
@@ -384,25 +559,14 @@ fn detail(
                 .child(div().flex_1().min_w_0().child(next)),
         )
         .child(div().h(4.))
-        .child(thresholds(bad, hl, narrow))
-        .child(div().h(4.))
-        .child(
-            div()
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .child(
-                    div()
-                        .flex_1()
-                        .child(ui::section_heading_highlighted("Prompt", hl == Some("prompt"))),
-                )
-                .when(prompt_changed, |d| {
-                    d.child(ghost_button("Reset to the default").text_xs().on_click("reset-prompt"))
-                }),
-        )
+        // The thresholds are this computer's, for every list.
+        .when(page.scope.is_none(), |d| {
+            d.child(thresholds(&page.bad, hl, narrow, at.view)).child(div().h(4.))
+        })
+        .child(prompt_heading(hl, prompt_changed))
         .child(
             field(
-                PROMPT,
+                &input_id(PROMPT, at.view),
                 "What a thread with this role is told, on top of its brief",
                 30,
                 &TAB_KEYS,
@@ -412,6 +576,20 @@ fn detail(
             .flex_none()
             .min_h(110.),
         )
+}
+
+/// The prompt's heading, with a reset when it isn't the shipped one.
+fn prompt_heading(hl: Option<&str>, changed: bool) -> El {
+    div()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .child(
+            div().flex_1().child(ui::section_heading_highlighted("Prompt", hl == Some("prompt"))),
+        )
+        .when(changed, |d| {
+            d.child(ghost_button("Reset to the default").text_xs().on_click("reset-prompt"))
+        })
 }
 
 /// What a role with no models does, and why it has none.
@@ -430,8 +608,9 @@ fn empty_note(world: &World, role: &Role) -> El {
     .text_color("text-faint")
 }
 
-fn candidate_row(p: &Orchestrator, world: &World, i: usize, c: &Candidate, two_lines: bool) -> El {
-    let open = |what: &str| p.ui.menu.as_deref() == Some(format!("{what}:{i}").as_str());
+fn candidate_row(at: &Drawn<'_>, i: usize, c: &Candidate, two_lines: bool) -> El {
+    let world = at.world;
+    let open = |what: &str| at.page.menu.as_deref() == Some(format!("{what}:{i}").as_str());
     // The provider goes on the line below, so the model's name fits.
     let model = MenuTrigger::new(world.model_name(&c.model, false))
         .bordered()
@@ -472,7 +651,7 @@ fn candidate_row(p: &Orchestrator, world: &World, i: usize, c: &Candidate, two_l
         )
     });
     let verdict = world.judge(c);
-    let (said, color) = cli::standing(&verdict, p.roles.warn);
+    let (said, color) = cli::standing(&verdict, at.roles.warn);
     let resets = match verdict {
         resolve::Verdict::Left(_, Some(at)) => allowance::countdown(at, world.now),
         _ => None,
@@ -597,9 +776,9 @@ fn menu(rows: impl IntoIterator<Item = El>, anchor: OverlayAnchor, w: f32, max_h
 }
 
 /// The floor and warn rows, shared by every role, and an error for a bad one.
-fn thresholds(bad: &[&str], hl: Option<&str>, narrow: bool) -> El {
+fn thresholds(bad: &[&str], hl: Option<&str>, narrow: bool, view: u64) -> El {
     let floor = threshold(
-        FLOOR,
+        &input_id(FLOOR, view),
         "Skip a model at or under",
         "% left (every role)",
         hl == Some("floor"),
@@ -609,7 +788,13 @@ fn thresholds(bad: &[&str], hl: Option<&str>, narrow: bool) -> El {
         .flex_col()
         .gap(10.)
         .child(floor)
-        .child(threshold(WARN, "Warn under", "% left (alerts, every role)", false, narrow))
+        .child(threshold(
+            &input_id(WARN, view),
+            "Warn under",
+            "% left (alerts, every role)",
+            false,
+            narrow,
+        ))
         .when(bad.contains(&ORDER), |d| {
             d.child(
                 text("The floor can't be above the warn level. The last good pair is kept.")
@@ -709,28 +894,171 @@ mod tests {
         assert!(typed(&mut p, 2, WARN, "50"));
         assert_eq!((p.roles.floor, p.roles.warn), (15, 50), "page 2 shows floor 15");
         assert!(p.ui.pages[&2].bad.is_empty());
-        // Page 1 is filled again with the saved pair, 15/50, so an edit
-        // there goes with what it shows.
-        assert!(!p.ui.pages.contains_key(&1), "page 1 refills");
+        // Page 1 is filled again with the saved pair, 15/50.
+        assert!(p.ui.pages[&1].stale && !p.ui.pages[&2].stale, "page 1 refills");
         assert!(typed(&mut p, 1, FLOOR, "35"));
         assert_eq!((p.roles.floor, p.roles.warn), (35, 50));
         assert!(p.ui.pages[&1].bad.is_empty());
     }
 
+    fn prompt_of(p: &mut Orchestrator, project: Option<&str>) -> String {
+        p.list(project).get("builder").unwrap().prompt.clone()
+    }
+
+    /// What a draw does to a page's inputs: they hold `project`'s `role`.
+    fn drawn(p: &mut Orchestrator, view: u64, project: Option<&str>, role: &str) {
+        let page = p.ui.page(view);
+        page.filled = Some((project.map(str::to_owned), role.to_owned()));
+        page.stale = false;
+    }
+
+    /// The same role shown for project A, then B, in one page: typing
+    /// changes only the list the inputs hold.
+    #[test]
+    fn typing_changes_only_the_list_shown() {
+        let mut p = Orchestrator::default();
+        let computer = prompt_of(&mut p, None);
+        act(&mut p, 1, "select:builder");
+        act(&mut p, 1, "scope:/work/a");
+        drawn(&mut p, 1, Some("/work/a"), "builder");
+        assert!(typed(&mut p, 1, PROMPT, "A's prompt"));
+        act(&mut p, 1, "scope:/work/b");
+        assert_eq!(p.ui.pages[&1].selected.as_deref(), Some("builder"), "the role stays");
+        drawn(&mut p, 1, Some("/work/b"), "builder");
+        assert!(typed(&mut p, 1, PROMPT, "B's prompt"));
+        assert_eq!(prompt_of(&mut p, Some("/work/a")), "A's prompt");
+        assert_eq!(prompt_of(&mut p, Some("/work/b")), "B's prompt");
+        assert_eq!(prompt_of(&mut p, None), computer);
+        act(&mut p, 1, "scope:");
+        assert_eq!(p.ui.pages[&1].scope, None, "this computer");
+    }
+
+    /// An edit that arrives after the list or role changed, before the
+    /// draw that fills the inputs again (a paired view's input), goes to
+    /// the list and role its text came from.
+    #[test]
+    fn a_late_edit_goes_to_the_list_its_text_came_from() {
+        let mut p = Orchestrator::default();
+        let computer = prompt_of(&mut p, None);
+        act(&mut p, 1, "select:builder");
+        act(&mut p, 1, "scope:/work/a");
+        drawn(&mut p, 1, Some("/work/a"), "builder");
+        act(&mut p, 1, "scope:");
+        act(&mut p, 1, "select:coordinator");
+        assert!(typed(&mut p, 1, PROMPT, "A's prompt, late"));
+        assert_eq!(prompt_of(&mut p, None), computer, "not the list shown now");
+        assert_eq!(prompt_of(&mut p, Some("/work/a")), "A's prompt, late");
+        // Never drawn: no input to take text from.
+        assert!(!typed(&mut p, 2, PROMPT, "nothing"));
+    }
+
+    /// Two pages, each on its own project: each types into its own list,
+    /// and the other page keeps what it has; a page on the computer's
+    /// roles keeps its typed floor.
+    #[test]
+    fn two_pages_on_two_projects_keep_apart() {
+        let mut p = Orchestrator::default();
+        act(&mut p, 1, "scope:/work/a");
+        act(&mut p, 2, "scope:/work/b");
+        drawn(&mut p, 1, Some("/work/a"), "coordinator");
+        drawn(&mut p, 2, Some("/work/b"), "coordinator");
+        drawn(&mut p, 3, None, "coordinator");
+        assert!(!typed(&mut p, 3, FLOOR, "40"), "waits for a higher warn level");
+        assert!(typed(&mut p, 2, TITLE, "Lead"));
+        assert_eq!(p.list(Some("/work/b")).get("coordinator").unwrap().title, "Lead");
+        assert!(!p.has_own("/work/a"), "page 1's project has no copy");
+        assert!(!p.ui.pages[&1].stale && !p.ui.pages[&3].stale);
+        assert_eq!(p.ui.pages[&3].bad, [ORDER], "the floor typed waits");
+        // A change to the computer's roles reaches the pages of projects
+        // that use them, not one with its own.
+        assert!(typed(&mut p, 3, TITLE, "Lead too"));
+        assert!(p.ui.pages[&1].stale && !p.ui.pages[&2].stale);
+        // A page's own menu and confirmations.
+        act(&mut p, 1, "menu:scope");
+        act(&mut p, 2, "remove");
+        assert_eq!(p.ui.pages[&1].menu.as_deref(), Some("scope"));
+        assert_eq!(p.ui.pages[&2].menu, None);
+        assert!(p.ui.pages[&2].confirm_remove && !p.ui.pages[&1].confirm_remove);
+    }
+
+    /// Text that is already there (inputs filled again) makes no copy, and
+    /// a blank title changes nothing.
+    #[test]
+    fn filling_the_inputs_makes_no_copy() {
+        let mut p = Orchestrator::default();
+        act(&mut p, 1, "scope:/work/a");
+        drawn(&mut p, 1, Some("/work/a"), "coordinator");
+        let title = p.roles.roles[0].title.clone();
+        let prompt = p.roles.roles[0].prompt.clone();
+        assert!(!typed(&mut p, 1, TITLE, &title));
+        assert!(!typed(&mut p, 1, PROMPT, &prompt));
+        assert!(!typed(&mut p, 1, TITLE, "  "));
+        assert!(!p.has_own("/work/a"));
+    }
+
+    /// "Use the roles of this computer" asks once more, then removes the
+    /// project's own list.
+    #[test]
+    fn use_the_computers_roles_asks_once_more() {
+        let mut p = Orchestrator::default();
+        act(&mut p, 1, "scope:/work/a");
+        act(&mut p, 1, "select:builder");
+        act(&mut p, 1, "drop:0");
+        act(&mut p, 1, "add:hal.claude:claude-opus-5-5");
+        assert!(p.has_own("/work/a"), "an edit made the copy");
+        assert!(p.roles.get("builder").unwrap().candidates.is_empty(), "not the computer's");
+        act(&mut p, 1, "use-computer");
+        assert!(p.has_own("/work/a") && p.ui.pages[&1].confirm_drop);
+        act(&mut p, 1, "use-computer");
+        assert!(!p.has_own("/work/a"));
+        assert!(store::kv_get("roles:/work/a").is_none());
+        // Disarmed by anything else.
+        act(&mut p, 1, "add:hal.claude:claude-opus-5-5");
+        act(&mut p, 1, "use-computer");
+        act(&mut p, 1, "menu:add");
+        assert!(!p.ui.pages[&1].confirm_drop);
+    }
+
+    /// The Run section's project is taken once by its page.
+    #[test]
+    fn a_page_takes_the_runs_project_once() {
+        let mut page = Page::default();
+        take(&mut page, None);
+        take(&mut page, Some(String::new()));
+        assert_eq!(page.scope, None);
+        take(&mut page, Some("/work/a".into()));
+        assert_eq!(page.scope.as_deref(), Some("/work/a"));
+        page.scope = None;
+        take(&mut page, Some("/work/a".into()));
+        assert_eq!(page.scope, None, "the user's choice stays");
+        take(&mut page, Some("/work/b".into()));
+        assert_eq!(page.scope.as_deref(), Some("/work/b"));
+    }
+
+    #[test]
+    fn input_ids_are_the_views_own() {
+        assert_eq!(input_id(PROMPT, 7), "prompt:7");
+        assert_eq!(input_of("prompt:7"), PROMPT);
+        assert_eq!(input_of(NEW_ROLE), NEW_ROLE);
+    }
+
     #[test]
     fn tab_moves_through_the_inputs_and_wraps() {
-        assert_eq!(next_input(NEW_ROLE, true), TITLE);
-        assert_eq!(next_input(PROMPT, true), NEW_ROLE);
-        assert_eq!(next_input(NEW_ROLE, false), PROMPT);
-        assert_eq!(next_input(FLOOR, false), TITLE);
+        assert_eq!(next_input(NEW_ROLE, true, true), TITLE);
+        assert_eq!(next_input(PROMPT, true, true), NEW_ROLE);
+        assert_eq!(next_input(NEW_ROLE, false, true), PROMPT);
+        assert_eq!(next_input(FLOOR, false, true), TITLE);
+        // A project's roles: the thresholds aren't shown.
+        assert_eq!(next_input(TITLE, true, false), PROMPT);
+        assert_eq!(next_input(PROMPT, false, false), TITLE);
     }
 
     /// A remove armed by one click is disarmed by anything else done first.
     #[test]
     fn another_action_disarms_remove() {
         let mut p = Orchestrator::default();
-        p.ui.confirm_remove = true;
-        act(&mut p, "menu:add");
-        assert!(!p.ui.confirm_remove);
+        p.ui.page(1).confirm_remove = true;
+        act(&mut p, 1, "menu:add");
+        assert!(!p.ui.pages[&1].confirm_remove);
     }
 }

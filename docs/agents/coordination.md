@@ -14,8 +14,10 @@ Read this before you start or brief a worker or reviewer thread, and when you wo
 - **Start workers by role:** `hal thread new --background --role <id>`. The app takes the
   first model on the role's list (Settings → Roles) that can be used and has allowance left,
   with its effort and account, and adds the role's prompt. The output says which model and
-  why. `hal call orchestrator roles` lists the roles. `--model` wins over the role's list;
-  the role then adds only its prompt.
+  why. The role comes from the roles of the project the new thread goes to; a project with
+  no roles of its own uses the computer's. `hal call orchestrator roles` lists the roles of
+  your thread's project. `--model` wins over the role's list; the role then adds only its
+  prompt.
 - **Status lines:** a worker says what it does with `hal call orchestrator status <text>`, and
   `--done <result>` when its work is done. The Run section of the coordinator's drawer
   shows it next to the worker's role, model and state; the worker's next turn clears it.
@@ -51,7 +53,10 @@ Read this before you start or brief a worker or reviewer thread, and when you wo
 For work bigger than one thread, a coordinating thread plans, delegates, triages findings and
 merges. It doesn't write the code or review it itself. Each role is its own thread: builder,
 code reviewer, visual reviewer and design challenger (only when the user agrees). Their models
-and prompts are the user's, in Settings → Roles; start each with `--role` (above).
+and prompts are the user's, in Settings → Roles, for each project or for the whole computer;
+start each with `--role` (above). The role methods of `hal call orchestrator` change the
+roles of the calling thread's project (its first change copies the computer's roles);
+`--computer` changes the computer's. The two allowance levels are always the computer's.
 
 **When the Orchestrator plugin is off,** `--role` fails. Start a worker by hand instead: pick
 the model with `hal models` (never from memory), and give the role's job in the brief.

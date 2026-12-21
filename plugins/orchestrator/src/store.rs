@@ -1,5 +1,6 @@
-//! What's kept (`host::kv_*`): the roles with the two thresholds, and which
-//! thread was started with which role.
+//! What's kept (`host::kv_*`): the computer's roles with the two
+//! thresholds, each project's own roles, and which thread was started with
+//! which role.
 
 use hal_sdk::{
     json::{Persist, Value},
@@ -8,10 +9,17 @@ use hal_sdk::{
 
 use crate::prompts;
 
+#[cfg(not(test))]
+use hal_sdk::host::{kv_get, kv_set};
+#[cfg(test)]
+pub use tests::{kv_get, kv_set};
+
 const ROLES_KEY: &str = "roles";
 /// Stored roles that didn't read are kept here, once, before the shipped
 /// ones replace them.
 const UNREADABLE_KEY: &str = "roles-unreadable";
+/// A project's own roles are kept under this prefix and its folder.
+const PROJECT_KEY: &str = "roles:";
 /// Each thread's record is kept under this prefix and its id.
 const RECORD_KEY: &str = "record:";
 /// The role that can't be removed.
@@ -219,10 +227,10 @@ pub fn parse(raw: Option<&str>) -> (Roles, bool) {
 }
 
 pub fn load() -> Roles {
-    let raw = host::kv_get(ROLES_KEY);
+    let raw = kv_get(ROLES_KEY);
     let (mut roles, unreadable) = parse(raw.as_deref());
-    if unreadable && host::kv_get(UNREADABLE_KEY).is_none() {
-        host::kv_set(UNREADABLE_KEY, raw.as_deref());
+    if unreadable && kv_get(UNREADABLE_KEY).is_none() {
+        kv_set(UNREADABLE_KEY, raw.as_deref());
     }
     if upgrade_prompts(&mut roles) {
         save(&roles);
@@ -234,7 +242,10 @@ pub fn load() -> Roles {
 /// shipped one: a prompt the user edited is left alone. Whether any changed.
 pub fn upgrade_prompts(roles: &mut Roles) -> bool {
     let mut changed = false;
-    let older = prompts::stage1::ALL.into_iter().chain([("coordinator", prompts::stage2::COORDINATOR)]);
+    let older = prompts::stage1::ALL.into_iter().chain([
+        ("coordinator", prompts::stage2::COORDINATOR),
+        ("coordinator", prompts::stage5::COORDINATOR),
+    ]);
     for (id, old) in older {
         if let (Some(role), Some(now)) = (roles.roles.iter_mut().find(|r| r.id == id), shipped(id))
             && role.prompt == old
@@ -248,7 +259,44 @@ pub fn upgrade_prompts(roles: &mut Roles) -> bool {
 }
 
 pub fn save(roles: &Roles) {
-    host::kv_set(ROLES_KEY, Some(&roles.to_json().to_string()));
+    kv_set(ROLES_KEY, Some(&roles.to_json().to_string()));
+}
+
+/// A project's own roles as stored: `{"roles": [..], "filled": [..]}`,
+/// with no thresholds (those are the computer's). `None` when it doesn't
+/// read, or its `roles` isn't a list: the defaults must not stand in.
+pub fn parse_project(raw: &str) -> Option<Roles> {
+    let value = Value::parse(raw)?;
+    value.get("roles")?.as_array()?;
+    let roles = Roles::from_json(&value)?;
+    Some(roles.repaired())
+}
+
+/// `project`'s own roles, if it has some that read (shipped prompts
+/// upgraded). Ones that don't read are kept once under
+/// `roles-unreadable:<folder>`; the project then uses the computer's.
+pub fn load_project(project: &str) -> Option<Roles> {
+    let raw = kv_get(&format!("{PROJECT_KEY}{project}"))?;
+    let Some(mut roles) = parse_project(&raw) else {
+        let kept = format!("{UNREADABLE_KEY}:{project}");
+        if kv_get(&kept).is_none() {
+            kv_set(&kept, Some(&raw));
+        }
+        return None;
+    };
+    if upgrade_prompts(&mut roles) {
+        save_project(project, Some(&roles));
+    }
+    Some(roles)
+}
+
+/// Keep `project`'s own roles, or remove them (`None`).
+pub fn save_project(project: &str, roles: Option<&Roles>) {
+    let raw = roles.map(|r| {
+        let pairs = [("roles", r.roles.to_json()), ("filled", r.filled.to_json())];
+        Value::Object(pairs.into_iter().map(|(k, v)| (k.to_owned(), v)).collect()).to_string()
+    });
+    kv_set(&format!("{PROJECT_KEY}{project}"), raw.as_deref());
 }
 
 /// A thread started with a role, as it was then.
@@ -266,12 +314,12 @@ persist!(Record { role, title, model, account, reason });
 
 /// Keep `thread`'s record. One key per thread: none is ever dropped.
 pub fn save_record(thread: &str, record: &Record) {
-    host::kv_set(&format!("{RECORD_KEY}{thread}"), Some(&record.to_json().to_string()));
+    kv_set(&format!("{RECORD_KEY}{thread}"), Some(&record.to_json().to_string()));
 }
 
 /// `thread`'s record, if it was started with a role.
 pub fn record(thread: &str) -> Option<Record> {
-    let raw = host::kv_get(&format!("{RECORD_KEY}{thread}"))?;
+    let raw = kv_get(&format!("{RECORD_KEY}{thread}"))?;
     Record::from_json(&Value::parse(&raw)?)
 }
 
@@ -288,7 +336,7 @@ persist!(Status { text, done });
 const STATUS_KEY: &str = "status:";
 
 pub fn status(thread: &str) -> Option<Status> {
-    let raw = host::kv_get(&format!("{STATUS_KEY}{thread}"))?;
+    let raw = kv_get(&format!("{STATUS_KEY}{thread}"))?;
     Status::from_json(&Value::parse(&raw)?)
 }
 
@@ -296,25 +344,43 @@ pub fn status(thread: &str) -> Option<Status> {
 pub fn set_status(thread: &str, status: Option<&Status>) -> bool {
     let key = format!("{STATUS_KEY}{thread}");
     let raw = status.map(|s| s.to_json().to_string());
-    if host::kv_get(&key) == raw {
+    if kv_get(&key) == raw {
         return false;
     }
-    host::kv_set(&key, raw.as_deref());
+    kv_set(&key, raw.as_deref());
     true
 }
 
 /// Whether an alert under `key` was sent (`alerts::warned_key`).
 pub fn warned(key: &str) -> bool {
-    host::kv_get(key).is_some()
+    kv_get(key).is_some()
 }
 
 pub fn set_warned(key: &str) {
-    host::kv_set(key, Some("1"));
+    kv_set(key, Some("1"));
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
+    use std::{cell::RefCell, collections::HashMap};
+
     use super::*;
+
+    thread_local! {
+        /// The kv in tests: each test runs on its own thread.
+        static KV: RefCell<HashMap<String, String>> = RefCell::default();
+    }
+
+    pub fn kv_get(key: &str) -> Option<String> {
+        KV.with_borrow(|kv| kv.get(key).cloned())
+    }
+
+    pub fn kv_set(key: &str, value: Option<&str>) {
+        KV.with_borrow_mut(|kv| match value {
+            Some(value) => kv.insert(key.to_owned(), value.to_owned()),
+            None => kv.remove(key),
+        });
+    }
 
     #[test]
     fn roles_round_trip_and_older_shapes_get_defaults() {
@@ -334,6 +400,50 @@ mod tests {
         assert_eq!((old.floor, old.warn), (10, 20));
         assert!(old.filled.is_empty());
         assert_eq!(old.get("builder").unwrap().candidates[0].effort, None);
+    }
+
+    /// A project's list keeps no thresholds, and a value that isn't a list
+    /// of roles doesn't read as the shipped ones.
+    #[test]
+    fn a_project_list_reads_only_with_a_roles_array() {
+        let raw = r#"{"roles":[{"id":"coordinator","title":"Lead","prompt":"p"},
+            {"id":"builder","title":"Builder"}],"filled":["builder"]}"#;
+        let back = parse_project(raw).unwrap();
+        assert_eq!(
+            back.roles.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            ["coordinator", "builder"]
+        );
+        assert_eq!(back.filled, ["builder"]);
+        for bad in [r#"{"roles":false}"#, r#"{"filled":[]}"#, "{not json", "[]", r#"{"roles":{}}"#]
+        {
+            assert_eq!(parse_project(bad), None, "{bad}");
+        }
+        // An empty list reads, and gets its coordinator back.
+        let empty = parse_project(r#"{"roles":[]}"#).unwrap();
+        assert_eq!(empty.ids(), "coordinator");
+    }
+
+    /// A project's value that doesn't read is kept once, and the project
+    /// has no list of its own; one that reads gets newer shipped prompts.
+    #[test]
+    fn a_project_list_that_does_not_read_is_kept_once() {
+        kv_set("roles:/demo", Some(r#"{"roles":false}"#));
+        assert_eq!(load_project("/demo"), None);
+        assert_eq!(kv_get("roles-unreadable:/demo").as_deref(), Some(r#"{"roles":false}"#));
+        assert_eq!(kv_get("roles:/demo").as_deref(), Some(r#"{"roles":false}"#), "kept");
+        kv_set("roles:/demo", Some("{later"));
+        assert_eq!(load_project("/demo"), None);
+        assert_eq!(kv_get("roles-unreadable:/demo").as_deref(), Some(r#"{"roles":false}"#), "once");
+        assert_eq!(load_project("/none"), None, "never saved");
+
+        let mut roles = Roles::default();
+        prompts::stage1::BUILDER.clone_into(&mut roles.get_mut("builder").unwrap().prompt);
+        save_project("/demo", Some(&roles));
+        let back = load_project("/demo").unwrap();
+        assert_eq!(back.get("builder").unwrap().prompt, prompts::BUILDER);
+        assert!(!kv_get("roles:/demo").unwrap().contains("floor"), "no thresholds");
+        save_project("/demo", None);
+        assert_eq!(kv_get("roles:/demo"), None);
     }
 
     #[test]
@@ -414,6 +524,20 @@ mod tests {
         assert!(!upgrade_prompts(&mut Roles::default()), "a fresh install");
 
         let edited = format!("{}\n- My own rule.", prompts::stage2::COORDINATOR);
+        roles.get_mut(COORDINATOR).unwrap().prompt.clone_from(&edited);
+        assert!(!upgrade_prompts(&mut roles));
+        assert_eq!(roles.get(COORDINATOR).unwrap().prompt, edited);
+    }
+
+    #[test]
+    fn the_stage5_coordinator_sets_up_the_roles_of_the_project() {
+        let mut roles = Roles::default();
+        prompts::stage5::COORDINATOR.clone_into(&mut roles.get_mut(COORDINATOR).unwrap().prompt);
+        assert!(upgrade_prompts(&mut roles));
+        let now = &roles.get(COORDINATOR).unwrap().prompt;
+        assert!(now.contains("set up the roles of this project"), "{now}");
+        assert!(now.contains("change only this project's roles"), "{now}");
+        let edited = format!("{}\n- Mine.", prompts::stage5::COORDINATOR);
         roles.get_mut(COORDINATOR).unwrap().prompt.clone_from(&edited);
         assert!(!upgrade_prompts(&mut roles));
         assert_eq!(roles.get(COORDINATOR).unwrap().prompt, edited);

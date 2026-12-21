@@ -320,8 +320,9 @@ sending, through the tool and the CLI alike; `hal(call github-pr issue-close)` c
   the user. It nests under your thread
   (`--parent none` doesn't) and always keeps your thread's deny and ask rules. Set it up with `--title`,
   `--instructions TEXT` or `--instructions-file PATH` (added to its system prompt),
-  `--role ID` (a role from Settings → Roles: its first usable model with allowance left, that
-  model's effort and account, and its prompt; `hal call orchestrator roles` lists them), and
+  `--role ID` (a role of the project the thread goes to, from Settings → Roles: its first usable
+  model with allowance left, that model's effort and account, and its prompt; `hal call
+  orchestrator roles` lists the roles of this project), and
   `--deny`/`--allow`/`--ask RULE` (repeatable, e.g. `--deny 'Bash(git push:*)'`, `--deny 'hal(thread send)'`).
   `--workspace <n|name|new>` or `--pane <pane-id>` places its tab there, without
   moving the user (e.g. workers in a workspace of their own: `--workspace new` for the first,

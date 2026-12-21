@@ -537,9 +537,10 @@ fn format_capabilities(has: impl Fn(&str) -> bool, window: bool) -> String {
                 .to_owned(),
         ),
         orchestrator.then(|| {
-            "- Roles: `hal call orchestrator roles` lists the roles and the model that each gets \
-             now, `hal thread new --role <id> <prompt>` starts a thread with one. When the user asks, add \
-             and change roles, their prompts and their models (`hal call orchestrator help`)."
+            "- Roles: `hal call orchestrator roles` lists the roles of this project and the model \
+             that each gets now, `hal thread new --role <id> <prompt>` starts a thread with one. \
+             When the user asks, add and change the roles of this project, their prompts and their \
+             models (`hal call orchestrator help`)."
                 .to_owned()
         }),
         Some("- Models and allowance: `hal models`, `hal quota`.".to_owned()),

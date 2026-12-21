@@ -15,18 +15,6 @@ use crate::{
     store::{self, Candidate, Role, Roles},
 };
 
-/// The methods here: `--on <computer>` forwards only these.
-pub const METHODS: [&str; 8] = [
-    "role",
-    "set-title",
-    "set-prompt",
-    "set-models",
-    "add-role",
-    "remove-role",
-    "set-floor",
-    "set-warn",
-];
-
 /// What a method did: the text to print, and whether it changed the roles.
 pub struct Done {
     pub said: String,
