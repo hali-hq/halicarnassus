@@ -19,6 +19,8 @@ const IDLE_COMPACT: &str = "hal.idle-compact";
 /// The composer: its `models` panel, at the top of the Claude section, lists
 /// Claude's models to tick or untick for the picker.
 const COMPOSER: &str = "hal.composer";
+/// The Refresh button under the model list.
+pub(super) const REFRESH_MODELS: &str = "claude-refresh-models";
 /// The Usage plugin: its `card` panel renders this provider's allowance.
 const USAGE: &str = "hal.usage";
 /// When Claude Code compacts a conversation on its own: the context size it
@@ -33,6 +35,16 @@ pub(super) const AUTO_COMPACT: token_setting::Spec = token_setting::Spec {
     // The CLI refuses anything smaller.
     min: 100_000,
 };
+
+/// Where the model list stands, for the row under it.
+pub(super) struct ModelList<'a> {
+    /// A probe is asking the CLI for it.
+    pub(super) listing: bool,
+    /// The last probe got no list.
+    pub(super) failed: bool,
+    /// The CLI version that listed it.
+    pub(super) version: Option<&'a str>,
+}
 
 pub(super) struct Settings {
     /// The auto-compact window, applied to sessions started after it changes.
@@ -333,7 +345,13 @@ impl Settings {
                 d.child(text(err).text_xs().text_color("danger"))
             })
     }
-    pub(super) fn render(&self, hl: Option<&str>, claude_on: bool, cli: &CliUpdate) -> El {
+    pub(super) fn render(
+        &self,
+        hl: Option<&str>,
+        claude_on: bool,
+        models: &ModelList<'_>,
+        cli: &CliUpdate,
+    ) -> El {
         let one_hour = host::kv_get("cache-1h").as_deref() == Some("on");
         div()
             .size_full()
@@ -381,7 +399,9 @@ impl Settings {
                 let props =
                     props(&[("provider", "hal.claude"), ("setting", hl.unwrap_or_default())]);
                 let panel = Ref::panel(format!("{COMPOSER}/models")).as_string();
-                d.child(mount(panel, "models", props).h_auto().flex_none()).child(div().h(6.))
+                d.child(mount(panel, "models", props).h_auto().flex_none())
+                    .child(model_list_row(models))
+                    .child(div().h(6.))
             })
             .child(settings_heading("Accounts", hl == Some("accounts")))
             .child(note(
@@ -438,6 +458,46 @@ impl Settings {
     }
 }
 
+/// Under the model list: which CLI listed it, and a button to ask again.
+fn model_list_row(models: &ModelList<'_>) -> El {
+    let said = match (models.listing, models.version) {
+        (true, _) => "Asking Claude Code for its models…".to_owned(),
+        (false, Some(v)) => format!("Listed by Claude Code {v}"),
+        (false, None) => "Claude Code hasn't listed its models yet".to_owned(),
+    };
+    div()
+        .flex_col()
+        .gap(6.)
+        .child(
+            div()
+                .flex_row()
+                .items_center()
+                .gap(8.)
+                .child(if models.listing {
+                    spinner()
+                } else {
+                    icon("refresh").size(14.).text_color("text-muted")
+                })
+                .child(text(said).flex_1().min_w_0().text_sm())
+                .when(!models.listing, |d| {
+                    d.child(button("Refresh models").on_click(REFRESH_MODELS))
+                }),
+        )
+        .child(note(
+            "The list comes from the Claude Code CLI. A new model shows here once the CLI \
+             knows it: update the CLI under CLI updates, then refresh.",
+        ))
+        .when(models.failed && !models.listing, |d| {
+            d.child(
+                text(
+                    "Claude Code didn't list its models. Check that it's installed and logged in, then refresh.",
+                )
+                .text_xs()
+                .text_color("warning"),
+            )
+        })
+}
+
 /// A selectable row: a check when picked. Add its label.
 fn choice(on: bool, act: String) -> El {
     div()
@@ -469,4 +529,57 @@ fn field(input: El) -> El {
         .border_color("border-strong")
         .text_sm()
         .child(input)
+}
+
+#[cfg(test)]
+mod tests {
+    use hal_sdk::{El, EventKind, NodeKind};
+
+    use super::{ModelList, REFRESH_MODELS, model_list_row};
+
+    fn texts(el: El) -> Vec<String> {
+        el.into_nodes()
+            .into_iter()
+            .filter_map(|n| match n.kind {
+                NodeKind::Text(spec) => Some(spec.content),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn clicks(el: El) -> Vec<String> {
+        el.into_nodes()
+            .into_iter()
+            .flat_map(|n| n.on)
+            .filter(|h| h.event == EventKind::Click)
+            .map(|h| h.action)
+            .collect()
+    }
+
+    #[test]
+    fn the_row_names_the_cli_and_offers_refresh() {
+        let models = ModelList { listing: false, failed: false, version: Some("2.1.0") };
+        let said = texts(model_list_row(&models));
+        assert!(said.iter().any(|t| t == "Listed by Claude Code 2.1.0"), "{said:?}");
+        assert!(!said.iter().any(|t| t.contains("didn't list")), "{said:?}");
+        assert_eq!(clicks(model_list_row(&models)), [REFRESH_MODELS]);
+    }
+
+    #[test]
+    fn while_listing_there_is_no_button_and_no_warning() {
+        let models = ModelList { listing: true, failed: true, version: Some("2.1.0") };
+        let said = texts(model_list_row(&models));
+        assert!(said.iter().any(|t| t == "Asking Claude Code for its models…"), "{said:?}");
+        assert!(!said.iter().any(|t| t.contains("didn't list")), "{said:?}");
+        assert!(clicks(model_list_row(&models)).is_empty());
+    }
+
+    #[test]
+    fn a_failed_list_says_why_and_can_be_refreshed() {
+        let models = ModelList { listing: false, failed: true, version: None };
+        let said = texts(model_list_row(&models));
+        assert!(said.iter().any(|t| t == "Claude Code hasn't listed its models yet"), "{said:?}");
+        assert!(said.iter().any(|t| t.contains("didn't list its models")), "{said:?}");
+        assert_eq!(clicks(model_list_row(&models)), [REFRESH_MODELS]);
+    }
 }

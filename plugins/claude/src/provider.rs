@@ -199,6 +199,9 @@ pub(super) struct Discovery {
     /// A probe for the model list has ended (or couldn't start) since the
     /// config last changed: an empty catalog after that isn't "loading".
     probed: bool,
+    /// A model-list probe since the last ask ended without a list, or the
+    /// CLI wasn't found (Settings says so).
+    list_failed: bool,
 }
 
 pub(super) struct Probe {
@@ -368,11 +371,39 @@ impl Claude {
 
     /// Probe every account's model list, each in its own folder.
     pub(super) fn probe_models(&mut self) {
+        self.discovery.list_failed = false;
         for account in accounts::Accounts::load().list {
             if let Err(err) = self.probe(None, None, Some(account.id)) {
                 host::log(&err);
+                self.discovery.list_failed = true;
             }
         }
+        host::request_render();
+    }
+
+    /// Settings' Refresh: ask each account's CLI for its models again (find
+    /// the CLI first if it wasn't there).
+    pub(super) fn refresh_models(&mut self) {
+        if self.discovery.installed == Some(true) {
+            self.probe_models();
+        } else {
+            self.detect();
+        }
+    }
+
+    /// A model-list probe is running (Settings shows a spinner).
+    pub(super) fn listing_models(&self) -> bool {
+        self.discovery.probes.values().any(|p| p.cwd.is_none())
+    }
+
+    /// A model-list probe since the last ask got no list.
+    pub(super) fn list_failed(&self) -> bool {
+        self.discovery.list_failed
+    }
+
+    /// The CLI version the last model list came from.
+    pub(super) fn cli_version(&self) -> Option<&str> {
+        self.discovery.version.as_deref()
     }
 
     pub(super) fn detect(&mut self) {
@@ -574,7 +605,10 @@ impl Claude {
         let Some(probe) = self.discovery.probes.remove(id) else { return };
         process::kill(id);
         if probe.cwd.is_none() {
+            // Its commands come with its model list (`Initialized`).
+            self.discovery.list_failed |= probe.commands.is_none();
             self.probe_ended();
+            host::request_render();
         }
         if probe.prep.is_some() {
             self.sweep_imports();
@@ -617,6 +651,9 @@ impl Claude {
                 self.publish();
                 if *code == Some(0) {
                     self.probe_models();
+                } else {
+                    self.discovery.list_failed = true;
+                    host::request_render();
                 }
             }
             HostEvent::ProcessOutput((id, _)) if id.starts_with(PROBE) => self.probe_output(id),

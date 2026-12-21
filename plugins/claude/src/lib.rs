@@ -1233,7 +1233,13 @@ impl Plugin for Claude {
         match view.surface.as_str() {
             "settings" => {
                 self.settings.compact.seen(view.id);
-                self.settings.render(highlighted_setting(view).as_deref(), self.enabled, &self.cli)
+                let models = settings::ModelList {
+                    listing: self.listing_models(),
+                    failed: self.list_failed(),
+                    version: self.cli_version(),
+                };
+                let hl = highlighted_setting(view);
+                self.settings.render(hl.as_deref(), self.enabled, &models, &self.cli)
             }
             _ => div(),
         }
@@ -1259,6 +1265,14 @@ impl Plugin for Claude {
         {
             if self.enabled {
                 self.cli.run();
+            }
+            return;
+        }
+        if let UiEvent::Action(action) = &event
+            && action == settings::REFRESH_MODELS
+        {
+            if self.enabled {
+                self.refresh_models();
             }
             return;
         }
