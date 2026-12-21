@@ -21,7 +21,7 @@ mod run;
 mod store;
 mod ui;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use hal_sdk::{
     accounts::Accounts,
@@ -36,6 +36,8 @@ use store::Roles;
 const ID: &str = "hal.orchestrator";
 /// The Settings section's panel.
 const SETTINGS: &str = "roles";
+/// Its setting "Start new threads with Orchestrate on" (each project's).
+const ORCHESTRATE_NEW_SETTING: &str = "orchestrate-new";
 
 /// The run's icon: a conductor and the players (Agents has the robot).
 const ICON: &str = "orchestra";
@@ -45,6 +47,10 @@ const DRAWER: &str = "hal.conversation/drawer";
 const STALE_SECS: u64 = 120;
 /// How long after a checkpoint the run is looked at once more.
 const LOOK_AGAIN_MS: u32 = 45_000;
+/// Where the composer reads which projects' new threads start with
+/// Orchestrate on: key `projects`, a JSON array of folders.
+#[cfg_attr(test, expect(dead_code, reason = "tests keep what would be published"))]
+const ORCHESTRATE_NEW: &str = "hal.orchestrator.orchestrate-new/v1";
 
 #[derive(Default)]
 pub struct Orchestrator {
@@ -63,6 +69,9 @@ pub struct Orchestrator {
     asked: HashMap<String, u64>,
     notes: notes::Notes,
     notes_ui: notes_pane::Ui,
+    /// The projects whose new threads start with Orchestrate on (Settings →
+    /// Roles), published on [`ORCHESTRATE_NEW`] for the composer.
+    orchestrate_new: BTreeSet<String>,
 }
 
 impl Orchestrator {
@@ -156,6 +165,25 @@ impl Orchestrator {
         store::save_project(project, None);
         self.projects.insert(project.to_owned(), None);
         true
+    }
+
+    /// Whether `project`'s new threads start with Orchestrate on.
+    fn orchestrates_new(&self, project: &str) -> bool {
+        self.orchestrate_new.contains(project)
+    }
+
+    /// Set whether `project`'s new threads start with Orchestrate on: kept
+    /// and told to the composer. Its roles stay as they are.
+    fn set_orchestrate_new(&mut self, project: &str, on: bool) {
+        let changed = if on {
+            self.orchestrate_new.insert(project.to_owned())
+        } else {
+            self.orchestrate_new.remove(project)
+        };
+        if changed {
+            store::save_orchestrate_new(&self.orchestrate_new);
+            publish_orchestrate_new(&self.orchestrate_new);
+        }
     }
 
     /// The coordinator of the run `thread` is in: itself or the nearest
@@ -286,6 +314,11 @@ impl Plugin for Orchestrator {
                 "floor threshold allowance left low quota limit",
             )
             .setting("prompt", "Role prompt", "prompt instructions system reset default")
+            .setting(
+                ORCHESTRATE_NEW_SETTING,
+                "Start new threads with Orchestrate on",
+                "orchestrate orchestrator coordinator default new thread project start on",
+            )
             .capability("threads")
             .panel(pane::SECTION, "Run")
             .on_phone_in(pane::SECTION, PanelScope::Thread)
@@ -319,6 +352,8 @@ impl Plugin for Orchestrator {
         self.notes = notes::load();
         self.notes_ui.errors =
             notes::publish_all(&self.notes, &notes::publish).into_iter().collect();
+        self.orchestrate_new = store::orchestrate_new();
+        publish_orchestrate_new(&self.orchestrate_new);
         host::extend(&[Extension {
             point: DRAWER.into(),
             panel: pane::SECTION.into(),
@@ -424,6 +459,31 @@ impl Plugin for Orchestrator {
     }
 }
 
+/// Tell the composer which projects' new threads start with Orchestrate on.
+#[cfg(not(test))]
+fn publish_orchestrate_new(projects: &BTreeSet<String>) {
+    let done = match orchestrate_new_value(projects) {
+        Some(value) => channels::publish(ORCHESTRATE_NEW, "projects", &value),
+        None => channels::withdraw(ORCHESTRATE_NEW, "projects"),
+    };
+    if let Err(err) = done {
+        host::log(&format!("couldn't publish the Orchestrate default: {err}"));
+    }
+}
+
+/// In tests: what would be published, kept to read back.
+#[cfg(test)]
+fn publish_orchestrate_new(projects: &BTreeSet<String>) {
+    tests::PUBLISHED.with_borrow_mut(|p| p.push(orchestrate_new_value(projects)));
+}
+
+/// The channel's value for `projects`: a JSON array of folders, or none
+/// (withdrawn) when there are none.
+fn orchestrate_new_value(projects: &BTreeSet<String>) -> Option<String> {
+    let list = projects.iter().map(|p| json::Value::String(p.clone())).collect();
+    (!projects.is_empty()).then(|| json::Value::Array(list).to_string())
+}
+
 /// The Run section of `thread`'s drawer: this plugin's own, or for a
 /// thread on another computer that computer's, by the reference its drawer
 /// lists. Why there's none, if there isn't.
@@ -462,7 +522,55 @@ export_plugin!(Orchestrator);
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+
     use super::*;
+
+    thread_local! {
+        /// What was published on `ORCHESTRATE_NEW`, in order (`None`: withdrawn).
+        pub static PUBLISHED: RefCell<Vec<Option<String>>> = RefCell::default();
+    }
+
+    /// A project's "Start new threads with Orchestrate on" is kept and
+    /// published apart from the roles: setting it gives the project no
+    /// roles of its own. Off again withdraws it when no project is On.
+    #[test]
+    fn the_orchestrate_default_is_kept_apart_from_the_roles() {
+        let mut p = Orchestrator::default();
+        ui::handle(&mut p, Some(1), UiEvent::Action("scope:/work/a".into()));
+        ui::handle(&mut p, Some(1), UiEvent::Action(format!("{ORCHESTRATE_NEW_SETTING}:")));
+        assert!(p.orchestrates_new("/work/a"));
+        assert!(!p.has_own("/work/a"), "no copy of the roles");
+        assert_eq!(store::kv_get("roles:/work/a"), None);
+        let published = PUBLISHED.with_borrow(Clone::clone);
+        assert_eq!(published, [Some(r#"["/work/a"]"#.to_owned())]);
+        // Read back as after a reload or a restart.
+        assert_eq!(store::orchestrate_new(), BTreeSet::from(["/work/a".to_owned()]));
+        p.set_orchestrate_new("/work/b", true);
+        p.set_orchestrate_new("/work/a", false);
+        assert_eq!(store::orchestrate_new(), BTreeSet::from(["/work/b".to_owned()]));
+        p.set_orchestrate_new("/work/b", false);
+        let published = PUBLISHED.with_borrow(Clone::clone);
+        assert_eq!(published.len(), 4);
+        assert_eq!(published[2].as_deref(), Some(r#"["/work/b"]"#));
+        assert_eq!(published[3], None, "withdrawn");
+        assert_eq!(store::kv_get("orchestrate-new"), None);
+        // With this computer's roles shown there's nothing to set.
+        ui::handle(&mut p, Some(1), UiEvent::Action("scope:".into()));
+        ui::handle(&mut p, Some(1), UiEvent::Action(format!("{ORCHESTRATE_NEW_SETTING}:")));
+        assert!(p.orchestrate_new.is_empty());
+    }
+
+    /// A stored value that doesn't read counts as Off everywhere.
+    #[test]
+    fn an_unreadable_orchestrate_default_is_off() {
+        for bad in ["{not json", r#"{"projects":["/work/a"]}"#, r#""/work/a""#] {
+            store::kv_set("orchestrate-new", Some(bad));
+            assert!(store::orchestrate_new().is_empty(), "{bad}");
+        }
+        store::kv_set("orchestrate-new", Some(r#"["/work/a", 3]"#));
+        assert_eq!(store::orchestrate_new(), BTreeSet::from(["/work/a".to_owned()]));
+    }
 
     fn section(plugin: &str, panel: &str) -> ExtensionRef {
         ExtensionRef {

@@ -2,6 +2,8 @@
 //! thresholds, each project's own roles, and which thread was started with
 //! which role.
 
+use std::collections::BTreeSet;
+
 use hal_sdk::{
     json::{Persist, Value},
     *,
@@ -20,6 +22,9 @@ const ROLES_KEY: &str = "roles";
 const UNREADABLE_KEY: &str = "roles-unreadable";
 /// A project's own roles are kept under this prefix and its folder.
 const PROJECT_KEY: &str = "roles:";
+/// The projects whose new threads start with Orchestrate on: a JSON list
+/// of folders. Apart from the roles, so setting it copies no roles.
+const ORCHESTRATE_NEW_KEY: &str = "orchestrate-new";
 /// Each thread's record is kept under this prefix and its id.
 const RECORD_KEY: &str = "record:";
 /// The role that can't be removed.
@@ -297,6 +302,20 @@ pub fn save_project(project: &str, roles: Option<&Roles>) {
         Value::Object(pairs.into_iter().map(|(k, v)| (k.to_owned(), v)).collect()).to_string()
     });
     kv_set(&format!("{PROJECT_KEY}{project}"), raw.as_deref());
+}
+
+/// The projects whose new threads start with Orchestrate on. A value that
+/// doesn't read: none (Off everywhere).
+pub fn orchestrate_new() -> BTreeSet<String> {
+    let Some(raw) = kv_get(ORCHESTRATE_NEW_KEY) else { return BTreeSet::new() };
+    let Some(list) = Value::parse(&raw) else { return BTreeSet::new() };
+    let folders = list.as_array().into_iter().flatten().filter_map(Value::as_str);
+    folders.map(str::to_owned).collect()
+}
+
+pub fn save_orchestrate_new(projects: &BTreeSet<String>) {
+    let list = Value::Array(projects.iter().map(|p| Value::String(p.clone())).collect());
+    kv_set(ORCHESTRATE_NEW_KEY, (!projects.is_empty()).then(|| list.to_string()).as_deref());
 }
 
 /// A thread started with a role, as it was then.

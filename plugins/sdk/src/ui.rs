@@ -1005,7 +1005,9 @@ impl From<MenuTrigger> for El {
 
 // ---- Common controls --------------------------------------------------------
 
-fn switch_pill(on: bool) -> El {
+/// The pill of [`switch`] alone, with no click: for a row that takes the
+/// click itself (as [`toggle`] does).
+pub fn switch_pill(on: bool) -> El {
     div()
         .flex_none()
         .flex_row()

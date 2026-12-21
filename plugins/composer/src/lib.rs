@@ -245,8 +245,13 @@ struct Composer {
     /// New threads whose first message starts them as the coordinator (the
     /// Orchestrate toggle), and what each sent that way: the host puts it
     /// back (`restore-draft`) when it can't apply the role.
-    orchestrate: HashSet<String>,
+    /// The user's own choice for each one (a click or the key); a thread
+    /// with none follows its project's setting ([`Self::orchestrating`]).
+    orchestrate: HashMap<String, bool>,
     orchestrated: HashMap<String, Orchestrated>,
+    /// The projects whose new threads start with Orchestrate on, as the
+    /// Orchestrator plugin publishes them ([`ORCHESTRATE_NEW`]).
+    orchestrate_new: HashSet<String>,
 }
 
 /// A first message sent with Orchestrate, until its turn starts: what to
@@ -265,6 +270,11 @@ const ORCHESTRATOR: &str = "hal.orchestrator";
 const ROLE_META: &str = "hal.role";
 /// With it: the thread starts in a new worktree once the role is applied.
 const ROLE_WORKTREE_META: &str = "hal.role-worktree";
+/// The Orchestrator plugin's list of projects whose new threads start with
+/// Orchestrate on: key `projects`, a JSON array of folders.
+const ORCHESTRATE_NEW: &str = "hal.orchestrator.orchestrate-new/v1";
+/// The command that switches Orchestrate for the focused new thread.
+const ORCHESTRATE_COMMAND: &str = "orchestrate";
 persist!(Composer { threads, next_import });
 
 /// The composer's own keys, as bound now (`host::keys_for`). Read on first
@@ -279,6 +289,8 @@ struct Keys {
     /// Switch the permission mode, open the model and project menus, and
     /// the new-thread worktree tick: `Switch` names them.
     switches: Vec<(Switch, Vec<String>)>,
+    /// What [`ORCHESTRATE_COMMAND`] is bound to now, as macOS shows it.
+    orchestrate: Option<String>,
 }
 
 /// What the composer's switching keys change (see [`Keys::switches`]).
@@ -325,6 +337,7 @@ impl Keys {
             queue: host::keys_for("queue"),
             newline: host::keys_for("newline"),
             switches: Switch::ALL.iter().map(|s| (*s, host::keys_for(s.key()))).collect(),
+            orchestrate: key_label(&host::keys_for(ORCHESTRATE_COMMAND)),
         }
     }
 
@@ -599,6 +612,15 @@ impl Plugin for Composer {
             .embedded(COMPOSER_PANEL)
             .embedded(MODELS_PANEL)
             .command("focus", "Focus composer", Some("cmd-l"))
+            .command(
+                ORCHESTRATE_COMMAND,
+                "Orchestrate: switch on or off for this new thread",
+                Some("cmd-shift-o"),
+            )
+            .command_keywords(
+                ORCHESTRATE_COMMAND,
+                &["orchestrate", "orchestrator", "coordinator", "role", "toggle", "new thread"],
+            )
             .key("send", "Send (steers during a turn)", &["enter"])
             .key("queue", "Queue for the next turn", &["cmd-enter"])
             .key("newline", "New line", &["shift-enter", "alt-enter"])
@@ -623,6 +645,10 @@ impl Plugin for Composer {
         self.accounts = accounts::Accounts::load_all();
         self.worktree.default_new = worktree::load_default();
         self.setup_drafts = util::restore(host::kv_get("setup-drafts")).unwrap_or_default();
+        self.orchestrate_new = orchestrate_new(&channels::published(ORCHESTRATE_NEW, None));
+        // ⇧⌘O works only while a composer has the keyboard: elsewhere it
+        // must not switch a draft the user isn't looking at.
+        host::scope_commands(&[ORCHESTRATE_COMMAND.to_owned()]);
         worktree::cleanup_old_jobs();
     }
 
@@ -966,6 +992,9 @@ impl Plugin for Composer {
                 self.accounts = accounts::Accounts::load_all();
                 self.models.invalidate();
             }
+            HostEvent::ChannelChanged(name) if name == ORCHESTRATE_NEW => {
+                self.orchestrate_new = orchestrate_new(&channels::published(ORCHESTRATE_NEW, None));
+            }
             HostEvent::PluginsChanged => {
                 self.keys.loaded = false;
                 self.models.invalidate();
@@ -1057,8 +1086,49 @@ impl Composer {
 
     /// Its first message went out: the toggle and what it kept are done.
     fn orchestrated_started(&mut self, thread: &str) {
+        // The user's choice goes with it: the thread isn't new any more.
         self.orchestrate.remove(thread);
         self.orchestrated.remove(thread);
+    }
+
+    /// The Orchestrate chip of `thread` (`fresh`: not started): whether
+    /// it's on, so the first message goes with the coordinator role, and
+    /// whether it shows, so a click or the key can switch it. On: the
+    /// user's choice, else, for a local thread with the Orchestrator plugin
+    /// on, its project's setting. It shows when on (so it can be turned
+    /// off) or where roles can be given.
+    fn orchestrate_state(
+        &self,
+        thread: &str,
+        fresh: bool,
+        host: &impl OrchestrateHost,
+    ) -> OrchestrateState {
+        if !fresh {
+            return OrchestrateState::default();
+        }
+        let remote = hal_sdk::is_remote(thread);
+        let loaded = !remote && host.loaded();
+        let on = match self.orchestrate.get(thread) {
+            Some(on) => *on,
+            None => {
+                loaded
+                    && !self.orchestrate_new.is_empty()
+                    && host.project_of(thread).is_some_and(|p| self.orchestrate_new.contains(&p))
+            }
+        };
+        let shown = on || if remote { host.takes_roles(thread) } else { loaded };
+        OrchestrateState { on, shown }
+    }
+
+    /// The chip (or its key) switches it: the user's choice from now on.
+    fn switch_orchestrate(&mut self, thread: &str) {
+        self.switch_orchestrate_with(thread, &HostOrchestrate);
+    }
+
+    fn switch_orchestrate_with(&mut self, thread: &str, host: &impl OrchestrateHost) {
+        let on = !self.orchestrate_state(thread, true, host).on;
+        self.orchestrate.insert(thread.to_owned(), on);
+        self.mark_dirty(thread);
     }
 
     fn delete_thread_state(&mut self, id: &str) {
@@ -1307,8 +1377,13 @@ impl Composer {
             Interest::all(Topic::Models),
             // What new threads start with (Settings).
             Interest::all(Topic::Settings),
-            // Paired computers' names/states for the read-only remote composer.
-            Interest::channels([hal_sdk::remote::SERVERS_CHANNEL, accounts::CHANNEL]),
+            // Paired computers' names/states for the read-only remote composer;
+            // the projects whose new threads start with Orchestrate on.
+            Interest::channels([
+                hal_sdk::remote::SERVERS_CHANNEL,
+                accounts::CHANNEL,
+                ORCHESTRATE_NEW,
+            ]),
         ]);
     }
 
@@ -1343,7 +1418,7 @@ fn subscribe_view_composer(view_id: u64, thread: Option<&str>, reads_items: bool
         Interest::all(Topic::Keybindings),
         Interest::all(Topic::Plugins),
         Interest::all(Topic::Models),
-        Interest::channels([hal_sdk::remote::SERVERS_CHANNEL, accounts::CHANNEL]),
+        Interest::channels([hal_sdk::remote::SERVERS_CHANNEL, accounts::CHANNEL, ORCHESTRATE_NEW]),
     ];
     if reads_items && let Some(thread) = thread {
         list.push(Interest::threads(Topic::ThreadItems, [thread]));
@@ -1728,6 +1803,19 @@ impl Composer {
                     self.attach_paths(thread, paths);
                 }
             }
+            UiEvent::Command(c) if c == ORCHESTRATE_COMMAND => {
+                let thread = match orchestrate_target(view) {
+                    Target::Composer(thread) => Some(thread),
+                    Target::Palette => self.focus_command_thread(None),
+                    Target::None => None,
+                };
+                if let Some(thread) = thread
+                    && let Some(info) = host::thread(&thread)
+                    && self.orchestrate_state(&thread, is_fresh(&info), &HostOrchestrate).shown
+                {
+                    self.switch_orchestrate(&thread);
+                }
+            }
             UiEvent::Command(c) if c == "focus" => {
                 if let Some(thread) = self.focus_command_thread(view)
                     && hal_sdk::remote::supports(&thread, "send")
@@ -1815,12 +1903,7 @@ impl Composer {
             }
             "send" => self.submit(arg, false),
             "queue" => self.submit(arg, true),
-            "orchestrate" => {
-                if !self.orchestrate.remove(arg) {
-                    self.orchestrate.insert(arg.to_owned());
-                }
-                self.mark_dirty(arg);
-            }
+            "orchestrate" => self.switch_orchestrate(arg),
             // "unqueue:<thread>:<id>[:edit|:send]": drop a queued message, put
             // it back in the input to edit, or send it now (steering).
             "unqueue" => {
@@ -2156,6 +2239,15 @@ impl Composer {
             host::log("not sending: the new thread on the other computer is still starting");
             return;
         }
+        // Asked of the host only when it could be on: most sends can't.
+        let could = match self.orchestrate.get(thread) {
+            Some(on) => *on,
+            None => !remote && !self.orchestrate_new.is_empty(),
+        };
+        let orchestrating = could
+            && host::thread(thread).is_some_and(|info| {
+                self.orchestrate_state(thread, is_fresh(&info), &HostOrchestrate).on
+            });
         let st = self.threads.entry(thread.to_owned()).or_default();
         // Images still coming in: send once they're all in (an edit first
         // takes it back; see `InputChanged`).
@@ -2170,8 +2262,7 @@ impl Composer {
         let mut text = std::mem::take(&mut st.text);
         let mentions = std::mem::take(&mut st.mentions);
         // Orchestrate: what was typed, before contexts are added to it.
-        let typed = (!remote && self.orchestrate.contains(thread))
-            .then(|| (text.clone(), mentions.clone()));
+        let typed = (!remote && orchestrating).then(|| (text.clone(), mentions.clone()));
         // Nothing of this computer goes to another one's thread with it:
         // no mentioned thread's context, no file's.
         let mut contexts: Vec<String> = if remote {
@@ -2203,13 +2294,10 @@ impl Composer {
             new_worktree && !hal_sdk::workspace::extra_folders_of(thread).is_empty();
         // Orchestrate: the host applies the role first, then starts the
         // worktree, so a role it can't apply leaves the draft as it was.
-        let orchestrate =
-            typed.is_some() && host::thread(thread).is_some_and(|info| is_fresh(&info));
+        let orchestrate = typed.is_some();
         // On another computer: that computer gives the role, and refuses the
         // first message, which comes back as a failed send, when it can't.
-        let remote_role = remote
-            && self.orchestrate.contains(thread)
-            && host::thread(thread).is_some_and(|info| is_fresh(&info));
+        let remote_role = remote && orchestrating;
         if new_worktree
             && !worktree_note
             && !orchestrate
@@ -3331,14 +3419,8 @@ impl Composer {
         // compact; what it takes counts against the others.
         let inner = (width - 2. * side_padding(width)).min(CONTENT_MAX_W) - 26.;
         let compact = width > 0. && inner < COMPACT_BELOW;
-        let on = self.orchestrate.contains(thread);
-        let chip = fresh
-            && (on
-                || if is_remote {
-                    hal_sdk::remote::supports(thread, "orchestrate")
-                } else {
-                    hal_sdk::plugin_loaded(ORCHESTRATOR)
-                });
+        let OrchestrateState { on, shown: chip } =
+            self.orchestrate_state(thread, fresh, &HostOrchestrate);
         let room = inner
             - if !chip {
                 0.
@@ -3417,7 +3499,9 @@ impl Composer {
             // Also when the plugin went off with it on: it can be turned off.
             // On another computer, when that one takes roles and its own
             // Orchestrator plugin is on, whatever this one's is.
-            .when(chip, |d| d.child(orchestrate_chip(thread, on, compact)))
+            .when(chip, |d| {
+                d.child(orchestrate_chip(thread, on, compact, self.keys.orchestrate.as_deref()))
+            })
             .child(div().flex_1().min_w(4.))
             .when_some(cache.as_ref().filter(|_| !compact || info.context.is_none()), |d, c| {
                 d.child(cache_indicator(c))
@@ -4426,12 +4510,16 @@ fn pinned_effort(info: &ThreadInfo, models: &[ModelInfo]) -> Option<String> {
 }
 
 /// The Orchestrate toggle: the new thread starts as the coordinator.
-fn orchestrate_chip(thread: &str, on: bool, icon_only: bool) -> El {
+fn orchestrate_chip(thread: &str, on: bool, icon_only: bool, key: Option<&str>) -> El {
     let tip = if on {
         "Orchestrate is on: this thread starts as the coordinator. Click to turn it off."
     } else {
         "Orchestrate: start this thread as the coordinator, with the role's model and prompt \
          (Settings → Roles)."
+    };
+    let tip = match key {
+        Some(key) => format!("{tip} ({key})"),
+        None => tip.to_owned(),
     };
     // On is the open look (a filled background), not `bordered`: that one has
     // a border, more padding and larger text, so the chip grew when clicked.
@@ -4444,6 +4532,79 @@ fn orchestrate_chip(thread: &str, on: bool, icon_only: bool) -> El {
         .on_click(action("orchestrate", thread))
         .into_el()
         .flex_none()
+}
+
+/// The Orchestrate chip of a thread (see [`Composer::orchestrate_state`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct OrchestrateState {
+    on: bool,
+    shown: bool,
+}
+
+/// What [`Composer::orchestrate_state`] asks the host, only when it needs it.
+trait OrchestrateHost {
+    /// The Orchestrator plugin is loaded here.
+    fn loaded(&self) -> bool;
+    /// The project folder a local thread is in, if any.
+    fn project_of(&self, thread: &str) -> Option<String>;
+    /// Another computer's thread takes roles (its Orchestrator plugin is on).
+    fn takes_roles(&self, thread: &str) -> bool;
+}
+
+struct HostOrchestrate;
+
+impl OrchestrateHost for HostOrchestrate {
+    fn loaded(&self) -> bool {
+        hal_sdk::plugin_loaded(ORCHESTRATOR)
+    }
+
+    fn project_of(&self, thread: &str) -> Option<String> {
+        project::current(&host::projects(), thread).map(|p| p.path.clone())
+    }
+
+    fn takes_roles(&self, thread: &str) -> bool {
+        hal_sdk::remote::supports(thread, "orchestrate")
+    }
+}
+
+/// Where the Orchestrate command came from.
+#[derive(Debug, PartialEq, Eq)]
+enum Target {
+    /// Its key, in the composer of this thread (it's scoped to our views).
+    Composer(String),
+    /// ⌘K: no view comes with it.
+    Palette,
+    /// Its key in another of our views (Settings' models panel): nothing.
+    None,
+}
+
+/// Where the Orchestrate command goes, by the view that had the keyboard.
+fn orchestrate_target(view: Option<&ViewInfo>) -> Target {
+    match view {
+        None => Target::Palette,
+        Some(v) if v.surface == COMPOSER_PANEL => {
+            explicit_thread(&v.reference, &v.props).map_or(Target::None, Target::Composer)
+        }
+        Some(_) => Target::None,
+    }
+}
+
+/// The first key of `keys`, as macOS shows it; none when it's unbound.
+fn key_label(keys: &[String]) -> Option<String> {
+    keys.first().map(|k| util::pretty_keys(k))
+}
+
+/// The projects whose new threads start with Orchestrate on, from what
+/// is published on [`ORCHESTRATE_NEW`]: the Orchestrator plugin's
+/// `projects` list. Anything else, or a value that doesn't read: none.
+fn orchestrate_new(published: &[hal_sdk::channels::ChannelValue]) -> HashSet<String> {
+    let mut on = HashSet::new();
+    for v in published.iter().filter(|v| v.plugin == ORCHESTRATOR && v.key == "projects") {
+        let Some(list) = hal_sdk::json::Value::parse(&v.value) else { continue };
+        let folders = list.as_array().into_iter().flatten().filter_map(|f| f.as_str());
+        on.extend(folders.map(str::to_owned));
+    }
+    on
 }
 
 /// A thread that hasn't started: nothing sent, nothing waiting. On another
@@ -4669,7 +4830,7 @@ mod tests {
     fn the_orchestrate_chip_keeps_its_size_when_on() {
         // Everything but the colors, node by node: padding, gap, text and icon size.
         let layout = |on: bool, icon_only: bool| -> Vec<String> {
-            orchestrate_chip("t1", on, icon_only)
+            orchestrate_chip("t1", on, icon_only, None)
                 .into_nodes()
                 .into_iter()
                 .map(|node| {
@@ -4685,7 +4846,8 @@ mod tests {
             assert_eq!(layout(true, icon_only), layout(false, icon_only), "icon only: {icon_only}");
         }
         // The root is the last node; its hover style has a background either way.
-        let root = |on: bool| orchestrate_chip("t1", on, false).into_nodes().pop().expect("root");
+        let root =
+            |on: bool| orchestrate_chip("t1", on, false, None).into_nodes().pop().expect("root");
         let has_bg = |on: bool| root(on).style.iter().any(|s| matches!(s, Style::Bg(_)));
         assert!(has_bg(true), "on has a background");
         assert!(!has_bg(false), "off has none");
@@ -4908,7 +5070,7 @@ mod tests {
     #[test]
     fn a_refused_orchestrate_send_is_put_back() {
         let mut composer = Composer::default();
-        composer.orchestrate.insert("t".into());
+        composer.orchestrate.insert("t".into(), true);
         let sent = Orchestrated {
             text: "Add a CSV export, see @thread:plan".into(),
             mentions: HashMap::from([("plan".to_owned(), "thread-1".to_owned())]),
@@ -4919,7 +5081,7 @@ mod tests {
         let st = &composer.threads["t"];
         assert_eq!(names(&st.attachments), ["mock.png"]);
         assert_eq!(st.mentions.get("plan").map(String::as_str), Some("thread-1"));
-        assert!(composer.orchestrate.contains("t"), "the toggle stays on");
+        assert_eq!(composer.orchestrate.get("t"), Some(&true), "the toggle stays on");
         assert_eq!(composer.restore_orchestrated("t"), None, "once");
         // Typed meanwhile: the text stays, the attachment comes back.
         composer.orchestrated.insert("t".into(), sent);
@@ -4930,6 +5092,159 @@ mod tests {
         composer.orchestrated.insert("t".into(), Orchestrated::default());
         composer.orchestrated_started("t");
         assert!(composer.orchestrated.is_empty() && composer.orchestrate.is_empty());
+    }
+
+    /// A fake host for the Orchestrate chip: the plugin on or off, the
+    /// thread's project (none: no project, or its folder is gone), and
+    /// whether another computer's thread takes roles.
+    struct FakeHost {
+        loaded: bool,
+        project: Option<&'static str>,
+        remote_roles: bool,
+    }
+
+    impl OrchestrateHost for FakeHost {
+        fn loaded(&self) -> bool {
+            self.loaded
+        }
+
+        fn project_of(&self, _: &str) -> Option<String> {
+            self.project.map(str::to_owned)
+        }
+
+        fn takes_roles(&self, _: &str) -> bool {
+            self.remote_roles
+        }
+    }
+
+    const IN_A: FakeHost = FakeHost { loaded: true, project: Some("/work/a"), remote_roles: false };
+
+    fn state(on: bool, shown: bool) -> OrchestrateState {
+        OrchestrateState { on, shown }
+    }
+
+    /// A new thread follows its project's setting until the user switches
+    /// it (the chip or the key); then it keeps the user's choice, whatever
+    /// the setting does.
+    #[test]
+    fn a_new_thread_follows_its_projects_setting_until_switched() {
+        let mut composer = Composer::default();
+        assert_eq!(composer.orchestrate_state("t", true, &IN_A), state(false, true), "Off");
+        composer.orchestrate_new = HashSet::from(["/work/a".to_owned()]);
+        assert_eq!(composer.orchestrate_state("t", true, &IN_A), state(true, true), "On");
+        // Switched off: the first message goes with no role.
+        composer.switch_orchestrate_with("t", &IN_A);
+        assert_eq!(composer.orchestrate_state("t", true, &IN_A), state(false, true));
+        // The setting goes Off: the switched thread keeps the user's
+        // choice, an untouched one follows.
+        composer.switch_orchestrate_with("t", &IN_A);
+        composer.orchestrate_new.clear();
+        assert_eq!(composer.orchestrate_state("t", true, &IN_A), state(true, true), "kept");
+        assert_eq!(composer.orchestrate_state("u", true, &IN_A), state(false, true), "follows");
+        // Started: the choice goes with the thread.
+        composer.orchestrated_started("t");
+        assert_eq!(composer.orchestrate_state("t", true, &IN_A), state(false, true));
+    }
+
+    /// The setting On, but the plugin off, no project, a project whose
+    /// folder is gone, another project, or a started thread: no role.
+    #[test]
+    fn the_setting_gives_no_role_where_it_cannot() {
+        let mut composer = Composer {
+            orchestrate_new: HashSet::from(["/work/a".to_owned()]),
+            ..Composer::default()
+        };
+        let off = FakeHost { loaded: false, ..IN_A };
+        assert_eq!(composer.orchestrate_state("t", true, &off), state(false, false), "no chip");
+        let nowhere = FakeHost { project: None, ..IN_A };
+        assert_eq!(composer.orchestrate_state("t", true, &nowhere), state(false, true));
+        let other = FakeHost { project: Some("/work/b"), ..IN_A };
+        assert_eq!(composer.orchestrate_state("t", true, &other), state(false, true));
+        // Started: no chip, and the key does nothing, even switched on.
+        assert_eq!(composer.orchestrate_state("t", false, &IN_A), state(false, false));
+        composer.orchestrate.insert("t".into(), true);
+        assert_eq!(composer.orchestrate_state("t", false, &IN_A), state(false, false));
+        // Switched on, then the plugin went off: it shows, to turn it off.
+        assert_eq!(composer.orchestrate_state("t", true, &off), state(true, true));
+    }
+
+    /// Another computer's new thread keeps today's behavior: off until
+    /// clicked, the chip where that computer takes roles.
+    #[test]
+    fn a_remote_draft_ignores_the_setting() {
+        let mut composer = Composer {
+            orchestrate_new: HashSet::from(["/work/a".to_owned()]),
+            ..Composer::default()
+        };
+        let remote = "remote:0123456789abcdef:draft-1";
+        let there = FakeHost { remote_roles: true, ..IN_A };
+        assert_eq!(composer.orchestrate_state(remote, true, &there), state(false, true));
+        assert_eq!(composer.orchestrate_state(remote, true, &IN_A), state(false, false));
+        composer.switch_orchestrate_with(remote, &there);
+        assert_eq!(composer.orchestrate_state(remote, true, &there), state(true, true));
+    }
+
+    /// ⇧⌘O goes to the composer that has the keyboard, from ⌘K to the
+    /// thread ⌘L would focus, and from another of our views nowhere.
+    #[test]
+    fn the_orchestrate_key_goes_to_the_focused_composer_only() {
+        let view = |surface: &str, reference: &str| ViewInfo {
+            id: 1,
+            surface: surface.into(),
+            props: String::new(),
+            reference: reference.into(),
+            width: 0.,
+            height: 0.,
+            form_factor: FormFactor::Desktop,
+            project: None,
+            thread: None,
+        };
+        let composer = view(COMPOSER_PANEL, "thread:t1");
+        assert_eq!(orchestrate_target(Some(&composer)), Target::Composer("t1".into()));
+        assert_eq!(orchestrate_target(None), Target::Palette);
+        assert_eq!(orchestrate_target(Some(&view(MODELS_PANEL, "thread:t1"))), Target::None);
+        assert_eq!(orchestrate_target(Some(&view(COMPOSER_PANEL, ""))), Target::None);
+    }
+
+    /// The tooltip names the key bound now: another after a rebind, none
+    /// when it's unbound.
+    #[test]
+    fn the_orchestrate_chip_names_the_key_bound_now() {
+        let tip = |keys: &[&str]| {
+            let keys: Vec<String> = keys.iter().map(|k| (*k).to_owned()).collect();
+            let chip = orchestrate_chip("t1", false, false, key_label(&keys).as_deref());
+            format!("{:?}", chip.into_nodes())
+        };
+        let default = util::pretty_keys("cmd-shift-o");
+        assert!(tip(&["cmd-shift-o"]).contains(&format!("({default})")));
+        let rebound = tip(&["ctrl-alt-o"]);
+        assert!(rebound.contains(&format!("({})", util::pretty_keys("ctrl-alt-o"))), "{rebound}");
+        assert!(!rebound.contains(&default));
+        assert!(!tip(&[]).contains(&default), "unbound");
+    }
+
+    /// Only the Orchestrator plugin's `projects` list counts; a value
+    /// that doesn't read is none.
+    #[test]
+    fn the_orchestrate_default_reads_only_the_orchestrators_list() {
+        let value = |plugin: &str, key: &str, value: &str| hal_sdk::channels::ChannelValue {
+            plugin: plugin.into(),
+            key: key.into(),
+            value: value.into(),
+        };
+        let read = |values: &[hal_sdk::channels::ChannelValue]| {
+            let mut on: Vec<String> = orchestrate_new(values).into_iter().collect();
+            on.sort();
+            on
+        };
+        let good = value(ORCHESTRATOR, "projects", r#"["/work/a","/work/b",7]"#);
+        assert_eq!(read(&[good]), ["/work/a", "/work/b"]);
+        for bad in ["{not json", r#"{"projects":["/work/a"]}"#, r#""/work/a""#] {
+            assert!(read(&[value(ORCHESTRATOR, "projects", bad)]).is_empty(), "{bad}");
+        }
+        assert!(read(&[value("hal.other", "projects", r#"["/work/a"]"#)]).is_empty());
+        assert!(read(&[value(ORCHESTRATOR, "other", r#"["/work/a"]"#)]).is_empty());
+        assert!(read(&[]).is_empty());
     }
 
     #[test]

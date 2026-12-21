@@ -234,6 +234,14 @@ fn act(p: &mut Orchestrator, view: u64, action: &str) {
             (page.menu, page.confirm_remove) = (None, false);
             return;
         }
+        // A project's "Start new threads with Orchestrate on": no roles change.
+        "orchestrate-new" => {
+            if let Some(project) = page.scope.clone() {
+                let on = !p.orchestrates_new(&project);
+                p.set_orchestrate_new(&project, on);
+            }
+            return;
+        }
         "use-computer" => {
             if !page.confirm_drop {
                 page.confirm_drop = true;
@@ -307,6 +315,7 @@ pub fn render(p: &mut Orchestrator, view: &ViewInfo) -> El {
     let (scope, id) = (page.scope.clone(), page.selected.clone());
     let world = p.world(scope.as_deref());
     let own = scope.as_deref().is_some_and(|f| p.has_own(f));
+    let orchestrate_new = scope.as_deref().map(|f| p.orchestrates_new(f));
     let roles = p.list(scope.as_deref()).clone();
     let Some(role) = selected(&roles, id.as_deref()) else { return div() };
     // The inputs keep text set before they're drawn; filled again when
@@ -329,15 +338,21 @@ pub fn render(p: &mut Orchestrator, view: &ViewInfo) -> El {
     let narrow = view.width > 0. && view.width < NARROW_BELOW;
     let two_lines = view.width > 0. && view.width < ONE_LINE_ROW_FROM;
     let at = Drawn { roles: &roles, page, world: &world, view: view.id };
-    div().size_full().flex_col().child(scope_bar(page, own)).child(
-        div()
-            .flex_1()
-            .min_h_0()
-            .flex_row()
-            .when(narrow, |d| d.flex_col())
-            .child(role_list(&at, &role.id, narrow))
-            .child(detail(&at, role, hl.as_deref(), narrow, two_lines)),
-    )
+    let highlighted = hl.as_deref() == Some(crate::ORCHESTRATE_NEW_SETTING);
+    div()
+        .size_full()
+        .flex_col()
+        .child(scope_bar(page, own))
+        .children(orchestrate_new_row(orchestrate_new, highlighted))
+        .child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .flex_row()
+                .when(narrow, |d| d.flex_col())
+                .child(role_list(&at, &role.id, narrow))
+                .child(detail(&at, role, hl.as_deref(), narrow, two_lines)),
+        )
 }
 
 /// Opened from a Run section's Roles…: the page shows that project,
@@ -389,7 +404,8 @@ fn scope_bar(page: &Page, own: bool) -> El {
     let note = match (&page.scope, own) {
         (None, _) => "Every project with no roles of its own uses these.",
         (Some(_), false) => {
-            "This project uses the roles of this computer. A change here gives it its own list."
+            "This project uses the roles of this computer. Editing a role gives this project its own \
+             list."
         }
         (Some(_), true) => "This project has its own roles.",
     };
@@ -431,6 +447,49 @@ fn scope_bar(page: &Page, own: bool) -> El {
         .child(div().min_w_0().max_w(260.).child(trigger))
         .child(text(note).text_xs().text_color("text-muted").flex_1().min_w(160.))
         .children(drop)
+}
+
+/// A project's "Start new threads with Orchestrate on" (`on`). With this
+/// computer's roles shown (`None`), nothing; or, when Settings search led
+/// here, where to set it.
+fn orchestrate_new_row(on: Option<bool>, highlighted: bool) -> Option<El> {
+    const ACTION: &str = "orchestrate-new";
+    let row = match on {
+        Some(on) => div()
+            .flex_col()
+            .gap(2.)
+            .child(
+                // One click target, as `ui::toggle`; the label wraps when narrow.
+                div()
+                    .flex_row()
+                    .items_center()
+                    .gap(8.)
+                    .on_click(ACTION)
+                    .child(ui::switch_pill(on).flex_none())
+                    .child(
+                        text("Start new threads with Orchestrate on")
+                            .flex_1()
+                            .min_w_0()
+                            .text_sm()
+                            .text_color(if highlighted { "accent" } else { "text" }),
+                    ),
+            )
+            .child(
+                text(
+                    "A new thread in this project starts as the coordinator. Its Orchestrate \
+                     chip still switches it.",
+                )
+                .text_xs()
+                .text_color("text-muted"),
+            ),
+        None if highlighted => {
+            text("Start new threads with Orchestrate on: choose a project above to set it.")
+                .text_sm()
+                .text_color("accent")
+        }
+        None => return None,
+    };
+    Some(div().flex_none().px(18.).py(10.).border_b(1.).border_color("border").child(row))
 }
 
 fn role_list(at: &Drawn<'_>, current: &str, narrow: bool) -> El {
