@@ -1144,8 +1144,9 @@ impl AppState {
     }
 
     /// Refresh the cached display name for `path` after project settings changed.
-    /// Only notifies observers when the display name actually changed.
-    pub fn sync_project_name(&mut self, path: &Path, cx: &mut Context<Self>) {
+    /// Only notifies observers when the display name actually changed, and says
+    /// whether it did.
+    pub fn sync_project_name(&mut self, path: &Path, cx: &mut Context<Self>) -> bool {
         let mut changed = false;
         for project in &mut self.projects {
             if crate::settings::same_project_path(&project.path, path) {
@@ -1159,6 +1160,7 @@ impl AppState {
         if changed {
             self.list_changed(cx);
         }
+        changed
     }
 
     /// What changed since the last call, for observers that redraw only

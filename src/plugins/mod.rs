@@ -328,6 +328,8 @@ struct ThreadSignatures {
     pending: std::collections::BTreeSet<String>,
     /// A comparison is due ([`settle_threads`]).
     settling: bool,
+    /// The archive plugins were last told of ([`app_state::AppState::archive_rev`]).
+    archive_rev: u64,
 }
 
 impl gpui::Global for ThreadSignatures {}
@@ -361,7 +363,12 @@ fn state_changed(changes: app_state::StateChanges, cx: &mut App) {
         let state = app_state::get(cx);
         let ids: std::collections::HashSet<String> =
             state.read(cx).all_threads().map(|t| t.read(cx).id.clone()).collect();
-        cx.default_global::<ThreadSignatures>().known.retain(|id, _| ids.contains(id));
+        let archive_rev = state.read(cx).archive_rev();
+        let signatures = cx.default_global::<ThreadSignatures>();
+        signatures.known.retain(|id, _| ids.contains(id));
+        if std::mem::replace(&mut signatures.archive_rev, archive_rev) != archive_rev {
+            channels::host_changed(channels::ARCHIVE_CHANNEL, cx);
+        }
         interests::bump(Change::topics(Topics::of(Topic::Threads).with(Topic::Catalog)), cx);
     }
 }
@@ -517,3 +524,6 @@ fn take_key(keys: &str, window: &mut gpui::Window, cx: &mut App) -> bool {
     }
     false
 }
+
+#[cfg(test)]
+mod archive_channel_tests;

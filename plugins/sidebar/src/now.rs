@@ -568,7 +568,7 @@ fn now_row(
 /// A row's second line: its place and what it waits for. The wait stays in
 /// sight when the place is cut short, except "asked a question", which every
 /// row in that group shares: there the place matters more, and both truncate.
-fn second_line(place: Option<String>, need: Option<&str>, shared: bool) -> Option<El> {
+pub(crate) fn second_line(place: Option<String>, need: Option<&str>, shared: bool) -> Option<El> {
     let line = div().flex_row().min_w_0().text_xs().text_color("text-faint");
     Some(match (place, need) {
         (None, None) => return None,

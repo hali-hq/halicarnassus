@@ -1,15 +1,17 @@
 //! The project/thread sidebar.
 
+mod archive;
 mod asks;
 mod glance;
 mod now;
 mod remote;
 mod scope;
 
-use std::collections::HashMap;
+use std::{collections::HashMap, rc::Rc};
 
 use hal_sdk::util::file_url;
 use hal_sdk::{
+    channels::ARCHIVE_CHANNEL,
     host::RemoteThread,
     interests::{self, Interest, Topic},
     *,
@@ -19,8 +21,6 @@ use hal_sdk::{
 const RENAME: &str = "rename";
 /// The timer that draws the threads' ages again.
 const AGES_TIMER: &str = "ages";
-/// The archive's search field.
-const SEARCH: &str = "archive-search";
 /// The field in the header (`header` panel) that filters the list.
 const FILTER: &str = "filter";
 /// `host::kv_*`: how many top-level threads a project shows before "Show
@@ -100,6 +100,10 @@ enum Entry {
     Thread(String),
     /// "Show N more" / "Show fewer" under a project (its path).
     More(String),
+    /// An "N archived" row (what its fold goes by).
+    Archived(String),
+    /// An archived thread, on any computer.
+    ArchivedThread(String),
     /// A paired computer's section header (its server id).
     RemoteServer(String),
     /// A remote project's header (its qualified id).
@@ -115,22 +119,14 @@ impl Entry {
         if hal_sdk::is_remote(&id) { Entry::RemoteThread(id) } else { Entry::Thread(id) }
     }
 
-    fn is_remote(&self) -> bool {
-        matches!(
-            self,
-            Entry::RemoteServer(_)
-                | Entry::RemoteProject(_)
-                | Entry::RemoteThread(_)
-                | Entry::RemotePanel(_)
-        )
-    }
-
     fn node_id(&self) -> String {
         match self {
             Entry::Project(p) => format!("project-{p}"),
             Entry::NoProject => "no-project".to_owned(),
             Entry::Thread(id) | Entry::RemoteThread(id) => format!("thread-{id}"),
             Entry::More(p) => format!("more-{p}"),
+            Entry::Archived(key) => format!("archived-in-{key}"),
+            Entry::ArchivedThread(id) => format!("archived-{id}"),
             Entry::RemoteServer(s) => format!("remote-server-{s}"),
             Entry::RemoteProject(p) => format!("remote-project-{p}"),
             Entry::RemotePanel(r) => format!("remote-panel-{r}"),
@@ -182,8 +178,14 @@ struct Sidebar {
     moving: Option<Moving>,
     /// The thread whose title is being edited.
     renaming: Option<Rename>,
-    /// Showing archived threads instead of the projects.
-    archive: Option<Archive>,
+    /// The host's archive, read when the list first needs it and again once
+    /// it changed.
+    archive: Option<Rc<archive::Archive>>,
+    /// The "N archived" rows the user unfolded, by key.
+    archived_open: Vec<String>,
+    /// The archived thread whose delete button was clicked once: it asks
+    /// before deleting for good.
+    confirm_delete: Option<String>,
     /// Plugin names by id, for the threads a plugin started: refreshed by
     /// each `render`, fetched only when some thread was started by a plugin.
     plugin_names: Option<Vec<(String, String)>>,
@@ -230,14 +232,6 @@ struct Moving {
     thread: String,
     /// The choice the keyboard is on ([`move_choices`]).
     cursor: usize,
-}
-
-#[derive(Default)]
-struct Archive {
-    query: String,
-    /// The archived thread whose delete button was clicked once: it asks
-    /// before deleting for good.
-    confirm_delete: Option<String>,
 }
 
 struct Rename {
@@ -385,16 +379,12 @@ impl Plugin for Sidebar {
                 self.scope.button(view.id, names.as_ref().map(|(_, full)| full.as_str())),
             );
         }
-        // Ages count in minutes, in the list and the archive alike: draw
-        // them again once a minute, since nothing else needs to while the
-        // threads are quiet.
+        // Ages count in minutes: draw them again once a minute, since nothing
+        // else needs to while the threads are quiet.
         if self.ages_timer.is_none() {
             let token = timer_token(AGES_TIMER);
             host::set_timer(60_000, &token);
             self.ages_timer = Some(token);
-        }
-        if let Some(archive) = &self.archive {
-            return self.render_archive(archive);
         }
         let project_scope = self.scope.project();
         // The other projects, in a scoped list (for "Now"'s last row).
@@ -462,6 +452,22 @@ impl Plugin for Sidebar {
                 searching,
             )
         };
+        // What's archived goes among all of them; "Now" doesn't list any.
+        let archive = if now_tab { Rc::default() } else { self.archive() };
+        let archived = if now_tab {
+            archive::List::default()
+        } else {
+            let has_room = listed_groups(
+                projectless.as_ref(),
+                &projects,
+                &thread_index,
+                &shares,
+                project_scope.as_deref(),
+            );
+            let computers =
+                servers.iter().map(|s| (s.id.as_str(), s.name.to_lowercase())).collect();
+            archive::List::new(&archive, &has_room, &words, &computers)
+        };
         let activity = hal_sdk::thread_activity(listed.iter().map(String::as_str));
         let asked = host::thread_asked(&listed);
         self.questions =
@@ -513,6 +519,7 @@ impl Plugin for Sidebar {
         // finished unseen, stay in sight past the limit and the folds.
         let keep = |t: &ThreadSummary| in_sight(t, active.as_deref(), activity.get(&t.id));
         let folded = |id: &str| is_folded(&self.unfolded, searching, id);
+        let archived_in = |id: &str| archived.threads_in(id);
         let sections = if searching || now_tab { Vec::new() } else { sections };
         for section in &sections {
             list = list.child(
@@ -541,18 +548,22 @@ impl Plugin for Sidebar {
                 let name = project.name().to_lowercase();
                 rows.retain(|t| {
                     let title = t.title.as_deref().unwrap_or("New thread").to_lowercase();
-                    words.iter().all(|w| title.contains(w.as_str()) || name.contains(w.as_str()))
+                    archived.above.contains(t.id.as_str())
+                        || words
+                            .iter()
+                            .all(|w| title.contains(w.as_str()) || name.contains(w.as_str()))
                 });
-                if rows.is_empty() {
-                    continue;
+            }
+            if rows.is_empty()
+                && !archived.has(key)
+                && match project {
+                    // Only while it has some.
+                    Group::NoProject(_) => true,
+                    // `threads` already filtered out section-owned threads, so
+                    // `rows` is non-empty iff this project has a non-section thread.
+                    Group::Project(p) => searching || !p.threads.is_empty(),
                 }
-            } else if !match project {
-                // Only while it has some.
-                Group::NoProject(_) => !rows.is_empty(),
-                // `threads` already filtered out section-owned threads, so
-                // `rows` is non-empty iff this project has a non-section thread.
-                Group::Project(p) => p.threads.is_empty() || !rows.is_empty(),
-            } {
+            {
                 continue;
             }
             // A search shows every match: nothing folded, no limit.
@@ -620,27 +631,36 @@ impl Plugin for Sidebar {
                     ),
             };
             if !collapsed {
-                let expanded = self.expanded.iter().any(|p| p == key);
-                let limit = if expanded || searching { None } else { self.limit };
                 let (nested, pinned) = nest(&rows, project.pinned());
-                let (nested, pinned) = fold(nested, pinned, folded, keep);
-                // "Show fewer" only where the limit would hide some; avoid cloning
-                // `nested` when not expanded past the limit.
-                let (shown, hidden, fewer) = if expanded {
-                    let fewer = limit_rows(nested.clone(), pinned, self.limit, keep).1 > 0;
-                    (nested, 0, fewer)
-                } else {
-                    let (shown, hidden) = limit_rows(nested, pinned, limit, keep);
-                    (shown, hidden, false)
-                };
+                let (nested, pinned) = fold(nested, pinned, folded, keep, archived_in);
+                let Limited { rows, hidden, fewer } =
+                    self.limited(nested, pinned, key, searching, keep);
                 if pinned > 0 {
                     group = group.child(section_label(key, true));
                 }
-                for (ix, row) in shown.into_iter().enumerate() {
+                let mut ix = 0;
+                for line in archive::lines(rows) {
+                    let row = match line {
+                        archive::Line::Thread(row) => row,
+                        archive::Line::Archived { under, depth } => {
+                            group = self
+                                .archived_block(
+                                    &archived,
+                                    under,
+                                    under,
+                                    depth,
+                                    cursor.as_ref(),
+                                    now,
+                                )
+                                .add_to(group, &mut entries, &mut thread_folds, group_ix);
+                            continue;
+                        }
+                    };
                     let thread = row.thread;
                     if ix == pinned && pinned > 0 {
                         group = group.child(section_label(key, false));
                     }
+                    ix += 1;
                     let active = highlighted_thread == Some(thread.id.as_str());
                     let location = host::thread_location(&thread.id);
                     let entry = Entry::Thread(thread.id.clone());
@@ -668,9 +688,15 @@ impl Plugin for Sidebar {
                 if hidden > 0 || fewer {
                     let entry = Entry::More(key.to_owned());
                     let entry_id = entry.node_id();
-                    group = group.child(more_row(entry_id, key, hidden, on(&entry)));
+                    group = group.child(more_row(entry_id, key, hidden, 0, on(&entry)));
                     entries.push((entry, group_ix));
                 }
+                group = self.archived_block(&archived, key, key, 0, cursor.as_ref(), now).add_to(
+                    group,
+                    &mut entries,
+                    &mut thread_folds,
+                    group_ix,
+                );
             }
             list = list.child(group);
             group_ix += 1;
@@ -699,11 +725,20 @@ impl Plugin for Sidebar {
                                 .iter()
                                 .filter(|p| remote_scope.is_none_or(|scope| scope.project == p.id))
                                 .filter_map(|p| {
-                                    let rows = remote::project_threads(name, p, &by_id, &words);
+                                    let rows = remote::project_threads(
+                                        name,
+                                        p,
+                                        &by_id,
+                                        &words,
+                                        &archived.above,
+                                    );
                                     // "No project" only while it has some, as
                                     // this computer's.
                                     let no_project = hal_sdk::remote::is_no_project(&p.path);
-                                    if (searching || no_project) && rows.is_empty() {
+                                    if (searching || no_project)
+                                        && rows.is_empty()
+                                        && !archived.has(&p.id)
+                                    {
                                         None
                                     } else {
                                         Some((p, rows))
@@ -852,29 +887,42 @@ impl Plugin for Sidebar {
                                     let pinned_ids = host::remote_pinned(&project.id);
                                     let summaries: Vec<&ThreadSummary> =
                                         rows.iter().map(|rt| &rt.summary).collect();
-                                    let expanded = self.expanded.contains(&proj_key);
-                                    let limit =
-                                        if expanded || searching { None } else { self.limit };
                                     let (nested, pinned) = nest(&summaries, &pinned_ids);
-                                    let (nested, pinned) = fold(nested, pinned, folded, keep);
-                                    let (shown_rows, hidden, fewer) = if expanded {
-                                        let fewer =
-                                            limit_rows(nested.clone(), pinned, self.limit, keep).1
-                                                > 0;
-                                        (nested, 0, fewer)
-                                    } else {
-                                        let (shown_rows, hidden) =
-                                            limit_rows(nested, pinned, limit, keep);
-                                        (shown_rows, hidden, false)
-                                    };
+                                    let (nested, pinned) =
+                                        fold(nested, pinned, folded, keep, archived_in);
+                                    let Limited { rows, hidden, fewer } =
+                                        self.limited(nested, pinned, &proj_key, searching, keep);
                                     if pinned > 0 {
                                         group = group.child(section_label(&project.id, true));
                                     }
-                                    for (ix, row) in shown_rows.into_iter().enumerate() {
+                                    let mut ix = 0;
+                                    for line in archive::lines(rows) {
+                                        let row = match line {
+                                            archive::Line::Thread(row) => row,
+                                            archive::Line::Archived { under, depth } => {
+                                                group = self
+                                                    .archived_block(
+                                                        &archived,
+                                                        under,
+                                                        under,
+                                                        depth,
+                                                        cursor.as_ref(),
+                                                        now,
+                                                    )
+                                                    .add_to(
+                                                        group,
+                                                        &mut entries,
+                                                        &mut thread_folds,
+                                                        group_ix,
+                                                    );
+                                                continue;
+                                            }
+                                        };
                                         let thread = row.thread;
                                         if ix == pinned && pinned > 0 {
                                             group = group.child(section_label(&project.id, false));
                                         }
+                                        ix += 1;
                                         let Some(&rt) = by_id.get(thread.id.as_str()) else {
                                             continue;
                                         };
@@ -911,10 +959,21 @@ impl Plugin for Sidebar {
                                             entry_id,
                                             &proj_key,
                                             hidden,
+                                            0,
                                             on(&entry),
                                         ));
                                         entries.push((entry, group_ix));
                                     }
+                                    group = self
+                                        .archived_block(
+                                            &archived,
+                                            &project.id,
+                                            &proj_key,
+                                            0,
+                                            cursor.as_ref(),
+                                            now,
+                                        )
+                                        .add_to(group, &mut entries, &mut thread_folds, group_ix);
                                 }
                                 body = body.child(group);
                             }
@@ -958,6 +1017,18 @@ impl Plugin for Sidebar {
                     has_above = true;
                 }
             }
+        }
+        // Last, what was archived from projects that aren't in the list.
+        if archived.has(archive::OTHERS) {
+            let others = archive::OTHERS;
+            list = list.child(
+                self.archived_block(&archived, others, others, 0, cursor.as_ref(), now).add_to(
+                    div().flex_col().gap(1.),
+                    &mut entries,
+                    &mut thread_folds,
+                    group_ix,
+                ),
+            );
         }
         let mut others_row = None;
         if now_tab {
@@ -1055,6 +1126,10 @@ impl Plugin for Sidebar {
         self.remote_panel_menu.take_if(|reference| {
             !entries.iter().any(|(e, _)| matches!(e, Entry::RemotePanel(r) if r == reference))
         });
+        // Restored or deleted meanwhile: nothing to ask about any more.
+        self.confirm_delete.take_if(|id| {
+            !entries.iter().any(|(e, _)| matches!(e, Entry::ArchivedThread(t) if t == id))
+        });
         self.moving.take_if(|moving| {
             !entries.iter().any(|(e, _)| {
                 matches!(e, Entry::Thread(t) | Entry::RemoteThread(t) if *t == moving.thread)
@@ -1095,8 +1170,7 @@ impl Plugin for Sidebar {
                     .p(8.)
                     .flex_row()
                     .gap(4.)
-                    .child(footer_button("sliders", "Settings", "settings"))
-                    .child(footer_button("archive", "Archived", "archived")),
+                    .child(footer_button("sliders", "Settings", "settings")),
             )
     }
 
@@ -1109,6 +1183,7 @@ impl Plugin for Sidebar {
             HostEvent::ChannelChanged(ch) if ch == hal_sdk::workspace::IDS_CHANNEL => {
                 self.scope.refresh();
             }
+            HostEvent::ChannelChanged(ch) if ch == ARCHIVE_CHANNEL => self.archive = None,
             HostEvent::ViewsChanged => self.scope.refresh(),
             HostEvent::PluginsChanged => {
                 self.plugin_names = None;
@@ -1141,7 +1216,6 @@ impl Plugin for Sidebar {
                         bindings.iter().find(|(_, keys)| keys.contains(&key)).map(|(name, _)| *name)
                     })
                     && !self.scope.menu_key(v.id, name)
-                    && self.archive.is_none()
                 {
                     self.key(name);
                 }
@@ -1261,19 +1335,8 @@ impl Plugin for Sidebar {
                 }
                 return;
             }
-            UiEvent::Timer(t) if t == "focus-search" => {
-                host::focus_input(SEARCH);
-                return;
-            }
-            UiEvent::InputChanged(state) if state.id == SEARCH => {
-                if let Some(archive) = &mut self.archive {
-                    archive.query = state.text;
-                    archive.confirm_delete = None;
-                }
-                return;
-            }
-            UiEvent::InputKey((state, key)) if state.id == SEARCH && key == "escape" => {
-                self.archive = None;
+            UiEvent::Timer(t) if t == "scroll-to-cursor" => {
+                self.scroll_to_cursor();
                 return;
             }
             UiEvent::InputChanged(state) if state.id == FILTER => {
@@ -1599,40 +1662,27 @@ impl Plugin for Sidebar {
                 self.menu = None;
                 self.scope.set_all_threads(name == "tab-all");
             }
-            "archived" => {
-                if self.archive.take().is_none() {
-                    self.archive = Some(Archive::default());
-                    self.menu = None;
-                    self.renaming = None;
-                    // Once the field has rendered.
-                    host::set_timer(30, "focus-search");
+            "archived" => self.show_archived(),
+            "toggle-archived" => {
+                if let Some(ix) = self.archived_open.iter().position(|k| k == arg) {
+                    self.archived_open.remove(ix);
+                } else {
+                    self.archived_open.push(arg.to_owned());
                 }
             }
-            "close-archive" => self.archive = None,
-            // Restore and show it, back in the thread list.
+            // Restore and show it.
             "restore-open" => {
-                self.archive = None;
                 host::unarchive_thread(arg);
                 host::open_navigate(&Ref::thread(arg).as_string());
             }
-            // Restore it, staying in the archive.
             "restore" => host::unarchive_thread(arg),
-            "delete" => {
-                if let Some(archive) = &mut self.archive {
-                    archive.confirm_delete = Some(arg.to_owned());
-                }
-            }
+            "delete" => self.confirm_delete = Some(arg.to_owned()),
             "delete-confirmed" => {
-                if let Some(archive) = &mut self.archive {
-                    archive.confirm_delete = None;
-                }
-                host::delete_thread(arg);
-            }
-            "delete-cancel" => {
-                if let Some(archive) = &mut self.archive {
-                    archive.confirm_delete = None;
+                if self.confirmed_delete(arg, host::archived_threads) {
+                    host::delete_thread(arg);
                 }
             }
+            "delete-cancel" => self.confirm_delete = None,
             "fork" => {
                 self.menu = None;
                 host::fork_thread(arg);
@@ -1763,7 +1813,11 @@ impl Sidebar {
             Interest::all(Topic::Settings),
             // Paired computers, and which workspace is on screen (the scope
             // is per workspace).
-            Interest::channels([hal_sdk::remote::SERVERS_CHANNEL, hal_sdk::workspace::IDS_CHANNEL]),
+            Interest::channels([
+                hal_sdk::remote::SERVERS_CHANNEL,
+                hal_sdk::workspace::IDS_CHANNEL,
+                ARCHIVE_CHANNEL,
+            ]),
         ];
         if with_catalog {
             list.push(Interest::all(Topic::Catalog));
@@ -1819,7 +1873,6 @@ impl Sidebar {
         let Some(view) = host::views().into_iter().find(|v| v.reference == list) else {
             return false;
         };
-        self.archive = None;
         self.cursor = workspace_thread()
             .map(Entry::thread_entry)
             .filter(|active| self.entries.iter().any(|(row, _)| row == active))
@@ -1854,6 +1907,7 @@ impl Sidebar {
                 && self.remote_project_menu.take().is_none()
                 && self.remote_panel_menu.take().is_none()
                 && self.server_menu.take().is_none()
+                && self.confirm_delete.take().is_none()
             {
                 leave();
             }
@@ -1891,19 +1945,16 @@ impl Sidebar {
             return self.scroll_to_cursor();
         };
         let entry = rows[at].clone();
+        let above = rows_above(&self.entries, at);
         // The local group it's in: a project's path, or `NO_PROJECT`.
-        let project = (!entry.is_remote())
+        let project = above.iter().find_map(|e| match e {
+            Entry::Project(path) => Some(path.clone()),
+            Entry::NoProject => Some(NO_PROJECT.to_owned()),
+            _ => None,
+        });
+        let remote_project = (!matches!(entry, Entry::RemotePanel(_)))
             .then(|| {
-                rows[..=at].iter().rev().find_map(|e| match e {
-                    Entry::Project(path) => Some(path.clone()),
-                    Entry::NoProject => Some(NO_PROJECT.to_owned()),
-                    _ => None,
-                })
-            })
-            .flatten();
-        let remote_project = matches!(entry, Entry::RemoteProject(_) | Entry::RemoteThread(_))
-            .then(|| {
-                rows[..=at].iter().rev().find_map(|e| match e {
+                above.iter().find_map(|e| match e {
                     Entry::RemoteProject(id) => Some(id.clone()),
                     _ => None,
                 })
@@ -1942,6 +1993,11 @@ impl Sidebar {
             ("open", Entry::Project(path)) => action("toggle-project", path),
             ("open", Entry::NoProject) => action("toggle-project", NO_PROJECT),
             ("open", Entry::More(path)) => action("show-more", path),
+            ("open", Entry::Archived(key)) => action("toggle-archived", key),
+            ("open", Entry::ArchivedThread(id)) => {
+                host::set_timer(30, "leave");
+                action("restore-open", id)
+            }
             ("open-choosing", Entry::Thread(id) | Entry::RemoteThread(id)) => {
                 action("open-choosing", id)
             }
@@ -1952,10 +2008,21 @@ impl Sidebar {
             ("fold", Entry::NoProject) if !folded(NO_PROJECT) => {
                 action("toggle-project", NO_PROJECT)
             }
-            ("fold", Entry::Thread(id) | Entry::RemoteThread(id))
+            ("fold", Entry::Archived(key)) if self.archived_open.contains(key) => {
+                action("toggle-archived", key)
+            }
+            ("fold", Entry::Thread(id) | Entry::RemoteThread(id) | Entry::ArchivedThread(id))
                 if self.thread_fold(id) == Some(false) =>
             {
                 action("fold-thread", id)
+            }
+            // To the "N archived" row it's under, and from there to the project.
+            ("fold", Entry::ArchivedThread(_)) => {
+                let row = above.iter().find(|e| matches!(e, Entry::Archived(_)));
+                return self.move_cursor(row.map(|e| (*e).clone()));
+            }
+            ("fold", Entry::Archived(_)) if remote_project.is_some() => {
+                return self.move_cursor(remote_project.map(Entry::RemoteProject));
             }
             ("fold", Entry::RemoteThread(_)) => {
                 let parent = rows[..at].iter().rev().find_map(|e| match e {
@@ -2010,7 +2077,10 @@ impl Sidebar {
                 Some(key) if remote_folded(&key) => action("toggle-remote-collapse", key),
                 _ => return,
             },
-            ("unfold", Entry::Thread(id) | Entry::RemoteThread(id))
+            ("unfold", Entry::Archived(key)) if !self.archived_open.contains(key) => {
+                action("toggle-archived", key)
+            }
+            ("unfold", Entry::Thread(id) | Entry::RemoteThread(id) | Entry::ArchivedThread(id))
                 if self.thread_fold(id) == Some(true) =>
             {
                 action("unfold-thread", id)
@@ -2066,6 +2136,20 @@ impl Sidebar {
                 format!("{} open", key("open")),
                 format!("{} new", key("new-in")),
             ],
+            Some(Entry::Archived(_)) => vec![
+                format!("{}{} move", key("prev"), key("next")),
+                format!("{}{} fold", key("fold"), key("unfold")),
+            ],
+            Some(Entry::ArchivedThread(id)) => {
+                let mut hints = vec![
+                    format!("{}{} move", key("prev"), key("next")),
+                    format!("{} restore and open", key("open")),
+                ];
+                if self.thread_fold(id).is_some() {
+                    hints.push(format!("{}{} fold", key("fold"), key("unfold")));
+                }
+                hints
+            }
             Some(Entry::RemotePanel(_)) => vec![
                 format!("{}{} move", key("prev"), key("next")),
                 format!("{} open", key("open")),
@@ -2093,6 +2177,12 @@ impl Sidebar {
             self.scroll_to_cursor();
         }
     }
+}
+
+/// The row `at` and those above it in its group of the list, nearest first.
+fn rows_above(entries: &[(Entry, usize)], at: usize) -> Vec<&Entry> {
+    let group = entries[at].1;
+    entries[..=at].iter().rev().take_while(|(_, g)| *g == group).map(|(e, _)| e).collect()
 }
 
 /// The keys a local thread's hint line names, with what they do. "Now" has
@@ -2162,12 +2252,14 @@ fn focused_remote_panel_ref(views: &[ViewEntry], focused: Option<u64>) -> Option
 }
 
 /// First entry that ↓ from the sidebar search field lands on: the first
-/// matching thread or remote app panel, falling back to the first entry.
+/// matching thread or remote app panel, else archived thread, falling back
+/// to the first entry.
 fn first_focus_entry(entries: &[(Entry, usize)]) -> Option<&Entry> {
     entries
         .iter()
         .map(|(e, _)| e)
         .find(|e| matches!(e, Entry::Thread(_) | Entry::RemoteThread(_) | Entry::RemotePanel(_)))
+        .or_else(|| entries.iter().map(|(e, _)| e).find(|e| matches!(e, Entry::ArchivedThread(_))))
         .or_else(|| entries.first().map(|(e, _)| e))
 }
 
@@ -2381,33 +2473,18 @@ impl Shown {
 impl Sidebar {
     /// Fold thread `id`'s subthreads away, or bring them back: unfolding
     /// it unfolds the threads it's under too, since their folds hide its
-    /// subthreads as well. Saved, for threads that are still around.
+    /// subthreads as well. Saved, for threads that are still around, live
+    /// or archived.
     fn set_folded(&mut self, id: &str, fold: bool) {
         let threads = host::threads();
-        if fold {
-            self.unfolded.retain(|f| f != id);
-        } else {
-            let mut at = Some(id);
-            // A cycle can't come from the host, but don't loop on one.
-            for _ in 0..=threads.len() {
-                let Some(id) = at else { break };
-                if !self.unfolded.iter().any(|f| f == id) {
-                    self.unfolded.push(id.to_owned());
-                }
-                at = threads.iter().find(|t| t.id == id).and_then(|t| match &t.parent {
-                    Some(ThreadParent::Thread(parent)) => Some(parent.as_str()),
-                    _ => None,
-                });
-            }
-        }
-        let live_servers = host::remote_servers();
-        self.unfolded.retain(|f| {
-            if let Some(server) = hal_sdk::remote::server_id(f) {
-                live_servers.iter().any(|s| s.id == server)
-            } else {
-                threads.iter().any(|t| &t.id == f)
-            }
-        });
+        let archive = self.archive();
+        let known: HashMap<&str, &ThreadSummary> = threads
+            .iter()
+            .chain(archive.threads.iter().map(|a| &a.summary))
+            .map(|t| (t.id.as_str(), t))
+            .collect();
+        let servers = host::remote_servers();
+        refold(&mut self.unfolded, id, fold, &known, &servers);
         self.save_unfolded();
     }
 
@@ -2433,6 +2510,27 @@ impl Sidebar {
             return;
         };
         host::add_project(&remote::folder(&server, text.trim()));
+    }
+
+    /// `rows` as the list shows them: cut at the limit, unless `key`'s
+    /// "Show more" was clicked or the list is searched.
+    fn limited<'a>(
+        &self,
+        rows: Vec<Row<'a>>,
+        pinned: usize,
+        key: &str,
+        searching: bool,
+        keep: impl Fn(&ThreadSummary) -> bool,
+    ) -> Limited<'a> {
+        // "Show fewer" only where the limit would hide some; avoid cloning
+        // `rows` when not expanded past the limit.
+        if self.expanded.iter().any(|k| k == key) {
+            let fewer = limit_rows(rows.clone(), pinned, self.limit, keep).1 > 0;
+            return Limited { rows, hidden: 0, fewer };
+        }
+        let limit = if searching { None } else { self.limit };
+        let (rows, hidden) = limit_rows(rows, pinned, limit, keep);
+        Limited { rows, hidden, fewer: false }
     }
 
     /// Show all of a project's threads, or back to the limit.
@@ -2511,7 +2609,7 @@ impl Sidebar {
     ) -> El {
         let open = shown == Shown::Here;
         let hovered = self.hovered.as_deref() == Some(&thread.id);
-        let indent = INDENT * place.row.depth.min(MAX_DEPTH) as f32;
+        let indent = indent(place.row.depth);
         let title = thread.title.clone().unwrap_or_else(|| "New thread".into());
         let running = place.running();
         let needs_you = place.need().is_some();
@@ -2563,11 +2661,7 @@ impl Sidebar {
                                 "chevron-down"
                             })
                             .size(14.)
-                            .tooltip(if place.folded() {
-                                "Expand subthreads"
-                            } else {
-                                "Collapse subthreads"
-                            })
+                            .tooltip(fold_tip(place.folded()))
                             .on_click(place.fold_action(&thread.id)),
                         ),
                 )
@@ -2660,24 +2754,7 @@ impl Sidebar {
             .when_some(started_by.filter(|_| !renaming), |d, name| d.child(started_by_label(name)))
             .when(thread.background && !renaming && hovered, |d| d.child(background_bell()))
             // Folded: how many subthreads it hides.
-            .when(place.row.hidden > 0 && !renaming, |d| {
-                let hidden = place.row.hidden;
-                d.child(
-                    div()
-                        .flex_none()
-                        .px(5.)
-                        .rounded_full()
-                        .bg("surface-raised")
-                        .text_xs()
-                        .text_color("text-faint")
-                        .tooltip(if hidden == 1 {
-                            "1 subthread hidden".to_owned()
-                        } else {
-                            format!("{hidden} subthreads hidden")
-                        })
-                        .child(hidden.to_string()),
-                )
-            })
+            .when(place.row.hidden > 0 && !renaming, |d| d.child(hidden_count(place.row.hidden)))
             // Idle with background work: quiet orthogonal chips before the
             // primary turn-state mark (or relative age).
             .when(!renaming && !hovered && bg_agents > 0, |d| {
@@ -2838,7 +2915,7 @@ impl Sidebar {
         let open = shown == Shown::Here;
         let renaming = self.renaming.as_ref().is_some_and(|r| r.thread == thread.id);
         let title = thread.title.clone().unwrap_or_else(|| "New thread".into());
-        let indent = INDENT * place.row.depth.min(MAX_DEPTH) as f32;
+        let indent = indent(place.row.depth);
         let hovered = self.hovered.as_deref() == Some(&thread.id);
         let needs_you = place.need().is_some();
         let idle = !needs_you && !place.running() && !place.unseen();
@@ -3003,6 +3080,27 @@ impl Sidebar {
     }
 }
 
+/// How many subthreads a row's fold hides.
+fn hidden_count(hidden: usize) -> El {
+    div()
+        .flex_none()
+        .px(5.)
+        .rounded_full()
+        .bg("surface-raised")
+        .text_xs()
+        .text_color("text-faint")
+        .tooltip(if hidden == 1 {
+            "1 subthread hidden".to_owned()
+        } else {
+            format!("{hidden} subthreads hidden")
+        })
+        .child(hidden.to_string())
+}
+
+fn fold_tip(folded: bool) -> &'static str {
+    if folded { "Expand subthreads" } else { "Collapse subthreads" }
+}
+
 /// The hover button that dismisses an asked thread's question.
 fn dismiss_button(id: &str) -> El {
     icon_button("x").size(18.).tooltip("Dismiss question").on_click(action("dismiss-ask", id))
@@ -3032,7 +3130,7 @@ fn hover_buttons(thread: &ThreadSummary) -> El {
         .child(
             icon_button("archive")
                 .size(18.)
-                .tooltip("Archive (find it again under Archived)")
+                .tooltip("Archive (find it again in All threads)")
                 .on_click(action("archive", &thread.id)),
         )
 }
@@ -3150,16 +3248,25 @@ fn limit_rows<'a>(
     (shown, hidden)
 }
 
+/// The rows [`Sidebar::limited`] leaves.
+struct Limited<'a> {
+    rows: Vec<Row<'a>>,
+    /// How many are left out ("Show N more").
+    hidden: usize,
+    /// They're all out, and the limit would hide some ("Show fewer").
+    fewer: bool,
+}
+
 /// Below a project's threads: "Show N more", or "Show fewer" once they're
-/// all out. `cursor`: the keyboard is on it.
-fn more_row(node_id: String, project: &str, hidden: usize, cursor: bool) -> El {
+/// all out, `depth` deep. `cursor`: the keyboard is on it.
+fn more_row(node_id: String, project: &str, hidden: usize, depth: usize, cursor: bool) -> El {
     let label = if hidden > 0 { format!("Show {hidden} more") } else { "Show fewer".to_owned() };
     div()
         .id(node_id)
         .flex_row()
         .items_center()
         .gap(8.)
-        .pl(28.)
+        .pl(28. + indent(depth))
         .pr(6.)
         .py(4.)
         .rounded(6.)
@@ -3228,6 +3335,37 @@ fn in_sight(
         || thread.needs_input
         || thread.status == ThreadStatus::Running
         || state.is_some_and(|s| s.idle_unseen)
+}
+
+/// What [`Sidebar::set_folded`] does to the `unfolded` threads. `known`: this
+/// computer's live and archived threads, and the paired ones' archived.
+fn refold(
+    unfolded: &mut Vec<String>,
+    id: &str,
+    fold: bool,
+    known: &HashMap<&str, &ThreadSummary>,
+    servers: &[host::RemoteServer],
+) {
+    if fold {
+        unfolded.retain(|f| f != id);
+    } else {
+        let mut at = Some(id);
+        // A cycle can't come from the host, but don't loop on one.
+        for _ in 0..=known.len() {
+            let Some(id) = at else { break };
+            if !unfolded.iter().any(|f| f == id) {
+                unfolded.push(id.to_owned());
+            }
+            at = known.get(id).and_then(|t| match &t.parent {
+                Some(ThreadParent::Thread(parent)) => Some(parent.as_str()),
+                _ => None,
+            });
+        }
+    }
+    unfolded.retain(|f| match hal_sdk::remote::server_id(f) {
+        Some(server) => servers.iter().any(|s| s.id == server),
+        None => known.contains_key(f.as_str()),
+    });
 }
 
 /// Whether thread `id`'s subthreads are folded: all are, but the ones the
@@ -3322,6 +3460,35 @@ impl<'a> Group<'a> {
             Group::Project(p) => &p.pinned,
         }
     }
+}
+
+/// The live threads and groups the "All threads" list has, folded or not, to
+/// place what's archived among them. `scope`: the project it's narrowed to.
+fn listed_groups<'a>(
+    projectless: Option<&'a ProjectlessGroup>,
+    projects: &'a [Project],
+    thread_index: &HashMap<&str, &'a ThreadSummary>,
+    shares: &'a [Option<host::RemoteShare>],
+    scope: Option<&str>,
+) -> archive::Listed<'a> {
+    let mut listed = archive::Listed { scoped: scope.is_some(), ..Default::default() };
+    for group in
+        projectless.map(Group::NoProject).into_iter().chain(projects.iter().map(Group::Project))
+    {
+        let key = group.key();
+        listed.groups.insert(key);
+        let rows = group_rows_indexed(group.threads(), thread_index);
+        listed.threads.extend(rows.into_iter().map(|t| (t.id.as_str(), (key, t))));
+    }
+    for share in shares.iter().flatten() {
+        let projects = share.projects.iter().filter(|p| scope.is_none_or(|scope| scope == p.id));
+        listed.groups.extend(projects.map(|p| p.id.as_str()));
+        let threads = share.threads.iter().filter(|t| listed.groups.contains(t.project.as_str()));
+        listed
+            .threads
+            .extend(threads.map(|t| (t.summary.id.as_str(), (t.project.as_str(), &t.summary))));
+    }
+    listed
 }
 
 /// Collect thread IDs that need `thread_activity` / `thread_asked` on the All
@@ -3583,6 +3750,11 @@ const INDENT: f32 = 14.;
 /// Deeper threads indent no further.
 const MAX_DEPTH: usize = 4;
 
+/// How far a row `depth` deep is indented.
+fn indent(depth: usize) -> f32 {
+    INDENT * depth.min(MAX_DEPTH) as f32
+}
+
 /// A row of a project's list: a thread, how deep it's nested, and when it
 /// or anything nested under it last had activity (Unix seconds).
 #[derive(Clone, Copy)]
@@ -3594,11 +3766,13 @@ struct Row<'a> {
     subthreads: usize,
     /// How many of those its fold hides.
     hidden: usize,
+    /// It started some that are archived, and no fold hides their row.
+    archived: bool,
 }
 
 impl<'a> Row<'a> {
     fn new(thread: &'a ThreadSummary, depth: usize, latest: u64) -> Self {
-        Row { thread, depth, latest, subthreads: 0, hidden: 0 }
+        Row { thread, depth, latest, subthreads: 0, hidden: 0, archived: false }
     }
 }
 
@@ -3606,12 +3780,14 @@ impl<'a> Row<'a> {
 /// `folded` says are, but for threads to `keep` in sight, and the ones they're
 /// under. Each row says how many threads are under it and how many of
 /// them went (so a row a fold above it left in sight shows as folded
-/// too). Also how many of the first `pinned` rows are left.
+/// too). Those counts take in the `archived` threads each row started, which
+/// have no row here. Also how many of the first `pinned` rows are left.
 fn fold<'a>(
     mut rows: Vec<Row<'a>>,
     pinned: usize,
     folded: impl Fn(&str) -> bool,
     keep: impl Fn(&ThreadSummary) -> bool,
+    archived: impl Fn(&str) -> usize,
 ) -> (Vec<Row<'a>>, usize) {
     let n = rows.len();
     // Where each row's subtree ends: at the next row no deeper than it.
@@ -3633,8 +3809,17 @@ fn fold<'a>(
     let mut show = vec![true; n];
     // The fold that hid each row: always one of the threads it's under.
     let mut by = vec![usize::MAX; n];
+    // The one that hides what's archived under each row, never kept in
+    // sight: its own fold or the first above it.
+    let mut archived_by = vec![usize::MAX; n];
     for i in 0..n {
-        if show[i] && folded(&rows[i].thread.id) {
+        if !folded(&rows[i].thread.id) {
+            continue;
+        }
+        for k in archived_by.iter_mut().take(ends[i]).skip(i) {
+            *k = i.min(*k);
+        }
+        if show[i] {
             for k in i + 1..ends[i] {
                 let shown = kept[ends[k]] > kept[k];
                 if !shown && show[k] {
@@ -3647,9 +3832,13 @@ fn fold<'a>(
     // Each row says what's under it, and what of that its own fold or one
     // above it hides (`by[k] <= i`: `i` or a thread `i` is under, since
     // both are above `k`). A fold further down is that row's to show.
+    let archived: Vec<usize> = rows.iter().map(|r| archived(&r.thread.id)).collect();
     for i in 0..n {
-        rows[i].subthreads = ends[i] - i - 1;
-        rows[i].hidden = (i + 1..ends[i]).filter(|&k| !show[k] && by[k] <= i).count();
+        let under = i..ends[i];
+        rows[i].subthreads = ends[i] - i - 1 + archived[under.clone()].iter().sum::<usize>();
+        rows[i].hidden = (i + 1..ends[i]).filter(|&k| !show[k] && by[k] <= i).count()
+            + under.filter(|&k| archived_by[k] <= i).map(|k| archived[k]).sum::<usize>();
+        rows[i].archived = archived[i] > 0 && archived_by[i] == usize::MAX;
     }
     let pinned = show[..pinned.min(n)].iter().filter(|s| **s).count();
     let rows = rows.into_iter().zip(show).filter_map(|(row, show)| show.then_some(row)).collect();
@@ -4097,67 +4286,6 @@ fn move_thread(id: &str, folder: &str) {
     }
 }
 
-/// Where an archived thread goes back to, for its row's tooltip: its
-/// project's folder, or "No project" for a chat with none (its `project` is
-/// empty). Another computer's: the folder there (its chip names the
-/// computer).
-fn archived_place(project: &str) -> String {
-    if project.is_empty() {
-        return NO_PROJECT_NAME.to_owned();
-    }
-    if hal_sdk::remote::server_id(project).is_none() {
-        return project.to_owned();
-    }
-    let rest = project.strip_prefix(hal_sdk::remote::PREFIX).unwrap_or(project);
-    rest.split_once(':').map_or(rest, |(_, folder)| folder).to_owned()
-}
-
-/// A small mark naming the computer a thread is on: its icon and name, as
-/// the conversation's footer shows it.
-fn computer_chip(name: String) -> El {
-    div()
-        .flex_none()
-        .flex_row()
-        .items_center()
-        .gap(4.)
-        .text_xs()
-        .text_color("text-faint")
-        .child(icon("cpu").size(11.).flex_none())
-        .child(name)
-}
-
-/// Whether archived thread `a` belongs to `project_scope` (`None` matches every project).
-fn archived_in_scope(a: &ArchivedThread, project_scope: Option<&str>) -> bool {
-    project_scope.is_none_or(|scope| a.project == scope)
-}
-
-/// Whether archived thread `a` (on computer `computer`, if another's)
-/// has every word of a search (lowercase): in its title, first message,
-/// project or computer.
-fn archived_matches(a: &ArchivedThread, computer: Option<&str>, words: &[String]) -> bool {
-    let haystack = format!(
-        "{} {} {} {}",
-        a.title.as_deref().unwrap_or_default(),
-        a.preview,
-        a.project_name,
-        computer.unwrap_or_default()
-    )
-    .to_lowercase();
-    words.iter().all(|w| haystack.contains(w.as_str()))
-}
-
-/// Text shown when the archive list has no rows: none in scope yet, or none
-/// matched the search.
-fn archived_empty_message(total: usize, scoped: bool) -> &'static str {
-    if total > 0 {
-        "No archived threads match."
-    } else if scoped {
-        "Nothing archived in this project yet."
-    } else {
-        "Nothing archived yet. Archive a thread from its row or right-click menu; it stays here until you restore or delete it."
-    }
-}
-
 /// The chooser for moving a thread: the other projects, then a folder
 /// picker. ↑/↓ and Enter work while the list has the keyboard.
 fn move_menu(moving: &Moving) -> El {
@@ -4198,220 +4326,6 @@ fn move_menu(moving: &Moving) -> El {
         menu = menu.child(row.into_el().when(ix == moving.cursor, |d| d.bg("selection")));
     }
     menu
-}
-
-impl Sidebar {
-    /// Archived threads, searchable, each with restore and delete.
-    fn render_archive(&self, archive: &Archive) -> El {
-        let now = host::now();
-        let words: Vec<String> = archive.query.split_whitespace().map(str::to_lowercase).collect();
-        let project_scope = self.scope.project();
-        let names = project_scope.as_deref().map(scope::project_names);
-        let all_projects = project_scope.is_none();
-        let all: Vec<ArchivedThread> = host::archived_threads()
-            .into_iter()
-            .filter(|a| archived_in_scope(a, project_scope.as_deref()))
-            .collect();
-        let total = all.len();
-        // Read once: each of another computer's rows is named with it (when
-        // showing every project).
-        let servers = if all_projects { host::remote_servers() } else { Vec::new() };
-        let computer = |a: &ArchivedThread| -> Option<String> {
-            if !all_projects {
-                return None;
-            }
-            let server = hal_sdk::remote::server_id(&a.id)?;
-            let named = servers.iter().find(|s| s.id == server).map(|s| s.name.clone());
-            Some(named.unwrap_or_else(|| "Another computer".to_owned()))
-        };
-        let matches: Vec<(ArchivedThread, Option<String>)> = all
-            .into_iter()
-            .map(|a| {
-                let computer = computer(&a);
-                (a, computer)
-            })
-            .filter(|(a, computer)| archived_matches(a, computer.as_deref(), &words))
-            .collect();
-
-        let mut list = div()
-            .id("archive-scroll")
-            .flex_1()
-            .min_h_0()
-            .scroll_y()
-            .px(8.)
-            .pb(12.)
-            .flex_col()
-            .gap(1.);
-        if matches.is_empty() {
-            let message = archived_empty_message(total, !all_projects);
-            list =
-                list.child(div().px(8.).py(12.).text_sm().text_color("text-faint").child(message));
-        }
-        for (thread, computer) in &matches {
-            list =
-                list.child(self.archived_row(thread, computer.clone(), all_projects, archive, now));
-        }
-
-        let (heading, heading_tip, placeholder) = match &names {
-            Some((short, full)) => (
-                format!("Archived ({total}) · {short}"),
-                Some(full.as_str()),
-                format!("Search archived in {short}"),
-            ),
-            None => (format!("Archived ({total})"), None, "Search archived threads".to_owned()),
-        };
-
-        div()
-            .size_full()
-            .flex_col()
-            .child(
-                div()
-                    .px(8.)
-                    .pb(8.)
-                    .flex_col()
-                    .gap(6.)
-                    .child(
-                        div()
-                            .flex_row()
-                            .items_center()
-                            .gap(6.)
-                            .px(4.)
-                            .child(icon("archive").size(14.).text_color("text-muted"))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_sm()
-                                    .medium()
-                                    .when_some(heading_tip, |d, tip| d.tooltip(tip))
-                                    .child(heading),
-                            )
-                            .child(
-                                icon_button("x")
-                                    .size(20.)
-                                    .tooltip("Back to threads (Esc)")
-                                    .on_click("close-archive"),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex_row()
-                            .items_center()
-                            .gap(6.)
-                            .px(8.)
-                            .py(4.)
-                            .rounded(8.)
-                            .bg("surface")
-                            .border_1()
-                            .border_color("border")
-                            .child(icon("search").size(13.).text_color("text-faint"))
-                            .child(div().flex_1().min_w_0().child(
-                                text_input(SEARCH, placeholder).max_lines(1).intercept(&["escape"]),
-                            )),
-                    ),
-            )
-            .child(list)
-    }
-
-    /// `computer`: the name of the computer it's on, if it's another's.
-    fn archived_row(
-        &self,
-        thread: &ArchivedThread,
-        computer: Option<String>,
-        all_projects: bool,
-        archive: &Archive,
-        now: u64,
-    ) -> El {
-        let hovered = self.hovered.as_deref() == Some(&thread.id);
-        let confirming = archive.confirm_delete.as_deref() == Some(&thread.id);
-        let title = thread.title.clone().unwrap_or_else(|| "New thread".into());
-        let age = util::short_age(now.saturating_sub(thread.archived_at));
-        let meta = if all_projects {
-            format!("{} · archived {age}", thread.project_name)
-        } else {
-            format!("archived {age}")
-        };
-        let mut row = div()
-            .id(format!("archived-{}", thread.id))
-            .flex_col()
-            .gap(2.)
-            .px(8.)
-            .py(6.)
-            .rounded(6.)
-            .text_sm()
-            .text_color("text-muted")
-            .hover(|s| s.bg("surface-hover").text_color("text"))
-            .on_hover(action("hover", &thread.id))
-            .when(!confirming, |d| d.on_click(action("restore-open", &thread.id)))
-            .tooltip(archived_place(&thread.project))
-            .child(
-                div()
-                    .flex_row()
-                    .items_center()
-                    .gap(6.)
-                    .child(div().flex_1().min_w_0().truncate().child(title))
-                    .when(hovered && !confirming, |d| {
-                        d.child(
-                            icon_button("unarchive")
-                                .size(18.)
-                                .tooltip(if thread.project.is_empty() {
-                                    "Restore"
-                                } else {
-                                    "Restore to its project"
-                                })
-                                .on_click(action("restore", &thread.id)),
-                        )
-                        .child(
-                            icon_button("trash")
-                                .size(18.)
-                                .tooltip("Delete for good")
-                                .on_click(action("delete", &thread.id)),
-                        )
-                    }),
-            )
-            .child(
-                div()
-                    .flex_row()
-                    .items_center()
-                    .gap(4.)
-                    .min_w_0()
-                    .when_some(computer, |d, name| {
-                        d.child(computer_chip(name))
-                            .child(div().flex_none().text_xs().text_color("text-faint").child("·"))
-                    })
-                    .child(
-                        div().min_w_0().truncate().text_xs().text_color("text-faint").child(meta),
-                    ),
-            );
-        // Untitled threads are titled with their first message; don't repeat it.
-        let preview: String = thread.preview.split_whitespace().collect::<Vec<_>>().join(" ");
-        let stem = thread.title.as_deref().unwrap_or_default().trim_end_matches('…');
-        if !preview.is_empty() && (stem.is_empty() || !preview.starts_with(stem)) {
-            row = row.child(div().truncate().text_xs().text_color("text-faint").child(preview));
-        }
-        if confirming {
-            row = row.child(
-                div()
-                    .flex_row()
-                    .items_center()
-                    .gap(6.)
-                    .pt(4.)
-                    .child(div().flex_1().text_xs().text_color("text").child("Delete it for good?"))
-                    .child(small_button(
-                        "Cancel",
-                        "text-muted",
-                        action("delete-cancel", &thread.id),
-                    ))
-                    .child(small_button(
-                        "Delete",
-                        "danger",
-                        action("delete-confirmed", &thread.id),
-                    )),
-            );
-        }
-        row
-    }
 }
 
 fn small_button(label: &str, color: &str, act: String) -> El {
@@ -4616,7 +4530,7 @@ mod tests {
         let refs: Vec<&ThreadSummary> = all.iter().collect();
         let (nested, pinned) = nest(&refs, &[]);
         let keep = |t: &ThreadSummary| t.status == ThreadStatus::Running;
-        let (rows, _) = fold(nested, pinned, |id| id == "r:o", keep);
+        let (rows, _) = fold(nested, pinned, |id| id == "r:o", keep, |_| 0);
         assert!(rows.iter().any(|r| r.thread.id == "r:g"));
         assert_eq!(tooltips(rollups["r:o"].mark()), ["1 subthread working"]);
     }
@@ -4852,7 +4766,8 @@ mod tests {
         let run = |folded: &[&str], keep: &dyn Fn(&ThreadSummary) -> bool| {
             let folded: Vec<String> = folded.iter().map(|f| (*f).to_owned()).collect();
             let (rows, pinned) = nest(&rows, &["p".to_owned(), "a".to_owned()]);
-            let (rows, pinned) = fold(rows, pinned, |id| folded.iter().any(|f| f == id), keep);
+            let (rows, pinned) =
+                fold(rows, pinned, |id| folded.iter().any(|f| f == id), keep, |_| 0);
             let rows: Vec<(String, usize, usize)> =
                 rows.iter().map(|r| (r.thread.id.clone(), r.subthreads, r.hidden)).collect();
             (rows, pinned)
@@ -4910,7 +4825,7 @@ mod tests {
         let (nested, pinned) = nest(&rows, &[]);
         // Nothing unfolded: c's seen idle subthread folds away, its
         // finished unseen one stays, with the count on c.
-        let (nested, pinned) = fold(nested, pinned, |id| is_folded(&[], false, id), keep);
+        let (nested, pinned) = fold(nested, pinned, |id| is_folded(&[], false, id), keep, |_| 0);
         let (shown, hidden) = limit_rows(nested, pinned, Some(1), keep);
         let ids: Vec<(&str, usize)> =
             shown.iter().map(|r| (r.thread.id.as_str(), r.hidden)).collect();
@@ -4995,93 +4910,6 @@ mod tests {
         assert_eq!(parse_limit(Some("0")), None);
         assert_eq!(parse_limit(Some("20")), Some(20));
         assert_eq!(parse_limit(Some("lots")), Some(DEFAULT_LIMIT));
-    }
-
-    #[test]
-    fn searching_the_archive_finds_a_computers_threads_by_its_name() {
-        let a = ArchivedThread {
-            id: "remote:0123456789abcdef:t1".into(),
-            title: Some("Release plan".into()),
-            project: "remote:0123456789abcdef:/srv/app".into(),
-            project_name: "app".into(),
-            preview: String::new(),
-            parent: None,
-            updated_at: 1,
-            archived_at: 1,
-        };
-        let words = |q: &str| q.split_whitespace().map(str::to_lowercase).collect::<Vec<_>>();
-        assert!(archived_matches(&a, Some("Build box"), &words("build")));
-        assert!(archived_matches(&a, Some("Build box"), &words("box release")));
-        assert!(!archived_matches(&a, Some("Build box"), &words("studio")));
-        // This computer's: no computer to match.
-        assert!(!archived_matches(&a, None, &words("build")));
-    }
-
-    #[test]
-    fn an_archived_chat_with_no_project_says_so() {
-        assert_eq!(archived_place(""), "No project");
-        assert_eq!(archived_place("/Users/me/app"), "/Users/me/app");
-        // Another computer's: its folder there, not the qualified id.
-        assert_eq!(archived_place("remote:0123456789abcdef:/srv/app"), "/srv/app");
-    }
-
-    #[test]
-    fn archive_respects_workspace_project_scope() {
-        let archived = |id: &str, project: &str| ArchivedThread {
-            id: id.into(),
-            title: Some(id.into()),
-            project: project.into(),
-            project_name: "app".into(),
-            preview: String::new(),
-            parent: None,
-            updated_at: 1,
-            archived_at: 1,
-        };
-        let local_a = archived("a1", "/Users/me/app");
-        let local_b = archived("b1", "/Users/me/other");
-        let projectless = archived("p1", "");
-        let remote_a = archived("remote:srv1:r1", "remote:srv1:/Users/me/app");
-        let remote_other_server = archived("remote:srv2:r2", "remote:srv2:/Users/me/app");
-        let all = [&local_a, &local_b, &projectless, &remote_a, &remote_other_server];
-
-        let ids_for = |scope: Option<&str>| -> Vec<&str> {
-            all.iter().filter(|a| archived_in_scope(a, scope)).map(|a| a.id.as_str()).collect()
-        };
-
-        // Unscoped: every archived thread shows.
-        assert_eq!(ids_for(None), ["a1", "b1", "p1", "remote:srv1:r1", "remote:srv2:r2"]);
-        // Local workspace project: only that local project (not projectless or same path on a remote).
-        assert_eq!(ids_for(Some("/Users/me/app")), ["a1"]);
-        // Remote workspace project: only that project on that computer.
-        assert_eq!(ids_for(Some("remote:srv1:/Users/me/app")), ["remote:srv1:r1"]);
-        // A project with nothing archived: empty list, and the scoped empty message.
-        assert!(ids_for(Some("/Users/me/empty")).is_empty());
-        assert_eq!(archived_empty_message(0, true), "Nothing archived in this project yet.");
-        assert_eq!(archived_empty_message(2, true), "No archived threads match.");
-        assert!(archived_empty_message(0, false).starts_with("Nothing archived yet."));
-        assert_eq!(archived_empty_message(2, false), "No archived threads match.");
-    }
-
-    #[test]
-    fn scoped_archived_row_omits_redundant_project_name() {
-        let sidebar = Sidebar::default();
-        let archive = Archive::default();
-        let thread = ArchivedThread {
-            id: "a1".into(),
-            title: Some("Old bug".into()),
-            project: "/Users/me/app".into(),
-            project_name: "example-app".into(),
-            preview: String::new(),
-            parent: None,
-            updated_at: 100,
-            archived_at: 100,
-        };
-        let unscoped = format!("{:?}", sidebar.archived_row(&thread, None, true, &archive, 400));
-        assert!(unscoped.contains("example-app · archived 5m"), "{unscoped}");
-
-        let scoped = format!("{:?}", sidebar.archived_row(&thread, None, false, &archive, 400));
-        assert!(scoped.contains("archived 5m"), "{scoped}");
-        assert!(!scoped.contains("example-app · archived"), "{scoped}");
     }
 
     #[test]

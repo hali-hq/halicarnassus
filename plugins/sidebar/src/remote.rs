@@ -8,7 +8,7 @@
 //! collapse memory (opaque keys only, never remote paths) are this computer's
 //! own; context-menu actions are driven by `host::thread_support`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use hal_sdk::host::{
     OperationSupport, RemoteComputer, RemoteProject, RemoteServer, RemoteServerState, RemoteThread,
@@ -148,12 +148,13 @@ impl<'a> Scope<'a> {
 }
 
 /// Resolve `project.threads` against `by_id` and apply sidebar search `words`
-/// (empty = all).
+/// (empty = all). Those `above` an archived thread it found stay too.
 pub(crate) fn project_threads<'a>(
     server_name: &str,
     project: &RemoteProject,
     by_id: &HashMap<&str, &'a RemoteThread>,
     words: &[String],
+    above: &HashSet<&str>,
 ) -> Vec<&'a RemoteThread> {
     let searching = !words.is_empty();
     let project_lc = searching.then(|| project.name.to_lowercase());
@@ -163,7 +164,7 @@ pub(crate) fn project_threads<'a>(
         .iter()
         .filter_map(|id| by_id.get(id.as_str()).copied())
         .filter(|rt| {
-            if !searching {
+            if !searching || above.contains(rt.summary.id.as_str()) {
                 return true;
             }
             let title = rt.summary.title.as_deref().unwrap_or("New thread").to_lowercase();
@@ -833,23 +834,29 @@ mod tests {
             ],
             git: Some(true),
         };
-        let all: Vec<&str> = project_threads("Linux box", &project, &by_id, &[])
+        let all: Vec<&str> = project_threads("Linux box", &project, &by_id, &[], &HashSet::new())
             .into_iter()
             .map(|t| t.summary.id.as_str())
             .collect();
         assert_eq!(all, ["remote:s:t2", "remote:s:t1", "remote:s:t3"]);
 
-        let by_title: Vec<&str> = project_threads("Linux box", &project, &by_id, &["login".into()])
-            .into_iter()
-            .map(|t| t.summary.id.as_str())
-            .collect();
-        assert_eq!(by_title, ["remote:s:t1"]);
-
-        let by_server: Vec<&str> =
-            project_threads("Linux box", &project, &by_id, &["linux".into(), "tests".into()])
+        let by_title: Vec<&str> =
+            project_threads("Linux box", &project, &by_id, &["login".into()], &HashSet::new())
                 .into_iter()
                 .map(|t| t.summary.id.as_str())
                 .collect();
+        assert_eq!(by_title, ["remote:s:t1"]);
+
+        let by_server: Vec<&str> = project_threads(
+            "Linux box",
+            &project,
+            &by_id,
+            &["linux".into(), "tests".into()],
+            &HashSet::new(),
+        )
+        .into_iter()
+        .map(|t| t.summary.id.as_str())
+        .collect();
         assert_eq!(by_server, ["remote:s:t2"]);
     }
 

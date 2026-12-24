@@ -3427,7 +3427,10 @@ fn apply_effects_for(plugin_id: &str, effects: Vec<Effect>, thread: Option<&str>
                 state.update(cx, |s, cx| s.set_project_icon(&path, image, cx))
             }
             Effect::SyncProjectName(path) => {
-                state.update(cx, |s, cx| s.sync_project_name(&path, cx))
+                if state.update(cx, |s, cx| s.sync_project_name(&path, cx)) {
+                    // Its archived threads are listed with that name.
+                    super::channels::host_changed(super::channels::ARCHIVE_CHANNEL, cx);
+                }
             }
             Effect::MoveThread(id, to) => state.update(cx, |s, cx| s.move_thread(&id, to, cx)),
             Effect::PinThread(id, to) => state.update(cx, |s, cx| s.pin_thread(&id, to, cx)),

@@ -1,5 +1,5 @@
 //! A paired computer's thread actions here (#570): offered only when it
-//! grants them, routed to it, its archive in the Archived list, and each
+//! grants them, routed to it, its archive in the sidebar's list, and each
 //! failure (an older computer, an offline one, a lost fork answer, a stale
 //! archive list) said in a toast.
 
@@ -263,6 +263,35 @@ fn the_archived_list_has_each_computers_threads_by_name() {
         // Forgotten: its archive goes with it.
         forget_server(A, cx);
         assert!(!host(cx).archived_threads().iter().any(|a| a.id == id()));
+    });
+}
+
+#[test]
+fn a_computers_archive_is_news_only_when_it_changed() {
+    let app = app(&[Feature::ThreadArchive]);
+    app.update(|cx| {
+        let told = [channels::ARCHIVE_CHANNEL.to_owned()];
+        let answer = |asked: u64, titles: &[&str], cx: &mut App| {
+            cx.global_mut::<Remotes>().acting.ops.asked.insert(A.into(), 7);
+            let threads = titles.iter().map(|t| {
+                let mut s = summary(THREAD, PATH);
+                s.title = Some((*t).to_owned());
+                s
+            });
+            archive_listed(A.to_owned(), asked, threads.collect(), cx);
+            channels::take_marked(cx)
+        };
+        // The computers changed first; its list comes on its own, later.
+        routing::servers_changed(cx);
+        assert_eq!(channels::take_marked(cx), [crate::computers::SERVERS_CHANNEL]);
+        assert_eq!(answer(7, &["One"], cx), told);
+        assert!(answer(7, &["One"], cx).is_empty(), "the same list, after a reconnect");
+        assert!(answer(6, &["Late"], cx).is_empty(), "not the last one asked for");
+        assert_eq!(answer(7, &["Two"], cx), told);
+        forget_server(A, cx);
+        assert_eq!(channels::take_marked(cx), told);
+        forget_server(A, cx);
+        assert!(channels::take_marked(cx).is_empty(), "had none left");
     });
 }
 

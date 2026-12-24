@@ -45,6 +45,10 @@ use super::{
     runtime::{Effect, t, wit::hal::plugin::host::ChannelValue},
 };
 
+/// The channel the host says on that `archived-threads` changed, here or
+/// for a paired computer (`hal_sdk::channels::ARCHIVE_CHANNEL`).
+pub const ARCHIVE_CHANNEL: &str = "hal.threads/archive";
+
 /// A channel's name, at most (bytes).
 pub const MAX_NAME: usize = 128;
 /// A key, at most (bytes).
@@ -447,6 +451,14 @@ const HOST: &str = "hal.host";
 /// from now.
 pub fn host_changed(name: &str, cx: &mut App) {
     changed([name.to_owned()].into(), 1, None, cx);
+}
+
+/// The names marked as changed since this was last asked, for tests of what
+/// says so.
+#[cfg(test)]
+pub fn take_marked(cx: &mut App) -> Vec<String> {
+    let channels = cx.default_global::<Channels>();
+    channels.pending.take().unwrap_or_default().into_keys().collect()
 }
 
 /// These names' values changed, in `round` (by `plugin`): tell those who

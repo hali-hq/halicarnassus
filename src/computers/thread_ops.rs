@@ -1,7 +1,7 @@
 //! A paired computer's thread actions beyond sending (#570): rename, move
 //! to the background, fork, stop a background task, send a queued message
 //! now ([`proto::Request::ThreadOp`]), archive and move to a folder, and
-//! that computer's archived threads in the Archived list. Each runs there,
+//! that computer's archived threads in the sidebar's list. Each runs there,
 //! through the code its own sidebar runs; this only asks and says what
 //! went wrong.
 
@@ -22,6 +22,7 @@ use super::{
 use crate::{
     app_state,
     plugins::{
+        channels,
         interests::{self, Change, Topics},
         runtime::{t, wit::hal::plugin::host::Topic},
     },
@@ -185,18 +186,35 @@ pub(super) fn fetch_archive(server: &str, cx: &mut App) {
         None,
         move |result, cx| {
             let Ok(Response::Archived { threads, .. }) = result else { return };
-            let Some(ops) = acting_of(cx).map(|a| &mut a.ops) else { return };
-            // Only the answer to the last ask: a later one wins.
-            match ops.asked.entry(key) {
-                Entry::Occupied(e) if *e.get() == asked => {
-                    ops.archives.insert(e.remove_entry().0, threads);
-                }
-                _ => return,
-            }
-            interests::bump(Change::topics(Topics::of(Topic::Threads)), cx);
+            archive_listed(key, asked, threads, cx);
         },
         cx,
     );
+}
+
+/// Server `server` answered ask `asked` with its archived `threads`.
+fn archive_listed(server: String, asked: u64, threads: Vec<proto::ThreadSummary>, cx: &mut App) {
+    let Some(ops) = acting_of(cx).map(|a| &mut a.ops) else { return };
+    // Only the answer to the last ask: a later one wins.
+    let Entry::Occupied(e) = ops.asked.entry(server) else { return };
+    if *e.get() != asked {
+        return;
+    }
+    let server = e.remove_entry().0;
+    // The same list again (after a reconnect) is no news.
+    match ops.archives.entry(server) {
+        Entry::Occupied(e) if *e.get() == threads => {}
+        entry => {
+            entry.insert_entry(threads);
+            archives_changed(cx);
+        }
+    }
+}
+
+/// What `archived-threads` says of paired computers changed.
+fn archives_changed(cx: &mut App) {
+    interests::bump(Change::topics(Topics::of(Topic::Threads)), cx);
+    channels::host_changed(channels::ARCHIVE_CHANNEL, cx);
 }
 
 /// Server `server` was forgotten: its archive goes from the list.
@@ -204,11 +222,11 @@ pub(super) fn forget_server(server: &str, cx: &mut App) {
     let Some(acting) = acting_of(cx) else { return };
     acting.ops.asked.remove(server);
     if acting.ops.archives.remove(server).is_some() {
-        interests::bump(Change::topics(Topics::of(Topic::Threads)), cx);
+        archives_changed(cx);
     }
 }
 
-/// Every paired computer's archived threads, as the Archived list shows
+/// Every paired computer's archived threads, as the sidebar lists
 /// them: ids and folders qualified (the id names its computer).
 pub fn archived(cx: &App) -> Vec<t::ArchivedThread> {
     let (Some(remotes), Some(mirror)) = (cx.try_global::<super::Remotes>(), super::mirror(cx))
@@ -225,7 +243,7 @@ pub fn archived(cx: &App) -> Vec<t::ArchivedThread> {
     out
 }
 
-/// Server `server`'s archived thread `s`, named for the Archived list.
+/// Server `server`'s archived thread `s`, named for the sidebar's list.
 fn archived_thread(
     server: &str,
     paired: &super::mirror::Server,

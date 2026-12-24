@@ -52,6 +52,11 @@
 
 pub use crate::host::ChannelValue;
 
+/// Host channel (no values) announcing that `host::archived_threads`
+/// changed: a thread was archived, restored or deleted for good, here or on
+/// a paired computer, or a paired computer's list came or went.
+pub const ARCHIVE_CHANNEL: &str = "hal.threads/archive";
+
 /// Publish `json` on `channel` as yours, for `key`, replacing what you
 /// published for that key before (`host::publish`). Takes effect when your
 /// call returns. `Err` says why it was refused (a name, key or value too
