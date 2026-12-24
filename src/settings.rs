@@ -102,7 +102,7 @@ pub struct Settings {
     /// never.
     #[serde(default = "idle_session_minutes")]
     pub idle_session_minutes: u32,
-    /// Archive threads nothing has happened in for `auto_archive_hours`
+    /// Archive background threads nothing has happened in for `auto_archive_hours`
     /// (see `AppState::auto_archive`). Off by default; a project can
     /// override it ([`ProjectSettings::auto_archive_hours`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

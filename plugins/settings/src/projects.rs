@@ -1,6 +1,6 @@
 //! Settings → Projects: per-project display name, icon & initials, default
 //! provider, model, and reasoning effort for new parentless threads, its
-//! extra folders, and when its inactive threads are archived.
+//! extra folders, and when its inactive background threads are archived.
 
 use hal_sdk::{
     interests::{self, Interest, Topic},
@@ -708,7 +708,7 @@ fn render_folders(folders: &[String], hl: Option<&str>) -> El {
         ))
 }
 
-/// When the project's inactive threads are archived: as Settings → Sessions
+/// When the project's inactive background threads are archived: as Settings → Sessions
 /// says, never, or after a delay of its own.
 fn render_auto_archive(saved: &ProjectSettings, hl: Option<&str>) -> El {
     let global = host::get_auto_archive();
@@ -728,11 +728,14 @@ fn render_auto_archive(saved: &ProjectSettings, hl: Option<&str>) -> El {
     div()
         .flex_col()
         .gap(12.)
-        .child(settings_heading("Archive inactive threads", hl == Some("project-auto-archive")))
+        .child(settings_heading(
+            "Archive inactive worker threads",
+            hl == Some("project-auto-archive"),
+        ))
         .child(note(
-            "After this long with nothing happening in them, this project's threads move to \
-             Archived. Pinned threads, threads open in a pane or tab, and ones with something \
-             running or waiting on you stay.",
+            "This project's background threads (the ones agents and schedules start, and any you \
+             move to the background) are archived after this long with nothing happening in them. \
+             Your other conversations stay until you archive them.",
         ))
         .child(div().flex_row().flex_wrap().gap(6.).children(options.into_iter().map(
             |(value, label)| {

@@ -863,6 +863,9 @@ pub struct Thread {
     /// muted, while needs-input prompts still alert and direct user messages
     /// move it back to the foreground.
     background: bool,
+    /// Brought back from the archive: auto-archive leaves it alone from then
+    /// on, so it stays until someone archives it.
+    restored: bool,
     context_poll: ContextPoll,
     /// The provider's own state for the session
     /// ([`AgentEvent::SessionState`]), given back when it resumes. For
@@ -1244,6 +1247,7 @@ impl Thread {
             turn_line: None,
             secret_requests: 0,
             background: false,
+            restored: false,
             context_poll: ContextPoll::default(),
             session_state: None,
             account: None,
@@ -1707,6 +1711,7 @@ impl Thread {
         thread.compactions = snapshot.compactions;
         thread.tasks = snapshot.tasks;
         thread.background = snapshot.background;
+        thread.restored = snapshot.restored;
         thread.finished_unseen = snapshot.finished_unseen && !snapshot.background;
         thread.asked = snapshot.asked.filter(|_| !snapshot.background);
         thread.turn_line = snapshot.turn_line.filter(|_| !snapshot.background);
@@ -1891,6 +1896,7 @@ impl Thread {
             asked: self.asked,
             turn_line: self.turn_line.as_deref(),
             background: self.background,
+            restored: self.restored,
             tokens: &self.tokens,
             turns: &self.turns,
             forked_from_item: self.forked_from_item,
@@ -2020,15 +2026,24 @@ impl Thread {
         true
     }
 
-    /// Whether auto-archive may put it away at `now`: it has a conversation
-    /// to keep, nothing happened in it (no message either way, see
-    /// `updated_at`) for `after` seconds, no result waits to be seen, and
-    /// it's idle ([`Self::is_idle`]).
+    /// Whether auto-archive may put it away at `now`: it's a background
+    /// thread (the user's own conversations stay until they archive them)
+    /// nobody brought back from the archive, it has a conversation to keep,
+    /// nothing happened in it (no message either way, see `updated_at`) for
+    /// `after` seconds, and it's idle ([`Self::is_idle`]).
     pub fn may_auto_archive(&self, after: u64, now: u64) -> bool {
-        self.item_count() > 0
-            && !self.finished_unseen
+        self.background
+            && !self.restored
+            && self.item_count() > 0
             && now.saturating_sub(self.updated_at) >= after
             && self.is_idle(now)
+    }
+
+    /// Have auto-archive leave it alone from now on: it was brought back from
+    /// the archive.
+    pub(crate) fn mark_restored(&mut self) {
+        self.restored = true;
+        self.mark_persist_dirty();
     }
 
     /// Nothing is running in the session or waiting on it or the user (see
@@ -7901,6 +7916,7 @@ mod tests {
     fn auto_archive_waits_for_a_conversation_gone_quiet() {
         let week = 7 * 24 * 3600;
         let mut thread = Thread::new("/repo".into(), None, None, PermissionMode::Auto);
+        thread.background = true;
         // An untouched thread has nothing to archive.
         thread.updated_at = 0;
         assert!(!thread.may_auto_archive(week, week));
@@ -7908,10 +7924,14 @@ mod tests {
         thread.updated_at = 1000;
         assert!(!thread.may_auto_archive(week, 1000 + week - 1));
         assert!(thread.may_auto_archive(week, 1000 + week));
-        // Not while a result waits to be seen.
-        thread.finished_unseen = true;
+        // Never the user's own conversation.
+        thread.background = false;
         assert!(!thread.may_auto_archive(week, u64::MAX));
-        thread.finished_unseen = false;
+        thread.background = true;
+        // Nor one brought back from the archive.
+        thread.restored = true;
+        assert!(!thread.may_auto_archive(week, u64::MAX));
+        thread.restored = false;
         // Not while anything runs or waits, however long it's been.
         thread.status = ThreadStatus::Running;
         assert!(!thread.may_auto_archive(week, u64::MAX));

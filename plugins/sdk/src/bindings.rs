@@ -14241,7 +14241,7 @@ pub mod hal {
                 pub model: ::core::option::Option<_rt::String>,
                 /// Default reasoning effort for new parentless threads.
                 pub effort: ::core::option::Option<_rt::String>,
-                /// Archive the project's inactive threads after this many hours,
+                /// Archive the project's inactive background threads after this many hours,
                 /// whatever `get-auto-archive` says. 0: never. None: follow
                 /// `get-auto-archive`. Saved clamped to 8760 (a year).
                 pub auto_archive_hours: ::core::option::Option<u32>,
@@ -14261,7 +14261,7 @@ pub mod hal {
                         .finish()
                 }
             }
-            /// Archiving threads nothing has happened in for a while (Settings →
+            /// Archiving background threads nothing has happened in for a while (Settings →
             /// Sessions). A project can override it (`project-settings`).
             #[repr(C)]
             #[derive(Clone, Copy)]
@@ -32516,12 +32516,12 @@ pub mod hal {
                 }
             }
             #[allow(unused_unsafe, clippy::all)]
-            /// Archive threads that have gone this long without activity. Checked
-            /// once a minute; it skips the active thread, pinned ones, ones a view
-            /// shows and ones not idle (a turn running, a message queued, a
-            /// question or permission card waiting, a result not seen yet,
-            /// something scheduled), and a thread brought back from Archived this
-            /// session. A few threads per minute, oldest first.
+            /// Archive background threads that have gone this long without activity
+            /// (the user's other conversations stay). Checked once a minute; it skips
+            /// the active thread, pinned ones, ones a view shows, ones not idle (a
+            /// turn running, a message queued, a question or permission card waiting,
+            /// something scheduled) and ones ever brought back from the archive. A
+            /// few threads per minute, oldest first.
             #[allow(async_fn_in_trait)]
             pub fn get_auto_archive() -> AutoArchive {
                 unsafe {

@@ -172,8 +172,8 @@ impl Plugin for Settings {
             )
             .setting(
                 "auto-archive",
-                "Archive inactive threads",
-                "auto archive inactive old stale threads tidy clean up sidebar",
+                "Archive inactive worker threads",
+                "auto archive background inactive old stale threads tidy clean up sidebar",
             )
             .settings("projects", "Projects", "folder")
             .setting(
@@ -194,7 +194,7 @@ impl Plugin for Settings {
             .setting(
                 "project-auto-archive",
                 "Project auto-archive",
-                "project auto archive inactive old stale threads tidy clean up",
+                "project auto archive background worker inactive old stale threads tidy clean up",
             )
             .setting(
                 "project-defaults",
@@ -749,7 +749,7 @@ impl Settings {
             .child(self.archive_section(hl))
     }
 
-    /// Settings → Sessions → Archive inactive threads: on or off, and after
+    /// Settings → Sessions → Archive inactive worker threads: on or off, and after
     /// how long (a preset, or typed in [`ARCHIVE_INPUT`]).
     fn archive_section(&self, hl: Option<&str>) -> El {
         let AutoArchive { enabled, hours } = host::get_auto_archive();
@@ -762,18 +762,19 @@ impl Settings {
         div()
             .flex_col()
             .gap(10.)
-            .child(settings_heading("Archive inactive threads", hl == Some("auto-archive")))
+            .child(settings_heading("Archive inactive worker threads", hl == Some("auto-archive")))
             .child(note(
-                "Threads nothing has happened in for this long, no message either way, move to \
-                 Archived, where you can bring them back. Pinned threads, threads open in a pane \
-                 or tab, and ones with something running or waiting on you stay. A project can \
-                 set its own in Settings → Projects.",
+                "Background threads (the ones agents and schedules start, and any you move to the \
+                 background) are archived after this long with no message either way. Your other \
+                 conversations stay until you archive them. So do pinned threads, threads open in a \
+                 pane or tab, ones with something running or waiting on you, and ones you restored. \
+                 A project can set its own in Settings → Projects.",
             ))
             .child(ui::toggle(
                 if enabled {
-                    format!("Archive threads after {}", auto_archive::label(hours))
+                    format!("Archive worker threads after {}", auto_archive::label(hours))
                 } else {
-                    "Archive inactive threads".to_owned()
+                    "Archive inactive worker threads".to_owned()
                 },
                 enabled,
                 "auto-archive-toggle",

@@ -3,6 +3,8 @@
 One line per closed day, newest first. Open the day file for detail. How these files are
 kept is described in `AGENTS.md`.
 
+- [2026-12-21](2026-12-21.md): Agents are told what `hal` gives them (#719); Orchestrator: icon,
+  roles for each project (#720), shortcut and project default (#723); Refresh models button.
 - [2026-12-20](2026-12-20.md): Orchestrator stage 3, the Run section on phones (#711); stage
   4, shared project notes with approval (#712).
 - [2026-12-19](2026-12-19.md): Orchestrator (#709–#713): roles and model choice by allowance,

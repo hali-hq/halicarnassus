@@ -276,6 +276,9 @@ pub struct ThreadSnapshot {
     /// Running in the background: finished/error alerts and unseen badges muted.
     #[serde(default)]
     pub background: bool,
+    /// Brought back from the archive (`Thread::restored`).
+    #[serde(default)]
+    pub restored: bool,
     /// Tokens per API request and per turn. Empty for threads saved before
     /// they were recorded.
     #[serde(default)]
@@ -378,6 +381,8 @@ pub struct ThreadSnapshotRef<'a> {
     pub turn_line: Option<&'a str>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub background: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub restored: bool,
     #[serde(skip_serializing_if = "TokenLog::is_empty")]
     pub tokens: &'a TokenLog,
     #[serde(skip_serializing_if = "<[_]>::is_empty")]

@@ -333,12 +333,10 @@ pub struct AppState {
     /// What changed since observers last took it ([`AppState::take_changes`]).
     changes: StateChanges,
     _subscriptions: Vec<Subscription>,
-    /// Threads auto-archive leaves alone this session: ones the user brought
-    /// back from Archived (archiving them again a minute after they look
-    /// away would undo that), and ones it failed to archive (so it doesn't
-    /// retry and log every minute).
+    /// Threads auto-archive failed to archive, left alone this session (so it
+    /// doesn't retry and log every minute).
     auto_archive_spared: HashSet<String>,
-    /// Ends idle sessions and archives inactive threads (see
+    /// Ends idle sessions and archives inactive background threads (see
     /// [`AppState::end_idle_sessions`], [`AppState::auto_archive`]).
     _idle_sweep: Task<()>,
 }
@@ -2107,7 +2105,6 @@ impl AppState {
             .ok_or_else(|| format!("No archived thread {id}."))?;
         // Live again: saved from what it holds from now on.
         self.archived_writes.retain(|w| w.id != id);
-        self.auto_archive_spared.insert(id.to_owned());
         let entry = self.archived.remove(ix);
         self.archive_rev += 1;
         // Its question was asked before it was archived.
@@ -2135,7 +2132,8 @@ impl AppState {
         self.index_dirty = true;
         // The index lists it again, but its file has to be there for that:
         // rewrite it in case it was archived before the last save.
-        thread.update(cx, |t, _| t.mark_persist_dirty());
+        // That also keeps auto-archive from putting it away again.
+        thread.update(cx, |t, _| t.mark_restored());
         cx.emit(AppEvent::ThreadCreated(id.to_owned()));
         if activate {
             self.activate(thread.clone(), cx);
@@ -2741,14 +2739,14 @@ impl AppState {
 
     // ---- Auto-archive ----------------------------------------------------------
 
-    /// Archive the threads nothing has happened in for longer than their
-    /// project allows (`settings::auto_archive_after`), as the user would
-    /// (see [`Self::archive_thread`]). It leaves alone a thread that's
-    /// pinned, the active one, open in any pane or tab (`screen::shown_threads`),
-    /// brought back from Archived this session, or not idle
+    /// Archive the background threads nothing has happened in for longer than
+    /// their project allows (`settings::auto_archive_after`), as the user
+    /// would (see [`Self::archive_thread`]). The user's own conversations stay
+    /// until they archive them. It also leaves alone a thread that's pinned,
+    /// the active one, open in any pane or tab (`screen::shown_threads`),
+    /// ever brought back from the archive, or not idle
     /// (`Thread::may_auto_archive`): one with a turn running, a message queued,
-    /// a question or permission card waiting, a result not seen yet, or
-    /// something scheduled.
+    /// a question or permission card waiting, or something scheduled.
     ///
     /// Archiving a thread not opened this session reads and re-encodes its
     /// file on the main thread, so each sweep takes the
@@ -3719,6 +3717,7 @@ fn as_fork(snapshot: &mut store::ThreadSnapshot, title: &str, now: u64) {
     snapshot.finished_unseen = false;
     snapshot.asked = None;
     snapshot.background = false;
+    snapshot.restored = false;
     // A fork is the user's own, not delegated work, and wrote to no other
     // computer.
     snapshot.reports_to = None;
@@ -4168,7 +4167,18 @@ mod tests {
             // Its question was asked before it was archived.
             assert_eq!(s.thread(&away, cx).unwrap().read(cx).asked(), None);
             assert_eq!(s.projects.len(), 1);
-            assert!(s.auto_archive_spared.contains(&away));
+            // Kept through a restart, so auto-archive never puts it away again.
+            let saved = s.thread(&away, cx).unwrap().read(cx).snapshot().unwrap();
+            let bytes = store::encode_thread(&saved).unwrap();
+            let due = |restored: Option<bool>| {
+                let mut saved: store::ThreadSnapshot = serde_json::from_slice(&bytes).unwrap();
+                saved.background = true;
+                saved.updated_at = 0;
+                saved.restored = restored.unwrap_or(saved.restored);
+                Thread::from_snapshot(saved).may_auto_archive(1, u64::MAX)
+            };
+            assert!(!due(None));
+            assert!(due(Some(false)), "only the mark holds it back");
             assert!(s.archived_entry(&away, generation).is_none());
             // Deleting an archived thread names its generation.
             let generation =
@@ -4898,8 +4908,10 @@ mod tests {
             let mut fork: store::ThreadSnapshot = serde_json::from_slice(&bytes).unwrap();
             assert!(fork.background);
             fork.asked = Some(5);
+            fork.restored = true;
             as_fork(&mut fork, "Worker", 123);
             assert!(!fork.background);
+            assert!(!fork.restored);
             assert!(!fork.finished_unseen);
             // The question was the original's to ask.
             assert_eq!(fork.asked, None);
@@ -5911,7 +5923,8 @@ mod scratch_tests {
 
             let make_idle = |cx: &mut App| {
                 let thread = state.update(cx, |s, cx| {
-                    s.start_thread_with(dir.clone(), None, NewThread::default(), cx)
+                    let setup = NewThread { background: true, ..Default::default() };
+                    s.start_thread_with(dir.clone(), None, setup, cx)
                 });
                 thread.update(cx, |t, _| {
                     t.push_for_test(ItemKind::Notice {
@@ -5929,6 +5942,17 @@ mod scratch_tests {
             let hidden_tab = make_idle(cx);
             let other_layout_tab = make_idle(cx);
             let unopened = make_idle(cx);
+            let own = make_idle(cx);
+            state
+                .read(cx)
+                .thread(&own, cx)
+                .unwrap()
+                .update(cx, |t, cx| t.set_background(false, cx));
+            let restored = make_idle(cx);
+            state.update(cx, |s, cx| {
+                s.archive_thread(&restored, cx).unwrap();
+                s.unarchive_thread(&restored, cx).unwrap();
+            });
 
             state.update(cx, |s, cx| s.select_thread(&active, cx));
             cx.default_global::<Screen>().views.push(ViewRecord {
@@ -5960,6 +5984,8 @@ mod scratch_tests {
             assert!(s.thread(&hidden_tab, cx).is_some(), "hidden tab / off-screen workspace stays");
             assert!(s.thread(&other_layout_tab, cx).is_none(), "non-current layout entry archives");
             assert!(s.thread(&unopened, cx).is_none(), "unopened thread archives");
+            assert!(s.thread(&own, cx).is_some(), "the user's own conversation stays");
+            assert!(s.thread(&restored, cx).is_some(), "one brought back stays");
 
             // Once the hidden tab/workspace closes, the next sweep archives it.
             set_offscreen("hal.layouts", Vec::new(), cx);
