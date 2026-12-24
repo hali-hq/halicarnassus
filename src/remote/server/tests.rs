@@ -1583,6 +1583,7 @@ fn a_computer_always_gets_desktop_views_and_a_phone_never() {
         extension_point: None,
         summary: None,
         order: None,
+        threads: None,
     };
     fixture.shared.computer_catalog.lock().unwrap().value.panels.push(offer);
     let connect = |fixture: &mut Fixture, device: &str, token: &str, features: Vec<Feature>| {
@@ -1652,6 +1653,7 @@ fn notifications_welcome_omits_plugins_and_catalog() {
         extension_point: None,
         summary: None,
         order: None,
+        threads: None,
     };
     {
         let mut plugins = fixture.shared.plugins.lock().unwrap();

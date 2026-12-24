@@ -1105,6 +1105,17 @@ internal fun threadPanelsSliceFor(threads: Map<String, ThreadInfo>, threadId: St
     )
 }
 
+/**
+ * The panels beside thread [threadId], of [all] its project's: those limited to other threads (the
+ * Run section of one that isn't a coordinator) are left out, and Subthreads for a thread with no
+ * parent or subthreads ([family]), which has nothing to show there. The limits themselves are
+ * dropped, so a list changed for another thread's sake draws nothing here again.
+ */
+internal fun threadPanelsOf(all: List<PanelInfo>, threadId: String, family: Boolean): List<PanelInfo> =
+    all.filter { it.scope == PanelScope.THREAD && (family || it.show != SUBTHREADS_PANEL) }
+        .filter { panel -> panel.threads?.contains(threadId) ?: true }
+        .map { it.copy(threads = null) }
+
 @Composable
 private fun rememberThreadPanels(machine: Machine, threadId: String, onProject: (OpenProject) -> Unit): ThreadPanels {
     val initialSlice = remember(machine, threadId) { threadPanelsSliceFor(machine.threads.value, threadId) }
@@ -1128,10 +1139,7 @@ private fun rememberThreadPanels(machine: Machine, threadId: String, onProject: 
             projectPath.trimEnd('/').substringAfterLast('/').ifBlank { projectPath }
         }
     val allPanels by remember(machine, projectPath) { machine.panelsFor(projectPath) }.collectAsStateWithLifecycle()
-    // Subthreads only for a thread with a parent or subthreads: anything else has nothing to show there.
-    val threadPanels = remember(allPanels, family) {
-        allPanels.filter { it.scope == PanelScope.THREAD && (family || it.show != SUBTHREADS_PANEL) }
-    }
+    val threadPanels = remember(allPanels, threadId, family) { threadPanelsOf(allPanels, threadId, family) }
     return ThreadPanels(projectPath, projectName, projectInfo, threadPanels, catalogLoaded)
 }
 

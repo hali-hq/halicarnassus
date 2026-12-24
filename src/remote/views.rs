@@ -2801,6 +2801,15 @@ fn refusal(offer: &proto::PanelOffer, project: Option<&str>) -> String {
     }
 }
 
+/// The only threads plugins show their panels for, by plugin and panel
+/// ([`channels::PANEL_THREADS`]). A value that doesn't read limits nothing.
+fn panel_threads(cx: &App) -> HashMap<(String, String), Vec<String>> {
+    crate::plugins::channels::published(crate::plugins::channels::PANEL_THREADS, None, cx)
+        .into_iter()
+        .filter_map(|v| Some(((v.plugin, v.key), serde_json::from_str(&v.value).ok()?)))
+        .collect()
+}
+
 /// What a Welcome and `Event::Catalog` say: the code block languages
 /// running plugins draw, and their panels with a phone layout.
 pub(super) fn catalog(cx: &App) -> proto::Catalog {
@@ -2816,25 +2825,30 @@ pub(super) fn catalog(cx: &App) -> proto::Catalog {
             Some(proto::FenceClaim { language, plugin: plugin.to_owned(), panel: panel.to_owned() })
         })
         .collect();
+    let limits = panel_threads(cx);
     let panels = registry
         .phone_panels(config)
         .into_iter()
-        .map(|p| proto::PanelOffer {
-            plugin: p.plugin,
-            panel: p.panel,
-            title: p.title,
-            project: p.project,
-            scope: match p.scope {
-                t::PanelScope::App => proto::PanelScope::App,
-                t::PanelScope::Project => proto::PanelScope::Project,
-                t::PanelScope::Thread => proto::PanelScope::Thread,
-                // Never listed (`phone_panels` leaves them out).
-                t::PanelScope::Nested => proto::PanelScope::Unknown,
-            },
-            icon: p.icon,
-            extension_point: None,
-            summary: None,
-            order: None,
+        .map(|p| {
+            let key = (p.plugin.clone(), p.panel.clone());
+            proto::PanelOffer {
+                plugin: p.plugin,
+                panel: p.panel,
+                title: p.title,
+                project: p.project,
+                scope: match p.scope {
+                    t::PanelScope::App => proto::PanelScope::App,
+                    t::PanelScope::Project => proto::PanelScope::Project,
+                    t::PanelScope::Thread => proto::PanelScope::Thread,
+                    // Never listed (`phone_panels` leaves them out).
+                    t::PanelScope::Nested => proto::PanelScope::Unknown,
+                },
+                icon: p.icon,
+                extension_point: None,
+                summary: None,
+                order: None,
+                threads: limits.get(&key).cloned(),
+            }
         })
         .collect();
     let links = registry.link_offers(config);
@@ -2856,6 +2870,7 @@ pub(super) fn computer_catalog(cx: &App) -> proto::Catalog {
     let config = cx.global::<crate::plugins::config::UiConfig>();
     let hint = cx.try_global::<crate::plugins::hint::ModifierHint>();
     let toasts = cx.try_global::<crate::plugins::notifications::Notifications>();
+    let limits = panel_threads(cx);
     let panels = registry
         .computer_panels(config)
         .into_iter()
@@ -2878,6 +2893,7 @@ pub(super) fn computer_catalog(cx: &App) -> proto::Catalog {
             } else {
                 proto::PanelScope::Project
             };
+            let threads = limits.get(&(p.plugin.clone(), p.panel.clone())).cloned();
             proto::PanelOffer {
                 plugin: p.plugin,
                 panel: p.panel,
@@ -2888,6 +2904,7 @@ pub(super) fn computer_catalog(cx: &App) -> proto::Catalog {
                 extension_point,
                 summary,
                 order,
+                threads,
             }
         })
         .collect();

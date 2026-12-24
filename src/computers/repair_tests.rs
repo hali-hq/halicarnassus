@@ -33,6 +33,7 @@ fn app(paired_again: bool) -> (gpui::TestAppContext, String) {
             threads: Vec::new(),
             git: None,
             projectless: false,
+            orchestrate: None,
         };
         let changes =
             hal_remote_client::Changes { projects: Some(vec![project]), ..Default::default() };
@@ -139,6 +140,7 @@ fn a_reconnect_in_one_batch_waits_for_its_own_list_then_uploads() {
             threads: Vec::new(),
             git: None,
             projectless: false,
+            orchestrate: None,
         };
         let changes = hal_remote_client::Changes {
             projects: Some(vec![project]),

@@ -48,6 +48,35 @@ class PanelsPaneTest {
     }
 
     @Test
+    fun aLimitedPanelShowsBesideItsThreadsOnly() {
+        fun thread(show: String, threads: List<String>? = null) = PanelInfo(
+            show = show,
+            title = show,
+            plugin = "p",
+            project = null,
+            scope = PanelScope.THREAD,
+            icon = null,
+            threads = threads,
+        )
+        val changes = thread("panel:p/changes")
+        val subthreads = thread(SUBTHREADS_PANEL)
+        fun shown(run: List<String>?, id: String, family: Boolean = false) =
+            threadPanelsOf(listOf(tasks, changes, thread("panel:p/run", run), subthreads), id, family).map { it.show }
+        assertEquals(listOf("panel:p/changes", "panel:p/run"), shown(listOf("lead"), "lead"))
+        assertEquals(listOf("panel:p/changes"), shown(listOf("lead"), "plain"))
+        // A thread with workers that isn't a coordinator has its Subthreads, and no run.
+        assertEquals(listOf("panel:p/changes", SUBTHREADS_PANEL), shown(listOf("lead"), "plain", family = true))
+        assertEquals(listOf("panel:p/changes"), shown(emptyList(), "lead"))
+        // An older host sets no limits: shown on every thread, as before.
+        assertEquals(listOf("panel:p/changes", "panel:p/run"), shown(null, "plain"))
+        // Another coordinator started: the same list here, so nothing draws again.
+        fun panels(run: List<String>) = threadPanelsOf(listOf(changes, thread("panel:p/run", run)), "lead", false)
+        assertEquals(panels(listOf("lead")), panels(listOf("lead", "other")))
+        // The one selected went: the first of the rest.
+        assertEquals(changes, resolveSelectedPanel(threadPanelsOf(listOf(changes), "plain", false), "panel:p/run"))
+    }
+
+    @Test
     fun goneStateDistinguishesWaitingFromFinal() {
         val finalGone = MountedViewState.Gone("Plugin stopped")
         val waitingGone = MountedViewState.Gone("Not offered yet", waiting = true)

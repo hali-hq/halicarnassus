@@ -66,6 +66,7 @@ pub fn catalog() -> Catalog {
         extension_point: None,
         summary: None,
         order: None,
+        threads: None,
     };
     Catalog {
         panels: vec![

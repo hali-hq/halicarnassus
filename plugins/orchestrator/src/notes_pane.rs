@@ -115,6 +115,7 @@ pub fn act(p: &mut Orchestrator, view: u64, action: &str) -> bool {
     match p.notes.change(id, change, &notes::publish) {
         Ok(()) => {
             notes::save(&p.notes);
+            notes::answered(&p.notes, &project);
             p.notes_ui.errors.remove(&project);
             if p.notes_ui.editing.is_some_and(|(_, note)| note == id) {
                 p.notes_ui.editing = None;
@@ -517,6 +518,18 @@ mod tests {
             Some("/me/c")
         );
         assert_eq!(project_of(Some(""), "", b).as_deref(), Some("/me/b"));
+    }
+
+    /// The notification of a note answered meanwhile still opens its
+    /// project's panel, which has nothing to say but that.
+    #[test]
+    fn a_late_click_opens_a_panel_without_an_error() {
+        let mut p = with_notes();
+        p.notes.notes.clear();
+        let project = project_of(None, "hal.orchestrator.Notes:/me/app", || None).unwrap();
+        let shown = texts(panel(&p, 1, &project, false, &providers()));
+        assert!(shown.contains(&EMPTY.0.to_owned()), "{shown:?}");
+        assert!(!shown.iter().any(|t| t.contains("Not changed")), "{shown:?}");
     }
 
     #[test]

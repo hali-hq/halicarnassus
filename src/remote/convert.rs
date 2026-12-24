@@ -15,6 +15,7 @@ use crate::{
     agent::{ContextKind, ContextUsage, ModelInfo, PermissionMode},
     app_state,
     attachments::{self, Attachment},
+    plugins::paths::PluginPath as _,
     status_line::one_line,
     store::ArchivedEntry,
     thread::{Item, ItemKind, PermissionState, Sender, Thread, ThreadParent, ThreadStatus},
@@ -269,6 +270,7 @@ pub fn projects(cx: &App, images: &mut Images) -> Vec<proto::Project> {
     let state = app_state::get(cx);
     let state = state.read(cx);
     let ids = |p: &app_state::Project| p.threads.iter().map(|t| t.read(cx).id.clone()).collect();
+    let orchestrate = crate::plugins::cli_thread::orchestrate_new(cx);
     let mut projects: Vec<proto::Project> = state
         .projects
         .iter()
@@ -279,6 +281,7 @@ pub fn projects(cx: &App, images: &mut Images) -> Vec<proto::Project> {
             threads: ids(p),
             git: p.is_git,
             projectless: false,
+            orchestrate: orchestrate.as_ref().map(|on| on.contains(&p.path.plugin_path())),
         })
         .collect();
     projects.push(proto::Project {
@@ -288,6 +291,7 @@ pub fn projects(cx: &App, images: &mut Images) -> Vec<proto::Project> {
         threads: ids(&state.projectless),
         git: Some(false),
         projectless: true,
+        orchestrate: orchestrate.map(|_| false),
     });
     projects
 }

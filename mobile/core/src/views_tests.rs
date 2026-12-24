@@ -635,8 +635,10 @@ fn new_thread_options_carry_auto_worktree_and_project_git() {
         op: "op-1".into(),
         projectless: false,
         account: Some("work".into()),
+        orchestrate: false,
     });
     assert_eq!(wire.account.as_deref(), Some("work"));
+    assert_eq!(wire.role, None, "Orchestrate is off");
     assert!(wire.new_worktree);
     assert_eq!(wire.worktree, None);
 
@@ -647,8 +649,14 @@ fn new_thread_options_carry_auto_worktree_and_project_git() {
         threads: vec![],
         git: Some(true),
         projectless: false,
+        orchestrate: None,
     });
     assert_eq!(git_project.git, Some(true));
+    assert_eq!(git_project.orchestrate, None, "that computer can't give the role");
+    for on in [true, false] {
+        let project = proto::Project { orchestrate: Some(on), ..project_named("/repo") };
+        assert_eq!(ProjectInfo::from(project).orchestrate, Some(on));
+    }
 
     let plain_project = ProjectInfo::from(proto::Project {
         path: "/notes".into(),
@@ -657,6 +665,7 @@ fn new_thread_options_carry_auto_worktree_and_project_git() {
         threads: vec![],
         git: Some(false),
         projectless: false,
+        orchestrate: None,
     });
     assert_eq!(plain_project.git, Some(false));
     assert!(!plain_project.projectless);
@@ -678,6 +687,7 @@ fn a_chat_with_no_project_goes_by_the_key_and_never_has_git() {
         op: "op-2".into(),
         projectless: true,
         account: None,
+        orchestrate: false,
     });
     assert!(wire.projectless);
     assert_eq!(wire.cwd, "");
@@ -692,6 +702,7 @@ fn a_chat_with_no_project_goes_by_the_key_and_never_has_git() {
         threads: vec!["t-1".into()],
         git: Some(true),
         projectless: true,
+        orchestrate: None,
     });
     assert!(group.projectless);
     assert_eq!(group.path, crate::projectless_key());
@@ -704,6 +715,7 @@ fn a_chat_with_no_project_goes_by_the_key_and_never_has_git() {
         threads: vec![],
         git: None,
         projectless: false,
+        orchestrate: None,
     });
     assert!(keyed.projectless && keyed.git == Some(false));
 }
@@ -1004,4 +1016,16 @@ fn a_tool_row_reads_its_input_steps_and_report() {
     // Cut short or failed: the text as it came.
     agent.output.as_mut().unwrap().truncated = true;
     assert_eq!(tool_view(&agent, None, &[]).output.unwrap().report, None);
+}
+
+fn project_named(path: &str) -> proto::Project {
+    proto::Project {
+        path: path.into(),
+        name: path.into(),
+        icon: None,
+        threads: vec![],
+        git: Some(true),
+        projectless: false,
+        orchestrate: None,
+    }
 }

@@ -23,7 +23,8 @@ pub(crate) type Session = client::Session<Phone>;
 /// A session as the phone makes one: it asks for the archive
 /// ([`proto::Feature::ThreadArchive`]), and for items' rich fields with the
 /// whole of what's cut short ([`proto::Feature::RichItems`],
-/// [`proto::Feature::ItemDetail`]) and PDFs ([`proto::Feature::Documents`]).
+/// [`proto::Feature::ItemDetail`]) and PDFs ([`proto::Feature::Documents`]),
+/// and to start threads as a role ([`proto::Feature::Roles`]).
 /// Opening a thread still marks it seen.
 /// `secrets`: the app shows secret requests ([`proto::Feature::SecretRequests`]).
 pub(crate) fn session(
@@ -50,6 +51,7 @@ fn options(
             proto::Feature::ItemDetail,
             proto::Feature::Documents,
             proto::Feature::Mentions,
+            proto::Feature::Roles,
         ],
         proto::Mode::Notifications => vec![proto::Feature::Projectless],
     };
@@ -266,6 +268,16 @@ fn is_reply(item: &proto::Item) -> bool {
     matches!(&item.kind, proto::ItemKind::Assistant { .. })
 }
 
+impl Phone {
+    /// Draw replies again if which of their code blocks plugins draw changed
+    /// from `before`. Nothing else in a catalog shows in a transcript.
+    fn redraw_fences(&self, before: &proto::Catalog, out: &mut ExtOut) {
+        if before.fences != self.mounted.catalog().fences {
+            out.redraw(is_reply);
+        }
+    }
+}
+
 /// `hal` tool calls: their rows name the Mac's plugins.
 fn is_hal_call(item: &proto::Item) -> bool {
     matches!(&item.kind, proto::ItemKind::Tool(tool) if tool.name == hal_call::TOOL)
@@ -273,10 +285,9 @@ fn is_hal_call(item: &proto::Item) -> bool {
 
 impl Extension for Phone {
     fn welcome(&mut self, host_version: &str, catalog: Option<proto::Catalog>, out: &mut ExtOut) {
-        let (mounts, catalog_changed) = self.mounted.welcome(host_version, catalog);
-        if catalog_changed {
-            out.redraw(is_reply);
-        }
+        let before = self.mounted.catalog();
+        let mounts = self.mounted.welcome(host_version, catalog);
+        self.redraw_fences(&before, out);
         // The plugin views it shows, mounted again.
         for request in mounts {
             let Request::MountView { view, .. } = &request else { continue };
@@ -327,6 +338,7 @@ impl Extension for Phone {
                 self.mounted.view_gone(view, reason, not_offered)
             }
             Event::Catalog(catalog) => {
+                let before = self.mounted.catalog();
                 if !self.mounted.set_catalog(catalog) {
                     return;
                 }
@@ -335,8 +347,7 @@ impl Extension for Phone {
                 for (view, request) in self.mounted.remount_offered() {
                     out.send(request, Some(view));
                 }
-                // Which of their code blocks plugins draw changed.
-                out.redraw(is_reply);
+                self.redraw_fences(&before, out);
                 true
             }
             Event::CopyText { text, .. } => {

@@ -287,13 +287,18 @@ fn share() -> VectorScene {
 
 /// Activity, a thread's own panel: says which thread it's for.
 pub fn activity(thread: Option<&str>) -> Tree {
+    about("Activity", &format!("What happened in thread {}.", thread.unwrap_or("(none)")))
+}
+
+/// A coordinator's run, with no workers yet.
+pub fn run(thread: Option<&str>) -> Tree {
+    about("Run", &format!("Thread {} is the coordinator.", thread.unwrap_or("(none)")))
+}
+
+fn about(title: &str, line: &str) -> Tree {
     let mut t = Tree::default();
-    let title =
-        t.text("Activity", vec![Style::FontWeight(Weight::Semibold), Style::TextSize(17.0)]);
-    let text = t.text(
-        &format!("What happened in thread {}.", thread.unwrap_or("(none)")),
-        vec![Style::TextColor(token("text-muted"))],
-    );
+    let title = t.text(title, vec![Style::FontWeight(Weight::Semibold), Style::TextSize(17.0)]);
+    let text = t.text(line, vec![Style::TextColor(token("text-muted"))]);
     t.add(
         NodeKind::Container,
         vec![Style::FlexCol, Style::Gap(8.0), Style::P(16.0)],

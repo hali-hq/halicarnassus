@@ -199,8 +199,8 @@ owns the policy; the host has a thin adapter. This section is the design after t
 The run pane's phone form: the same groups and rows, read-only; a row opens its thread.
 Question cards from the coordinator already reach phones.
 
-Built and merged on 2026-12-20 (bbb634e85). The Run section is a tab of the phone's Panels pane
-on every thread. The phone apps did not change. Checked on Android; the iOS check is #717.
+Built and merged on 2026-12-20 (bbb634e85). The Run section was then a tab of the phone's Panels
+pane on every thread; since #727 it is on coordinators only (below). The phone apps did not change. Checked on Android; the iOS check is #717.
 
 ### Notes (stage 4, #712)
 
@@ -271,7 +271,7 @@ What is missing:
    composer hides the toggle for a remote thread.
    - `NewThread` gets `role: Option<String>`, defaulted and left off the wire when it is
      `None`, with a new feature so an older computer isn't sent it. The phone core sets `None`
-     (`mobile/core/src/views.rs` builds the struct field by field).
+     (`mobile/core/src/views.rs` builds the struct field by field) until #728.
    - The composer shows the toggle for a new thread on a computer that grants the feature and
      offers the Orchestrator plugin, whatever the state of this computer's own plugin.
    - The role and the worktree choice both go with the first send and stay with it through a
@@ -395,6 +395,50 @@ found a problem.
 Built and merged on 2026-12-21 (9e6d39b1d), 595 production lines against the 470 guessed (the
 user accepted the size). Checked on a test instance with two projects; not checked with a
 paired computer or on Windows.
+
+### The Run section only for a run (#727)
+
+Decided with the user on 2026-12-24. The Run section and its header summary show only in a
+conversation that started as the coordinator (its record says `coordinator`), on the desktop, for a
+thread on a paired computer and on Android. A normal conversation that starts workers with a role
+has its Subthreads section only.
+
+- **How a surface knows:** the shared channel `hal.panels/threads/v1` (`hal_sdk::channels`,
+  `limit_panel`). A plugin publishes, for one of its panels, the only threads it's for; no value
+  means every thread. The orchestrator publishes the live coordinators, worked out from its
+  records at start (before it adds the section), when a thread is recorded and when the archive
+  changes. An archived thread shows no panels until it's restored.
+- **Other devices** get the list with the panel (`PanelOffer::threads`, optional): the host sends its
+  catalogs again when it changes, and open panels stay as they are. A computer older than this
+  sends none, so its Run section shows on every thread, as before. iOS ignores the list for now
+  (#729).
+- **"Orchestrator: Show the run"** in a conversation without a run says why.
+- **A fork of a coordinator** has no record of its own, so it has no Run section. Before, it had
+  one that showed its threads without roles.
+- **A note that waits** sends a notification (one for each project, a later note replaces it) which
+  opens the project's Notes panel. It goes away when no note of the project waits.
+
+### Orchestrate on Android (#728)
+
+Decided with the user on 2026-12-24; iOS follows in #729. Android's new-thread screen has an
+Orchestrate chip next to the worktree chip, and the Mac's composer is its spec.
+
+- **Where it starts:** as the project's setting says. The host sends that with each project
+  (`Project::orchestrate`, optional) and again when the setting changes or the plugin is turned on
+  or off. No value (an older computer, or the plugin off there) means no chip. The "No project"
+  group's is always off.
+- **The user's choice** wins and stays with that draft. It changes no setting, and the next new
+  thread starts from the setting again. The draft also keeps the setting as last known, apart from
+  the choice: it counts only until the computer sends its projects (offline after the app restarts).
+- **The start** carries the `coordinator` role (`NewThread::role`, `Feature::Roles`), as a paired
+  computer's does (stage 5). A computer that can't give the role starts nothing and says why; the
+  phone puts the prompt back with the chip still on. A phone that knows the plugin is off there
+  (no `Project::orchestrate` in this connection's list) says the same and sends nothing, a start
+  that waited for the connection included.
+- **While a start is under way** both chips are off and show what it was sent with.
+- **The model:** a line above the chips says that the Coordinator role's model is used, if it has
+  one. The picker stays and counts when the role lists no models. The line goes where a small screen
+  has no room for it.
 
 ## Design challenge outcome (2026-12-19)
 

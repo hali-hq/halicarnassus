@@ -353,6 +353,7 @@ fn before_the_codes_match_a_pairing_peer_gets_little_room() {
             threads: (0..16_384).map(|i| format!("{i:064}")).collect(),
             git: None,
             projectless: false,
+            orchestrate: None,
         }],
     });
     for welcome_first in [false, true] {
@@ -1074,6 +1075,7 @@ fn projects_and_threads_follow_events() {
         threads: vec!["a".into()],
         git: Some(true),
         projectless: false,
+        orchestrate: None,
     };
     mac.event(&mut s, Event::Projects { projects: vec![project] });
     mac.event(&mut s, Event::Thread(summary("a", ThreadStatus::Idle)));
@@ -1882,6 +1884,7 @@ fn listing(paths: &[&str]) -> Event {
                 threads: Vec::new(),
                 git: None,
                 projectless: false,
+                orchestrate: None,
             })
             .collect(),
     }
@@ -2425,6 +2428,7 @@ fn reconnect_deduplicates_unchanged_threads_and_projects() {
             threads: Vec::new(),
             git: Some(false),
             projectless: false,
+            orchestrate: None,
         })
         .collect();
     let threads: Vec<ThreadSummary> =
@@ -2547,8 +2551,11 @@ fn reconnect_open_thread_diffs_forward_shifted_window_without_reset() {
 fn a_role_never_goes_to_a_host_without_roles() {
     let mut s = Session::new(Options { features: vec![Feature::Roles], ..options() }, ());
     let mut mac = connected_with(&mut s, &[Feature::Roles]);
+    mac.event(&mut s, orchestrating(&["/work/app"], Some(false)));
+    s.take_effects();
     let new = |op: &str| {
         Request::NewThread(proto::NewThread {
+            cwd: "/work/app".into(),
             prompt: "Plan it".into(),
             op: Some(op.into()),
             role: Some("coordinator".into()),
@@ -2566,6 +2573,41 @@ fn a_role_never_goes_to_a_host_without_roles() {
     assert_eq!(sent.try_recv().unwrap(), Some(Err(Error::Unconfirmed)));
     let Some(Err(Error::NotGranted { reason })) = held.try_recv().unwrap() else { panic!("refused") };
     assert!(reason.contains("Update the app"), "{reason}");
+}
+
+/// [`listing`], each project saying `orchestrate`.
+fn orchestrating(paths: &[&str], orchestrate: Option<bool>) -> Event {
+    let Event::Projects { mut projects } = listing(paths) else { unreachable!() };
+    for project in &mut projects {
+        project.orchestrate = orchestrate;
+    }
+    Event::Projects { projects }
+}
+
+/// Whether the host gives roles is the whole computer's: a waiting start
+/// as the coordinator whose project went from the list meanwhile stops all
+/// the same with the plugin off, with the "No project" group listed or
+/// nothing at all. With it on, the start goes and the host answers it.
+#[test]
+fn a_role_waits_for_no_project_that_went() {
+    let after = |list: Event| {
+        let mut s = Session::new(Options { features: vec![Feature::Roles], ..options() }, ());
+        let mut mac = connected_with(&mut s, &[Feature::Roles]);
+        mac.event(&mut s, orchestrating(&["/work/app"], Some(true)));
+        let conn = reconnect(&mut s, mac.conn);
+        let (tx, mut held) = futures_channel::oneshot::channel();
+        let mut start = new_thread("/work/app", "a");
+        let Request::NewThread(new) = &mut start else { unreachable!() };
+        new.role = Some("coordinator".into());
+        s.call(start, Some(tx)).unwrap();
+        let (mut mac, _) = handshake(&mut s, conn, TOKEN, welcome_with(&[Feature::Roles]));
+        mac.event(&mut s, list);
+        (mac.read(&s.take_effects()).len(), held.try_recv().unwrap())
+    };
+    let off = Some(Err(Error::NotGranted { reason: proto::ROLES_OFF.into() }));
+    assert_eq!(after(orchestrating(&[], None)), (0, off.clone()));
+    assert_eq!(after(orchestrating(&[proto::PROJECTLESS_KEY], None)), (0, off));
+    assert_eq!(after(orchestrating(&[proto::PROJECTLESS_KEY], Some(false))), (1, None));
 }
 
 #[test]

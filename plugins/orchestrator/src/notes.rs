@@ -17,6 +17,12 @@ use hal_sdk::{
     *,
 };
 
+#[cfg(not(test))]
+use hal_sdk::host::{kv_get, kv_set};
+
+#[cfg(test)]
+use crate::store::{kv_get, kv_set};
+
 /// The channel the host reads (`src/thread.rs`, `project_notes`).
 pub const CHANNEL: &str = "hal.orchestrator.notes/v1";
 const KEY: &str = "notes";
@@ -141,14 +147,14 @@ pub fn publish(project: &str, texts: &[&str]) -> Result<(), String> {
 
 /// What's kept; unreadable or never saved: none.
 pub fn load() -> Notes {
-    host::kv_get(KEY)
+    kv_get(KEY)
         .and_then(|raw| Value::parse(&raw))
         .and_then(|v| Notes::from_json(&v))
         .unwrap_or_default()
 }
 
 pub fn save(notes: &Notes) {
-    host::kv_set(KEY, Some(&notes.to_json().to_string()));
+    kv_set(KEY, Some(&notes.to_json().to_string()));
 }
 
 /// The local project `thread` belongs to (a worktree's thread is in its
@@ -184,12 +190,52 @@ pub fn propose(
         provider: host::thread_provider(thread).unwrap_or_default(),
         ..Note::default()
     };
+    record(notes, note, tell)
+}
+
+/// Record `note` as pending and `tell` the user of it. What to tell its
+/// thread; a refused note, or one that waits already, tells the user nothing.
+fn record(notes: &mut Notes, note: Note, tell: impl Fn(&Note)) -> Result<String, String> {
     let before = notes.notes.len();
     let said = notes.propose(note)?;
     if notes.notes.len() != before {
         save(notes);
+        notes.notes.last().map(tell);
     }
     Ok(said)
+}
+
+/// A project's notification that notes wait: one for each project.
+fn waiting_key(project: &str) -> String {
+    format!("orchestrator.note:{project}")
+}
+
+/// What says that `note` waits, in its project named `name`. A click opens
+/// that project's Notes panel, whatever became of the note.
+fn waiting(note: &Note, name: &str) -> NotificationSpec {
+    NotificationSpec {
+        key: waiting_key(&note.project),
+        kind: "orchestrator.note".into(),
+        title: format!("A note for {name} waits for you"),
+        body: Some(format!("“{}” proposed: {}", note.by, crate::phone::clip(&note.text, 160))),
+        open: Some(Ref::new(crate::notes_pane::KIND, &note.project).as_string()),
+        ..Default::default()
+    }
+}
+
+fn tell(note: &Note) {
+    let named = host::projects().into_iter().find(|p| p.path == note.project).map(|p| p.name);
+    let folder = || note.project.rsplit('/').next().unwrap_or_default().to_owned();
+    if let Err(err) = host::notify(&waiting(note, &named.unwrap_or_else(folder))) {
+        host::log(&format!("couldn't say that a note waits: {err}"));
+    }
+}
+
+/// Take back `project`'s notification once none of its notes waits.
+pub fn answered(notes: &Notes, project: &str) {
+    if notes.pending(project) == 0 {
+        host::withdraw_notification(&waiting_key(project));
+    }
 }
 
 /// Publish every project's approved notes again (at start). The failures,
@@ -316,6 +362,30 @@ mod tests {
         let err = propose(&mut notes, Some("t1"), &["x".into()], |_| None).unwrap_err();
         assert!(err.contains("in no project") && err.contains("nothing was recorded"));
         assert!(notes.notes.is_empty());
+    }
+
+    /// Each new note is told once, under its project's one key, with the
+    /// project, who proposed it and where a click goes. A refused one, and
+    /// one that waits already, are not.
+    #[test]
+    fn a_new_note_is_told_once_and_a_refused_one_never() {
+        let told = RefCell::new(Vec::new());
+        let tell = |n: &Note| told.borrow_mut().push(waiting(n, "Example app"));
+        let mut notes = Notes::default();
+        assert!(record(&mut notes, note("/p/a", "  "), tell).is_err());
+        assert!(told.borrow().is_empty(), "refused");
+        record(&mut notes, note("/p/a", "one"), tell).unwrap();
+        record(&mut notes, note("/p/a", " one "), tell).unwrap();
+        assert_eq!(told.borrow().len(), 1, "the same text again");
+        assert_eq!(load(), notes, "saved");
+        record(&mut notes, note("/p/a", "two"), tell).unwrap();
+        record(&mut notes, note("/p/b", "two"), tell).unwrap();
+        let told = told.into_inner();
+        assert_eq!(told[0].key, told[1].key, "a later one replaces it");
+        assert_ne!(told[1].key, told[2].key, "another project's");
+        assert!(told[0].title.contains("Example app"));
+        assert_eq!(told[0].body.as_deref(), Some("“Builder” proposed: one"));
+        assert_eq!(told[0].open.as_deref(), Some("hal.orchestrator.Notes:/p/a"));
     }
 
     /// At start every project with approved notes is published again, once,

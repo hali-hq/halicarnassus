@@ -74,6 +74,12 @@ pub struct ProjectInfo {
     /// offer no worktree, terminal, files or project panels for it.
     #[uniffi(default = false)]
     pub projectless: bool,
+    /// Whether its new threads start with Orchestrate on unless the user
+    /// says otherwise (the project's setting on the Mac). `None`: the Mac
+    /// can't start one that way (an older one, or its Orchestrator plugin is
+    /// off), so offer it no Orchestrate.
+    #[uniffi(default = None)]
+    pub orchestrate: Option<bool>,
 }
 
 impl From<proto::Project> for ProjectInfo {
@@ -88,6 +94,7 @@ impl From<proto::Project> for ProjectInfo {
             threads: p.threads,
             git: if projectless { Some(false) } else { p.git },
             projectless,
+            orchestrate: p.orchestrate,
         }
     }
 }
@@ -632,7 +639,16 @@ pub struct NewThreadOptions {
     /// Kotlin and Swift.
     #[uniffi(default = None)]
     pub account: Option<String>,
+    /// Start it with Orchestrate on, as the Mac's coordinator role: that
+    /// role's model, effort and account win over these, and a Mac that can't
+    /// give it refuses the start with the reason. Only for a project that
+    /// offers it ([`ProjectInfo::orchestrate`]).
+    #[uniffi(default = false)]
+    pub orchestrate: bool,
 }
+
+/// The host's role a thread with Orchestrate on starts as.
+const COORDINATOR: &str = "coordinator";
 
 impl From<NewThreadOptions> for proto::NewThread {
     fn from(o: NewThreadOptions) -> Self {
@@ -651,7 +667,7 @@ impl From<NewThreadOptions> for proto::NewThread {
             title: None,
             projectless,
             op: Some(o.op),
-            role: None,
+            role: o.orchestrate.then(|| COORDINATOR.to_owned()),
         }
     }
 }

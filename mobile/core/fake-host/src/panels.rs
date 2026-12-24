@@ -20,6 +20,8 @@ pub const GIT: &str = "panel:fake.site/git";
 pub const USAGE: &str = "panel:fake/usage";
 /// A thread's own.
 pub const ACTIVITY: &str = "panel:fake/activity";
+/// A thread's own, on coordinators only.
+pub const RUN: &str = "panel:fake/run";
 /// The project Site checks belongs to (the seeded `website`).
 pub const SITE: &str = "/Users/demo/website";
 
@@ -36,12 +38,14 @@ pub fn offers() -> Vec<PanelOffer> {
             extension_point: None,
             summary: None,
             order: None,
+            threads: None,
         };
     let mut offers = vec![
         offer("activity", "Activity", None, PanelScope::Thread, Some("list")),
         offer("files", "Files", None, PanelScope::Project, Some("folder")),
         offer("git", "Git", Some(SITE), PanelScope::Project, Some("git-branch")),
         offer("notes", "Notes", None, PanelScope::Project, Some("file")),
+        offer("run", "Run", None, PanelScope::Thread, Some("orchestra")),
         offer("checks", "Site checks", Some(SITE), PanelScope::Project, Some("check")),
         offer("tasks", "Tasks", None, PanelScope::Project, Some("circle-check")),
         offer("usage", "Token usage", None, PanelScope::App, Some("cpu")),

@@ -6,6 +6,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -50,6 +51,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -57,17 +59,25 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.painter.Painter
+import androidx.compose.ui.graphics.vector.rememberVectorPainter
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -75,6 +85,7 @@ import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ViewModel
@@ -91,6 +102,7 @@ import com.halicarnassus.core.ConnectionState
 import com.halicarnassus.core.ModelInfo
 import com.halicarnassus.core.NewThreadOptions
 import com.halicarnassus.core.PermissionMode
+import com.halicarnassus.core.ProjectInfo
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
@@ -116,6 +128,15 @@ class NewThreadViewModel(
     private val saved = drafts.newThreadDraft(draftId)
     val prompt = TextFieldState()
     var useWorktree by mutableStateOf(saved?.newWorktree ?: prefs.newWorktree)
+        private set
+    /**
+     * Orchestrate as the user chose it for this thread; `null`: as the project's setting says.
+     * While a start is under way: what it was sent with.
+     */
+    var orchestrate by mutableStateOf(saved?.orchestrate)
+        private set
+    /** The project's own setting ([orchestrateDefault]); the draft's until the computer says it. */
+    var projectOrchestrates by mutableStateOf(saved?.orchestrateDefault)
         private set
     var models by mutableStateOf<List<ModelInfo>?>(null)
         private set
@@ -190,6 +211,12 @@ class NewThreadViewModel(
         saveDraft()
     }
 
+    /** Kept with this thread's draft only: neither the project's setting nor the next thread's. */
+    fun chooseOrchestrate(on: Boolean) {
+        orchestrate = on
+        saveDraft()
+    }
+
     /** Started: the draft is the thread now, so nothing saves it again. */
     private var startedOk = false
 
@@ -216,6 +243,8 @@ class NewThreadViewModel(
                 effort = wantedEffort,
                 mode = mode.name,
                 newWorktree = useWorktree,
+                orchestrate = orchestrate,
+                orchestrateDefault = projectOrchestrates,
                 updatedAt = System.currentTimeMillis(),
             ),
             revive = revive,
@@ -231,6 +260,9 @@ class NewThreadViewModel(
             prompt.setTextAndPlaceCursorAtEnd(mergeReturned(prompt.text.toString(), returned.text))
         }
         loadModels()
+        viewModelScope.launch {
+            machine.projects.collect { projectOrchestrates = orchestrateDefault(it, project, projectOrchestrates) }
+        }
         // Typing saves the draft a moment after the last keystroke; closing saves it at once.
         viewModelScope.launch {
             snapshotFlow { prompt.text.toString() }.drop(1).collectLatest {
@@ -248,11 +280,16 @@ class NewThreadViewModel(
     /** The "No project" group: the Mac makes the chat's folder; never a worktree. */
     val projectless: Boolean = isProjectlessKey(project)
 
-    fun start(isGit: Boolean) {
+    /** [orchestrated]: Orchestrate is on, by the user or by the project's setting. */
+    fun start(isGit: Boolean, orchestrated: Boolean) {
         if (!canStart) return
+        val choice = orchestrate
+        orchestrate = orchestrateAfter(choice, sent = orchestrated, cancelled = false)
         // Saved as it is now (typing may not have been saved yet), so a start
         // that fails comes back as this draft even if this screen is gone by then.
         saveDraft()
+        // What goes, however long it waits and whatever the setting says meanwhile.
+        orchestrate = orchestrated
         starting = true
         viewModelScope.launch {
             try {
@@ -284,6 +321,7 @@ class NewThreadViewModel(
                     mode = mode,
                     op = "",
                     projectless = projectless,
+                    orchestrate = orchestrated,
                 )
                 // It's a thread now (or held by the Machine): no longer a draft.
                 drafts.deleteNewThreadDraft(draftId)
@@ -297,6 +335,7 @@ class NewThreadViewModel(
                 // The prompt is still in the composer, and it's a draft again (the
                 // returned copy revives the same draft, so either way it's listed).
                 starting = false
+                orchestrate = orchestrateAfter(choice, sent = orchestrated, cancelled = e is ClientException.Cancelled)
                 saveDraft(revive = true)
             } finally {
                 starting = false
@@ -308,6 +347,33 @@ class NewThreadViewModel(
         const val MODELS_WAIT_MS = 10_000L
     }
 }
+
+/** The Orchestrate chip: whether it's on, so the thread starts as the coordinator, and whether it shows. */
+internal data class OrchestrateState(val on: Boolean, val shown: Boolean)
+
+/**
+ * As the Mac's composer has it: on by the user's [choice], else by the project's setting
+ * ([offered]; `null`: that computer can't give the role now). It shows where it can be given, and
+ * while it's on, so it can be turned off.
+ */
+internal fun orchestrateState(choice: Boolean?, offered: Boolean?): OrchestrateState {
+    val on = choice ?: offered ?: false
+    return OrchestrateState(on, shown = on || offered != null)
+}
+
+/**
+ * [project]'s own Orchestrate setting, as its computer's [projects] say it; before they come (offline
+ * after the app restarted), the [last] one known. `null`: that computer can't give the role.
+ */
+internal fun orchestrateDefault(projects: List<ProjectInfo>, project: String, last: Boolean?): Boolean? =
+    if (projects.isEmpty()) last else projects.firstOrNull { it.path == project }?.orchestrate
+
+/**
+ * Orchestrate after a start that didn't go through. On as it was [sent], so the next one asks for the
+ * same whatever the setting says by then; off, or taken back by the user, their own [choice] again.
+ */
+internal fun orchestrateAfter(choice: Boolean?, sent: Boolean, cancelled: Boolean): Boolean? =
+    if (sent && !cancelled) true else choice
 
 enum class NewThreadSheet { Model, Mode }
 
@@ -408,12 +474,13 @@ fun NewThreadScreen(
         null -> {}
     }
 
+    var topBarHeight by remember { mutableIntStateOf(0) }
     Box(Modifier.fillMaxSize().halCanvasBackground(colors)) {
         Scaffold(
             containerColor = Color.Transparent,
             contentColor = colors.text,
             topBar = {
-                Column {
+                Column(Modifier.onSizeChanged { topBarHeight = it.height }) {
                     TopAppBar(
                         colors = halTopAppBarColors(),
                         title = {
@@ -451,19 +518,34 @@ fun NewThreadScreen(
             },
             snackbarHost = { SnackbarHost(snackbar) },
             // The composer, above the keyboard and the navigation bar, so snackbars
-            // show above it rather than behind them.
+            // show above it rather than behind them. Never over the title: with the
+            // keyboard up on a small screen the prompt gets shorter instead.
             bottomBar = {
                 Column(
                     Modifier
+                        .leavingAbove(topBarHeight)
                         .fillMaxWidth()
                         .navigationBarsPadding()
                         .imePadding()
                         .padding(horizontal = 12.dp)
                         .padding(bottom = 10.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Notes(vm, offline = connection !is ConnectionState.Connected)
-                    if (isGit) WorktreeRow(vm)
+                    val orchestrate = orchestrateState(vm.orchestrate, vm.projectOrchestrates)
+                    if (orchestrate.on) {
+                        // In what the chips and the composer leave.
+                        Text(
+                            stringResource(R.string.new_thread_orchestrate_model),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.textMuted,
+                            modifier = Modifier
+                                .weight(1f, fill = false)
+                                .goneIfCut()
+                                .semantics { liveRegion = LiveRegionMode.Polite }
+                                .noteSpacing(),
+                        )
+                    }
+                    if (isGit || orchestrate.shown) StartChips(vm, isGit, orchestrate)
                     NewThreadComposer(
                         machine = machine,
                         vm = vm,
@@ -473,7 +555,7 @@ fun NewThreadScreen(
                         },
                         onStart = {
                             HalHaptics.confirm(view)
-                            vm.start(isGit)
+                            vm.start(isGit, orchestrate.on)
                         },
                         onSheet = {
                             HalHaptics.click(view)
@@ -541,6 +623,25 @@ fun NewThreadScreen(
     }
 }
 
+private fun Modifier.noteSpacing() = padding(start = 4.dp, end = 4.dp, bottom = 8.dp)
+
+/** At most as tall as what [top] pixels above it leave. */
+private fun Modifier.leavingAbove(top: Int) = layout { measurable, constraints ->
+    val most = (constraints.maxHeight - top).coerceAtLeast(constraints.minHeight)
+    val placeable = measurable.measure(constraints.copy(maxHeight = most))
+    layout(placeable.width, placeable.height) { placeable.place(0, 0) }
+}
+
+/** Left out, rather than cut short, where the height left is too little for it. */
+private fun Modifier.goneIfCut() = layout { measurable, constraints ->
+    val placeable = measurable.measure(constraints.copy(maxHeight = Constraints.Infinity))
+    if (placeable.height > constraints.maxHeight) {
+        layout(0, 0) {}
+    } else {
+        layout(placeable.width, placeable.height) { placeable.place(0, 0) }
+    }
+}
+
 /** What's in the way above the composer: models that didn't come, or a start waiting. */
 @Composable
 private fun Notes(vm: NewThreadViewModel, offline: Boolean) {
@@ -548,7 +649,7 @@ private fun Notes(vm: NewThreadViewModel, offline: Boolean) {
     val modelsError = vm.modelsError
     if (vm.models == null && modelsError != null) {
         Row(
-            Modifier.padding(horizontal = 4.dp),
+            Modifier.noteSpacing(),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
@@ -568,58 +669,90 @@ private fun Notes(vm: NewThreadViewModel, offline: Boolean) {
             stringResource(R.string.new_thread_pending),
             style = MaterialTheme.typography.bodySmall,
             color = colors.textMuted,
-            modifier = Modifier.padding(horizontal = 4.dp),
+            modifier = Modifier.noteSpacing(),
         )
     }
 }
 
 /**
- * Where the thread works, as the desktop greeting's chip: a new worktree
- * (named automatically from the thread's title on the Mac), or the main checkout.
+ * How the thread starts: where it works, as the desktop greeting's chip (a new worktree, named
+ * automatically from the thread's title on the Mac, or the main checkout; with `isGit`), and
+ * whether as the coordinator. One row, scrolled sideways where they don't fit. Off while a start is
+ * under way: they show what it was sent with.
  */
 @Composable
-private fun WorktreeRow(vm: NewThreadViewModel) {
-    val colors = HalTheme.colors
-    val view = LocalView.current
+private fun StartChips(vm: NewThreadViewModel, isGit: Boolean, orchestrate: OrchestrateState) {
     Row(
-        Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
+        Modifier.fillMaxWidth().padding(bottom = 8.dp).horizontalScroll(rememberScrollState()),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        val on = vm.useWorktree
-        val shape = HalTheme.shapes.control
-        val cd = stringResource(R.string.new_thread_worktree_cd)
-        Surface(
-            color = if (on) colors.accentSoft else Color.Transparent,
-            shape = shape,
-            border = BorderStroke(1.dp, if (on) colors.accent else colors.border),
-            modifier = Modifier
-                .clip(shape)
-                .toggleable(value = on, role = Role.Switch) {
-                    HalHaptics.toggle(view, it)
-                    vm.chooseWorktree(it)
-                }
-                .semantics { contentDescription = cd },
-        ) {
-            Row(
-                Modifier.heightIn(min = 44.dp).padding(horizontal = 12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                Icon(
-                    Icons.Outlined.AccountTree,
-                    contentDescription = null,
-                    modifier = Modifier.size(16.dp),
-                    tint = if (on) colors.accent else colors.textFaint,
-                )
-                Text(
-                    stringResource(if (on) R.string.new_thread_new_worktree else R.string.new_thread_main_checkout),
-                    style = MaterialTheme.typography.labelLarge,
-                    color = if (on) colors.text else colors.textMuted,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+        if (isGit) {
+            val on = vm.useWorktree
+            ToggleChip(
+                on = on,
+                enabled = !vm.starting,
+                icon = rememberVectorPainter(Icons.Outlined.AccountTree),
+                label = stringResource(if (on) R.string.new_thread_new_worktree else R.string.new_thread_main_checkout),
+                description = stringResource(R.string.new_thread_worktree_cd),
+                onToggle = vm::chooseWorktree,
+            )
+        }
+        if (orchestrate.shown) {
+            ToggleChip(
+                on = orchestrate.on,
+                enabled = !vm.starting,
+                icon = painterResource(R.drawable.ic_orchestra),
+                label = stringResource(R.string.new_thread_orchestrate),
+                description = stringResource(R.string.new_thread_orchestrate_cd),
+                onToggle = vm::chooseOrchestrate,
+            )
+        }
+    }
+}
+
+@Composable
+private fun ToggleChip(
+    on: Boolean,
+    enabled: Boolean,
+    icon: Painter,
+    label: String,
+    description: String,
+    onToggle: (Boolean) -> Unit,
+) {
+    val colors = HalTheme.colors
+    val view = LocalView.current
+    val shape = HalTheme.shapes.control
+    Surface(
+        color = if (on) colors.accentSoft else Color.Transparent,
+        shape = shape,
+        border = BorderStroke(1.dp, if (on) colors.accent else colors.border),
+        modifier = Modifier
+            .alpha(if (enabled) 1f else 0.5f)
+            .clip(shape)
+            .toggleable(value = on, enabled = enabled, role = Role.Switch) {
+                HalHaptics.toggle(view, it)
+                onToggle(it)
             }
+            .semantics { contentDescription = description },
+    ) {
+        Row(
+            Modifier.heightIn(min = 44.dp).padding(horizontal = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Icon(
+                icon,
+                contentDescription = null,
+                modifier = Modifier.size(16.dp),
+                tint = if (on) colors.accent else colors.textFaint,
+            )
+            Text(
+                label,
+                style = MaterialTheme.typography.labelLarge,
+                color = if (on) colors.text else colors.textMuted,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
         }
     }
 }
@@ -656,7 +789,8 @@ private fun NewThreadComposer(
             val editor = remember(vm) { MentionEditor(vm.prompt) }
             editor.MessageField(
                 machine, vm.project, placeholder, interactionSource,
-                Modifier.focusRequester(focus), TextFieldLineLimits.MultiLine(2, 8),
+                // Shorter, and scrolling, where the keyboard leaves less: never the row under it.
+                Modifier.weight(1f, fill = false).focusRequester(focus), TextFieldLineLimits.MultiLine(2, 8),
             )
             Row(
                 Modifier

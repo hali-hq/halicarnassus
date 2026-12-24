@@ -49,6 +49,11 @@ use super::{
 /// for a paired computer (`hal_sdk::channels::ARCHIVE_CHANNEL`).
 pub const ARCHIVE_CHANNEL: &str = "hal.threads/archive";
 
+/// The channel plugins limit their thread panels on
+/// (`hal_sdk::channels::PANEL_THREADS`): phones and paired computers get
+/// the limits with the panels they're offered.
+pub const PANEL_THREADS: &str = "hal.panels/threads/v1";
+
 /// A channel's name, at most (bytes).
 pub const MAX_NAME: usize = 128;
 /// A key, at most (bytes).
@@ -256,6 +261,10 @@ impl Store {
         let Some(publisher) = self.plugins.get_mut(plugin).filter(|p| p.serial == serial) else {
             return Err("it came from an instance that no longer runs".to_owned());
         };
+        // Its panels show app-wide, and its values only in its project.
+        if channel == PANEL_THREADS && publisher.visibility != Visibility::App {
+            return Err("only an app-wide plugin can limit its panels to some threads".to_owned());
+        }
         let old = publisher.get(channel, key).map(String::len);
         if value.is_empty() {
             let Some(old) = old else { return Ok(false) };
@@ -504,6 +513,11 @@ fn flush(cx: &mut App) {
         }
         // Not looping (any more): a later loop is news again.
         looped.remove(&name);
+        match name.as_str() {
+            PANEL_THREADS => crate::remote::panel_threads_changed(cx),
+            super::cli_thread::ORCHESTRATE_NEW => crate::remote::projects_restated(cx),
+            _ => {}
+        }
         let outer = ANSWERING.replace(round);
         registry::broadcast(t::HostEvent::ChannelChanged(name), cx);
         ANSWERING.set(outer);
@@ -597,6 +611,10 @@ mod tests {
         assert_eq!(read(&store, A, Some("/work/other")), [row("app", "k", "1")]);
         assert_eq!(read(&store, A, Some("/work/project")), [row("app", "k", "1")], "not a prefix");
         assert_eq!(read(&store, A, None), [row("app", "k", "1")], "no project: app-wide only");
+        // A limit nobody would read is refused, which its log says.
+        assert_eq!(store.publish("app", 1, PANEL_THREADS, "run", "[]"), Ok(true));
+        let refused = store.publish("proj", 2, PANEL_THREADS, "run", "[]").unwrap_err();
+        assert!(refused.contains("app-wide"), "{refused}");
     }
 
     #[test]

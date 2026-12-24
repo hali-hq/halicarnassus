@@ -761,6 +761,7 @@ fn offer_panels(cx: &mut App) {
         extension_point: None,
         summary: None,
         order: None,
+        threads: None,
     };
     let offer = |plugin: &str, panel: &str, project: Option<&str>| {
         scoped(plugin, panel, project, proto::PanelScope::Project)
@@ -792,6 +793,7 @@ fn offer_panels(cx: &mut App) {
         threads: Vec::new(),
         git: None,
         projectless: false,
+        orchestrate: None,
     };
     let remote = cx.global_mut::<Remote>();
     remote.sent_projects = vec![project("/site"), project("/other")];
@@ -1491,6 +1493,7 @@ fn computer_offers() -> proto::Catalog {
         extension_point: None,
         summary: None,
         order: None,
+        threads: None,
     };
     let background = proto::PanelOffer {
         scope: proto::PanelScope::Thread,
@@ -2704,6 +2707,7 @@ fn no_panel_mounts_for_the_no_project_group() {
             threads: vec!["t-2".into()],
             git: Some(false),
             projectless: true,
+            orchestrate: None,
         };
         let mut chat = thread("t-2");
         chat.project = proto::PROJECTLESS_KEY.into();
@@ -2752,6 +2756,7 @@ fn a_chat_with_no_project_mounts_only_its_own_sections_for_a_computer() {
             extension_point: Some(DRAWER_POINT.into()),
             summary: None,
             order: None,
+            threads: None,
         };
         cx.global_mut::<RemoteViews>().computer_catalog.panels = vec![
             section("hal.orchestrator", "run", proto::PanelScope::Thread),
@@ -2851,4 +2856,116 @@ fn a_desktop_view_swapping_its_own_pane_swaps_it_on_its_computer() {
         ]
     );
     assert!(sent(&rx).is_empty(), "nothing reaches the phone");
+}
+
+/// A plugin limits a panel to some threads: both catalogs say so and are
+/// sent again, and a view that's open stays, on a thread that's not listed too.
+#[test]
+fn a_panels_threads_go_with_the_catalogs_and_open_views_stay() {
+    use crate::plugins::channels::{PANEL_THREADS, publish_for_test};
+    let (app, rx) = app();
+    app.update(|cx| {
+        offer_panels(cx);
+        let (computer_rx, _) = computer(4, true, cx);
+        let plugin = "test.limits";
+        load_catalog_plugin(plugin, registry::Origin::Builtin, &[], cx);
+        let entries = &mut cx.global_mut::<registry::PluginRegistry>().entries;
+        for panel in &mut entries.last_mut().unwrap().manifest.as_mut().unwrap().panels {
+            panel.form_factors = vec![t::FormFactor::Phone];
+            panel.phone_scope = t::PanelScope::Thread;
+        }
+        super::super::panel_threads_changed(cx);
+        let threads = |catalog: proto::Catalog, panel: &str| {
+            let offer = catalog.panels.into_iter().find(|p| p.plugin == plugin && p.panel == panel);
+            offer.expect("offered").threads
+        };
+        assert_eq!(threads(catalog(cx), "pane"), None, "every thread's");
+        let mut mount = mounting("panel:test.limits/pane", None);
+        mount.thread = Some("t-1".into());
+        super::mount(1, 1, mount, cx).unwrap();
+        sent(&rx);
+        sent(&computer_rx);
+        publish_for_test(plugin, PANEL_THREADS, "pane", r#"["t-9"]"#, cx);
+        super::super::panel_threads_changed(cx);
+        let only = Some(vec!["t-9".to_owned()]);
+        assert_eq!(threads(catalog(cx), "pane"), only);
+        assert_eq!(threads(computer_catalog(cx), "pane"), only);
+        assert_eq!(threads(catalog(cx), "parent"), None, "its other panel");
+        assert!(cx.global::<RemoteViews>().views.contains_key(&(1, 1)), "still mounted");
+        let events = |rx| -> Vec<String> {
+            let sent = sent(rx);
+            sent.iter().filter_map(|m| m["event"].as_str().map(str::to_owned)).collect()
+        };
+        assert_eq!(events(&rx), ["catalog"]);
+        assert_eq!(events(&computer_rx), ["catalog", "computer_catalog"]);
+        // None yet isn't "every thread"; a value that doesn't read is.
+        publish_for_test(plugin, PANEL_THREADS, "pane", "[]", cx);
+        assert_eq!(threads(catalog(cx), "pane"), Some(Vec::new()));
+        publish_for_test(plugin, PANEL_THREADS, "pane", "{}", cx);
+        assert_eq!(threads(catalog(cx), "pane"), None);
+    });
+}
+
+/// The project list says which projects' new threads start with Orchestrate
+/// on, as the Orchestrator plugin publishes it, and goes to a connected
+/// phone again when that changes. With the plugin off it says nothing.
+#[test]
+fn projects_say_the_orchestrate_setting_and_a_change_reaches_the_phone() {
+    use crate::app_state::{self, AppState};
+    use crate::plugins::channels;
+    use crate::plugins::cli_thread::ORCHESTRATE_NEW;
+    use crate::plugins::paths::PluginPath as _;
+    use gpui::AppContext as _;
+    let (app, rx) = app();
+    let project = super::super::test_resources::TempProject::new();
+    let folder = dunce::canonicalize(&project.0).unwrap().plugin_path();
+    app.update(|cx| {
+        let state = cx.new(|cx| AppState::new(None, crate::store::Index::default(), cx));
+        cx.set_global(app_state::AppStateHandle(state.clone()));
+        state.update(cx, |s, cx| s.add_project_now(project.0.clone(), cx));
+    });
+    // What the phone was told of the project, by the news alone.
+    let told = || {
+        app.executor().advance_clock(std::time::Duration::from_secs(1));
+        app.run_until_parked();
+        let mut lists = sent(&rx).into_iter().filter(|m| m["event"] == "projects");
+        let list = lists.next_back()?["projects"].as_array()?.clone();
+        assert_eq!(list.len(), 1, "it wasn't granted the \"No project\" group");
+        Some(list[0]["orchestrate"].as_bool())
+    };
+    // As its running instance does it.
+    let publish = |value: &str| {
+        app.update(|cx| {
+            channels::apply("hal.orchestrator", (1, 1), ORCHESTRATE_NEW, "projects", value, cx);
+        });
+    };
+    // The group's: never on, as in the Mac's composer.
+    let group = || {
+        let projects =
+            app.update(|cx| crate::remote::convert::projects(cx, &mut Images::default()));
+        projects.into_iter().find(|p| p.projectless).expect("always listed").orchestrate
+    };
+    app.update(super::super::projects_restated);
+    assert_eq!((told(), group()), (Some(None), None), "the plugin isn't loaded");
+    app.update(|cx| {
+        load_catalog_plugin("hal.orchestrator", registry::Origin::Builtin, &[], cx);
+        let entries = &mut cx.global_mut::<registry::PluginRegistry>().entries;
+        entries.last_mut().unwrap().serial = Some(1);
+        channels::adopt_serving("hal.orchestrator", cx);
+        super::super::plugins_changed(cx);
+    });
+    assert_eq!((told(), group()), (Some(Some(false)), Some(false)));
+    publish(&serde_json::json!([folder]).to_string());
+    assert_eq!(told(), Some(Some(true)));
+    assert_eq!(told(), None, "nothing changed");
+    publish(r#"["/elsewhere"]"#);
+    assert_eq!(told(), Some(Some(false)));
+    // Turned off: what it published stays, and counts for nothing.
+    publish(&serde_json::json!([folder]).to_string());
+    assert_eq!(told(), Some(Some(true)));
+    app.update(|cx| {
+        cx.global_mut::<UiConfig>().disabled.insert("hal.orchestrator".into());
+        super::super::plugins_changed(cx);
+    });
+    assert_eq!((told(), group()), (Some(None), None));
 }

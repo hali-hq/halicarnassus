@@ -186,6 +186,17 @@ impl Orchestrator {
         }
     }
 
+    /// Show the Run section on coordinators only: the live threads whose
+    /// record says so, and `started`, which may not be listed yet. Called at
+    /// start, when a thread is recorded and on [`moves_coordinators`].
+    pub fn limit_run(started: Option<&str>) {
+        let live = host::threads().into_iter().map(|t| t.id);
+        let threads = run::coordinators(live.chain(started.map(str::to_owned)), store::record);
+        if let Err(err) = channels::limit_panel(pane::SECTION, &threads) {
+            host::log(&format!("couldn't say which threads have a run: {err}"));
+        }
+    }
+
     /// The coordinator of the run `thread` is in: itself or the nearest
     /// thread above it with the coordinator role.
     fn coordinator_of(thread: &str) -> Option<String> {
@@ -354,6 +365,8 @@ impl Plugin for Orchestrator {
             notes::publish_all(&self.notes, &notes::publish).into_iter().collect();
         self.orchestrate_new = store::orchestrate_new();
         publish_orchestrate_new(&self.orchestrate_new);
+        // First, so the section never shows on another thread.
+        Self::limit_run(None);
         host::extend(&[Extension {
             point: DRAWER.into(),
             panel: pane::SECTION.into(),
@@ -362,8 +375,13 @@ impl Plugin for Orchestrator {
             summary: pane::SUMMARY.into(),
             order: 2,
         }]);
-        // Turns starting and ending, threads made, questions answered.
-        interests::subscribe(&[Interest::all(Topic::Threads)]);
+        // Turns starting and ending, threads made, questions answered;
+        // threads restored from the archive; and this plugin turned on again.
+        interests::subscribe(&[
+            Interest::all(Topic::Threads),
+            Interest::all(Topic::Plugins),
+            Interest::channels([channels::ARCHIVE_CHANNEL]),
+        ]);
     }
 
     fn render(&mut self, view: &ViewInfo) -> El {
@@ -431,6 +449,9 @@ impl Plugin for Orchestrator {
     }
 
     fn on_host_event(&mut self, event: HostEvent) {
+        if moves_coordinators(&event, store::record) {
+            Self::limit_run(None);
+        }
         match event {
             // A new turn clears what the worker said of itself.
             HostEvent::TurnStarted(thread) => {
@@ -456,6 +477,19 @@ impl Plugin for Orchestrator {
 
     fn call(&mut self, method: &str, args: Vec<String>, caller: &Caller) -> Result<String, String> {
         cli::call(self, method, &args, caller)
+    }
+}
+
+/// Whether `event` can change which live threads are coordinators: one of
+/// them deleted (its `record` outlives it; removing a project deletes many
+/// threads one by one), the archive changed, or this plugin turned on again.
+/// It heard of neither while it was off, and turning it on runs no `init`.
+fn moves_coordinators(event: &HostEvent, record: impl Fn(&str) -> Option<store::Record>) -> bool {
+    match event {
+        HostEvent::ThreadDeleted(thread) => run::is_coordinator(record(thread).as_ref()),
+        HostEvent::PluginsChanged => true,
+        HostEvent::ChannelChanged(name) => name == channels::ARCHIVE_CHANNEL,
+        _ => false,
     }
 }
 
@@ -489,14 +523,24 @@ fn orchestrate_new_value(projects: &BTreeSet<String>) -> Option<String> {
 /// lists. Why there's none, if there isn't.
 fn run_section(thread: &str) -> Result<String, String> {
     if !hal_sdk::is_remote(thread) {
-        return Ok(format!("{ID}/{}", pane::SECTION));
+        return local_section(store::record(thread).as_ref());
     }
     let sections = host::computer_panels(thread, DRAWER)?;
     remote_section(&sections).ok_or_else(|| {
-        "That computer's drawer has no Run section: its Orchestrator plugin is off, or its \
-         app is older than this one."
-            .to_owned()
+        format!("{NOT_ORCHESTRATED} Or the Orchestrator plugin is off on its computer.")
     })
+}
+
+/// Why a conversation has no run.
+const NOT_ORCHESTRATED: &str = "This conversation wasn't started with Orchestrate.";
+
+/// The Run section of a thread here with this record: a coordinator's only.
+fn local_section(record: Option<&store::Record>) -> Result<String, String> {
+    if run::is_coordinator(record) {
+        Ok(format!("{ID}/{}", pane::SECTION))
+    } else {
+        Err(NOT_ORCHESTRATED.to_owned())
+    }
 }
 
 /// The Run section among another computer's drawer sections.
@@ -619,6 +663,39 @@ mod tests {
         p.roles.set_thresholds(5, 40).unwrap();
         let a = p.list(Some("/work/a"));
         assert_eq!((a.floor, a.warn, a.get("docs-writer").is_some()), (5, 40, true));
+    }
+
+    /// The list of coordinators is worked out again when one of them is
+    /// deleted, the archive changes or the plugin is turned on again; not for
+    /// another thread's deletion, its own publish, nor each turn.
+    #[test]
+    fn the_coordinators_are_listed_again_when_they_can_have_changed() {
+        let role = |role: &str| store::Record { role: role.into(), ..Default::default() };
+        let record = |thread: &str| match thread {
+            "lead" => Some(role("coordinator")),
+            "worker" => Some(role("builder")),
+            _ => None,
+        };
+        let moves = |event: HostEvent| moves_coordinators(&event, record);
+        let channel = |name: &str| HostEvent::ChannelChanged(name.into());
+        assert!(moves(HostEvent::ThreadDeleted("lead".into())));
+        assert!(!moves(HostEvent::ThreadDeleted("worker".into())));
+        assert!(!moves(HostEvent::ThreadDeleted("plain".into())));
+        assert!(moves(HostEvent::PluginsChanged));
+        assert!(moves(channel(channels::ARCHIVE_CHANNEL)));
+        assert!(!moves(channel(channels::PANEL_THREADS)));
+        assert!(!moves(HostEvent::TurnFinished("lead".into())));
+    }
+
+    /// "Show the run" on a thread here: a coordinator's section, else why not.
+    #[test]
+    fn show_the_run_says_why_a_conversation_has_none() {
+        let role = |role: &str| store::Record { role: role.into(), ..Default::default() };
+        assert_eq!(local_section(Some(&role("coordinator"))).unwrap(), "hal.orchestrator/run");
+        for record in [None, Some(role("builder"))] {
+            let why = local_section(record.as_ref()).unwrap_err();
+            assert_eq!(why, "This conversation wasn't started with Orchestrate.");
+        }
     }
 
     /// Another computer's Run section is found by its plugin, whatever the

@@ -1446,6 +1446,26 @@ impl<E: Extension> Session<E> {
             self.wake();
             return;
         }
+        // A phone's role is Orchestrate. The grant outlives the host's plugin;
+        // this connection's list says whether it can give roles now, with any
+        // project's `orchestrate` (the new thread's own may be gone). A
+        // computer's (`exact_new_threads`) can be any role: the host answers.
+        if role && !self.exact_new_threads {
+            if !self.projects_fresh {
+                self.resend.push(held);
+                return;
+            }
+            if !self.projects.iter().any(|p| p.orchestrate.is_some()) {
+                let error = if held.sent {
+                    Error::Unconfirmed
+                } else {
+                    Error::NotGranted { reason: proto::ROLES_OFF.to_owned() }
+                };
+                let _ = held.responder.send(Err(error));
+                self.wake();
+                return;
+            }
+        }
         let offered = match &held.request {
             // A chat with no project names no folder: the list must have
             // the "No project" group.

@@ -34,6 +34,7 @@ fn offer(plugin: &str, panel: &str, title: &str, project: Option<&str>) -> Panel
         extension_point: None,
         summary: None,
         order: None,
+        threads: None,
     }
 }
 
@@ -286,6 +287,18 @@ fn the_catalog_marks_closed_fences_in_open_transcripts() {
     mac.event(&mut s, Event::Catalog(diagrams()));
     let changes = s.take_phone_changes();
     assert!(changes.catalog.is_none() && changes.transcripts.is_empty());
+    // Another thread in a panel's list is news of the catalog alone: no
+    // reply reads differently for it.
+    for threads in [vec![], vec!["t".to_owned()], vec!["t".to_owned(), "t-2".to_owned()]] {
+        let mut limited = panels();
+        limited.panels[0].threads = Some(threads);
+        mac.event(&mut s, Event::Catalog(limited));
+        let changes = s.take_phone_changes();
+        assert!(changes.catalog.is_some() && changes.transcripts.is_empty());
+    }
+    // The plugin that drew them gone: they're code again.
+    mac.event(&mut s, Event::Catalog(Catalog { fences: Vec::new(), ..panels() }));
+    assert_eq!(fences(&s.take_phone_changes()), vec![None, None]);
 }
 
 #[test]
@@ -550,6 +563,22 @@ fn panels_are_placed_by_scope() {
         "the project's first"
     );
     assert_eq!(titles(s.panels_for("/other")), ["Tasks", "Changes"]);
+
+    // A panel limited to some threads says so, and the list comes again
+    // when another thread is added to it. An older host never says.
+    let changes = |s: &Session| {
+        let panels = s.panels_for("/site");
+        panels.into_iter().find(|p| p.title == "Changes").expect("listed").threads
+    };
+    assert_eq!(changes(&s), None);
+    for threads in [vec![], vec!["t-1".to_owned()], vec!["t-1".to_owned(), "t-2".to_owned()]] {
+        let mut limited = scoped();
+        let offer = limited.panels.iter_mut().find(|p| p.title == "Changes").unwrap();
+        offer.threads = Some(threads.clone());
+        mac.event(&mut s, Event::Catalog(limited));
+        assert!(s.take_phone_changes().catalog.is_some(), "news");
+        assert_eq!(changes(&s), Some(threads));
+    }
 }
 
 #[test]

@@ -11,6 +11,7 @@ use hal_sdk::{
 use crate::{
     Orchestrator, edit, notes,
     resolve::{self, Verdict},
+    run,
     store::{self, Record},
 };
 
@@ -355,6 +356,9 @@ fn record(thread: &str, json: &str) -> Result<String, String> {
         .filter(|r| !thread.is_empty() && !r.role.is_empty())
         .ok_or("record takes a thread id and {\"role\", \"title\", \"model\", \"account\", \"reason\"}.")?;
     store::save_record(thread, &record);
+    if run::is_coordinator(Some(&record)) {
+        Orchestrator::limit_run(Some(thread));
+    }
     host::request_render();
     Ok(String::new())
 }

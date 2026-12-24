@@ -18,6 +18,10 @@ data class NewThreadDraft(
     val effort: String? = null,
     val mode: String? = null,
     val newWorktree: Boolean? = null,
+    /** Orchestrate as the user chose it; `null`: as the project's setting says. */
+    val orchestrate: Boolean? = null,
+    /** The project's own Orchestrate setting when last known: for a start before its computer says it again. */
+    val orchestrateDefault: Boolean? = null,
     /** Unix milliseconds. */
     val updatedAt: Long,
 )
@@ -43,7 +47,7 @@ data class ThreadDraftKey(val hostId: String, val threadId: String)
 /**
  * What the user typed and hasn't sent, across tab switches, thread switches,
  * rotation and restarts: a thread's composer text, and whole new threads (the
- * prompt and its model, effort, mode and worktree choice).
+ * prompt and its model, effort, mode, worktree and Orchestrate choice).
  *
  * `load` and `save` are the storage (SharedPreferences in the app, a map in
  * tests); `save` with `null` removes the key. A new-thread draft deleted (by
@@ -224,6 +228,8 @@ internal fun encodeNewThreadDraft(d: NewThreadDraft): String = buildList {
     d.effort?.let { add("effort" to it) }
     d.mode?.let { add("mode" to it) }
     d.newWorktree?.let { add("worktree" to it.toString()) }
+    d.orchestrate?.let { add("orchestrate" to it.toString()) }
+    d.orchestrateDefault?.let { add("orchestrate-default" to it.toString()) }
     add("at" to d.updatedAt.toString())
 }.joinToString("&") { (k, v) -> "$k=${enc(v)}" }
 
@@ -248,6 +254,8 @@ internal fun decodeNewThreadDraft(s: String): NewThreadDraft? {
         effort = fields["effort"],
         mode = fields["mode"],
         newWorktree = fields["worktree"]?.toBooleanStrictOrNull(),
+        orchestrate = fields["orchestrate"]?.toBooleanStrictOrNull(),
+        orchestrateDefault = fields["orchestrate-default"]?.toBooleanStrictOrNull(),
         updatedAt = fields["at"]?.toLongOrNull() ?: 0L,
     )
 }

@@ -657,9 +657,10 @@ fn paired(features: Vec<proto::Feature>) -> (Arc<Fake>, Arc<HalClient>, Mac) {
             proto::Feature::ItemDetail,
             proto::Feature::Documents,
             proto::Feature::Mentions,
+            proto::Feature::Roles,
         ],
         "the phone asks for the archive, chats with no project, the end of the thread list, \
-         rich items with their details, and PDFs"
+         rich items with their details, PDFs, mentions and roles"
     );
     let welcome = proto::Welcome {
         protocol: proto::PROTOCOL,
@@ -816,6 +817,7 @@ fn a_mac_that_grants_it_takes_chats_with_no_project() {
         op: "op-pl".into(),
         projectless: true,
         account: None,
+        orchestrate: false,
     };
     let started = start(client.new_thread(options));
     let request = mac.last(&fake.take());

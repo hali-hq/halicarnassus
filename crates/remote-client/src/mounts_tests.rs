@@ -25,6 +25,7 @@ fn offering(shows: &[(&str, &str)]) -> proto::Catalog {
                 extension_point: None,
                 summary: None,
                 order: None,
+                threads: None,
             })
             .collect(),
         ..proto::Catalog::default()

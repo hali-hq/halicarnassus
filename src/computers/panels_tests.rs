@@ -20,6 +20,7 @@ fn offer(plugin: &str, panel: &str) -> proto::PanelOffer {
         extension_point: None,
         summary: None,
         order: None,
+        threads: None,
     }
 }
 
@@ -626,6 +627,31 @@ fn bare_computer_place_lists_only_app_panels_and_keeps_last_list_offline(
         assert_eq!(plugins, ["hal.orchestrator"], "no folder panel");
         assert!(sections[0].summary.contains("run-summary"), "{}", sections[0].summary);
         assert!(!sections[0].panel.contains(key), "{}", sections[0].panel);
+        // That computer limits the run to its coordinators: the section and
+        // its summary go for the others, whether the list or the thread came
+        // first, and a draft there has none.
+        let limited = |threads: &[&str]| {
+            let mut run = offer("hal.orchestrator", "run");
+            run.extension_point = Some("hal.conversation/drawer".into());
+            run.scope = proto::PanelScope::Thread;
+            run.threads = Some(threads.iter().map(|t| (*t).to_owned()).collect());
+            let usage = offer("hal.usage", "pane");
+            let catalog = Some(Arc::new(catalog(vec![usage, run])));
+            Drained { catalog, ..Drained::default() }
+        };
+        let runs = |place: &str, cx: &App| {
+            computer_panels(place, "hal.conversation/drawer", cx).expect("sections").len()
+        };
+        let folder = cx.global_mut::<super::super::Remotes>().acting.sends.new_draft(S, "/srv/app");
+        let late = format!("remote:{S}:chat-2");
+        apply(S, limited(&[]), cx);
+        assert_eq!((runs(&chat, cx), runs(&folder, cx)), (0, 0), "no coordinator yet");
+        apply(S, limited(&["chat-1", "chat-2"]), cx);
+        assert_eq!((runs(&chat, cx), runs(&folder, cx)), (1, 0));
+        let summary = crate::computers::mirror::tests::summary("chat-2", "/srv/app");
+        let synced = crate::computers::mirror::tests::synced(Vec::new(), vec![summary]);
+        cx.global_mut::<super::super::Remotes>().mirror.apply(S, synced);
+        assert_eq!(runs(&late, cx), 1, "the list came before the thread");
         assert_eq!(computer_panels(&chat, "", cx).unwrap_err(), refused);
         assert_eq!(computer_entries(&chat, cx).unwrap_err(), refused);
         assert_eq!(computer_panels(&draft, "hal.conversation/drawer", cx).unwrap_err(), refused);

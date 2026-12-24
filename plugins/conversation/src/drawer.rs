@@ -79,7 +79,8 @@ fn sections(thread: &str) -> Vec<ExtensionRef> {
 /// sections, not that computer's (`host.computer-panels`' error), if it
 /// does.
 fn sections_and_note(thread: &str) -> (Vec<ExtensionRef>, Option<String>) {
-    let local = host::extensions(POINT);
+    let limits = channels::published(channels::PANEL_THREADS, None);
+    let local = sections_for(host::extensions(POINT), &limits, thread);
     if !hal_sdk::remote::is_remote(thread) {
         return (local, None);
     }
@@ -92,6 +93,20 @@ fn sections_and_note(thread: &str) -> (Vec<ExtensionRef>, Option<String>) {
         remote.into_iter().filter(|s| !own(s)).chain(local.into_iter().filter(own)).collect();
     all.sort_by_key(|s| s.order);
     (all, None)
+}
+
+/// This Mac's sections that are for `thread`: a plugin can limit its own to
+/// some threads ([`channels::PANEL_THREADS`]).
+fn sections_for(
+    mut sections: Vec<ExtensionRef>,
+    limits: &[channels::ChannelValue],
+    thread: &str,
+) -> Vec<ExtensionRef> {
+    sections.retain(|s| {
+        let panel = s.panel.split_once('/').map_or(s.panel.as_str(), |(_, name)| name);
+        channels::panel_is_for(limits, &s.plugin, panel, thread)
+    });
+    sections
 }
 
 /// What mounts a section's (or summary's) panel: a local one by its
@@ -395,7 +410,46 @@ fn cost_panel<'a>(facts: &'a models::Facts, provider: Option<&str>) -> Option<&'
 mod tests {
     use hal_sdk::models::Facts;
 
-    use super::{cost_panel, resume_hint};
+    use hal_sdk::{ExtensionRef, channels::ChannelValue};
+
+    use super::{cost_panel, current, resume_hint, sections_for};
+
+    fn section(plugin: &str, panel: &str) -> ExtensionRef {
+        ExtensionRef {
+            plugin: plugin.into(),
+            plugin_name: plugin.into(),
+            panel: format!("{plugin}/{panel}"),
+            title: panel.into(),
+            icon: String::new(),
+            summary: format!("{plugin}/{panel}-summary"),
+            order: 0,
+        }
+    }
+
+    /// A section limited to some threads is left out of the others, its
+    /// header summary with it, and a drawer that was left at it shows the
+    /// first of the rest. With the list changed it's there again.
+    #[test]
+    fn a_limited_section_shows_on_its_threads_only() {
+        let all = || vec![section("a.tasks", "tasks"), section("a.run", "run")];
+        let limit = |value: &str| {
+            vec![ChannelValue { plugin: "a.run".into(), key: "run".into(), value: value.into() }]
+        };
+        let picked = "a.run/run";
+        let shown = |limits: &[ChannelValue], thread: &str| {
+            let sections = sections_for(all(), limits, thread);
+            let summaries: Vec<String> = sections.iter().map(|s| s.summary.clone()).collect();
+            (current(&sections, picked).map(|s| s.panel.clone()).unwrap_or_default(), summaries)
+        };
+        let limits = limit(r#"["lead"]"#);
+        assert_eq!(shown(&limits, "lead").0, picked);
+        let (panel, summaries) = shown(&limits, "plain");
+        assert_eq!(panel, "a.tasks/tasks", "not an empty section");
+        assert_eq!(summaries, ["a.tasks/tasks-summary"]);
+        assert_eq!(shown(&limit("[]"), "lead").0, "a.tasks/tasks");
+        assert_eq!(shown(&limit(r#"["lead","plain"]"#), "plain").0, picked);
+        assert_eq!(shown(&[], "plain").0, picked, "no limit");
+    }
 
     #[test]
     fn the_session_shows_what_its_provider_announces() {

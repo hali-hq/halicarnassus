@@ -92,6 +92,29 @@ class DraftStoreTest {
     }
 
     @Test
+    fun theOrchestrateChoiceIsKeptWithItsDraft() {
+        val s = store()
+        for (choice in listOf(true, false, null)) {
+            s.setNewThreadDraft(draft("a").copy(orchestrate = choice))
+            assertEquals(choice, store().newThreadDraft("a")?.orchestrate)
+        }
+        // A start that was refused brings it back.
+        s.setNewThreadDraft(draft("a").copy(orchestrate = true))
+        s.deleteNewThreadDraft("a")
+        assertTrue(s.reviveNewThreadDraft("a", "start me"))
+        assertEquals(true, s.newThreadDraft("a")?.orchestrate)
+        // The project's own setting is kept apart from it.
+        s.setNewThreadDraft(draft("b").copy(orchestrateDefault = true))
+        assertEquals(true, store().newThreadDraft("b")?.orchestrateDefault)
+        assertNull(store().newThreadDraft("b")?.orchestrate)
+        // Saved by the app before this choice: as the project's setting says.
+        disk["n:old"] = "v=1&id=old&host=mac&project=%2Fp&text=hi&worktree=true&at=1"
+        val old = store().newThreadDraft("old")!!
+        assertEquals("hi", old.text)
+        assertNull(old.orchestrate)
+    }
+
+    @Test
     fun corruptValuesAreSkipped() {
         disk["n:x"] = "garbage"
         disk["n:y"] = "v=1&id=y&host=mac&project=%2Fp&text=%ZZ&at=1"

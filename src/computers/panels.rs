@@ -2197,6 +2197,7 @@ pub fn computer_panels(place: &str, point: &str, cx: &App) -> Result<Vec<t::Exte
     Ok(offers
         .into_iter()
         .filter(|o| !projectless || o.scope == proto::PanelScope::Thread)
+        .filter(|o| o.shows_for(context.thread.as_deref()))
         .filter(|o| {
             catalog.offers_desktop(&format!("{PANEL}{}/{}", o.plugin, o.panel), project.as_deref())
         })

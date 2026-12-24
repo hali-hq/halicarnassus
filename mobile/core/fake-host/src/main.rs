@@ -205,6 +205,7 @@ fn main() {
     }
     if OLD_MAC.load(Ordering::Relaxed) {
         world.projects.retain(|p| !p.projectless);
+        world.projects.iter_mut().for_each(|p| p.orchestrate = None);
         world.threads.retain(|_, t| t.project != proto::PROJECTLESS_KEY);
     }
     // Added projects go before the group, as the Mac lists them.
@@ -219,6 +220,7 @@ fn main() {
             threads: vec![],
             git: Some(false),
             projectless: false,
+            orchestrate: None,
         });
     }
     for n in 1..=extra_projects {
@@ -229,6 +231,7 @@ fn main() {
             threads: vec![],
             git: Some(false),
             projectless: false,
+            orchestrate: None,
         });
     }
     world.projects.extend(group);
@@ -531,6 +534,7 @@ impl World {
                 threads: vec![],
                 git: Some(true),
                 projectless: false,
+                orchestrate: Some(false),
             },
             Project {
                 path: site.into(),
@@ -539,6 +543,7 @@ impl World {
                 threads: vec![],
                 git: Some(true),
                 projectless: false,
+                orchestrate: Some(true),
             },
             Project {
                 path: proto::PROJECTLESS_KEY.into(),
@@ -547,6 +552,7 @@ impl World {
                 threads: vec![],
                 git: Some(false),
                 projectless: true,
+                orchestrate: Some(false),
             },
         ];
         self.seed_archive();
@@ -1752,6 +1758,7 @@ fn hello(
             proto::Feature::RichItems,
             proto::Feature::ItemDetail,
             proto::Feature::Mentions,
+            proto::Feature::Roles,
         ]
     };
     let offered: Vec<_> = known.iter().chain(desktop::offered()).copied().collect();
@@ -2008,6 +2015,12 @@ fn request_ready(world: &Shared, conn: u64, request: Request) -> (ReplyResult, b
             if new.mode == Some(PermissionMode::Unknown) {
                 return err("The Mac's app doesn't know that mode: update it.");
             }
+            // A role it can't give starts nothing, as on the Mac.
+            if new.role.is_some() && new.prompt.contains("signed out") {
+                return err(
+                    "No model of role “Coordinator” can be used now:\n- 1st, Opus 5.5: signed out",
+                );
+            }
             let id = format!("t-{}", random_hex(3));
             let project = if new.projectless {
                 if OLD_MAC.load(Ordering::Relaxed) {
@@ -2030,7 +2043,15 @@ fn request_ready(world: &Shared, conn: u64, request: Request) -> (ReplyResult, b
                 return err("Missing mention.");
             };
             let title: String = new.prompt.chars().take(40).collect();
-            let NewThread { worktree, new_worktree, prompt, images, model, effort, mode, .. } = new;
+            if new.role.is_some() {
+                // Its Run panel, for this thread too.
+                w.views.lead(&id);
+                let text = frame_text(&ServerMessage::Event(Event::Catalog(w.views.catalog())));
+                w.send_to(|c| c.mode == Mode::Full, &text);
+            }
+            let NewThread {
+                worktree, new_worktree, prompt, images, model, effort, mode, role, ..
+            } = new;
             let branch = worktree.or_else(|| {
                 if !new_worktree {
                     return None;
@@ -2045,7 +2066,7 @@ fn request_ready(world: &Shared, conn: u64, request: Request) -> (ReplyResult, b
                 Some(if slug.is_empty() { "new-worktree".into() } else { slug })
             });
             eprintln!(
-                "new thread {id}: worktree={branch:?} new_worktree={new_worktree} model={model:?} effort={effort:?} mode={mode:?}"
+                "new thread {id}: worktree={branch:?} new_worktree={new_worktree} model={model:?} effort={effort:?} mode={mode:?} role={role:?}"
             );
             w.add_thread(&id, &project, &title, branch.as_deref(), None);
             if branch.is_some() {

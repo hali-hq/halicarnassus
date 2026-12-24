@@ -358,6 +358,10 @@
     <string name="new_thread_main_checkout">Main checkout</string>
     <string name="new_thread_new_worktree">New worktree</string>
     <string name="new_thread_worktree_cd">Work in a new git worktree</string>
+    <string name="new_thread_orchestrate">Orchestrate</string>
+    <string name="new_thread_orchestrate_cd">Start this thread as the coordinator</string>
+    <!-- Above the chips while Orchestrate is on: the picker's model may not be the one used. -->
+    <string name="new_thread_orchestrate_model">The Coordinator role\'s model is used, if it has one.</string>
     <string name="new_thread_loading_models">Getting models…</string>
     <string name="new_thread_models_failed">Couldn\'t get the models: %1$s</string>
     <string name="new_thread_mode">Permissions</string>

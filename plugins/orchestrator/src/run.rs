@@ -3,7 +3,7 @@
 //! workers that wait for the user listed first. Built from plain data so
 //! it can be tested without the host.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use hal_sdk::ThreadParent;
 
@@ -225,6 +225,15 @@ pub fn build(
     }
 }
 
+/// The coordinators among `threads`, each once, in order.
+pub fn coordinators(
+    threads: impl Iterator<Item = String>,
+    record: impl Fn(&str) -> Option<Record>,
+) -> Vec<String> {
+    let ids: BTreeSet<String> = threads.collect();
+    ids.into_iter().filter(|id| is_coordinator(record(id).as_ref())).collect()
+}
+
 /// Whether `thread`'s record makes it a coordinator.
 pub fn is_coordinator(record: Option<&Record>) -> bool {
     record.is_some_and(|r| r.role == COORDINATOR)
@@ -301,6 +310,20 @@ mod tests {
         let archived = [("ar", "Archived coordinator", None)].map(summary);
         assert!(family("ar", &live, &[]).is_empty());
         assert_eq!(family("ar", &live, &archived).len(), 2, "the pane still shows it");
+    }
+
+    /// Only a thread started as the coordinator has a run, with or without
+    /// workers: not a plain thread, one that started workers, nor a worker.
+    #[test]
+    fn only_threads_started_as_the_coordinator_have_a_run() {
+        let record = |id: &str| match id {
+            "alone" | "leads" => rec(COORDINATOR, "Coordinator", ""),
+            "worker" => rec("builder", "Builder", ""),
+            _ => None,
+        };
+        let of = |ids: &[&str]| coordinators(ids.iter().map(|s| (*s).to_owned()), record);
+        assert_eq!(of(&["plain", "leads", "worker", "alone", "leads"]), ["alone", "leads"]);
+        assert!(of(&["plain", "worker"]).is_empty());
     }
 
     /// Rows keep the app's order of its threads: the same input draws the

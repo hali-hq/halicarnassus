@@ -1021,7 +1021,13 @@ impl Conversation {
             // Paired computers' state and names (header badge, offline/sync
             // banners), secrets agents asked for (cards above the composer),
             // and the window going to the background (unread visits).
-            Interest::channels([hal_sdk::remote::SERVERS_CHANNEL, secret::CHANNEL, WINDOW_CHANNEL]),
+            // Also the threads plugins limit their drawer sections to.
+            Interest::channels([
+                hal_sdk::remote::SERVERS_CHANNEL,
+                secret::CHANNEL,
+                WINDOW_CHANNEL,
+                channels::PANEL_THREADS,
+            ]),
         ];
         if has_remote {
             // `remote_computers()` (for the `unknown` / "Not recognised" flag),
@@ -1044,7 +1050,7 @@ fn subscribe_header_view(view: &ViewInfo, thread: Option<&str>, ids: &BTreeSet<S
         Interest::all(Topic::Views),
         Interest::all(Topic::Keybindings),
         Interest::all(Topic::Plugins),
-        Interest::channels([hal_sdk::remote::SERVERS_CHANNEL]),
+        Interest::channels([hal_sdk::remote::SERVERS_CHANNEL, channels::PANEL_THREADS]),
     ];
     if is_remote {
         // The computer's state, and its drawer sections (`computer-panels`).
@@ -1086,7 +1092,7 @@ fn subscribe_view(view: &ViewInfo, thread: Option<&str>) {
         Interest::all(Topic::Keybindings),
         Interest::all(Topic::Plugins),
         Interest::all(Topic::Mentionables),
-        Interest::channels([hal_sdk::remote::SERVERS_CHANNEL]),
+        Interest::channels([hal_sdk::remote::SERVERS_CHANNEL, channels::PANEL_THREADS]),
     ];
     if is_remote {
         // The computer's state, and its drawer sections (`computer-panels`).

@@ -135,7 +135,7 @@ fn handshake(s: &mut Session, conn: u64, secret: &str, welcome: Response) -> (Ma
     assert_eq!(hello.len(), 1, "only the hello before the welcome: {hello:?}");
     assert_eq!(hello[0].1["request"], "hello");
     // The archive, chats with no project, the end of the thread list, rich
-    // items with their details, and PDFs.
+    // items with their details, PDFs, mentions and roles.
     assert_eq!(
         hello[0].1["features"],
         serde_json::json!([
@@ -145,7 +145,8 @@ fn handshake(s: &mut Session, conn: u64, secret: &str, welcome: Response) -> (Ma
             "rich_items",
             "item_detail",
             "documents",
-            "mentions"
+            "mentions",
+            "roles"
         ])
     );
     mac.reply(s, hello[0].0, welcome);
@@ -404,6 +405,121 @@ fn held_ops_update_and_wake_when_cancelled() {
     assert_eq!(rx_b.try_recv().unwrap(), Some(Err(hal_remote_client::Error::Cancelled)));
     assert!(s.take_effects().contains(&Effect::Wake));
     assert_eq!(s.take_phone_changes().held, Some(Vec::new()));
+}
+
+/// The welcome of a Mac that knows roles.
+fn roles() -> Response {
+    let Response::Welcome(mut welcome) = welcome(None) else { unreachable!() };
+    welcome.features = vec![proto::Feature::Roles];
+    Response::Welcome(welcome)
+}
+
+/// A new thread in `/repo` with Orchestrate on.
+fn start(op: &str) -> Request {
+    Request::NewThread(proto::NewThread::from(crate::NewThreadOptions {
+        cwd: "/repo".into(),
+        prompt: "Plan the export".into(),
+        images: vec![],
+        worktree: None,
+        new_worktree: true,
+        model: Some("opus".into()),
+        effort: None,
+        mode: None,
+        op: op.into(),
+        projectless: false,
+        account: None,
+        orchestrate: true,
+    }))
+}
+
+/// The Mac's project list: `/repo`, saying `orchestrate`.
+fn repo(orchestrate: Option<bool>) -> Event {
+    let project = proto::Project {
+        path: "/repo".into(),
+        name: "repo".into(),
+        icon: None,
+        threads: vec![],
+        git: Some(true),
+        projectless: false,
+        orchestrate,
+    };
+    Event::Projects { projects: vec![project] }
+}
+
+/// A Mac whose Orchestrator is off gives no role though it granted roles
+/// when the phone connected: the phone asks it for none, says why, and
+/// doesn't start the thread without. Neither does one made offline, as the
+/// first thing to go after the reconnect.
+#[test]
+fn no_role_is_asked_of_a_mac_whose_orchestrator_is_off() {
+    let mut s = session();
+    s.set_server(paths(), device());
+    let conn = opened(&s.take_effects());
+    let (mut mac, _) = handshake(&mut s, conn, TOKEN, roles());
+    let why = |rx: &mut futures_channel::oneshot::Receiver<_>| {
+        let answer: Result<Response, hal_remote_client::Error> = rx.try_recv().unwrap().unwrap();
+        crate::ClientError::from(answer.unwrap_err()).to_string()
+    };
+    mac.event(&mut s, repo(Some(true)));
+    mac.event(&mut s, repo(None));
+    s.take_effects();
+    let (tx, mut rx) = futures_channel::oneshot::channel();
+    s.call(start("op-1"), Some(tx)).unwrap();
+    assert!(mac.read(&s.take_effects()).is_empty(), "nothing goes out");
+    assert_eq!(why(&mut rx), proto::ROLES_OFF);
+
+    // Turned on again: it goes, and the link drops before the answer.
+    mac.event(&mut s, repo(Some(false)));
+    s.take_effects();
+    let (tx, mut sent) = futures_channel::oneshot::channel();
+    s.call(start("op-2"), Some(tx)).unwrap();
+    assert_eq!(mac.read(&s.take_effects())[0].1["role"], "coordinator");
+    let conn = reconnect(&mut s, mac.conn);
+    let (tx, mut held) = futures_channel::oneshot::channel();
+    s.call(start("op-3"), Some(tx)).unwrap();
+    let (mut mac, effects) = handshake(&mut s, conn, TOKEN, roles());
+    assert!(mac.read(&effects).is_empty(), "not before the list says it can");
+    assert_eq!(held.try_recv(), Ok(None), "it waits");
+    mac.event(&mut s, repo(None));
+    assert!(mac.read(&s.take_effects()).is_empty(), "nothing goes out");
+    assert_eq!(why(&mut held), proto::ROLES_OFF);
+    // The Mac may have run this one before the link dropped.
+    assert_eq!(sent.try_recv().unwrap(), Some(Err(hal_remote_client::Error::Unconfirmed)));
+}
+
+/// A start with Orchestrate on, made offline, keeps its role until the
+/// connection is back, and goes with it again under the same op when the
+/// answer never came: the Mac does an op once, so it starts once. A Mac
+/// that no longer gives roles isn't asked to start it without.
+#[test]
+fn a_held_start_keeps_its_role_through_reconnects() {
+    let mut s = session();
+    let mac = connected(&mut s);
+    let conn = reconnect(&mut s, mac.conn);
+    let (tx, mut rx) = futures_channel::oneshot::channel();
+    s.call(start("op-1"), Some(tx)).unwrap();
+    let (mut mac, _) = handshake(&mut s, conn, TOKEN, roles());
+    mac.event(&mut s, repo(Some(false)));
+    let sent = mac.read(&s.take_effects());
+    assert_eq!(sent.len(), 1);
+    assert_eq!((&sent[0].1["role"], &sent[0].1["op"]), (&"coordinator".into(), &"op-1".into()));
+    // The link drops before the answer.
+    let conn = reconnect(&mut s, mac.conn);
+    let (mut mac, _) = handshake(&mut s, conn, TOKEN, roles());
+    mac.event(&mut s, repo(Some(false)));
+    let again = mac.read(&s.take_effects());
+    assert_eq!(again.len(), 1);
+    assert_eq!((&again[0].1["role"], &again[0].1["op"]), (&"coordinator".into(), &"op-1".into()));
+    mac.reply(&mut s, again[0].0, Response::ThreadStarted { thread: "t-9".into() });
+    assert!(matches!(rx.try_recv().unwrap(), Some(Ok(Response::ThreadStarted { .. }))));
+
+    let conn = reconnect(&mut s, mac.conn);
+    let (tx, mut rx) = futures_channel::oneshot::channel();
+    s.call(start("op-2"), Some(tx)).unwrap();
+    let (mut mac, effects) = handshake(&mut s, conn, TOKEN, welcome(None));
+    assert!(mac.read(&effects).is_empty(), "never without its role");
+    let refused = rx.try_recv().unwrap().unwrap().unwrap_err().to_string();
+    assert!(refused.contains("Update the app on that computer"), "{refused}");
 }
 
 #[test]

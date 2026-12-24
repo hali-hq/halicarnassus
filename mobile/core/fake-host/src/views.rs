@@ -103,6 +103,8 @@ pub struct Views {
     /// Plays a Mac whose plugins haven't loaded (`--late-catalog`): an
     /// empty catalog, and mounts refused as not offered.
     withheld: bool,
+    /// The threads started with Orchestrate: the only ones with a Run panel.
+    leads: Vec<String>,
 }
 
 /// What a `Request::ViewInput` says of one of a view's text inputs.
@@ -131,7 +133,19 @@ fn event(event: Event) -> String {
 impl Views {
     /// What the catalog says now.
     pub fn catalog(&self) -> Catalog {
-        if self.withheld { Catalog::default() } else { catalog() }
+        if self.withheld {
+            return Catalog::default();
+        }
+        let mut catalog = catalog();
+        for p in catalog.panels.iter_mut().filter(|p| p.reference() == panels::RUN) {
+            p.threads = Some(self.leads.clone());
+        }
+        catalog
+    }
+
+    /// `thread` was started with Orchestrate.
+    pub fn lead(&mut self, thread: &str) {
+        self.leads.push(thread.to_owned());
     }
 
     pub fn withhold(&mut self, withheld: bool) {
@@ -507,6 +521,7 @@ impl Views {
             panels::ACTIVITY => {
                 ("fake".to_owned(), usage::activity(v.thread.as_deref()).nodes, Vec::new())
             }
+            panels::RUN => ("fake".to_owned(), usage::run(v.thread.as_deref()).nodes, Vec::new()),
             tracker::TRACKER => {
                 let nodes = v.tracker.as_ref().map(Tracker::tree).unwrap_or_default();
                 ("fake".to_owned(), nodes, Vec::new())
@@ -1343,6 +1358,13 @@ pub fn icon(name: &str) -> Option<VectorScene> {
             VectorShape::Circle(VectorCircle { x: 12.0, y: 12.0, radius: 9.0, paint: stroke() }),
             line(&[(16.0, 9.0), (11.0, 15.0), (8.0, 12.0)]),
         ],
+        "orchestra" => vec![
+            VectorShape::Circle(VectorCircle { x: 12.0, y: 17.5, radius: 2.5, paint: stroke() }),
+            rect(3.0, 7.0, 1.0, 1.0, 0.5),
+            rect(8.0, 4.0, 1.0, 1.0, 0.5),
+            rect(15.0, 4.0, 1.0, 1.0, 0.5),
+            rect(20.0, 7.0, 1.0, 1.0, 0.5),
+        ],
         "cpu" => vec![
             rect(5.0, 5.0, 14.0, 14.0, 2.0),
             rect(9.0, 9.0, 6.0, 6.0, 1.0),
@@ -1677,7 +1699,14 @@ mod tests {
         assert_eq!(gone.len(), 1);
         assert!(gone[0].contains("view_gone") && gone[0].contains("\"not_offered\":true"));
         views.withhold(false);
-        assert_eq!(views.catalog(), catalog());
+        let run = |views: &Views| {
+            let panels = views.catalog().panels;
+            panels.into_iter().find(|p| p.reference() == panels::RUN).unwrap().threads
+        };
+        assert_eq!(views.catalog().panels.len(), catalog().panels.len());
+        assert_eq!(run(&views), Some(Vec::new()), "no coordinator yet");
+        views.lead("t-1");
+        assert_eq!(run(&views), Some(vec!["t-1".to_owned()]));
         let tree =
             views.mount(1, 1, panels::TASKS.into(), String::new(), 360.0, site(), None).unwrap();
         assert!(tree[0].contains("\"view\""), "the view is mounted now: {tree:?}");

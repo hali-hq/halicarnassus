@@ -15,10 +15,6 @@ use crate::{
 /// what its worker said.
 const TITLE_CHARS: usize = 120;
 const LINE_CHARS: usize = 160;
-/// What the section says without a run: the desktop's words, but a phone
-/// has no composer toggle, so it says where the toggle is.
-const NO_RUN_LINE: &str = "A coordinator's workers show here by role. Turn on Orchestrate in a new \
-     thread's composer on your computer to start one as the coordinator.";
 
 pub fn is_touch(ff: FormFactor) -> bool {
     matches!(ff, FormFactor::Phone | FormFactor::Tablet)
@@ -40,7 +36,7 @@ pub fn section(run: Option<&Run>, waiting: usize) -> El {
             .gap(6.)
             .p(20.)
             .child(text(pane::NO_RUN.0).text_size(14.).medium().text_color("text-muted"))
-            .child(text(NO_RUN_LINE).text_size(13.).text_color("text-faint"));
+            .child(text(pane::NO_RUN.1).text_size(13.).text_color("text-faint"));
     };
     if !run.waiting.is_empty() {
         body = body
@@ -253,15 +249,7 @@ mod tests {
     #[test]
     fn no_run_says_so_and_where_to_start_one_with_nothing_to_tap() {
         let el = section(None, 0);
-        assert_eq!(
-            texts(el.clone()),
-            [
-                "No run",
-                "A coordinator's workers show here by role. Turn on Orchestrate in a new thread's \
-                 composer on your computer to start one as the coordinator."
-            ]
-        );
-        assert!(pane::NO_RUN.1.ends_with("composer to start one as the coordinator."));
+        assert_eq!(texts(el.clone()), [pane::NO_RUN.0, pane::NO_RUN.1]);
         assert!(actions(el.clone()).is_empty());
         assert_touch(el);
     }

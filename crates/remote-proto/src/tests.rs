@@ -63,6 +63,7 @@ fn requests_carry_their_id_beside_the_kind() {
         threads: vec![],
         git: Some(true),
         projectless: false,
+        orchestrate: None,
     };
     assert_eq!(
         round_trip(&git_project),
@@ -1058,6 +1059,7 @@ fn view_events_round_trip() {
                 extension_point: None,
                 summary: None,
                 order: None,
+                threads: None,
             },
             PanelOffer {
                 plugin: "site.checks".into(),
@@ -1069,6 +1071,7 @@ fn view_events_round_trip() {
                 extension_point: None,
                 summary: None,
                 order: None,
+                threads: None,
             },
         ],
         links: Vec::new(),
@@ -1130,6 +1133,7 @@ fn panels_mount_and_list_by_scope() {
         extension_point: None,
         summary: None,
         order: None,
+        threads: None,
     };
     let catalog = Catalog {
         fences: Vec::new(),
@@ -1431,6 +1435,7 @@ fn links_open_the_panel_the_winning_claim_names() {
         extension_point: None,
         summary: None,
         order: None,
+        threads: None,
     };
     let pr = "https://github.com/*/*/pull/*";
     let mut catalog = Catalog {
@@ -1749,6 +1754,7 @@ fn computer_catalog() -> Catalog {
         extension_point: None,
         summary: None,
         order: None,
+        threads: None,
     };
     let background = PanelOffer {
         plugin: "hal.background".into(),
@@ -1760,6 +1766,7 @@ fn computer_catalog() -> Catalog {
         extension_point: Some("hal.conversation/drawer".into()),
         summary: Some("summary".into()),
         order: Some(10),
+        threads: None,
     };
     let tasks = PanelOffer {
         plugin: "halicarnassus.tasks".into(),
@@ -1771,6 +1778,7 @@ fn computer_catalog() -> Catalog {
         extension_point: Some("hal.conversation/drawer".into()),
         summary: None,
         order: Some(-5),
+        threads: None,
     };
     Catalog {
         fences: vec![],
@@ -2764,6 +2772,7 @@ fn a_chat_with_no_project_is_a_flag_older_peers_never_see() {
         threads: vec!["t-1".into()],
         git: Some(false),
         projectless: true,
+        orchestrate: None,
     };
     assert_eq!(
         round_trip(&group),
@@ -3193,5 +3202,37 @@ fn agent_panes_require_desktop_views_and_round_trip() {
     for result in [Ok("pane-1".to_string()), Err("missing pane".to_string())] {
         let request = Request::PaneResult { op: "a".into(), result };
         assert_eq!(round_trip(&ClientMessage { id: 2, request })["request"], "pane_result");
+    }
+}
+
+/// A panel says which threads it's for; an older host says nothing, and
+/// an older client reads the rest as before.
+#[test]
+fn a_panel_offer_says_which_threads_it_is_for() {
+    let json = r#"{"plugin":"p","panel":"run","title":"Run","scope":"thread"}"#;
+    let older: PanelOffer = serde_json::from_str(json).unwrap();
+    assert!(older.shows_for(Some("t1")) && older.shows_for(None));
+    assert!(!serde_json::to_string(&older).unwrap().contains("threads"));
+    let limited = PanelOffer { threads: Some(vec!["t1".into()]), ..older.clone() };
+    let limited: PanelOffer = serde_json::from_value(round_trip(&limited)).unwrap();
+    assert!(limited.shows_for(Some("t1")));
+    assert!(!limited.shows_for(Some("t2")) && !limited.shows_for(None));
+    // For no thread yet: not the same as an older host's silence.
+    let nobody = round_trip(&PanelOffer { threads: Some(Vec::new()), ..older });
+    let nobody: PanelOffer = serde_json::from_value(nobody).unwrap();
+    assert!(!nobody.shows_for(Some("t1")));
+}
+
+/// A project says whether its new threads start with Orchestrate on. Off
+/// isn't the same as an older host's silence, which offers none.
+#[test]
+fn projects_say_whether_new_threads_orchestrate() {
+    let json = r#"{"path":"/repo","name":"repo","threads":[]}"#;
+    let older: Project = serde_json::from_str(json).unwrap();
+    assert_eq!(older.orchestrate, None);
+    assert!(!serde_json::to_string(&older).unwrap().contains("orchestrate"));
+    for on in [true, false] {
+        let wire = round_trip(&Project { orchestrate: Some(on), ..older.clone() });
+        assert_eq!(wire["orchestrate"], on);
     }
 }

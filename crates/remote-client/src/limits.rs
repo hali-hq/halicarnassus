@@ -125,6 +125,7 @@ mod tests {
             threads: (0..threads).map(|i| format!("t{i}")).collect(),
             git: None,
             projectless: false,
+            orchestrate: None,
         };
         let many: Vec<_> = (0..MAX_PROJECTS + 5).map(|i| project(format!("/p{i}"), 1)).collect();
         assert_eq!(projects_kept(many).len(), MAX_PROJECTS);

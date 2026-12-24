@@ -280,6 +280,12 @@ pub const UPLOAD_LOST: &str = "An image didn't make it to the Mac: attach it aga
 /// Display text for [`UPLOAD_LOST`], whose wire value older clients match exactly.
 pub const UPLOAD_LOST_MESSAGE: &str = "An image didn't reach the computer. Attach it again.";
 
+/// Why a computer whose Orchestrator plugin is off starts no thread as a
+/// role ([`NewThread::role`]): the host's answer, and what a client that
+/// already knows ([`Project::orchestrate`]) says without asking.
+pub const ROLES_OFF: &str = "Roles need the Orchestrator plugin on that computer, which isn't on \
+                             there. Turn it on in that computer's Settings → Plugins.";
+
 /// The most views one connection may mount at once.
 pub const MAX_VIEWS: usize = 64;
 
@@ -1840,6 +1846,13 @@ pub struct Project {
     /// offer terminals, files or project panels for it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub projectless: bool,
+    /// Whether its new threads start with Orchestrate on (as the
+    /// `coordinator` role, [`NewThread::role`]) unless the user says
+    /// otherwise: the project's setting on the host. `None` when the host
+    /// can't give roles (its Orchestrator plugin is off), and from an older
+    /// host: offer no Orchestrate then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orchestrate: Option<bool>,
 }
 
 /// How a linked worktree's branch stands against the repository's default

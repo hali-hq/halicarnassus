@@ -41,6 +41,7 @@ pub fn offers() -> Vec<PanelOffer> {
         extension_point: None,
         summary: None,
         order: None,
+        threads: None,
     };
     vec![offer("console", "Console", "terminal"), offer("tracker", "Tracker", "list")]
 }

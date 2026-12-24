@@ -68,6 +68,9 @@ pub struct PanelInfo {
     /// A built-in icon's name to list it with ([`crate::HalClient::icon`]);
     /// none: the app's own fallback.
     pub icon: Option<String>,
+    /// For a thread panel: the only threads it's for; none: every thread.
+    #[uniffi(default = None)]
+    pub threads: Option<Vec<String>>,
 }
 
 /// A web link's panel on the phone ([`crate::HalClient::link_panel`]): mount
@@ -99,6 +102,7 @@ impl PanelInfo {
             project: p.project.clone(),
             scope: PanelScope::of(p.scope)?,
             icon: p.icon.clone(),
+            threads: p.threads.clone(),
         })
     }
 }
@@ -300,17 +304,17 @@ impl Mounted {
     // -----------------------------------------------------------------------
     // The Mac says
 
-    /// A welcome: the views to mount again, and whether the catalog changed.
+    /// A welcome: the views to mount again.
     pub(crate) fn welcome(
         &mut self,
         host_version: &str,
         catalog: Option<proto::Catalog>,
-    ) -> (Vec<Request>, bool) {
+    ) -> Vec<Request> {
         if self.icons_version != host_version {
             self.icons.clear();
             self.icons_version = host_version.to_owned();
         }
-        self.store.welcome(catalog)
+        self.store.welcome(catalog).0
     }
 
     /// The catalog changed: the waiting views it offers now, to mount again.

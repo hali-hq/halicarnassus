@@ -845,6 +845,12 @@ for reading again only: never publish or refresh in answer to it (the host stops
 of a channel that keeps changing in answer to itself). Version the name; a breaking change takes
 a new one.
 
+A thread panel (a section of the conversation's drawer) shows on every thread. To show yours on some
+only, call `channels::limit_panel("run", &threads)` before `host::extend` and whenever they change:
+the other threads get neither the section nor its summary, here, on phones and on paired
+computers (the shared channel `hal.panels/threads/v1`). For app-wide plugins only: a limit from a
+project's own plugin is ignored, and its log says so.
+
 In `markdown()`, `![](icon:<name>)` draws a built-in icon in the line and a link's title
 (`[a](url "Title")`) shows on hover. `.on_link(action)` on a markdown element sends you the
 links the app doesn't open itself (not web pages, `thread:` or `file:`) as

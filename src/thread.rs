@@ -4057,7 +4057,14 @@ impl Thread {
         Ok(())
     }
 
-    fn ensure_fresh_for_worktree(&self) -> Result<(), String> {
+    /// As when a move to a new worktree is under way already.
+    #[cfg(test)]
+    pub fn pend_worktree_for_test(&mut self) {
+        self.worktree_pending = Some(self.cwd.clone());
+    }
+
+    /// Why this thread can't move to a new worktree (any more), if it can't.
+    pub fn ensure_fresh_for_worktree(&self) -> Result<(), String> {
         if self.item_count() != 0
             || self.session_id.is_some()
             || self.worktree_pending.is_some()

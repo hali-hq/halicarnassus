@@ -1276,6 +1276,19 @@ async fn new(
 /// The orchestrator plugin, which owns roles (`--role`).
 const ORCHESTRATOR: &str = "hal.orchestrator";
 
+/// Where the orchestrator plugin says which projects' new threads start
+/// with Orchestrate on: key `projects`, a JSON array of their folders.
+pub(crate) const ORCHESTRATE_NEW: &str = "hal.orchestrator.orchestrate-new/v1";
+
+/// The projects (as plugins see their folders) whose new threads start with
+/// Orchestrate on. `None`: the orchestrator plugin is off, so none can.
+pub(crate) fn orchestrate_new(cx: &App) -> Option<Vec<String>> {
+    super::registry::instance(ORCHESTRATOR, cx)?;
+    let published = super::channels::published(ORCHESTRATE_NEW, None, cx);
+    let value = published.iter().find(|v| v.plugin == ORCHESTRATOR && v.key == "projects");
+    Some(value.and_then(|v| serde_json::from_str(&v.value).ok()).unwrap_or_default())
+}
+
 /// What a role gives a new thread: `hal call orchestrator resolve`'s answer.
 #[derive(Debug, Default, serde::Deserialize)]
 pub(crate) struct RoleAnswer {
@@ -1376,8 +1389,8 @@ impl RoleAnswer {
 /// The composer's Orchestrate first send ([`crate::thread::ROLE_META`]) on
 /// thread `id`, before its message goes out: role `role` applied as `--role`
 /// applies it (the model, effort and account it chose, its prompt after the
-/// thread's instructions, the record), then, with `worktree`, the move to a
-/// new worktree named from `text`. A thread that has started is left alone.
+/// thread's instructions), then, with `worktree`, the move to a new worktree
+/// named from `text`, then the record. A thread that has started is left alone.
 /// An error leaves the thread unsent, to send again.
 #[expect(
     clippy::significant_drop_tightening,
@@ -1404,6 +1417,10 @@ pub(crate) fn start_with_role(
         )?),
         false => None,
     };
+    // Before the role's changes: a thread that can't move stays as it was.
+    if main.is_some() {
+        thread.read(cx).ensure_fresh_for_worktree()?;
+    }
     let project = app_state::get(cx).read(cx).project_of(&thread);
     let answer = ask_role(role, false, project.as_deref(), cx)?;
     thread.update(cx, |t, cx| {
@@ -1414,11 +1431,12 @@ pub(crate) fn start_with_role(
         t.set_instructions(answer.instructions(t.instructions.clone()));
         Ok::<_, String>(())
     })?;
-    if let (Err(err), _) = answer.record_thread(&thread, cx) {
-        log::warn!("[orchestrate] thread {id}: the role wasn't recorded: {err}");
-    }
     if let Some(main) = main {
         thread.update(cx, |t, cx| t.move_to_titled_worktree_in(main, text, cx))?;
+    }
+    // Last: a refused start leaves no coordinator.
+    if let (Err(err), _) = answer.record_thread(&thread, cx) {
+        log::warn!("[orchestrate] thread {id}: the role wasn't recorded: {err}");
     }
     Ok(())
 }
@@ -2796,6 +2814,53 @@ pub(crate) mod tests {
         let calls = COMPOSER_CALLS.take().expect("spied");
         assert_eq!(calls, [("restore-draft".to_owned(), vec![id])]);
         assert!(toasts(&app).contains("main checkout"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The move to the new worktree refused: the message isn't sent, and
+    /// nothing of the role stays on the draft, so that with Orchestrate off
+    /// it goes out as an ordinary conversation.
+    #[test]
+    fn a_refused_worktree_leaves_no_coordinator() {
+        let app = crate::plugins::registry::tests::bare_app();
+        let dir = setting_up(&app);
+        let id = first_send(&app, &dir);
+        let thread = find(&app, &id);
+        let draft = || {
+            app.update(|cx| {
+                let t = thread.read(cx);
+                let picks = (t.effective_model(cx), t.account_id(cx), t.effort.clone());
+                (t.instructions.clone(), picks)
+            })
+        };
+        app.update(|cx| {
+            thread.update(cx, |t, _| {
+                t.checkout = Some(crate::git::Checkout {
+                    root: dir.clone(),
+                    branch: Some("main".into()),
+                    commit: None,
+                    main: Some(dir.clone()),
+                });
+                t.pend_worktree_for_test();
+            });
+        });
+        let calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+        let seen = calls.clone();
+        FAKE_ORCHESTRATOR.set(Some(Box::new(move |method, _| {
+            seen.borrow_mut().push(method.to_owned());
+            Ok(r#"{"role":"coordinator","title":"Coordinator","prompt":"Coordinate.",
+                "model":"hal.claude:opus","effort":"high","account":"work","reason":"r"}"#
+                .to_owned())
+        })));
+        COMPOSER_CALLS.set(Some(Vec::new()));
+        let before = draft();
+        orchestrate(&app, &id, true);
+        FAKE_ORCHESTRATOR.set(None);
+        assert!(calls.borrow().is_empty(), "neither given nor recorded");
+        assert_eq!(draft(), before);
+        assert_eq!(app.update(|cx| thread.read(cx).item_count()), 0);
+        let back = COMPOSER_CALLS.take().expect("spied");
+        assert_eq!(back, [("restore-draft".to_owned(), vec![id])]);
         std::fs::remove_dir_all(&dir).ok();
     }
 

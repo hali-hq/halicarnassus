@@ -52,6 +52,39 @@
 
 pub use crate::host::ChannelValue;
 
+/// The channel a plugin limits its thread panels on: the key is one of your
+/// panels ("run"), the value a JSON array of the only threads it's for
+/// ([`limit_panel`]). The conversation's drawer leaves that section and its
+/// summary out of the others, and so do phones and paired computers. With
+/// no value a panel is every thread's; an empty array is no thread's. List
+/// live threads only: a value holds 64 KiB. Publish it before you
+/// `host::extend` with the panel, so that it never shows where it shouldn't.
+/// For app-wide plugins only: the host ignores a limit from a plugin that
+/// works in its own project alone, and says so in that plugin's log.
+pub const PANEL_THREADS: &str = "hal.panels/threads/v1";
+
+/// Show your panel `panel` for `threads` only (see [`PANEL_THREADS`]; not
+/// for a plugin that works in one project alone).
+pub fn limit_panel(panel: &str, threads: &[String]) -> Result<(), String> {
+    publish(PANEL_THREADS, panel, &panel_threads_value(threads))
+}
+
+fn panel_threads_value(threads: &[String]) -> String {
+    use crate::json::Value;
+    Value::Array(threads.iter().cloned().map(Value::String).collect()).to_string()
+}
+
+/// Whether `plugin`'s panel `panel` is for `thread`, by what's published on
+/// [`PANEL_THREADS`] (`limits`). A value that doesn't read limits nothing.
+pub fn panel_is_for(limits: &[ChannelValue], plugin: &str, panel: &str, thread: &str) -> bool {
+    limits
+        .iter()
+        .find(|v| v.plugin == plugin && v.key == panel)
+        .and_then(|v| crate::json::Value::parse(&v.value))
+        .and_then(|v| Some(v.as_array()?.iter().any(|t| t.as_str() == Some(thread))))
+        .unwrap_or(true)
+}
+
 /// Host channel (no values) announcing that `host::archived_threads`
 /// changed: a thread was archived, restored or deleted for good, here or on
 /// a paired computer, or a paired computer's list came or went.
@@ -82,4 +115,27 @@ pub fn withdraw(channel: &str, key: &str) -> Result<(), String> {
 /// views render again when it changes.
 pub fn published(channel: &str, project: Option<&str>) -> Vec<ChannelValue> {
     crate::host::published(channel, project)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_limited_panel_is_for_its_threads_only() {
+        let limit =
+            |value: String| [ChannelValue { plugin: "a.plugin".into(), key: "run".into(), value }];
+        let two = limit(panel_threads_value(&["t1".into(), "t2".into()]));
+        assert!(panel_is_for(&two, "a.plugin", "run", "t2"));
+        assert!(!panel_is_for(&two, "a.plugin", "run", "t3"));
+        // Its other panels, and another plugin's of that name, aren't limited.
+        assert!(panel_is_for(&two, "a.plugin", "other", "t3"));
+        assert!(panel_is_for(&two, "b.plugin", "run", "t3"));
+        // No thread at all, which isn't the same as no limit.
+        let none = limit(panel_threads_value(&[]));
+        assert_eq!(none[0].value, "[]");
+        assert!(!panel_is_for(&none, "a.plugin", "run", "t1"));
+        assert!(panel_is_for(&[], "a.plugin", "run", "t1"));
+        assert!(panel_is_for(&limit("3".into()), "a.plugin", "run", "t1"), "unreadable");
+    }
 }

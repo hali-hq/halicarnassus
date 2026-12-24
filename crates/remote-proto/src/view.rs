@@ -299,6 +299,11 @@ pub struct PanelOffer {
     /// extensions, lower first, then by plugin id, as the host orders them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub order: Option<i32>,
+    /// The only threads it shows for, as its plugin limits it
+    /// (`hal.panels/threads/v1`). It places the panel, it doesn't restrict
+    /// a mount. None: every thread, and from an older host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub threads: Option<Vec<String>>,
 }
 
 impl PanelOffer {
@@ -312,6 +317,11 @@ impl PanelOffer {
     /// plugin in threads under its repo).
     pub fn serves(&self, project: &str) -> bool {
         self.project.as_deref().is_none_or(|own| std::path::Path::new(project).starts_with(own))
+    }
+
+    /// Whether it shows for `thread` (none: one not started yet).
+    pub fn shows_for(&self, thread: Option<&str>) -> bool {
+        self.threads.as_ref().is_none_or(|only| only.iter().any(|t| Some(t.as_str()) == thread))
     }
 
     /// Whether it mounts with this project and thread, by its scope (see

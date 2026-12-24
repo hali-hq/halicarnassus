@@ -24,8 +24,8 @@ pub const ROWS: &str = "run-rows";
 /// What the section says without a run.
 pub const NO_RUN: (&str, &str) = (
     "No run",
-    "A coordinator's workers show here by role. Turn on Orchestrate in a new thread's composer \
-     to start one as the coordinator.",
+    "A coordinator's workers show here by role. Turn on Orchestrate for a new thread to start one \
+     as the coordinator.",
 );
 
 /// The thread a view shows the run of.

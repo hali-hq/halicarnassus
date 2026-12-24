@@ -823,6 +823,7 @@ pub fn init(cx: &mut App) {
 /// finish loading, and would otherwise keep the empty list.
 pub fn plugins_changed(cx: &mut App) {
     catalog_changed(cx);
+    projects_restated(cx);
     let plugins: Vec<proto::PluginName> = cx
         .global::<crate::plugins::registry::PluginRegistry>()
         .names()
@@ -842,6 +843,13 @@ pub fn plugins_changed(cx: &mut App) {
     for conn in remote.conns.values().filter(|c| c.mode == Mode::Full) {
         conn.out.send(&event);
     }
+}
+
+/// A plugin limits its panels to other threads
+/// ([`crate::plugins::channels::PANEL_THREADS`]): the catalogs say so. Panels
+/// that are open stay as they are.
+pub fn panel_threads_changed(cx: &mut App) {
+    catalog_changed(cx);
 }
 
 /// A plugin published other entries for the pane picker: the computer
@@ -2600,6 +2608,13 @@ pub fn threads_restated(threads: &[String], cx: &mut App) {
     }
     remote.dirty.threads.extend(threads.iter().cloned());
     arm_flush(cx);
+}
+
+/// What the projects say of plugins changed (whether their new threads start
+/// with Orchestrate on, [`proto::Project::orchestrate`]): look at the list
+/// again. It goes out only if it differs.
+pub fn projects_restated(cx: &mut App) {
+    providers_changed(cx);
 }
 
 /// The providers' models changed (a provider finished starting after a
@@ -4494,15 +4509,14 @@ fn new_thread_role(
         return Err("This connection didn't ask for roles.".to_owned());
     }
     // Said on the computer that asked: the Settings are this one's.
-    let answer = crate::plugins::cli_thread::ask_role(&role, false, project, cx).map_err(|err| {
-        if err == crate::plugins::cli_thread::PLUGIN_OFF {
-            "Roles need the Orchestrator plugin on that computer, which isn't on there. Turn it \
-             on in that computer's Settings → Plugins."
-                .to_owned()
-        } else {
-            err
-        }
-    })?;
+    let answer =
+        crate::plugins::cli_thread::ask_role(&role, false, project, cx).map_err(|err| {
+            if err == crate::plugins::cli_thread::PLUGIN_OFF {
+                proto::ROLES_OFF.to_owned()
+            } else {
+                err
+            }
+        })?;
     take_role_choice(&answer, new);
     Ok(Some(answer))
 }
