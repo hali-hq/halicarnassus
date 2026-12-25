@@ -120,7 +120,7 @@ fun glanceList(
         for (project in source.projects) {
             val tree = trees[project.path].orEmpty()
             // No day counts as today: nothing goes in Earlier today.
-            val now = nowRows(tree, "", Long.MAX_VALUE, { dismissed(source.hostId, it) }, showWorkers)
+            val now = nowRows(tree, Long.MAX_VALUE, { dismissed(source.hostId, it) }, showWorkers)
             for ((group, rows) in now.groups) {
                 if (group == NowGroup.TODAY) continue
                 groups.getOrPut(group) { ArrayList() } += rows.map { row ->

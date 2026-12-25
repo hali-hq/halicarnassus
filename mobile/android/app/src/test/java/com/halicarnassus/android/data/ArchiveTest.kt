@@ -8,6 +8,7 @@ import com.halicarnassus.core.AnswerInfo
 import com.halicarnassus.core.ArchiveOutcome
 import com.halicarnassus.core.ArchivedPage
 import com.halicarnassus.core.ArchivedTranscript
+import com.halicarnassus.core.ArchivedUnder
 import com.halicarnassus.core.ClientException
 import com.halicarnassus.core.ItemBody
 import com.halicarnassus.core.ItemView
@@ -25,19 +26,26 @@ import org.junit.Test
 class ArchiveTest {
     private val busy = "The thread is busy."
 
-    private fun thread(id: String, gen: ULong = 1u) = ThreadInfo(
+    private fun thread(id: String, gen: ULong = 1u, parent: String? = null) = ThreadInfo(
         id = id, title = id, project = "/p", cwd = "/p", branch = null, running = false,
         needsInput = false, pendingQuestion = false, bgAgents = 0, bgCommands = 0,
-        unseen = false, background = false, updatedAt = 1, parent = null, model = null,
+        unseen = false, background = false, updatedAt = 1, parent = parent, model = null,
         modelId = null, modelName = null, effort = null, effortLevels = emptyList(),
         mode = null, context = null, outbox = emptyList(), archivedAt = 5, archiveGen = gen,
     )
+
+    /** As the core makes one: `conversations` counts those whose parent isn't on the page, an older Mac's threads. */
+    private fun page(threads: List<ThreadInfo>, hasMore: Boolean, total: UInt? = null, under: List<ArchivedUnder> = emptyList()): ArchivedPage {
+        val ids = threads.map { it.id }.toSet()
+        val count = if (total == null) threads.size else threads.count { it.parent !in ids }
+        return ArchivedPage(threads, hasMore, conversations = count.toUInt(), total = total, under = under)
+    }
 
     private fun item(id: Long) = ItemView(id = id, ix = id, at = null, body = ItemBody.Unknown)
 
     /** Records each call; list pages wait on [pages] until a test answers them. */
     private class FakeArchive : ArchiveApi {
-        data class ListCall(val project: String?, val query: String?, val limit: UInt, val offset: UInt)
+        data class ListCall(val project: String?, val query: String?, val limit: UInt, val offset: UInt, val under: String? = null)
 
         val listCalls = mutableListOf<ListCall>()
         val pages = mutableListOf<CompletableDeferred<ArchivedPage>>()
@@ -46,8 +54,8 @@ class ArchiveTest {
         var fail: ClientException? = null
         var transcript = ArchivedTranscript("t", 0, emptyList())
 
-        override suspend fun archivedThreads(project: String?, query: String?, limit: UInt, offset: UInt): ArchivedPage {
-            listCalls += ListCall(project, query, limit, offset)
+        override suspend fun archivedThreads(project: String, query: String?, limit: UInt, offset: UInt, under: String?): ArchivedPage {
+            listCalls += ListCall(project, query, limit, offset, under)
             val page = CompletableDeferred<ArchivedPage>()
             pages += page
             return page.await()
@@ -138,9 +146,9 @@ class ArchiveTest {
         settle()
         assertEquals(listOf("a", "ab"), api.listCalls.map { it.query })
         assertEquals("ab", list.query)
-        api.pages[1].complete(ArchivedPage(listOf(thread("x")), hasMore = false))
+        api.pages[1].complete(page(listOf(thread("x")), hasMore = false))
         // The first answer arrives last: dropped.
-        api.pages[0].complete(ArchivedPage(listOf(thread("stale")), hasMore = true))
+        api.pages[0].complete(page(listOf(thread("stale")), hasMore = true))
         settle()
         assertEquals(listOf("x"), list.threads.map { it.id })
         assertFalse(list.hasMore)
@@ -154,22 +162,22 @@ class ArchiveTest {
         list.load("")
         settle()
         assertEquals(FakeArchive.ListCall("/p", null, 50u, 0u), api.listCalls[0])
-        api.pages[0].complete(ArchivedPage((1..50).map { thread("t$it") }, hasMore = true))
+        api.pages[0].complete(page((1..50).map { thread("t$it") }, hasMore = true))
         settle()
         list.loadMore()
         settle()
         assertEquals(FakeArchive.ListCall("/p", null, 50u, 50u), api.listCalls[1])
-        api.pages[1].complete(ArchivedPage(listOf(thread("t50"), thread("t51")), hasMore = false))
+        api.pages[1].complete(page(listOf(thread("t50"), thread("t51")), hasMore = false))
         settle()
         assertEquals(51, list.threads.size)
         assertFalse(list.hasMore)
 
-        // The archive changed: the same query reads as many as show, without emptying first.
+        // The archive changed: the same query reads as far as before (t50 came twice), without emptying first.
         list.refresh()
         settle()
         assertEquals(51, list.threads.size)
-        assertEquals(FakeArchive.ListCall("/p", null, 51u, 0u), api.listCalls[2])
-        api.pages[2].complete(ArchivedPage(listOf(thread("t1")), hasMore = false))
+        assertEquals(FakeArchive.ListCall("/p", null, 52u, 0u), api.listCalls[2])
+        api.pages[2].complete(page(listOf(thread("t1")), hasMore = false))
         settle()
         assertEquals(listOf("t1"), list.threads.map { it.id })
     }
@@ -188,7 +196,7 @@ class ArchiveTest {
         settle()
         assertNull(list.error)
         assertEquals("q", api.listCalls[1].query)
-        api.pages[1].complete(ArchivedPage(emptyList(), hasMore = false))
+        api.pages[1].complete(page(emptyList(), hasMore = false))
         settle()
         assertTrue(list.loaded)
     }
@@ -199,7 +207,7 @@ class ArchiveTest {
         val list = ArchivedList(api, "/p", this)
         list.load("")
         settle()
-        api.pages[0].complete(ArchivedPage((1..50).map { thread("t$it") }, hasMore = true))
+        api.pages[0].complete(page((1..50).map { thread("t$it") }, hasMore = true))
         settle()
         list.loadMore()
         settle()
@@ -211,7 +219,7 @@ class ArchiveTest {
         settle()
         assertNull(list.error)
         assertEquals(FakeArchive.ListCall("/p", null, 50u, 50u), api.listCalls[2])
-        api.pages[2].complete(ArchivedPage(listOf(thread("t51")), hasMore = false))
+        api.pages[2].complete(page(listOf(thread("t51")), hasMore = false))
         settle()
         assertEquals(51, list.threads.size)
         assertNull(list.error)
@@ -223,7 +231,7 @@ class ArchiveTest {
         val list = ArchivedList(api, "/p", this)
         list.load("")
         settle()
-        api.pages[0].complete(ArchivedPage(listOf(thread("a")), hasMore = true))
+        api.pages[0].complete(page(listOf(thread("a")), hasMore = true))
         settle()
         list.refresh()
         settle()
@@ -235,9 +243,245 @@ class ArchiveTest {
         list.retry()
         settle()
         assertEquals(0u, api.listCalls[2].offset)
-        api.pages[2].complete(ArchivedPage(listOf(thread("b")), hasMore = false))
+        api.pages[2].complete(page(listOf(thread("b")), hasMore = false))
         settle()
         assertEquals(listOf("b"), list.threads.map { it.id })
+    }
+
+    @Test
+    fun pagesOfConversationsNestAndCountByTheirTops() = runBlocking {
+        val api = FakeArchive()
+        val list = ArchivedList(api, "/p", this, under = "live")
+        list.load("")
+        settle()
+        assertEquals(FakeArchive.ListCall("/p", null, 50u, 0u, "live"), api.listCalls[0])
+        // One larger than a page of single threads comes whole.
+        val big = listOf(thread("top", parent = "live")) + (1..250).map { thread("w$it", parent = "top") }
+        api.pages[0].complete(page(big, hasMore = true, total = 2u))
+        settle()
+        assertEquals(251, list.rows.size)
+        assertEquals(listOf(0, 1, 1), list.rows.take(3).map { it.depth })
+        list.loadMore()
+        settle()
+        assertEquals("one conversation shows, so the next is at 1", 1u, api.listCalls[1].offset)
+
+        // The archive changes while that page loads: its answer is dropped, and
+        // the page can be asked for again once the refresh is in.
+        list.refresh()
+        settle()
+        assertEquals(FakeArchive.ListCall("/p", null, 50u, 0u, "live"), api.listCalls[2])
+        api.pages[1].complete(page(listOf(thread("stale")), hasMore = false, total = 2u))
+        settle()
+        list.loadMore()
+        settle()
+        assertEquals("not while the refresh runs", 3, api.listCalls.size)
+        api.pages[2].complete(page(listOf(thread("top", parent = "live")), hasMore = true, total = 2u))
+        settle()
+        assertEquals(listOf("top"), list.threads.map { it.id })
+        list.loadMore()
+        settle()
+        assertEquals(1u, api.listCalls[3].offset)
+        api.pages[3].complete(page(listOf(thread("next", parent = "live")), hasMore = false, total = 2u))
+        settle()
+        assertEquals(listOf("top", "next"), list.rows.map { it.thread.id })
+    }
+
+    @Test
+    fun pagesThatEndEarlyStillReachEveryConversation() = runBlocking {
+        // 300 threads: two alone, one with 249 under it, then 48 alone; the
+        // Mac's rule, which ends a page at 200 threads or before a big one.
+        val families = listOf(listOf(thread("t0")), listOf(thread("t1"))) +
+            listOf(listOf(thread("big")) + (1..249).map { thread("w$it", parent = "big") }) +
+            (0 until 48).map { listOf(thread("s$it")) }
+        val api = object : ArchiveApi by FakeArchive() {
+            val asked = mutableListOf<Pair<Int, Int>>()
+            override suspend fun archivedThreads(project: String, query: String?, limit: UInt, offset: UInt, under: String?): ArchivedPage {
+                asked += offset.toInt() to limit.toInt()
+                val threads = mutableListOf<ThreadInfo>()
+                var at = offset.toInt()
+                for (family in families.drop(at).take(limit.toInt())) {
+                    if (threads.isNotEmpty() && threads.size + family.size > 200) break
+                    threads += family
+                    at++
+                }
+                return page(threads, hasMore = at < families.size, total = families.size.toUInt())
+            }
+        }
+        val list = ArchivedList(api, "/p", this)
+        list.load("")
+        settle()
+        assertEquals(2, list.threads.size)
+        while (list.hasMore) {
+            list.loadMore()
+            settle()
+        }
+        assertEquals(listOf(0, 2, 3), api.asked.map { it.first })
+        assertEquals(300, list.threads.size)
+        assertEquals(51, list.next)
+
+        // A refresh reads on until it has all that showed.
+        api.asked.clear()
+        list.refresh()
+        settle()
+        assertEquals(listOf(0 to 51, 2 to 49, 3 to 48), api.asked)
+        assertEquals(300, list.threads.size)
+        assertFalse(list.hasMore)
+    }
+
+    @Test
+    fun anOlderMacsPagesStayFlat() = runBlocking {
+        val api = FakeArchive()
+        val list = ArchivedList(api, "/p", this)
+        list.load("")
+        settle()
+        api.pages[0].complete(page(listOf(thread("child", parent = "top"), thread("top")), hasMore = true))
+        settle()
+        assertEquals(listOf("child" to 0, "top" to 0), list.rows.map { it.thread.id to it.depth })
+        list.loadMore()
+        settle()
+        assertEquals(2u, api.listCalls[1].offset)
+        api.pages[1].complete(page(emptyList(), hasMore = false))
+        settle()
+    }
+
+    @Test
+    fun theCountsComeFirstAndAListOnlyOnceUnfolded() = runBlocking {
+        val api = FakeArchive()
+        val archive = ProjectArchive(api, "/p", this)
+        archive.refresh()
+        settle()
+        assertEquals(listOf(FakeArchive.ListCall("/p", null, 0u, 0u)), api.listCalls)
+        api.pages[0].complete(
+            page(emptyList(), hasMore = true, total = 3u, under = listOf(ArchivedUnder("live", 1u, 4u))),
+        )
+        settle()
+        assertEquals(3, archive.total)
+        assertTrue(archive.any)
+        assertEquals(4u, archive.under.getValue("live").threads)
+
+        archive.toggle("live")
+        settle()
+        assertEquals("live", api.listCalls[1].under)
+        api.pages[1].complete(page(listOf(thread("w", parent = "live")), hasMore = false, total = 1u))
+        settle()
+        // The archive changed: the counts and what's unfolded, nothing else.
+        archive.refresh()
+        settle()
+        assertEquals(listOf(null, "live"), api.listCalls.drop(2).map { it.under })
+        api.pages[2].complete(page(emptyList(), hasMore = false, total = 0u))
+        api.pages[3].complete(page(emptyList(), hasMore = false, total = 0u))
+        settle()
+        assertFalse(archive.any)
+        assertTrue(archive.under.isEmpty())
+        // Folded again, it isn't read.
+        archive.toggle("live")
+        archive.refresh()
+        settle()
+        assertEquals(5, api.listCalls.size)
+        api.pages[4].complete(page(emptyList(), hasMore = false, total = 0u))
+        settle()
+    }
+
+    @Test
+    fun anOlderMacOrAFailedCountShowsTheRowWithNoNumber() = runBlocking {
+        val api = FakeArchive()
+        val old = ProjectArchive(api, "/p", this)
+        old.refresh()
+        settle()
+        api.pages[0].complete(page(emptyList(), hasMore = true))
+        settle()
+        assertNull(old.total)
+        assertTrue(old.any)
+        old.refresh()
+        settle()
+        api.pages[1].complete(page(emptyList(), hasMore = false))
+        settle()
+        assertFalse("nothing archived there", old.any)
+
+        val failed = ProjectArchive(api, "/p", this)
+        failed.refresh()
+        settle()
+        api.pages[2].completeExceptionally(ClientException.Disconnected("lost"))
+        settle()
+        assertTrue(failed.any)
+        // One that was counted keeps its number through a failure.
+        failed.refresh()
+        settle()
+        api.pages[3].complete(page(emptyList(), hasMore = true, total = 2u))
+        settle()
+        failed.refresh()
+        settle()
+        api.pages[4].completeExceptionally(ClientException.Disconnected("lost"))
+        settle()
+        assertEquals(2, failed.total)
+    }
+
+    @Test
+    fun aRestoredThreadLeavesEveryListAtOnce() = runBlocking {
+        val api = FakeArchive()
+        val archive = ProjectArchive(api, "/p", this)
+        archive.toggle(PROJECT_ARCHIVE)
+        archive.found.load("x")
+        settle()
+        api.pages.forEach { it.complete(page(listOf(thread("a"), thread("b")), hasMore = false, total = 2u)) }
+        settle()
+        archive.remove("a")
+        assertEquals(listOf("b"), archive.list(PROJECT_ARCHIVE).threads.map { it.id })
+        assertEquals(listOf("b"), archive.found.threads.map { it.id })
+    }
+
+    /** What the archived screen does with a tap on Send: restores, then sends once it's live. */
+    private suspend fun tapSend(api: ArchiveApi, live: Set<String>, sent: MutableList<String>): String? =
+        restoreForMessage(api, "t", 7u) { "t" in live }.also { if (it == null) sent += "hello" }
+
+    @Test
+    fun aMessageRestoresThenGoesOut() = runBlocking {
+        val api = FakeArchive()
+        val sent = mutableListOf<String>()
+        assertNull(tapSend(api, emptySet(), sent))
+        assertEquals(listOf("unarchive t 7"), api.calls)
+        assertEquals(listOf("hello"), sent)
+    }
+
+    @Test
+    fun aRefusedRestoreSendsNothing() = runBlocking {
+        val api = FakeArchive()
+        val sent = mutableListOf<String>()
+        api.fail = ClientException.Host("That archived thread was restored or deleted since.")
+        assertEquals("That archived thread was restored or deleted since.", tapSend(api, emptySet(), sent))
+        api.fail = ClientException.NotConnected("Not connected to the computer")
+        assertEquals("Not connected to the computer", tapSend(api, emptySet(), sent))
+        assertTrue(sent.isEmpty())
+    }
+
+    @Test
+    fun aLostRestoreReplySendsOnceAfterReconnecting() = runBlocking {
+        val api = FakeArchive()
+        val live = mutableSetOf<String>()
+        val sent = mutableListOf<String>()
+        // The computer restored it, but the connection dropped before it said so.
+        api.fail = ClientException.Disconnected("lost")
+        assertEquals("lost", tapSend(api, live, sent))
+        assertTrue("the text stays; nothing went out", sent.isEmpty())
+        // Reconnected: it's in the live list, so it isn't restored again.
+        live += "t"
+        assertNull(tapSend(api, live, sent))
+        assertEquals(listOf("unarchive t 7"), api.calls)
+        assertEquals(listOf("hello"), sent)
+    }
+
+    @Test
+    fun aThreadThatTurnedLiveDuringARefusedRestoreGetsTheMessage() = runBlocking {
+        val live = mutableSetOf<String>()
+        val sent = mutableListOf<String>()
+        val api = object : ArchiveApi by FakeArchive() {
+            override suspend fun unarchiveThread(thread: String, archiveGen: ULong) {
+                live += thread // Restored on another device first.
+                throw ClientException.Host("restored since")
+            }
+        }
+        assertNull(tapSend(api, live, sent))
+        assertEquals(listOf("hello"), sent)
     }
 
     @Test
@@ -296,13 +540,13 @@ class ArchiveTest {
 
     @Test
     fun anArchivedForegroundSurvivesSavingItsState() {
-        val open = OpenForeground.Archived("mac", "t1", 18446744073709551615u, "Fix \u001F it", 42)
+        val open = OpenForeground.Archived("mac", "t1", 18446744073709551615u, "Fix \u001F it", 42, "/p/site")
         val back = decodeForeground(encodeForeground(open)) as OpenForeground.Archived
         // The separator can't be in a saved title: it reads as a space.
         assertEquals(open.copy(title = "Fix   it"), back)
-        val bare = OpenForeground.Archived("mac", "t1", 3u, null, null)
+        val bare = OpenForeground.Archived("mac", "t1", 3u, null, null, "/p")
         assertEquals(bare, decodeForeground(encodeForeground(bare)))
-        val empty = OpenForeground.Archived("mac", "t1", 3u, "", 1)
+        val empty = OpenForeground.Archived("mac", "t1", 3u, "", 1, "/p")
         assertEquals(empty, decodeForeground(encodeForeground(empty)))
     }
 }

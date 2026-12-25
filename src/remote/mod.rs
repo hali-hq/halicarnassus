@@ -3614,9 +3614,15 @@ async fn answer(
             let hidden = parse_hidden_models(raw_hidden.as_deref());
             Ok(cx.update(|cx| models(dir.as_deref(), &hidden, cx)))
         }
-        Request::Archived { query, project, limit, offset } => cx.update(|cx| {
+        Request::Archived { query, project, limit, offset, families, under } => cx.update(|cx| {
             allowed(conn, &device, cx)?;
-            Ok(archive::list(conn, query.as_deref(), project.as_deref(), limit, offset, cx))
+            let (query, under) = (query.as_deref(), under.as_deref());
+            Ok(match project.as_deref() {
+                Some(project) if families => {
+                    archive::families(conn, project, query, under, limit, offset, cx)
+                }
+                project => archive::list(conn, query, project, limit, offset, cx),
+            })
         }),
         Request::OpenArchived { thread, archive_gen, last } => {
             let slice = archive::Slice::Last(last);
@@ -5517,7 +5523,14 @@ mod tests {
                 data_base64: String::new(),
             },
             Request::Models { cwd: None },
-            Request::Archived { query: None, project: None, limit: None, offset: None },
+            Request::Archived {
+                query: None,
+                project: None,
+                limit: None,
+                offset: None,
+                families: false,
+                under: None,
+            },
         ];
         for request in &asks {
             let refused = notifications_may(Mode::Notifications, request).unwrap_err();

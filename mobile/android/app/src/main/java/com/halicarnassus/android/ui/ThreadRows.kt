@@ -18,6 +18,8 @@ data class ThreadRow(
     val subthreads: Int = 0,
     val hidden: Int = 0,
     val subthreadsRollup: SubthreadCounts = SubthreadCounts(),
+    /** It started some that are archived, and no fold hides their row. */
+    val archived: Boolean = false,
 ) {
     /** Some of this row's subthreads are folded away. */
     val isFolded: Boolean get() = hidden > 0
@@ -91,11 +93,14 @@ fun threadMatches(thread: ThreadInfo, query: String): Boolean {
  * ancestors they're under.
  *
  * Each returned row records how many [ThreadRow.subthreads] sit under it and
- * how many of them are [ThreadRow.hidden] by its own fold or one above it.
+ * how many of them are [ThreadRow.hidden] by its own fold or one above it. Both
+ * take in the [archived] threads each row started (how many, by its id), which
+ * have no row here.
  */
 fun foldThreadRows(
     rows: List<ThreadRow>,
     expanded: Set<String>,
+    archived: Map<String, Int> = emptyMap(),
     keep: (ThreadInfo) -> Boolean,
 ): List<ThreadRow> {
     val n = rows.size
@@ -118,8 +123,13 @@ fun foldThreadRows(
     val show = BooleanArray(n) { true }
     // The fold that hid each row: always an ancestor of it.
     val hiddenBy = IntArray(n) { Int.MAX_VALUE }
+    // The one that hides what's archived under each row, which is never kept
+    // in sight: its own fold or the first above it.
+    val archivedBy = IntArray(n) { Int.MAX_VALUE }
     for (i in 0 until n) {
-        if (show[i] && rows[i].thread.id !in expanded) {
+        if (rows[i].thread.id in expanded) continue
+        for (k in i until ends[i]) archivedBy[k] = minOf(archivedBy[k], i)
+        if (show[i]) {
             for (k in i + 1 until ends[i]) {
                 val shown = kept[ends[k]] > kept[k]
                 if (!shown && show[k]) {
@@ -130,16 +140,59 @@ fun foldThreadRows(
         }
     }
     val out = ArrayList<ThreadRow>(n)
+    val counts = IntArray(n) { archived[rows[it].thread.id] ?: 0 }
     for (i in 0 until n) {
         if (!show[i]) continue
-        val subthreads = ends[i] - i - 1
+        var subthreads = ends[i] - i - 1
         var hidden = 0
-        for (k in i + 1 until ends[i]) {
+        for (k in i until ends[i]) {
+            subthreads += counts[k]
             if (!show[k] && hiddenBy[k] <= i) hidden++
+            if (archivedBy[k] <= i) hidden += counts[k]
         }
-        out.add(rows[i].copy(subthreads = subthreads, hidden = hidden))
+        val open = counts[i] > 0 && archivedBy[i] == Int.MAX_VALUE
+        out.add(rows[i].copy(subthreads = subthreads, hidden = hidden, archived = open))
     }
     return out
+}
+
+/** A row of the hub's All list: a live thread, or where what's archived [Archived.under] one goes. */
+sealed interface HubLine {
+    data class Live(val row: ThreadRow) : HubLine
+    data class Archived(val under: String, val depth: Int) : HubLine
+}
+
+/** [rows] with the place of each one's archived threads: after everything live that's nested under it. */
+fun hubLines(rows: List<ThreadRow>): List<HubLine> {
+    val out = ArrayList<HubLine>(rows.size)
+    val open = ArrayDeque<ThreadRow>()
+    fun closeTo(depth: Int) {
+        while (open.isNotEmpty() && open.last().depth >= depth) {
+            val above = open.removeLast()
+            out += HubLine.Archived(above.thread.id, above.depth + 1)
+        }
+    }
+    for (row in rows) {
+        closeTo(row.depth)
+        if (row.archived) open += row
+        out += HubLine.Live(row)
+    }
+    closeTo(0)
+    return out
+}
+
+/** Archived [threads], each conversation's top one first, with the others nested under it in the same order. */
+fun archivedTree(threads: List<ThreadInfo>): List<ThreadRow> {
+    val children = childrenByParent(threads)
+    val rows = ArrayList<ThreadRow>(threads.size)
+    val seen = HashSet<String>()
+    fun add(thread: ThreadInfo, depth: Int) {
+        if (!seen.add(thread.id)) return
+        rows += ThreadRow(thread, depth)
+        children[thread.id]?.forEach { add(it, depth + 1) }
+    }
+    threads.forEach { add(it, 0) }
+    return rows
 }
 
 /**
@@ -175,7 +228,8 @@ fun updateExpandedThreads(
  * The Project Hub's thread list: the Mac's order with children indented
  * under parents (collapsed by default unless in [expanded], keeping busy
  * threads visible) when nothing narrows or reorders it, else a flat list of
- * the threads matching [query] in [sort]'s order.
+ * the threads matching [query] in [sort]'s order. [archived]: how many
+ * archived threads each one started, by its id, for the folds' counts.
  */
 fun hubThreadRows(
     project: ProjectInfo,
@@ -191,9 +245,10 @@ fun hubThreadRows(
     query: String,
     sort: ThreadSort,
     expanded: Set<String> = emptySet(),
+    archived: Map<String, Int> = emptyMap(),
 ): List<ThreadRow> {
     if (query.isBlank() && sort == ThreadSort.RECENT) {
-        return foldThreadRows(tree, expanded) { t ->
+        return foldThreadRows(tree, expanded, archived) { t ->
             t.needsInput || t.running
         }
     }
@@ -218,7 +273,7 @@ fun hubThreadRows(
             compareBy<ThreadRow, String>(String.CASE_INSENSITIVE_ORDER) { it.thread.title.orEmpty() }.then(recent),
         )
     }
-    return sorted.map { it.copy(depth = 0) }
+    return foldThreadRows(sorted.map { it.copy(depth = 0) }, expanded, archived) { true }
 }
 
 /** Derive the threads waiting on the user across [projects] from already-computed [rows], newest first. */

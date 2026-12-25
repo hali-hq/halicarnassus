@@ -21,11 +21,11 @@ enum class ThreadsView(val key: String) {
     /** What needs a look, grouped as the Mac's sidebar Now tab groups it. */
     NOW("now"),
     ALL("all"),
-    ARCHIVED("archived"),
     ;
 
     companion object {
-        fun of(key: String?): ThreadsView = entries.firstOrNull { it.key == key } ?: NOW
+        /** `archived` was a view of its own, now the end of All. */
+        fun of(key: String?): ThreadsView = if (key == "archived") ALL else entries.firstOrNull { it.key == key } ?: NOW
     }
 }
 
@@ -52,8 +52,7 @@ data class NowList(
 )
 
 /**
- * [project]'s threads matching [query], grouped for the Now view as the Mac's
- * sidebar groups them: waiting on the user, then asked a question (even with
+ * [project]'s threads, grouped for the Now view as the Mac's sidebar groups them: waiting on the user, then asked a question (even with
  * background work), working (a turn or background work, or a background
  * worker under it working), finished and not seen, and touched since [today]
  * (Unix seconds). The rest only count as [NowList.older].
@@ -66,16 +65,14 @@ data class NowList(
 fun nowRows(
     project: ProjectInfo,
     all: Map<String, ThreadInfo>,
-    query: String,
     today: Long,
     dismissed: (ThreadInfo) -> Boolean = { false },
     showWorkers: Boolean = true,
-): NowList = nowRows(threadRows(project, all), query, today, dismissed, showWorkers)
+): NowList = nowRows(threadRows(project, all), today, dismissed, showWorkers)
 
 /** [nowRows] over an already-computed [tree] (from [threadRows]). */
 fun nowRows(
     tree: List<ThreadRow>,
-    query: String,
     today: Long,
     dismissed: (ThreadInfo) -> Boolean = { false },
     showWorkers: Boolean = true,
@@ -104,13 +101,13 @@ fun nowRows(
         if (works) workersRun += to
         // A waiting one keeps its own row in Needs you too. Unlike the Mac, an idle
         // worker with background work is nested too, on purpose: it still works.
-        if ((works || t.needsInput) && threadMatches(t, query)) live.getOrPut(to) { ArrayList() } += t
+        if (works || t.needsInput) live.getOrPut(to) { ArrayList() } += t
     }
     val groups = NowGroup.entries.associateWith { ArrayList<ThreadRow>() }
     var older = 0
     for (row in tree) {
         val t = row.thread
-        if (t.id in rolled || !threadMatches(t, query)) continue
+        if (t.id in rolled) continue
         if (!showWorkers && t.background && parentThreadId(t) != null && !t.needsInput) continue
         val group = when {
             t.needsInput -> NowGroup.NEEDS_YOU

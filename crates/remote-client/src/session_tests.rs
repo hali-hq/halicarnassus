@@ -2571,7 +2571,9 @@ fn a_role_never_goes_to_a_host_without_roles() {
     let (mut old, effects) = handshake(&mut s, conn, TOKEN, welcome(None));
     assert!(old.read(&effects).is_empty(), "nothing goes to the older host");
     assert_eq!(sent.try_recv().unwrap(), Some(Err(Error::Unconfirmed)));
-    let Some(Err(Error::NotGranted { reason })) = held.try_recv().unwrap() else { panic!("refused") };
+    let Some(Err(Error::NotGranted { reason })) = held.try_recv().unwrap() else {
+        panic!("refused")
+    };
     assert!(reason.contains("Update the app"), "{reason}");
 }
 

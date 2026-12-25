@@ -159,6 +159,8 @@ fn run() -> Result<(), String> {
             project: None,
             limit: None,
             offset: None,
+            families: false,
+            under: None,
         }),
         ["open", thread, rest @ ..] => Some(Request::OpenThread {
             thread: (*thread).into(),

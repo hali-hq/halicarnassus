@@ -243,6 +243,13 @@
 //! copy. Reading an archived transcript never subscribes the connection
 //! to it or marks it seen, and a pending prompt in it reads as denied.
 //!
+//! A client that shows archived threads under the ones that started them
+//! asks for them by conversation ([`Request::Archived`]'s `families`), as
+//! pages of single threads would part them. A conversation is an archived
+//! thread whose parent isn't archived in the same project, with everything
+//! archived under it. An older host answers without
+//! [`Response::Archived`]'s `total`, with a page of single threads.
+//!
 //! # Compatibility
 //!
 //! [`PROTOCOL`] goes up only for changes an older peer would misread. New
@@ -252,11 +259,13 @@
 
 use serde::{Deserialize, Serialize};
 
+mod archive;
 mod rich;
 pub mod secure;
 pub mod term;
 pub mod view;
 
+pub use archive::{ArchivedNode, Families, FamiliesAsked, archived_families};
 pub use rich::{
     DETAIL_CHUNK, DetailChunk, DetailPart, DetailRequest, Feature, ItemMeta, ItemStatus,
     MAX_DETAIL, PREVIEW_LIMIT, SenderInfo, SubStep, SubStepStatus, ToolMeta, TurnEndMeta, preview,
@@ -327,7 +336,14 @@ pub const MAX_ROWS_HELD: usize = 256;
 /// The most lines one [`Request::FileLines`] asks for.
 pub const MAX_FILE_LINES: u32 = 500;
 
-/// The most archived threads one [`Request::Archived`] page holds.
+/// The most archived threads one [`Request::Archived`] page holds, and the
+/// most conversations. A page by conversation (`families`) holds whole ones
+/// only: it ends before one that would take it past this many threads, but
+/// always holds one, so a conversation larger than this comes on a page of
+/// its own, whole. So a page can have fewer conversations than its `limit`
+/// and not be the last ([`Response::Archived`]'s `has_more`): the next
+/// `offset` is this one plus the conversations it has, those of its threads
+/// whose parent isn't on it.
 pub const MAX_ARCHIVED_PAGE: u32 = 200;
 
 /// The "No project" group's [`Project::path`], and so the
@@ -529,6 +545,19 @@ pub enum Request {
         /// Skip this many matches first.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         offset: Option<u32>,
+        /// By conversation (see "Archived threads"): `limit` and `offset`
+        /// count conversations, which come whole (see
+        /// [`MAX_ARCHIVED_PAGE`]), each with its top thread first. A `limit`
+        /// of 0 gets the counts alone. With a `query` (then only the title
+        /// and first message count), a conversation comes with its matches
+        /// and the threads those are under. Only with `project`; ignored
+        /// without it, and by an older host.
+        #[serde(default, skip_serializing_if = "is_false")]
+        families: bool,
+        /// With `families`: only the conversations this live thread of the
+        /// project started.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        under: Option<String>,
     },
     /// The last `last` items of an archived thread (its
     /// [`ThreadSummary::archive_gen`] as listed), read only: no
@@ -1316,6 +1345,16 @@ pub enum Response {
         /// False from an older host, which sends them all.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         has_more: bool,
+        /// How many conversations there are for the request, on every page
+        /// together. Without a query, not those under a live thread (see
+        /// `under`). Only for a request by `families`: none from an older
+        /// host, which ignored that.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        total: Option<u32>,
+        /// The project's live threads with something archived under them,
+        /// for a request by `families` with neither a query nor `under`.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        under: Vec<ArchivedUnder>,
     },
     Transcript(Transcript),
     /// [`Request::ArchiveThread`] went through. `archived`: it's in the
@@ -1560,6 +1599,16 @@ pub struct Account {
     /// all of its provider's.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub models: Vec<String>,
+}
+
+/// What's archived under one live thread ([`Response::Archived`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArchivedUnder {
+    /// The live thread's id.
+    pub thread: String,
+    pub conversations: u32,
+    /// All the threads in those conversations.
+    pub threads: u32,
 }
 
 /// A stretch of a transcript, oldest first.

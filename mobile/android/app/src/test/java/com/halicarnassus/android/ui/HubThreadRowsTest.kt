@@ -182,6 +182,73 @@ class HubThreadRowsTest {
         assertEquals(listOf(Triple("a21", 0, 0), Triple("a22", 0, 0)), summary(searched))
     }
 
+    private fun lines(rows: List<ThreadRow>) = hubLines(rows).map {
+        when (it) {
+            is HubLine.Live -> it.row.thread.id
+            is HubLine.Archived -> "archived under ${it.under} at ${it.depth}"
+        }
+    }
+
+    @Test
+    fun archivedThreadsCountInThePillsAndComeAfterTheLiveOnes() {
+        val threads = listOf(
+            thread("top", "Coordinator", 50),
+            thread("kid", "Builder", 40, parent = "top"),
+            thread("solo", "Alone", 10),
+        ).associateBy { it.id }
+        val proj = project("/p", "top", "kid", "solo")
+        val tree = threadRows(proj, threads)
+        val archived = mapOf("top" to 3, "kid" to 2, "solo" to 1)
+        fun rows(vararg expanded: String, sort: ThreadSort = ThreadSort.RECENT) =
+            hubThreadRows(tree, "", sort, expanded.toSet(), archived)
+        fun pills(rows: List<ThreadRow>) = rows.map { Triple(it.thread.id, it.subthreads, it.hidden) }
+
+        // Folded: each pill has everything under its row, live and archived.
+        assertEquals(listOf(Triple("top", 6, 6), Triple("solo", 1, 1)), pills(rows()))
+        assertEquals(listOf("top", "solo"), lines(rows()))
+        // Unfolded: its archived row after its live subthread, whose own fold (and pill) keeps its two.
+        assertEquals(listOf(Triple("top", 6, 0), Triple("kid", 2, 2), Triple("solo", 1, 1)), pills(rows("top")))
+        assertEquals(listOf("top", "kid", "archived under top at 1", "solo"), lines(rows("top")))
+        assertEquals(
+            listOf("top", "kid", "archived under kid at 2", "archived under top at 1", "solo", "archived under solo at 1"),
+            lines(rows("top", "kid", "solo")),
+        )
+        // Sorted another way the list is flat, and each has its own.
+        assertEquals(
+            listOf("solo", "kid", "top", "archived under top at 1"),
+            lines(rows("top", sort = ThreadSort.NAME)),
+        )
+    }
+
+    @Test
+    fun aBusySubthreadShowsUnderAFoldThatHidesTheArchivedOnes() {
+        val threads = listOf(
+            thread("top", "Coordinator", 50),
+            thread("kid", "Builder", 40, parent = "top", running = true),
+        ).associateBy { it.id }
+        val tree = threadRows(project("/p", "top", "kid"), threads)
+        val rows = hubThreadRows(tree, "", ThreadSort.RECENT, emptySet(), mapOf("top" to 3))
+        assertEquals(listOf("top", "kid"), lines(rows))
+        assertEquals(3, rows[0].hidden)
+    }
+
+    @Test
+    fun archivedThreadsNestUnderTheirTopsInTheOrderSent() {
+        fun tree(vararg threads: ThreadInfo) = archivedTree(threads.toList()).map { it.thread.id to it.depth }
+        assertEquals(
+            listOf("a" to 0, "a1" to 1, "a11" to 2, "a2" to 1, "b" to 0),
+            tree(
+                thread("a", "A", 1, parent = "live"), thread("a1", "A1", 9, parent = "a"), thread("a2", "A2", 3, parent = "a"),
+                thread("a11", "A11", 7, parent = "a1"), thread("b", "B", 99),
+            ),
+        )
+        // Parents in a ring show once each, as one conversation.
+        assertEquals(
+            listOf("x" to 0, "y" to 1, "self" to 0),
+            tree(thread("x", "X", 1, parent = "y"), thread("y", "Y", 1, parent = "x"), thread("self", "S", 1, parent = "self")),
+        )
+    }
+
     @Test
     fun expandingAThreadAlsoExpandsItsAncestorsAndPrunesGoneThreads() {
         val treeThreads = listOf(

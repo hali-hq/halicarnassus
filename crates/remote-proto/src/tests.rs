@@ -2658,7 +2658,14 @@ fn the_archive_is_asked_for_and_older_peers_read_it_as_before() {
         serde_json::from_value(json!({"request": "archived", "query": "x"})).unwrap();
     assert_eq!(
         legacy,
-        Request::Archived { query: Some("x".into()), project: None, limit: None, offset: None }
+        Request::Archived {
+            query: Some("x".into()),
+            project: None,
+            limit: None,
+            offset: None,
+            families: false,
+            under: None,
+        }
     );
     assert_eq!(round_trip(&legacy), json!({"request": "archived", "query": "x"}));
     let paged = Request::Archived {
@@ -2666,6 +2673,8 @@ fn the_archive_is_asked_for_and_older_peers_read_it_as_before() {
         project: Some("/p".into()),
         limit: Some(50),
         offset: Some(100),
+        families: false,
+        under: None,
     };
     assert_eq!(
         round_trip(&paged),
@@ -2674,9 +2683,36 @@ fn the_archive_is_asked_for_and_older_peers_read_it_as_before() {
     // An older host's reply: no `has_more`.
     let reply: Response =
         serde_json::from_value(json!({"response": "archived", "threads": []})).unwrap();
-    assert_eq!(reply, Response::Archived { threads: vec![], has_more: false });
-    let more = Response::Archived { threads: vec![], has_more: true };
-    assert_eq!(round_trip(&more)["has_more"], true);
+    let page =
+        |has_more| Response::Archived { threads: vec![], has_more, total: None, under: vec![] };
+    assert_eq!(reply, page(false));
+    assert_eq!(round_trip(&page(true))["has_more"], true);
+
+    // By conversation: an older host reads it as a page of single threads,
+    // and its reply says so by having no total.
+    let families = Request::Archived {
+        query: None,
+        project: Some("/p".into()),
+        limit: Some(0),
+        offset: None,
+        families: true,
+        under: Some("t".into()),
+    };
+    assert_eq!(
+        round_trip(&families),
+        json!({
+            "request": "archived", "project": "/p", "limit": 0, "families": true, "under": "t"
+        })
+    );
+    let counted = Response::Archived {
+        threads: vec![],
+        has_more: true,
+        total: Some(3),
+        under: vec![ArchivedUnder { thread: "t".into(), conversations: 1, threads: 2 }],
+    };
+    let wire = round_trip(&counted);
+    assert_eq!(wire["total"], 3);
+    assert_eq!(wire["under"], json!([{"thread": "t", "conversations": 1, "threads": 2}]));
 
     // An archived summary carries its generation; a live one reads as before.
     let archived = ThreadSummary { archived_at: Some(10), archive_gen: Some(7), ..plain_summary() };

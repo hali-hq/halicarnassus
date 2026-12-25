@@ -979,7 +979,7 @@ fun ThreadScreen(
     }
 }
 
-private const val MAX_PHOTOS = 6
+internal const val MAX_PHOTOS = 6
 
 /** How many steps [revealTop] takes at most to bring a row into view. */
 private const val MAX_REVEAL_STEPS = 20
@@ -1026,24 +1026,26 @@ private fun Working() {
  * a neutral circular Stop while running, and the sand circular arrow-up Send.
  */
 @Composable
-private fun Composer(
+internal fun Composer(
     machine: Machine,
     draft: TextFieldState,
     attachments: Attachments,
     running: Boolean,
     onAttach: () -> Unit,
     onSend: () -> Unit,
-    onStop: () -> Unit,
-    pending: List<PendingSend>,
-    heldOps: Map<String, Boolean>,
-    offline: Boolean,
-    onCancel: (PendingSend) -> Unit,
-    onUnqueue: (Long) -> Unit,
-    warning: String?,
+    /** `null` while it isn't known, and for an archived one: no model or context to show. */
     thread: ThreadInfo?,
-    onModel: () -> Unit,
-    onContext: () -> Unit,
     modifier: Modifier = Modifier,
+    project: String? = thread?.project,
+    onStop: () -> Unit = {},
+    pending: List<PendingSend> = emptyList(),
+    heldOps: Map<String, Boolean> = emptyMap(),
+    offline: Boolean = false,
+    onCancel: (PendingSend) -> Unit = {},
+    onUnqueue: (Long) -> Unit = {},
+    warning: String? = null,
+    onModel: () -> Unit = {},
+    onContext: () -> Unit = {},
     /** Cards above the composer's own (secret requests): they scroll when there's no room. */
     above: (@Composable () -> Unit)? = null,
 ) {
@@ -1129,7 +1131,7 @@ private fun Composer(
                 }
                 val placeholder = stringResource(if (running) R.string.composer_steer else R.string.composer_message)
                 val editor = remember(draft) { MentionEditor(draft) }
-                editor.MessageField(machine, thread?.project, placeholder, interactionSource)
+                editor.MessageField(machine, project, placeholder, interactionSource)
                 Row(
                     Modifier
                         .fillMaxWidth()

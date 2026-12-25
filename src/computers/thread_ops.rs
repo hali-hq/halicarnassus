@@ -178,6 +178,8 @@ pub(super) fn fetch_archive(server: &str, cx: &mut App) {
         project: None,
         limit: Some(proto::MAX_ARCHIVED_PAGE),
         offset: None,
+        families: false,
+        under: None,
     };
     let key = server.to_owned();
     ask(

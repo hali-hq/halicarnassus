@@ -13,7 +13,7 @@ use hal_remote_proto::{self as proto, Mode, Request, Response};
 use super::super::test_resources::{TempProject, TestPairing};
 use super::super::{Conn, Remote, devices, flush, rich, server};
 use crate::app_state::{self, AppState};
-use crate::thread::{ItemKind, PermissionState, Thread, ToolCall, ToolOutput};
+use crate::thread::{ItemKind, PermissionState, Thread, ThreadParent, ToolCall, ToolOutput};
 
 /// Connection 1 and 3 asked for the archive, 2 didn't; all on paired
 /// devices. 1 asked for thread actions too (`thread_op_tests`).
@@ -128,9 +128,12 @@ impl Setup {
         limit: Option<u32>,
         offset: Option<u32>,
     ) -> (Vec<proto::ThreadSummary>, bool) {
-        let request = Request::Archived { query: None, project, limit, offset };
+        let request =
+            Request::Archived { query: None, project, limit, offset, families: false, under: None };
         match self.ask(1, request).unwrap() {
-            Response::Archived { threads, has_more } => (threads, has_more),
+            Response::Archived { threads, has_more, total: None, under } if under.is_empty() => {
+                (threads, has_more)
+            }
             other => panic!("{other:?}"),
         }
     }
@@ -455,6 +458,113 @@ fn the_list_pages_and_scopes_to_a_project() {
     let (all, more) = s.list(None, None, None);
     assert_eq!((all.len(), more), (6, false));
     let legacy = serde_json::from_str::<Request>(r#"{"request":"archived"}"#).unwrap();
-    let Ok(Response::Archived { threads, has_more: false }) = s.ask(1, legacy) else { panic!() };
+    let Ok(Response::Archived { threads, has_more: false, total: None, .. }) = s.ask(1, legacy)
+    else {
+        panic!()
+    };
     assert_eq!(threads.len(), 6);
+}
+
+/// Asks by conversation as connection 1 does, in the test's project.
+fn families(
+    s: &Setup,
+    query: Option<&str>,
+    under: Option<&str>,
+    (limit, offset): (Option<u32>, Option<u32>),
+) -> (Vec<String>, bool, u32, Vec<proto::ArchivedUnder>) {
+    let request = Request::Archived {
+        query: query.map(str::to_owned),
+        project: Some(s.project.0.display().to_string()),
+        limit,
+        offset,
+        families: true,
+        under: under.map(str::to_owned),
+    };
+    match s.ask(1, request).unwrap() {
+        Response::Archived { threads, has_more, total: Some(total), under } => {
+            (threads.into_iter().map(|t| t.id).collect(), has_more, total, under)
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A thread with a note, started by `parent`.
+fn started_by(s: &Setup, parent: &str) -> String {
+    let (id, thread) = s.thread(1);
+    s.app.update(|cx| {
+        thread.update(cx, |t, _| t.parent = Some(ThreadParent::Thread(parent.to_owned())));
+    });
+    id
+}
+
+#[test]
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "the harness keeps its guard for the whole test"
+)]
+fn conversations_come_whole_with_counts_that_follow_the_archive() {
+    let s = Setup::new();
+    let (coordinator, _) = s.thread(1);
+    let worker = started_by(&s, &coordinator);
+    let helper = started_by(&s, &worker);
+    let (top, _) = s.thread(1);
+    let child = started_by(&s, &top);
+    let (alone, _) = s.thread(1);
+    let mut generations = HashMap::new();
+    for id in [&alone, &top, &child, &worker, &helper] {
+        generations.insert(id.clone(), s.archive(id, false).unwrap().1.unwrap());
+    }
+    let below = |conversations, threads| {
+        vec![proto::ArchivedUnder { thread: coordinator.clone(), conversations, threads }]
+    };
+
+    // The counts alone, as a phone asks first.
+    let counts = families(&s, None, None, (Some(0), None));
+    assert_eq!(counts, (vec![], true, 2, below(1, 2)));
+    // One conversation a page, whole though its threads were archived apart.
+    let (page, more, ..) = families(&s, None, None, (Some(1), None));
+    assert_eq!((page, more), (vec![top.clone(), child], true));
+    let (page, more, ..) = families(&s, None, None, (Some(1), Some(1)));
+    assert_eq!((page, more), (vec![alone], false));
+    let (page, _, total, under) = families(&s, None, Some(&coordinator), (None, None));
+    assert_eq!((page, total, under), (vec![worker.clone(), helper.clone()], 1, vec![]));
+
+    // The one that started them restored: they're under it, live, now.
+    let restore = Request::UnarchiveThread { thread: top.clone(), archive_gen: generations[&top] };
+    assert_eq!(s.ask(1, restore), Ok(Response::Done));
+    let (_, _, total, under) = families(&s, None, None, (Some(0), None));
+    assert_eq!((total, under.len()), (1, 2));
+    // The coordinator archived too: one conversation with all it started.
+    s.archive(&coordinator, false).unwrap();
+    let (page, _, total, _) = families(&s, None, None, (Some(1), None));
+    assert_eq!((page, total), (vec![coordinator.clone(), helper, worker], 2));
+}
+
+#[test]
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "the harness keeps its guard for the whole test"
+)]
+fn a_search_by_conversation_goes_by_title_and_first_message() {
+    let s = Setup::new();
+    let (live, _) = s.thread(1);
+    let worker = started_by(&s, &live);
+    let (top, _) = s.thread(1);
+    let child = started_by(&s, &top);
+    let sibling = started_by(&s, &top);
+    s.app.update(|cx| {
+        for (id, title) in [(&worker, "Retry queue"), (&child, "Retry spans")] {
+            let thread = s.state.read(cx).thread(id, cx).unwrap();
+            thread.update(cx, |t, _| t.title = Some(title.into()));
+        }
+    });
+    for id in [&worker, &top, &child, &sibling] {
+        s.archive(id, false).unwrap();
+    }
+    let (found, _, total, under) = families(&s, Some("retry"), None, (None, None));
+    assert_eq!((found, total), (vec![top, child, worker], 2));
+    assert!(under.is_empty());
+    // The folder is in every thread's path: no word to find them by.
+    let folder = s.project.0.file_name().unwrap().to_string_lossy().into_owned();
+    assert_eq!(families(&s, Some(&folder), None, (None, None)).2, 0);
 }

@@ -641,14 +641,20 @@ pub fn archived(entry: &ArchivedEntry) -> proto::ThreadSummary {
 /// Whether an archived thread matches every word of `query` (its title,
 /// first message or project).
 pub fn archived_matches(entry: &ArchivedEntry, query: &str) -> bool {
-    let haystack = format!(
-        "{} {} {}",
-        entry.title.as_deref().unwrap_or_default(),
-        entry.preview,
-        entry.project.display()
-    )
-    .to_lowercase();
-    query.split_whitespace().all(|word| haystack.contains(&word.to_lowercase()))
+    let title = entry.title.as_deref().unwrap_or_default();
+    has_words(&format!("{title} {} {}", entry.preview, entry.project.display()), query)
+}
+
+/// Whether an archived thread's title or first message has every word of
+/// `query`: a search within its project, whose folder would match them all.
+pub fn archived_says(entry: &ArchivedEntry, query: &str) -> bool {
+    let title = entry.title.as_deref().unwrap_or_default();
+    has_words(&format!("{title} {}", entry.preview), query)
+}
+
+fn has_words(text: &str, query: &str) -> bool {
+    let text = text.to_lowercase();
+    query.split_whitespace().all(|word| text.contains(&word.to_lowercase()))
 }
 
 /// A transcript item, at `ix`.

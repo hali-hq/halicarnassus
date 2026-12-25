@@ -109,7 +109,9 @@ import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.collapse
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.expand
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
@@ -125,6 +127,8 @@ import com.halicarnassus.android.data.ARCHIVED_SEARCH_DEBOUNCE_MS
 import com.halicarnassus.android.data.ArchiveAttempt
 import com.halicarnassus.android.data.ArchivedList
 import com.halicarnassus.android.data.Machine
+import com.halicarnassus.android.data.PROJECT_ARCHIVE
+import com.halicarnassus.android.data.ProjectArchive
 import com.halicarnassus.core.ClientException
 import com.halicarnassus.core.ConnectionState
 import com.halicarnassus.core.PanelScope
@@ -197,7 +201,7 @@ fun ProjectHubScreen(
     visible: Boolean = true,
     /** Show shared Mac notices here (false when a side-by-side conversation already shows them). */
     showNotices: Boolean = true,
-    /** Open an archived thread read only (from the Threads tab's Archived view). */
+    /** Open an archived thread read only (from the Threads tab). */
     onOpenArchived: (ThreadInfo) -> Unit = {},
     /** A thread went to the archive (or was dropped) from this hub. */
     onThreadArchived: (String) -> Unit = {},
@@ -318,12 +322,11 @@ fun ProjectHubScreen(
             }
         }
     }
-    // The archive: the Threads tab's Archived view, and archiving from a row.
+    // The archive: the end of the Threads tab's All view, and archiving from a row.
     val supportsArchive by machine.supportsArchive.collectAsStateWithLifecycle()
     val selectView: (ThreadsView) -> Unit = { tabPrefs.setView(machine.hostId, project, it) }
-    val showArchived = threadsView == ThreadsView.ARCHIVED && supportsArchive
     val isDismissed = rememberIsDismissed(machine.hostId)
-    val archivedList = remember(machine, project, scope) { ArchivedList(machine, project, scope) }
+    val projectArchive = remember(machine, project, scope) { ProjectArchive(machine, project, scope) }
     var liveActionsFor by rememberSaveable { mutableStateOf<String?>(null) }
     var archivedActionsFor by remember { mutableStateOf<ThreadInfo?>(null) }
     var confirmDeleteFor by remember { mutableStateOf<ThreadInfo?>(null) }
@@ -363,7 +366,7 @@ fun ProjectHubScreen(
             scope.launch {
                 try {
                     machine.unarchiveThread(thread.id, gen)
-                    archivedList.remove(thread.id)
+                    projectArchive.remove(thread.id)
                     snackbar.currentSnackbarData?.dismiss()
                     snackbar.showSnackbar(restoredLabel)
                 } catch (e: ClientException) {
@@ -377,7 +380,7 @@ fun ProjectHubScreen(
             scope.launch {
                 try {
                     machine.deleteArchivedThread(thread.id, gen)
-                    archivedList.remove(thread.id)
+                    projectArchive.remove(thread.id)
                     snackbar.currentSnackbarData?.dismiss()
                     snackbar.showSnackbar(deletedLabel)
                 } catch (e: ClientException) {
@@ -387,11 +390,10 @@ fun ProjectHubScreen(
         }
     }
     val openArchived by rememberUpdatedState(onOpenArchived)
-    val archiveView = remember(supportsArchive, showArchived, archivedList, machine) {
+    val archiveView = remember(supportsArchive, projectArchive, machine) {
         if (supportsArchive) {
             ArchiveView(
-                showArchived = showArchived,
-                list = archivedList,
+                state = projectArchive,
                 revision = machine.archiveRevision,
                 onOpen = { openArchived(it) },
                 onActions = { archivedActionsFor = it },
@@ -512,6 +514,7 @@ fun ProjectHubScreen(
                                     expandedThreads = expandedThreads,
                                     onToggleExpand = onToggleExpand,
                                     listState = listState,
+                                    underBanner = connectionProblem(connection) != null,
                                     bottomRoom = if (barVisible) ThreadsBottomRoomWithBar else ThreadsBottomRoom,
                                     onOpenSort = {
                                         HalHaptics.click(view)
@@ -576,8 +579,7 @@ fun ProjectHubScreen(
                             horizontalAlignment = Alignment.End,
                         ) {
                             HalSnackbarHost(snackbar, Modifier.fillMaxWidth())
-                            // The Archived view starts nothing: no New thread over it.
-                            if (selectedPanel == null && projectInfo != null && !showArchived) {
+                            if (selectedPanel == null && projectInfo != null) {
                                 NewThreadButton(
                                     expanded = newThreadExpanded,
                                     onClick = {
@@ -794,6 +796,8 @@ private fun ThreadsTab(
     expandedThreads: Set<String>,
     onToggleExpand: (String, Boolean) -> Unit,
     listState: LazyListState,
+    /** Whether the connection banner lies over the top of the list. */
+    underBanner: Boolean,
     bottomRoom: Dp,
     onOpenSort: () -> Unit,
     onOpenThread: (String) -> Unit,
@@ -814,26 +818,29 @@ private fun ThreadsTab(
     val colors = HalTheme.colors
     val search = rememberTextFieldState()
     val query = search.text.toString()
-    val showArchived = archive?.showArchived == true
-    if (archive != null && showArchived) {
-        // Read as the user types (once they pause), and again whenever the archive changes.
-        val list = archive.list
-        LaunchedEffect(list) {
-            var first = true
+    val searching = query.isNotBlank()
+    if (archive != null) {
+        val state = archive.state
+        LaunchedEffect(state) { archive.revision.collect { state.refresh() } }
+        LaunchedEffect(state) {
+            // Read as the user types (once they pause), and again whenever the archive changes.
             combine(snapshotFlow { search.text.toString().trim() }, archive.revision) { q, _ -> q }
                 .collectLatest { q ->
-                    if (!first && q != list.query) delay(ARCHIVED_SEARCH_DEBOUNCE_MS)
-                    first = false
-                    list.load(q)
+                    if (q.isEmpty()) return@collectLatest
+                    if (q != state.found.query) delay(ARCHIVED_SEARCH_DEBOUNCE_MS)
+                    state.found.load(q)
                 }
         }
     }
-    val now = view == ThreadsView.NOW
-    val rows = remember(allRows, query, sort, now, expandedThreads) {
-        if (now) emptyList() else hubThreadRows(allRows, query, sort, expandedThreads)
+    // A search covers all of the project's threads, from either view.
+    val now = view == ThreadsView.NOW && !searching
+    val under = archive?.state?.under.orEmpty()
+    val lines = remember(allRows, query, sort, now, expandedThreads, under) {
+        val counts = if (searching) emptyMap() else under.mapValues { it.value.threads.toInt() }
+        if (now) emptyList() else hubLines(hubThreadRows(allRows, query, sort, expandedThreads, counts))
     }
-    val nowList = remember(allRows, query, now, isDismissed, showWorkers) {
-        if (now) nowRows(allRows, query, startOfToday(), isDismissed, showWorkers) else null
+    val nowList = remember(allRows, now, isDismissed, showWorkers) {
+        if (now) nowRows(allRows, startOfToday(), isDismissed, showWorkers) else null
     }
     val drafts = remember(newThreadDrafts, query) { hubDraftRows(newThreadDrafts, query) }
     // Under the navigation bar, or the keyboard while searching, whichever is taller.
@@ -844,23 +851,20 @@ private fun ThreadsTab(
         contentPadding = PaddingValues(bottom = navBottom + bottomRoom),
     ) {
         item(key = "view", contentType = "view") {
-            ThreadsViewSwitch(
-                view = if (showArchived) ThreadsView.ARCHIVED else if (now) ThreadsView.NOW else ThreadsView.ALL,
-                archive = archive != null,
-                onSelect = onSelectView,
-                modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 12.dp),
-            )
+            // Gone in a search, unless the banner would then cover the search field. Never quite
+            // empty: the list keeps its place by its first item, so the switch comes back in view.
+            if (searching && !underBanner) {
+                Spacer(Modifier.size(1.dp))
+            } else {
+                ThreadsViewSwitch(view, onSelectView, Modifier.padding(start = 16.dp, end = 16.dp, top = 12.dp))
+            }
         }
         item(key = "search", contentType = "search") {
             SearchField(
                 state = search,
-                placeholder = stringResource(if (showArchived) R.string.hub_search_archived else R.string.hub_search_threads),
+                placeholder = stringResource(R.string.hub_search_threads),
                 modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 10.dp, bottom = if (now) 4.dp else 0.dp),
             )
-        }
-        if (archive != null && showArchived) {
-            archivedItems(archive, query)
-            return@LazyColumn
         }
         if (nowList != null) {
             // Unsent new threads first, as in All.
@@ -878,11 +882,7 @@ private fun ThreadsTab(
                 item(key = "empty", contentType = "empty") {
                     Text(
                         stringResource(
-                            when {
-                                allRows.isEmpty() -> R.string.threads_empty
-                                query.isNotBlank() -> R.string.hub_no_matches
-                                else -> R.string.hub_now_empty
-                            },
+                            if (allRows.isEmpty()) R.string.threads_empty else R.string.hub_now_empty,
                         ),
                         style = MaterialTheme.typography.bodyMedium,
                         color = colors.textFaint,
@@ -922,21 +922,43 @@ private fun ThreadsTab(
             HubDraftRow(draft, onOpen = { onOpenDraft(draft.id) }, onDiscard = { onDiscardDraft(draft.id) })
             HorizontalDivider(color = colors.border)
         }
-        items(rows, key = { it.thread.id }, contentType = { "thread" }) { row ->
-            HubThreadRow(
-                row = row,
-                draft = threadDrafts[row.thread.id],
-                selected = row.thread.id == activeThreadId,
-                asked = isAsked(row.thread, isDismissed),
-                onToggleFold = { onToggleExpand(row.thread.id, row.isFolded) },
-                onLongPress = archive?.let { a -> { a.onLiveActions(row.thread.id) } },
-            ) { onOpenThread(row.thread.id) }
-            HorizontalDivider(color = colors.border)
+        for (line in lines) {
+            if (line is HubLine.Archived) {
+                archivedFold(archive ?: continue, line.under, under[line.under]?.conversations?.toInt(), line.depth)
+                continue
+            }
+            val row = (line as HubLine.Live).row
+            item(key = row.thread.id, contentType = "thread") {
+                HubThreadRow(
+                    row = row,
+                    draft = threadDrafts[row.thread.id],
+                    selected = row.thread.id == activeThreadId,
+                    asked = isAsked(row.thread, isDismissed),
+                    onToggleFold = { onToggleExpand(row.thread.id, row.isFolded) },
+                    onLongPress = archive?.let { a -> { a.onLiveActions(row.thread.id) } },
+                ) { onOpenThread(row.thread.id) }
+                HorizontalDivider(color = colors.border)
+            }
         }
-        if (rows.isEmpty() && drafts.isEmpty()) {
+        val found = archive?.state?.found?.takeIf { searching }
+        if (archive != null && found != null) {
+            // What an older query found is out of date while this one waits.
+            val pending = found.error == null && (!found.loaded || found.query != query.trim())
+            if (found.rows.isNotEmpty() || found.error != null) {
+                item(key = "archived-label", contentType = "archived-label") { ArchivedLabel() }
+            }
+            if (found.rows.isNotEmpty() || found.error != null || pending) {
+                val liveTitles = allRows.associate { it.thread.id to it.thread.title }
+                archivedItems(archive, found, "found", found.rows, 0, liveTitles)
+                return@LazyColumn
+            }
+        } else if (archive != null && archive.state.any) {
+            archivedFold(archive, PROJECT_ARCHIVE, archive.state.total, 0)
+        }
+        if (lines.isEmpty() && drafts.isEmpty() && (searching || archive?.state?.any != true)) {
             item(key = "empty", contentType = "empty") {
                 Text(
-                    stringResource(if (allRows.isEmpty()) R.string.threads_empty else R.string.hub_no_matches),
+                    stringResource(if (searching) R.string.hub_no_matches else R.string.threads_empty),
                     style = MaterialTheme.typography.bodyMedium,
                     color = colors.textFaint,
                     modifier = Modifier.padding(horizontal = 20.dp, vertical = 24.dp),
@@ -1573,10 +1595,9 @@ private fun SortSheet(sort: ThreadSort, onSelect: (ThreadSort) -> Unit, onDismis
 // ---------------------------------------------------------------------------
 // Archived threads
 
-/** The Threads tab's archive: what the Archived view needs. */
+/** The Threads tab's archive, when the Mac keeps one. */
 private class ArchiveView(
-    val showArchived: Boolean,
-    val list: ArchivedList,
+    val state: ProjectArchive,
     /** Moves when the Mac's archive changed (or the phone reconnected). */
     val revision: StateFlow<Long>,
     val onOpen: (ThreadInfo) -> Unit,
@@ -1585,41 +1606,103 @@ private class ArchiveView(
     val onLiveActions: (String) -> Unit,
 )
 
-/** The Archived view's rows: the list, or why there's none, then more as it scrolls. */
-private fun LazyListScope.archivedItems(archive: ArchiveView, query: String) {
-    val list = archive.list
-    item(key = "archived-top", contentType = "divider") {
-        HorizontalDivider(color = HalTheme.colors.border, modifier = Modifier.padding(top = 12.dp))
+/** The "N archived" row [key] ([PROJECT_ARCHIVE], or a live thread's id), and what it unfolds. */
+private fun LazyListScope.archivedFold(archive: ArchiveView, key: String, count: Int?, depth: Int) {
+    val open = key in archive.state.open
+    item(key = "archived-fold:$key", contentType = "archived-fold") {
+        ArchivedFoldRow(count, open, depth) { archive.state.toggle(key) }
+        HorizontalDivider(color = HalTheme.colors.border)
     }
-    items(list.threads, key = { "archived:${it.id}" }, contentType = { "archived" }) { thread ->
-        ArchivedThreadRow(thread, onOpen = { archive.onOpen(thread) }, onActions = { archive.onActions(thread) })
+    if (!open) return
+    val list = archive.state.list(key)
+    archivedItems(archive, list, key, foldThreadRows(list.rows, archive.state.unfolded) { false }, depth)
+}
+
+/**
+ * Archived threads ([rows] of [list]), or why there are none, then more as it
+ * scrolls. [liveTitles]: in a search, the live threads some are under.
+ */
+private fun LazyListScope.archivedItems(
+    archive: ArchiveView,
+    list: ArchivedList,
+    key: String,
+    rows: List<ThreadRow>,
+    depth: Int,
+    liveTitles: Map<String, String?> = emptyMap(),
+) {
+    items(rows, key = { "archived:$key:${it.thread.id}" }, contentType = { "archived" }) { row ->
+        val thread = row.thread
+        ArchivedThreadRow(
+            row.copy(depth = row.depth + depth),
+            under = thread.parent?.takeIf { it in liveTitles }?.let { liveTitles[it] ?: stringResource(R.string.untitled_thread) },
+            onOpen = { archive.onOpen(thread) },
+            onActions = { archive.onActions(thread) },
+            onToggleFold = { archive.state.toggleThread(thread.id) },
+        )
         HorizontalDivider(color = HalTheme.colors.border)
     }
     when {
         // A page or a refresh failed under what shows: say so, and try that again.
-        list.error != null -> item(key = "archived-error", contentType = "empty") {
-            ArchivedRetry(list.error.orEmpty(), list::retry, Modifier.padding(horizontal = 20.dp, vertical = 24.dp))
+        list.error != null -> item(key = "archived-error:$key", contentType = "empty") {
+            ArchivedRetry(
+                list.error.orEmpty(),
+                list::retry,
+                Modifier.padding(start = (16 + depth * 18).dp, end = 16.dp, top = 12.dp, bottom = 12.dp),
+            )
+            HorizontalDivider(color = HalTheme.colors.border)
         }
-        list.threads.isNotEmpty() && list.hasMore -> item(key = "archived-more", contentType = "more") {
-            // Shown means scrolled down to it: read the next page.
-            LaunchedEffect(list.threads.size) { list.loadMore() }
+        list.hasMore || !list.loaded -> item(key = "archived-more:$key", contentType = "more") {
+            // Shown means scrolled down to it: read the next page (again, once a refresh that dropped it is in).
+            LaunchedEffect(list.next, list.loading) { list.loadMore() }
             Box(Modifier.fillMaxWidth().padding(16.dp), contentAlignment = Alignment.Center) {
                 PulsingDot(size = 8.dp)
             }
         }
-        list.threads.isNotEmpty() -> {}
-        !list.loaded || list.loading -> item(key = "archived-loading", contentType = "empty") {
-            Box(Modifier.fillMaxWidth().padding(24.dp), contentAlignment = Alignment.Center) { PulsingDot(size = 10.dp) }
-        }
-        else -> item(key = "archived-empty", contentType = "empty") {
-            Text(
-                stringResource(if (query.isBlank()) R.string.archived_empty else R.string.archived_no_matches),
-                style = MaterialTheme.typography.bodyMedium,
-                color = HalTheme.colors.textFaint,
-                modifier = Modifier.padding(horizontal = 20.dp, vertical = 24.dp),
-            )
-        }
     }
+}
+
+/** "N archived" (no number from an older Mac): unfolds what's archived in place. */
+@Composable
+private fun ArchivedFoldRow(count: Int?, open: Boolean, depth: Int, onToggle: () -> Unit) {
+    val colors = HalTheme.colors
+    val view = LocalView.current
+    val toggle = {
+        HalHaptics.click(view)
+        onToggle()
+    }
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clickable(role = Role.Button, onClick = toggle)
+            .semantics { if (open) collapse { toggle(); true } else expand { toggle(); true } }
+            .heightIn(min = 56.dp)
+            .padding(start = (16 + depth * 18).dp, end = 16.dp, top = 12.dp, bottom = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Icon(
+            if (open) Icons.Outlined.KeyboardArrowDown else Icons.AutoMirrored.Outlined.KeyboardArrowRight,
+            contentDescription = null,
+            tint = colors.textMuted,
+            modifier = Modifier.size(18.dp),
+        )
+        Text(
+            if (count == null) stringResource(R.string.hub_archived) else stringResource(R.string.hub_archived_count, count),
+            style = MaterialTheme.typography.bodyMedium,
+            color = colors.textMuted,
+        )
+    }
+}
+
+/** Over what a search found in the archive. */
+@Composable
+private fun ArchivedLabel() {
+    Text(
+        stringResource(R.string.hub_archived),
+        style = MaterialTheme.typography.bodyMedium,
+        color = HalTheme.colors.textFaint,
+        modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 18.dp, bottom = 6.dp).semantics { heading() },
+    )
 }
 
 /** The archived list couldn't be read: why, and Retry. */
@@ -1641,22 +1724,17 @@ private fun ArchivedRetry(why: String, onRetry: () -> Unit, modifier: Modifier =
     }
 }
 
-/** Now / All / Archived (when the Mac keeps an archive): which of the project's threads the tab lists. */
+/** Now / All: which of the project's threads the tab lists. */
 @Composable
 private fun ThreadsViewSwitch(
     view: ThreadsView,
-    archive: Boolean,
     onSelect: (ThreadsView) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val colors = HalTheme.colors
     val haptics = LocalView.current
     val shape = HalTheme.shapes.control
-    val options = buildList {
-        add(ThreadsView.NOW to R.string.hub_threads_now)
-        add(ThreadsView.ALL to R.string.hub_threads_all)
-        if (archive) add(ThreadsView.ARCHIVED to R.string.hub_threads_archived)
-    }
+    val options = listOf(ThreadsView.NOW to R.string.hub_threads_now, ThreadsView.ALL to R.string.hub_threads_all)
     Row(
         modifier
             .fillMaxWidth()
@@ -1866,18 +1944,25 @@ private fun NowOlderRow(count: Int, onShowAll: () -> Unit) {
 }
 
 /**
- * An archived thread: its title and when it was archived. A tap opens it read
- * only; the ⋯ button (or a long press) offers Restore and Delete.
+ * An archived thread: its title and when it was archived, with the fold of
+ * those under it. A tap opens it; a long press offers Restore and Delete.
+ * [under]: the live thread it's archived under, where that isn't the row above.
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun ArchivedThreadRow(thread: ThreadInfo, onOpen: () -> Unit, onActions: () -> Unit) {
+private fun ArchivedThreadRow(
+    row: ThreadRow,
+    under: String?,
+    onOpen: () -> Unit,
+    onActions: () -> Unit,
+    onToggleFold: () -> Unit,
+) {
     val colors = HalTheme.colors
     val view = LocalView.current
+    val thread = row.thread
     val title = thread.title ?: stringResource(R.string.untitled_thread)
-    val actionsCd = stringResource(R.string.archived_actions_cd, title)
-    val longClickLabel = stringResource(R.string.archived_actions_long_click, title)
-    Row(
+    val archived = archivedWhen(thread.archivedAt ?: thread.updatedAt)
+    Column(
         Modifier
             .fillMaxWidth()
             .combinedClickable(
@@ -1889,14 +1974,13 @@ private fun ArchivedThreadRow(thread: ThreadInfo, onOpen: () -> Unit, onActions:
                     view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
                     onActions()
                 },
-                onLongClickLabel = longClickLabel,
+                onLongClickLabel = stringResource(R.string.archived_actions_long_click, title),
             )
             .heightIn(min = 64.dp)
-            .padding(start = 16.dp, end = 4.dp, top = 10.dp, bottom = 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+            .padding(start = (16 + row.depth * 18).dp, end = 16.dp, top = 12.dp, bottom = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Text(
                 title,
                 style = MaterialTheme.typography.bodyLarge,
@@ -1904,23 +1988,26 @@ private fun ArchivedThreadRow(thread: ThreadInfo, onOpen: () -> Unit, onActions:
                 color = colors.textMuted,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
             )
             Text(
-                archivedWhen(thread.archivedAt ?: thread.updatedAt),
-                style = MaterialTheme.typography.bodySmall,
+                shortRelativeTime(thread.updatedAt),
+                style = MaterialTheme.typography.labelMedium,
                 color = colors.textFaint,
                 maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(top = 2.dp),
             )
         }
-        IconButton(
-            onClick = {
-                HalHaptics.click(view)
-                onActions()
-            },
-            modifier = Modifier.size(48.dp),
-        ) {
-            Icon(Icons.Outlined.MoreVert, contentDescription = actionsCd, tint = colors.textMuted)
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(
+                if (under == null) archived else stringResource(R.string.archived_under, archived, under),
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.textFaint,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            if (row.subthreads > 0) SubthreadFoldButton(row, onToggleFold)
         }
     }
 }

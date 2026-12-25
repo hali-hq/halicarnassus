@@ -253,7 +253,14 @@ fn its_archive_entries_go_by_the_key_and_only_where_asked() {
     };
     let list = |conn, project: Option<&str>| {
         let project = project.map(str::to_owned);
-        let request = Request::Archived { query: None, project, limit: None, offset: None };
+        let request = Request::Archived {
+            query: None,
+            project,
+            limit: None,
+            offset: None,
+            families: false,
+            under: None,
+        };
         match setup.ask(conn, request).unwrap() {
             Response::Archived { threads, .. } => threads,
             other => panic!("{other:?}"),
@@ -279,6 +286,91 @@ fn its_archive_entries_go_by_the_key_and_only_where_asked() {
         let state = setup.state.read(cx);
         assert!(state.projectless.threads.iter().any(|t| t.read(cx).id == id));
     });
+}
+
+#[test]
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "the harness keeps its guard for the whole test"
+)]
+fn pages_by_conversation_hide_its_chats_where_not_asked() {
+    let setup = Setup::new();
+    let (chat, _) = setup.chat();
+    let (under_chat, thread) = setup.chat();
+    let parent = Some(crate::thread::ThreadParent::Thread(chat.clone()));
+    setup.app.update(|cx| thread.update(cx, |t, _| t.parent = parent));
+    let archive = |id: &str| {
+        let request = Request::ArchiveThread { thread: id.to_owned(), force: false };
+        assert!(matches!(setup.ask(NEW, request), Ok(Response::ArchiveResult { .. })));
+    };
+    archive(&under_chat);
+    let ask = |conn| {
+        let request = Request::Archived {
+            query: None,
+            project: Some(proto::PROJECTLESS_KEY.into()),
+            limit: Some(0),
+            offset: None,
+            families: true,
+            under: None,
+        };
+        match setup.ask(conn, request).unwrap() {
+            Response::Archived { total, under, .. } => (total, under),
+            other => panic!("{other:?}"),
+        }
+    };
+    let below = proto::ArchivedUnder { thread: chat.clone(), conversations: 1, threads: 1 };
+    assert_eq!(ask(NEW), (Some(0), vec![below]));
+    assert_eq!(ask(OLD), (Some(0), vec![]), "no counts, and no live chat's id");
+    archive(&chat);
+    assert_eq!(ask(NEW), (Some(1), vec![]));
+    assert_eq!(ask(OLD), (Some(0), vec![]));
+}
+
+#[test]
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "the harness keeps its guard for the whole test"
+)]
+fn a_projects_archived_thread_never_names_a_chat_as_its_parent_where_not_asked() {
+    let setup = Setup::new();
+    let (chat, _) = setup.chat();
+    let folder = setup.project.0.clone();
+    let id = setup.app.update(|cx| {
+        let new = app_state::NewThread {
+            parent: Some(crate::thread::ThreadParent::Thread(chat.clone())),
+            ..app_state::NewThread::default()
+        };
+        let thread =
+            setup.state.update(cx, |s, cx| s.start_thread_with(folder.clone(), None, new, cx));
+        thread.update(cx, |t, _| {
+            t.push_for_test(ItemKind::Notice {
+                text: "hello".into(),
+                error: false,
+                divider: false,
+            });
+            t.id.clone()
+        })
+    });
+    let request = Request::ArchiveThread { thread: id.clone(), force: false };
+    assert!(matches!(setup.ask(NEW, request), Ok(Response::ArchiveResult { .. })));
+    let ask = |conn| {
+        let request = Request::Archived {
+            query: None,
+            project: Some(folder.display().to_string()),
+            limit: None,
+            offset: None,
+            families: true,
+            under: None,
+        };
+        match setup.ask(conn, request).unwrap() {
+            Response::Archived { threads, total, .. } => {
+                (threads.into_iter().map(|t| (t.id, t.parent)).collect::<Vec<_>>(), total)
+            }
+            other => panic!("{other:?}"),
+        }
+    };
+    assert_eq!(ask(NEW), (vec![(id.clone(), Some(chat))], Some(1)));
+    assert_eq!(ask(OLD), (vec![(id, None)], Some(1)));
 }
 
 #[test]

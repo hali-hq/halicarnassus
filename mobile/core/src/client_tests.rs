@@ -696,7 +696,14 @@ fn the_archive_is_read_and_changed_through_the_mac() {
     let (fake, client, mut mac) = paired(vec![proto::Feature::ThreadArchive]);
     assert!(client.supports_archive());
 
-    let page = start(client.archived_threads(Some("/p".into()), None, Some(20), Some(40)));
+    let page = start(client.archived_threads(
+        Some("/p".into()),
+        None,
+        Some(20),
+        Some(40),
+        true,
+        Some("t".into()),
+    ));
     let request = mac.last(&fake.take());
     assert_eq!(
         request.request,
@@ -704,16 +711,54 @@ fn the_archive_is_read_and_changed_through_the_mac() {
             query: None,
             project: Some("/p".into()),
             limit: Some(20),
-            offset: Some(40)
+            offset: Some(40),
+            families: true,
+            under: Some("t".into()),
         }
     );
     let threads = vec![archived_summary("a", 7)];
-    mac.reply(&client, request.id, Response::Archived { threads, has_more: true });
+    mac.reply(
+        &client,
+        request.id,
+        Response::Archived {
+            threads,
+            has_more: true,
+            total: Some(3),
+            under: vec![proto::ArchivedUnder {
+                thread: "live".into(),
+                conversations: 1,
+                threads: 2,
+            }],
+        },
+    );
     let page = futures_executor::block_on(page).unwrap();
     assert!(page.has_more);
+    assert_eq!(page.total, Some(3));
+    assert_eq!((page.under[0].thread.as_str(), page.under[0].threads), ("live", 2));
     assert_eq!((page.threads[0].archive_gen, page.threads[0].archived_at), (Some(7), Some(5)));
     // Never among the live threads.
     assert!(client.take_changes().threads.is_empty());
+
+    // What the next offset adds: conversations, however few the limit left
+    // on a page that ended early, or an older Mac's single threads.
+    let child = |id: &str, parent: &str| proto::ThreadSummary {
+        parent: Some(parent.into()),
+        ..archived_summary(id, 1)
+    };
+    let mut counted = |threads: Vec<proto::ThreadSummary>, total| {
+        let page =
+            start(client.archived_threads(Some("/p".into()), None, Some(50), None, true, None));
+        let request = mac.last(&fake.take());
+        let reply = Response::Archived { threads, has_more: true, total, under: vec![] };
+        mac.reply(&client, request.id, reply);
+        futures_executor::block_on(page).unwrap().conversations
+    };
+    let two =
+        || vec![archived_summary("a", 7), child("b", "a"), child("c", "b"), child("d", "live")];
+    assert_eq!(counted(two(), Some(9)), 2);
+    assert_eq!(counted(two(), None), 4);
+    assert_eq!(counted(vec![child("x", "y"), child("y", "x")], Some(9)), 1, "always moves on");
+    assert_eq!(counted(vec![], Some(9)), 0);
 
     let open = start(client.open_archived("a".into(), 7, 30));
     let request = mac.last(&fake.take());

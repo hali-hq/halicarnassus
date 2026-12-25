@@ -1,25 +1,26 @@
 package com.halicarnassus.android.ui
 
-import androidx.compose.foundation.BorderStroke
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.text.input.TextFieldState
+import androidx.compose.foundation.text.input.clearText
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Archive
+import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -30,7 +31,6 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.SnackbarResult
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
@@ -44,32 +44,46 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ViewModel
+import androidx.lifecycle.compose.LifecycleEventEffect
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.halicarnassus.android.HalApp
 import com.halicarnassus.android.R
 import com.halicarnassus.android.data.ArchivedPreview
 import com.halicarnassus.android.data.Machine
 import com.halicarnassus.core.AnswerInfo
+import com.halicarnassus.core.ConnectionState
 import com.halicarnassus.core.ItemBody
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
 
 /**
- * An archived thread opened read only: its transcript as it was left, read
- * on demand (nothing follows it), with no composer and no prompt buttons.
+ * An archived thread: its transcript as it was left, read on demand (nothing
+ * follows it), with no prompt buttons, and a message that restores it.
  */
 class ArchivedThreadViewModel(
-    machine: Machine,
-    thread: String,
-    archiveGen: ULong,
+    private val machine: Machine,
+    private val thread: String,
+    private val archiveGen: ULong,
+    private val drafts: DraftStore,
 ) : ViewModel(), TranscriptActions {
     val preview = ArchivedPreview(machine, thread, archiveGen, viewModelScope)
 
@@ -78,8 +92,43 @@ class ArchivedThreadViewModel(
     val gallery = GalleryState { threadImages(preview.items) }
     val fences = FenceHost(machine)
 
-    /** Restore or Delete is with the Mac: both wait. */
+    /** A message, Restore or Delete is with the Mac: the others wait. */
     var working by mutableStateOf(false)
+
+    val draft = TextFieldState(drafts.threadDraft(machine.hostId, thread).orEmpty())
+    private val _errors = Channel<String>(Channel.BUFFERED)
+    val errors = _errors.receiveAsFlow()
+    val attachments = Attachments(machine, viewModelScope) { _errors.trySend(it) }
+
+    /** The draft went out as a message. One that comes back goes to the live conversation's draft. */
+    private var sent = false
+
+    /** Restore the thread, then send. What's typed stays, and stays saved, until it's restored. */
+    fun send() {
+        if (working || attachments.uploading || (draft.text.isBlank() && attachments.items.isEmpty())) return
+        working = true
+        saveDraft()
+        val restored = machine.restoreThenSend(thread, archiveGen) {
+            val text = draft.text.toString()
+            sent = true
+            draft.clearText()
+            drafts.clearThreadDraft(machine.hostId, thread)
+            machine.send(
+                thread, text, draftMessage(text), attachments.take().mapNotNull { it.ref },
+                queue = false, restoreClosed = drafts::restoreThreadDraft,
+            )
+        }
+        viewModelScope.launch {
+            restored.join()
+            working = false
+        }
+    }
+
+    internal fun saveDraft() {
+        val text = draft.text.toString()
+        // Typed since it went out: the live conversation's draft.
+        if (!sent || text.isNotBlank()) drafts.setThreadDraft(machine.hostId, thread, text)
+    }
 
     override val failures: Int get() = 0
     override val readOnly: Boolean get() = true
@@ -90,9 +139,16 @@ class ArchivedThreadViewModel(
 
     init {
         preview.open()
+        viewModelScope.launch {
+            snapshotFlow { draft.text.toString() }.collectLatest {
+                delay(DRAFT_SAVE_MS)
+                saveDraft()
+            }
+        }
     }
 
     override fun onCleared() {
+        saveDraft()
         fences.dispose()
     }
 }
@@ -106,6 +162,8 @@ fun ArchivedThreadScreen(
     title: String?,
     /** Unix seconds, when known. */
     archivedAt: Long?,
+    /** The project it goes back to, whose files a message can mention. */
+    project: String,
     onBack: () -> Unit,
     /** Docked left Project Hub is available on wide screens (top-left becomes a sidebar toggle). */
     dockedHub: Boolean = false,
@@ -118,20 +176,40 @@ fun ArchivedThreadScreen(
     showNotices: Boolean = true,
 ) {
     val colors = HalTheme.colors
+    val drafts = (LocalContext.current.applicationContext as HalApp).drafts
     val vm = viewModel(key = "archived:${machine.hostId}:${machine.instanceId}:$threadId:$archiveGen") {
-        ArchivedThreadViewModel(machine, threadId, archiveGen)
+        ArchivedThreadViewModel(machine, threadId, archiveGen, drafts)
     }
+    LifecycleEventEffect(Lifecycle.Event.ON_STOP) { vm.saveDraft() }
     val preview = vm.preview
     val items = preview.items
+    val connection by machine.connection.collectAsStateWithLifecycle()
+    val pending by machine.pending.collectAsStateWithLifecycle()
     val snackbar = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
     var confirmDelete by rememberSaveable { mutableStateOf(false) }
+    var showActions by rememberSaveable { mutableStateOf(false) }
+    val view = LocalView.current
     val goBack = stringResource(R.string.action_go_back)
     val restoredLabel = stringResource(R.string.thread_restored)
     val deletedLabel = stringResource(R.string.thread_deleted)
     LaunchedEffect(machine, showNotices) {
         if (showNotices) machine.notices.collect { snackbar.showSnackbar(it) }
+    }
+    LaunchedEffect(vm) { vm.errors.collect { snackbar.showSnackbar(it) } }
+    // Live again, by a message or Restore here or anywhere else: the ordinary
+    // conversation takes over, with what's typed as its draft.
+    val live by remember(machine, threadId) {
+        machine.threads.map { threadId in it }.distinctUntilChanged()
+    }.collectAsStateWithLifecycle(initialValue = false)
+    LaunchedEffect(live, vm.working) {
+        if (!live || vm.working) return@LaunchedEffect
+        vm.saveDraft()
+        onRestored()
+    }
+    val pickPhotos = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(MAX_PHOTOS)) {
+        vm.attachments.add(it)
     }
     // A Restore or Delete the Mac refused (restored or deleted elsewhere, say):
     // say why, and offer the way out.
@@ -146,14 +224,12 @@ fun ArchivedThreadScreen(
         if (!vm.working) {
             vm.working = true
             scope.launch {
-                val why = preview.restore()
-                vm.working = false
-                if (why == null) {
-                    // Said on the live conversation it turns into.
-                    machine.noteForThread(threadId, restoredLabel)
-                    onRestored()
-                } else {
-                    refused(why)
+                try {
+                    val why = preview.restore()
+                    // Said on the live conversation it turns into, once the Mac lists it.
+                    if (why == null) machine.noteForThread(threadId, restoredLabel) else refused(why)
+                } finally {
+                    vm.working = false // Also when a rotation cancels it.
                 }
             }
         }
@@ -163,8 +239,11 @@ fun ArchivedThreadScreen(
         if (!vm.working) {
             vm.working = true
             scope.launch {
-                val why = preview.delete()
-                vm.working = false
+                val why = try {
+                    preview.delete()
+                } finally {
+                    vm.working = false
+                }
                 if (why == null) {
                     // Said on the hub it closes to, as deleting from the list does.
                     machine.noticeForHub(deletedLabel)
@@ -178,7 +257,23 @@ fun ArchivedThreadScreen(
     if (confirmDelete) {
         DeleteArchivedDialog(onConfirm = delete, onDismiss = { confirmDelete = false })
     }
+    if (showActions) {
+        ArchivedThreadActionsSheet(
+            title = title ?: stringResource(R.string.untitled_thread),
+            onRestore = {
+                showActions = false
+                restore()
+            },
+            onDelete = {
+                showActions = false
+                confirmDelete = true
+            },
+            onDismiss = { showActions = false },
+        )
+    }
     val empty by remember { derivedStateOf { preview.items.isEmpty() } }
+    // Nothing to restore, delete or write to once it's known to be gone.
+    val gone = preview.error != null && empty
 
     Box(Modifier.fillMaxSize().halCanvasBackground(colors)) {
         Scaffold(
@@ -212,18 +307,44 @@ fun ArchivedThreadScreen(
                                 hubOpen = hubOpen,
                             )
                         },
+                        actions = {
+                            if (!gone) {
+                                IconButton(onClick = { HalHaptics.click(view); showActions = true }, enabled = !vm.working) {
+                                    Icon(
+                                        Icons.Outlined.MoreVert,
+                                        contentDescription = stringResource(R.string.action_thread_menu),
+                                        tint = colors.textMuted,
+                                    )
+                                }
+                            }
+                        },
                     )
                     HorizontalDivider(color = colors.border)
                 }
             },
             bottomBar = {
-                ArchivedBar(
-                    working = vm.working,
-                    // Nothing to restore or delete once it's known to be gone.
-                    enabled = preview.error == null || !empty,
-                    onRestore = restore,
-                    onDelete = { confirmDelete = true },
-                )
+                if (!gone) {
+                    Composer(
+                        machine = machine,
+                        draft = vm.draft,
+                        attachments = vm.attachments,
+                        running = false,
+                        onAttach = {
+                            pickPhotos.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                        },
+                        onSend = {
+                            HalHaptics.confirm(view)
+                            vm.send()
+                        },
+                        // The model and what's queued come with the live thread.
+                        thread = null,
+                        project = project,
+                        // Sent, but the connection dropped before the live thread came.
+                        pending = pending.filter { it.thread == threadId },
+                        offline = connection !is ConnectionState.Connected,
+                        above = { ArchivedNote() },
+                    )
+                }
             },
             snackbarHost = { HalSnackbarHost(snackbar) },
             contentWindowInsets = WindowInsets(0),
@@ -231,7 +352,7 @@ fun ArchivedThreadScreen(
             Box(Modifier.fillMaxSize().padding(padding)) {
                 Column(Modifier.fillMaxSize()) {
                     when {
-                        preview.error != null && empty -> Column(
+                        gone -> Column(
                             Modifier.fillMaxSize().padding(32.dp),
                             verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterVertically),
                             horizontalAlignment = Alignment.CenterHorizontally,
@@ -332,88 +453,20 @@ fun ArchivedThreadScreen(
     }
 }
 
-/**
- * In place of the composer: says the thread is archived, with Restore (it
- * comes back as a live conversation) and Delete (asked first). On a narrow
- * screen or at large text the label takes a row of its own above the buttons.
- */
+/** Over the composer: writing here brings the thread back. */
 @Composable
-private fun ArchivedBar(working: Boolean, enabled: Boolean, onRestore: () -> Unit, onDelete: () -> Unit) {
+private fun ArchivedNote() {
     val colors = HalTheme.colors
-    val active = enabled && !working
-    val fontScale = LocalDensity.current.fontScale
-    val label: @Composable (Modifier) -> Unit = { modifier ->
-        Row(
-            modifier.semantics(mergeDescendants = true) {},
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            Icon(Icons.Outlined.Archive, null, tint = colors.textFaint, modifier = Modifier.size(18.dp))
-            Text(
-                stringResource(R.string.archived_preview_label),
-                style = MaterialTheme.typography.labelLarge,
-                color = colors.textMuted,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
+    Row(
+        Modifier.padding(horizontal = 6.dp).semantics(mergeDescendants = true) {},
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Icon(Icons.Outlined.Archive, null, tint = colors.textMuted, modifier = Modifier.size(18.dp))
+        Text(
+            stringResource(R.string.archived_note),
+            style = MaterialTheme.typography.bodyMedium,
+            color = colors.textMuted,
+        )
     }
-    val delete: @Composable (Modifier) -> Unit = { modifier ->
-        OutlinedButton(
-            onClick = onDelete,
-            enabled = active,
-            shape = HalTheme.shapes.control,
-            border = BorderStroke(1.dp, if (active) colors.danger.copy(alpha = 0.5f) else colors.border),
-            contentPadding = ArchivedButtonPadding,
-            modifier = modifier.heightIn(min = 48.dp),
-        ) {
-            ButtonLabel(stringResource(R.string.action_delete), if (active) colors.danger else colors.textFaint)
-        }
-    }
-    val restore: @Composable (Modifier) -> Unit = { modifier ->
-        Button(
-            onClick = onRestore,
-            enabled = active,
-            shape = HalTheme.shapes.control,
-            colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.appBg),
-            contentPadding = ArchivedButtonPadding,
-            modifier = modifier.heightIn(min = 48.dp),
-        ) {
-            ButtonLabel(stringResource(R.string.action_restore), Color.Unspecified)
-        }
-    }
-    Surface(color = colors.sidebarBg, contentColor = colors.text) {
-        Column(Modifier.fillMaxWidth().navigationBarsPadding()) {
-            HorizontalDivider(color = colors.border)
-            BoxWithConstraints(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
-                if (maxWidth < 360.dp || fontScale >= 1.3f) {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        label(Modifier.fillMaxWidth())
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            delete(Modifier.weight(1f))
-                            restore(Modifier.weight(1f))
-                        }
-                    }
-                } else {
-                    Row(
-                        Modifier.fillMaxWidth().heightIn(min = 48.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        label(Modifier.weight(1f))
-                        delete(Modifier)
-                        restore(Modifier)
-                    }
-                }
-            }
-        }
-    }
-}
-
-private val ArchivedButtonPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp)
-
-/** A button's word on one line: cut short, never broken mid-word. */
-@Composable
-private fun ButtonLabel(text: String, color: Color) {
-    Text(text, color = color, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
 }

@@ -30,14 +30,13 @@ class NowRowsTest {
 
     private fun now(
         vararg threads: ThreadInfo,
-        query: String = "",
         today: Long = 100,
         dismissed: (ThreadInfo) -> Boolean = { false },
         showWorkers: Boolean = true,
     ): NowList {
         val all = threads.associateBy { it.id }
         val project = ProjectInfo(path = "/p", name = "p", icon = null, threads = threads.map { it.id }, git = null)
-        return nowRows(project, all, query, today, dismissed, showWorkers)
+        return nowRows(project, all, today, dismissed, showWorkers)
     }
 
     private fun NowList.ids(): List<Pair<NowGroup, List<String>>> = groups.map { (g, rows) -> g to rows.map { it.thread.id } }
@@ -174,32 +173,6 @@ class NowRowsTest {
     }
 
     @Test
-    fun nestedWorkersGoThroughTheSearchToo() {
-        val threads = arrayOf(
-            thread("coord", title = "Build feature"),
-            thread("a", title = "Build stage one", parent = "coord", background = true, running = true),
-            thread("b", title = "Review", parent = "coord", background = true, running = true),
-        )
-        assertEquals(mapOf("coord" to listOf("a")), now(*threads, query = "build").workers.mapValues { (_, w) -> w.map { it.id } })
-        // Not under a coordinator the search hides.
-        assertEquals(emptyMap<String, List<ThreadInfo>>(), now(*threads, query = "review").workers)
-    }
-
-    @Test
-    fun searchFiltersWithinNowAndTheOlderCount() {
-        val list = now(
-            thread("a", title = "Fix login", unseen = true),
-            thread("b", title = "Write docs", unseen = true),
-            thread("c", title = "Fix old bug", updatedAt = 1),
-            thread("d", title = "Old docs", updatedAt = 1),
-            query = "fix",
-        )
-        assertEquals(listOf(NowGroup.FINISHED to listOf("a")), list.ids())
-        assertEquals(1, list.older)
-        assertEquals(NowList(emptyList(), 0), now(thread("a"), query = "zzz"))
-    }
-
-    @Test
     fun askedNeedsAnUndismissedQuestionAndNoTurn() {
         assertTrue(isAsked(thread("a", asked = 1u)) { false })
         assertFalse(isAsked(thread("a", asked = 1u)) { true })
@@ -243,6 +216,8 @@ class NowRowsTest {
         prefs.setView("mac", "/p", ThreadsView.ALL)
         assertEquals(ThreadsView.ALL, prefs.view(prefs.values.value, "mac", "/p"))
         assertEquals(ThreadsView.NOW, prefs.view(prefs.values.value, "mac", "/q"))
+        // Saved by an app that had Archived apart: it's the end of All now.
+        assertEquals(ThreadsView.ALL, ThreadsView.of("archived"))
         prefs.retainHosts(emptySet())
         assertEquals(ThreadsView.NOW, prefs.view(prefs.values.value, "mac", "/p"))
     }

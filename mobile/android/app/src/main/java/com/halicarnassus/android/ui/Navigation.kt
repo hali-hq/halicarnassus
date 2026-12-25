@@ -144,6 +144,7 @@ sealed interface OpenForeground {
         val title: String?,
         /** Unix seconds. */
         val archivedAt: Long?,
+        val project: String,
     ) : OpenForeground
 }
 
@@ -160,6 +161,7 @@ internal fun encodeForeground(f: OpenForeground?): String? = when (f) {
         f.threadId,
         f.archiveGen.toString(),
         f.archivedAt?.toString().orEmpty(),
+        f.project,
         // Last, and never with the separator in it: a title is the user's text.
         f.title?.replace(SEP, ' ') ?: "\u0000",
     ).joinToString(SEP.toString())
@@ -170,13 +172,14 @@ internal fun decodeForeground(s: String?): OpenForeground? {
     return when {
         parts.size == 3 && parts[0] == "t" -> OpenForeground.Thread(parts[1], parts[2])
         parts.size == 4 && parts[0] == "n" -> OpenForeground.NewThread(parts[1], parts[2], parts[3])
-        parts.size == 6 && parts[0] == "a" -> parts[3].toULongOrNull()?.let { gen ->
+        parts.size == 7 && parts[0] == "a" -> parts[3].toULongOrNull()?.let { gen ->
             OpenForeground.Archived(
                 hostId = parts[1],
                 threadId = parts[2],
                 archiveGen = gen,
-                title = parts[5].takeIf { it != "\u0000" },
+                title = parts[6].takeIf { it != "\u0000" },
                 archivedAt = parts[4].toLongOrNull(),
+                project = parts[5],
             )
         }
         else -> null
@@ -945,7 +948,7 @@ private fun HomePane(
                             onOpenArchived = { thread ->
                                 thread.archiveGen?.let { gen ->
                                     onOpenForeground(
-                                        OpenForeground.Archived(machine.hostId, thread.id, gen, thread.title, thread.archivedAt),
+                                        OpenForeground.Archived(machine.hostId, thread.id, gen, thread.title, thread.archivedAt, thread.project),
                                     )
                                 }
                             },
@@ -1044,6 +1047,7 @@ private fun HomePane(
                             archiveGen = foreground.archiveGen,
                             title = foreground.title,
                             archivedAt = foreground.archivedAt,
+                            project = foreground.project,
                             onBack = fgBack,
                             dockedHub = dockedHub,
                             hubOpen = pane.drawerOpen,

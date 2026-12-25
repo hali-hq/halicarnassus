@@ -535,17 +535,16 @@
     <!-- Archived threads -->
     <string name="hub_threads_now">Now</string>
     <string name="hub_threads_all">All</string>
-    <string name="hub_threads_archived">Archived</string>
-    <string name="hub_search_archived">Search archived threads…</string>
-    <string name="archived_empty">No archived threads</string>
-    <string name="archived_no_matches">No archived threads match</string>
+    <string name="hub_archived">Archived</string>
+    <string name="hub_archived_count">%1$d archived</string>
+    <string name="archived_under">%1$s · under %2$s</string>
+    <string name="archived_note">Archived. Your message restores it.</string>
     <string name="archived_load_failed">Couldn\'t load archived threads</string>
     <string name="archived_ago">Archived %1$s ago</string>
     <string name="archived_on">Archived %1$s</string>
     <string name="archived_just_now">Archived just now</string>
     <string name="archived_actions_long_click">show actions for %1$s</string>
     <string name="action_open_thread_actions">open thread actions</string>
-    <string name="archived_actions_cd">Actions for %1$s</string>
     <string name="action_restore">Restore</string>
     <string name="action_delete">Delete</string>
     <string name="action_archive_thread">Archive thread</string>

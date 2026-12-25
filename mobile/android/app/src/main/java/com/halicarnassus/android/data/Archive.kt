@@ -1,14 +1,19 @@
 package com.halicarnassus.android.data
 
 import androidx.compose.runtime.Stable
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import com.halicarnassus.android.ui.ThreadRow
+import com.halicarnassus.android.ui.archivedTree
 import com.halicarnassus.core.ArchiveOutcome
 import com.halicarnassus.core.ArchivedPage
 import com.halicarnassus.core.ArchivedTranscript
+import com.halicarnassus.core.ArchivedUnder
 import com.halicarnassus.core.ClientException
 import com.halicarnassus.core.ItemView
 import com.halicarnassus.core.ThreadInfo
@@ -18,7 +23,8 @@ import kotlinx.coroutines.launch
 
 /** The Mac's archive, as [Machine] offers it (and tests fake it). */
 interface ArchiveApi {
-    suspend fun archivedThreads(project: String?, query: String?, limit: UInt, offset: UInt): ArchivedPage
+    /** Whole conversations of [project] ([under]: only those that live thread started), as [limit] and [offset] count them. */
+    suspend fun archivedThreads(project: String, query: String?, limit: UInt, offset: UInt, under: String?): ArchivedPage
     suspend fun openArchived(thread: String, archiveGen: ULong, last: UInt): ArchivedTranscript
     suspend fun earlierArchived(thread: String, archiveGen: ULong, before: Long, count: UInt): ArchivedTranscript
     suspend fun archiveThread(thread: String, force: Boolean): ArchiveOutcome
@@ -71,16 +77,85 @@ suspend fun archiveOrAsk(api: ArchiveApi, thread: String, force: Boolean, busyRe
         }
     }
 
-/** One page of the archived list, and the most a refresh reads at once. */
+/** One page of the archived list, and the most the Mac puts on one. */
 const val ARCHIVED_PAGE = 50
 const val ARCHIVED_MAX_PAGE = 200
 
 /** How long the archived search waits after the last keystroke. */
 const val ARCHIVED_SEARCH_DEBOUNCE_MS = 250L
 
+/** The key of a project's own archived row in [ProjectArchive.open]; the others go by their live thread's id. */
+const val PROJECT_ARCHIVE = ""
+
+/**
+ * A project's archive in its thread list: how many conversations it has, and
+ * the lists read once their rows are unfolded or searched. Main thread only.
+ */
+@Stable
+class ProjectArchive(private val api: ArchiveApi, private val project: String, private val scope: CoroutineScope) {
+    /** Conversations not under a live thread. `null`: not known (an older Mac doesn't say). */
+    var total by mutableStateOf<Int?>(null)
+        private set
+
+    /** There's something to unfold, whether or not its number is known. */
+    var any by mutableStateOf(false)
+        private set
+
+    /** What's archived under each live thread, by its id. */
+    var under by mutableStateOf<Map<String, ArchivedUnder>>(emptyMap())
+        private set
+
+    /** The unfolded "N archived" rows. */
+    var open by mutableStateOf<Set<String>>(emptySet())
+        private set
+
+    /** Archived threads whose own subthreads are unfolded. */
+    var unfolded by mutableStateOf<Set<String>>(emptySet())
+        private set
+
+    /** What a search finds. */
+    val found = ArchivedList(api, project, scope)
+    private val lists = HashMap<String, ArchivedList>()
+    private var counting: Job? = null
+
+    /** What the row [key] unfolds. */
+    fun list(key: String): ArchivedList =
+        lists.getOrPut(key) { ArchivedList(api, project, scope, key.takeIf { it != PROJECT_ARCHIVE }) }
+
+    fun toggle(key: String) {
+        open = if (key in open) open - key else open + key
+        if (key in open) list(key).load("")
+    }
+
+    fun toggleThread(id: String) {
+        unfolded = if (id in unfolded) unfolded - id else unfolded + id
+    }
+
+    /** Read the counts again, and the lists that show. */
+    fun refresh() {
+        counting?.cancel()
+        counting = scope.launch {
+            try {
+                val page = api.archivedThreads(project, null, 0u, 0u, null)
+                total = page.total?.toInt()
+                any = page.total?.let { it > 0u } ?: (page.hasMore || page.threads.isNotEmpty())
+                under = page.under.associateBy { it.thread }
+            } catch (_: ClientException) {
+                // Never counted: offer the row, which says why when it's unfolded.
+                if (total == null) any = true
+            }
+        }
+        open.forEach { list(it).refresh() }
+    }
+
+    /** Take a restored or deleted thread out at once, before the refresh. */
+    fun remove(thread: String) = (lists.values + found).forEach { it.remove(thread) }
+}
+
 /**
  * One project's archived threads, most recently archived first, matching
- * [query]. Each [load] supersedes the last: an answer to an older one (or to
+ * [query] ([under]: only those under that live thread), a page of whole
+ * conversations at a time. Each [load] supersedes the last: an answer to an older one (or to
  * a page asked for before it) is dropped, so a slow reply never shows
  * results for a query no longer typed. Main thread only.
  */
@@ -89,8 +164,19 @@ class ArchivedList(
     private val api: ArchiveApi,
     private val project: String,
     private val scope: CoroutineScope,
+    private val under: String? = null,
 ) {
     var threads by mutableStateOf<List<ThreadInfo>>(emptyList())
+        private set
+
+    /** The Mac sent conversations, not single threads (an older one). */
+    private var whole by mutableStateOf(false)
+
+    /** [threads] nested under the ones that started them; an older Mac's pages part them, so those stay flat. */
+    val rows: List<ThreadRow> by derivedStateOf { if (whole) archivedTree(threads) else threads.map { ThreadRow(it, 0) } }
+
+    /** Where the next page starts, as the Mac counts them. */
+    var next by mutableIntStateOf(0)
         private set
     var hasMore by mutableStateOf(false)
         private set
@@ -127,7 +213,7 @@ class ArchivedList(
     fun load(query: String) {
         val q = query.trim()
         val same = q == this.query && loaded
-        val limit = if (same) threads.size.coerceIn(ARCHIVED_PAGE, ARCHIVED_MAX_PAGE) else ARCHIVED_PAGE
+        val had = if (same) next else 0
         val gen = ++generation
         job?.cancel()
         this.query = q
@@ -142,10 +228,20 @@ class ArchivedList(
         failedMore = false
         job = scope.launch {
             try {
-                val page = api.archivedThreads(project, q.ifEmpty { null }, limit.toUInt(), 0u)
-                if (gen != generation) return@launch
-                threads = page.threads
-                hasMore = page.hasMore
+                val read = LinkedHashMap<String, ThreadInfo>()
+                var at = 0
+                do {
+                    val limit = (maxOf(had, ARCHIVED_PAGE) - at).coerceAtMost(ARCHIVED_MAX_PAGE)
+                    val page = api.archivedThreads(project, q.ifEmpty { null }, limit.toUInt(), at.toUInt(), under)
+                    if (gen != generation) return@launch
+                    page.threads.associateByTo(read) { it.id }
+                    at += page.conversations.toInt()
+                    whole = page.total != null
+                    hasMore = page.hasMore
+                    // A page can end before its limit: a refresh reads on until it has what showed.
+                } while (page.hasMore && at < had)
+                threads = read.values.toList()
+                next = at
                 loaded = true
             } catch (e: ClientException) {
                 if (gen == generation) error = e.message.orEmpty()
@@ -165,16 +261,17 @@ class ArchivedList(
     fun loadMore() {
         if (!hasMore || loading || loadingMore || !loaded) return
         val gen = generation
-        val offset = threads.size
+        val offset = next
         loadingMore = true
         error = null
         failedMore = false
         job = scope.launch {
             try {
-                val page = api.archivedThreads(project, query.ifEmpty { null }, ARCHIVED_PAGE.toUInt(), offset.toUInt())
+                val page = api.archivedThreads(project, query.ifEmpty { null }, ARCHIVED_PAGE.toUInt(), offset.toUInt(), under)
                 if (gen != generation) return@launch
                 val have = threads.mapTo(HashSet()) { it.id }
                 threads = threads + page.threads.filter { it.id !in have }
+                next = offset + page.conversations.toInt()
                 hasMore = page.hasMore
             } catch (e: ClientException) {
                 if (gen == generation) {
@@ -190,6 +287,21 @@ class ArchivedList(
     /** Take a restored or deleted thread out at once, before the refresh. */
     fun remove(thread: String) {
         threads = threads.filterNot { it.id == thread }
+    }
+}
+
+/**
+ * Restore [thread] for a message to it: `null` once it's live, else why it
+ * isn't. One that [isLive] already (restored elsewhere, or here by a request
+ * whose reply was lost) needs no restoring.
+ */
+suspend fun restoreForMessage(api: ArchiveApi, thread: String, archiveGen: ULong, isLive: () -> Boolean): String? {
+    if (isLive()) return null
+    return try {
+        api.unarchiveThread(thread, archiveGen)
+        null
+    } catch (e: ClientException) {
+        if (isLive()) null else e.message.orEmpty()
     }
 }
 

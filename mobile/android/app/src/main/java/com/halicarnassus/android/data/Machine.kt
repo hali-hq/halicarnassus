@@ -884,8 +884,8 @@ class Machine internal constructor(
     // -----------------------------------------------------------------------
     // The archive: read on demand, never followed like a live thread.
 
-    override suspend fun archivedThreads(project: String?, query: String?, limit: UInt, offset: UInt): ArchivedPage =
-        live { client.archivedThreads(project, query, limit, offset) }
+    override suspend fun archivedThreads(project: String, query: String?, limit: UInt, offset: UInt, under: String?): ArchivedPage =
+        live { client.archivedThreads(project, query, limit, offset, families = true, under = under) }
 
     override suspend fun openArchived(thread: String, archiveGen: ULong, last: UInt): ArchivedTranscript =
         live { client.openArchived(thread, archiveGen, last) }
@@ -1018,6 +1018,16 @@ class Machine internal constructor(
             }
             _notices.tryEmit(e.message.orEmpty())
         }
+    }
+
+    /**
+     * Restore archived [thread], then [send] to it. One that isn't restored is
+     * a notice, and nothing is sent. Done here, so closing the screen mid-call
+     * drops neither the message nor the reason.
+     */
+    fun restoreThenSend(thread: String, archiveGen: ULong, send: () -> Unit): Job = scope.launch {
+        val why = restoreForMessage(this@Machine, thread, archiveGen) { thread in threads.value }
+        if (why == null) send() else _notices.tryEmit(why)
     }
 
     /**

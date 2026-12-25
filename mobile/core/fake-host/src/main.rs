@@ -1907,8 +1907,14 @@ fn request_ready(world: &Shared, conn: u64, request: Request) -> (ReplyResult, b
                 provider_accounts: Vec::new(),
             })
         }
-        Request::Archived { query, project, limit, offset } => {
-            ok(w.archived_page(query.as_deref(), project.as_deref(), limit, offset))
+        Request::Archived { query, project, limit, offset, families, under } => {
+            let (query, under) = (query.as_deref(), under.as_deref());
+            ok(match project.as_deref() {
+                Some(project) if families => {
+                    w.archived_families(project, query, under, limit, offset)
+                }
+                project => w.archived_page(query, project, limit, offset),
+            })
         }
         request @ (Request::OpenArchived { .. }
         | Request::EarlierArchived { .. }
@@ -3017,17 +3023,47 @@ mod tests {
                 project: project.map(Into::into),
                 limit,
                 offset: None,
+                families: false,
+                under: None,
             },
         ) {
-            Ok(Response::Archived { threads, has_more }) => (threads, has_more),
+            Ok(Response::Archived { threads, has_more, .. }) => (threads, has_more),
             other => panic!("{other:?}"),
         };
-        // Seeded: two, newest first, one a page.
+        // Newest first, one a page.
         let (first, more) = page(None, Some(1));
         assert!(more);
         assert_eq!(first[0].id, "t-old-icons");
         let (site, _) = page(Some("/Users/demo/website"), None);
-        assert_eq!(site.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["t-old-nav"]);
+        assert_eq!(site[0].id, "t-old-nav");
+        assert!(site.iter().all(|t| t.project == "/Users/demo/website"));
+        // By conversation: what's under a live thread is apart, and a search
+        // brings the threads its matches are under.
+        let families = |query: Option<&str>, under: Option<&str>| match ask(
+            1,
+            Request::Archived {
+                query: query.map(Into::into),
+                project: Some("/Users/demo/website".into()),
+                limit: None,
+                offset: None,
+                families: true,
+                under: under.map(Into::into),
+            },
+        ) {
+            Ok(Response::Archived { threads, total, under, .. }) => {
+                (threads.into_iter().map(|t| t.id).collect::<Vec<_>>(), total, under)
+            }
+            other => panic!("{other:?}"),
+        };
+        let (_, total, under) = families(None, None);
+        assert_eq!(total, Some(4));
+        let below = proto::ArchivedUnder { thread: "t-site".into(), conversations: 2, threads: 3 };
+        assert_eq!(under, [below]);
+        let (ids, total, _) = families(None, Some("t-site"));
+        assert_eq!(ids, ["t-old-w-icons", "t-old-w-page", "t-old-w-review"]);
+        assert_eq!(total, Some(2));
+        let (ids, ..) = families(Some("queue"), None);
+        assert_eq!(ids, ["t-old-shard", "t-old-shard-b"]);
         // Its prompt reads as denied.
         let generation = first[0].archive_gen.unwrap();
         let open = Request::OpenArchived {

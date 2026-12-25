@@ -13,7 +13,7 @@
 //! Requests that answer (models, a new thread, an image) are `async`: Kotlin
 //! suspend functions and Swift async ones, resolved when the reply arrives.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use base64::Engine as _;
@@ -64,8 +64,41 @@ pub struct ArchivedPage {
     /// Each with its [`ThreadInfo::archived_at`] and
     /// [`ThreadInfo::archive_gen`].
     pub threads: Vec<ThreadInfo>,
-    /// More past this page: ask again from the next offset.
+    /// More past this page: ask again from the next offset, this one plus
+    /// `conversations` (never plus the limit: a page can end before it).
     pub has_more: bool,
+    /// How much of what `limit` and `offset` count is on this page: its
+    /// conversations, or its threads when they weren't asked for by
+    /// conversation or the Mac is an older one.
+    #[uniffi(default = 0)]
+    pub conversations: u32,
+    /// Asked by conversation (`families`): how many there are on every page
+    /// together. `None`: an older Mac, which sent a page of single threads.
+    #[uniffi(default = None)]
+    pub total: Option<u32>,
+    /// Asked by conversation, without a query or `under`: the project's live
+    /// threads with something archived under them (not in `total`).
+    #[uniffi(default = [])]
+    pub under: Vec<ArchivedUnder>,
+}
+
+/// What's archived under one live thread ([`ArchivedPage::under`]).
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct ArchivedUnder {
+    pub thread: String,
+    pub conversations: u32,
+    /// All the threads in those conversations.
+    pub threads: u32,
+}
+
+/// [`ArchivedPage::conversations`] of `threads` (`whole`: the page is of
+/// conversations): those whose parent isn't on the page, and never none for
+/// a page that has some, so the next offset always moves on.
+fn conversations(threads: &[proto::ThreadSummary], whole: bool) -> u32 {
+    let ids: HashSet<&str> = threads.iter().map(|t| t.id.as_str()).collect();
+    let tops = threads.iter().filter(|t| t.parent.as_deref().is_none_or(|p| !ids.contains(p)));
+    let count = if whole { tops.count().max(threads.len().min(1)) } else { threads.len() };
+    u32::try_from(count).unwrap_or(u32::MAX)
 }
 
 /// What archiving a thread did ([`HalClient::archive_thread`]).
@@ -435,18 +468,43 @@ impl HalClient {
     /// that go back to `project` (a [`ProjectInfo`]'s path), `limit` at most
     /// from `offset`. An older Mac ignores `project`, `limit` and `offset`
     /// and sends every match.
-    #[uniffi::method(default(project = None, query = None, limit = None, offset = None))]
+    ///
+    /// `families` (with `project`): `limit` and `offset` count whole
+    /// conversations, a top thread then everything archived under it (with
+    /// `query`, its matches and what they're under), and `limit` 0 gets the
+    /// counts alone. `under`: only those this live thread started.
+    #[uniffi::method(default(
+        project = None,
+        query = None,
+        limit = None,
+        offset = None,
+        families = false,
+        under = None
+    ))]
     pub async fn archived_threads(
         &self,
         project: Option<String>,
         query: Option<String>,
         limit: Option<u32>,
         offset: Option<u32>,
+        families: bool,
+        under: Option<String>,
     ) -> Result<ArchivedPage, ClientError> {
-        match self.call(Request::Archived { query, project, limit, offset }).await? {
-            Response::Archived { threads, has_more } => Ok(ArchivedPage {
+        let request = Request::Archived { query, project, limit, offset, families, under };
+        match self.call(request).await? {
+            Response::Archived { threads, has_more, total, under } => Ok(ArchivedPage {
+                conversations: conversations(&threads, total.is_some()),
                 threads: threads.into_iter().map(ThreadInfo::from).collect(),
                 has_more,
+                total,
+                under: under
+                    .into_iter()
+                    .map(|u| ArchivedUnder {
+                        thread: u.thread,
+                        conversations: u.conversations,
+                        threads: u.threads,
+                    })
+                    .collect(),
             }),
             _ => Err(ClientError::Unexpected),
         }

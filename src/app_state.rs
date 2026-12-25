@@ -293,7 +293,7 @@ pub struct AppState {
     pub archived: Vec<ArchivedEntry>,
     /// The [`ArchivedEntry::archive_gen`] the next archiving gets.
     next_archive_gen: u64,
-    /// Goes up whenever `archived` changes ([`AppState::archive_rev`]).
+    /// Goes up whenever `archived` or where it's listed changes ([`AppState::archive_rev`]).
     archive_rev: u64,
     /// Thread files to remove on the next save.
     deleted: Vec<String>,
@@ -1954,6 +1954,7 @@ impl AppState {
         let scratch = self.thread(id, cx).and_then(|t| t.read(cx).scratch.clone());
         if self.detach_thread(id, cx).is_some() {
             self.deleted.push(id.to_owned());
+            self.archived_parents_changed(&[id.to_owned()]);
             self.release_scratch(scratch, crate::scratch::Removal::Whole, cx);
             self.schedule_save(cx);
             self.list_changed(cx);
@@ -2008,8 +2009,18 @@ impl AppState {
         Ok(generation)
     }
 
+    /// The live threads `ids` went, or went to another project: those they
+    /// started that are archived have another place in the lists.
+    fn archived_parents_changed(&mut self, ids: &[String]) {
+        let parent = |a: &ArchivedEntry| matches!(&a.parent, Some(ThreadParent::Thread(p)) if ids.contains(p));
+        if self.archived.iter().any(parent) {
+            self.archive_rev += 1;
+        }
+    }
+
     /// Goes up whenever the archive changes: a thread archived, restored or
-    /// deleted from it.
+    /// deleted from it, or one that started some of it deleted or moved to
+    /// another project.
     pub fn archive_rev(&self) -> u64 {
         self.archive_rev
     }
@@ -2400,6 +2411,7 @@ impl AppState {
                 project.pinned.retain(|p| !ids.contains(p));
             }
             self.projects[to].threads.splice(0..0, movers);
+            self.archived_parents_changed(&ids);
             self.index_dirty = true;
         }
         self.schedule_save(cx);

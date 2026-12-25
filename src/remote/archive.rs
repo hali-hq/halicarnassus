@@ -22,8 +22,9 @@ use super::convert::{self, Images};
 use super::{
     MAX_ITEMS, Remote, allowed, entry_kept_from, find, granted, loaded, on_own_thread, rich,
 };
-use crate::app_state::{self, ARCHIVE_MOVED};
-use crate::thread::Thread;
+use crate::app_state::{self, ARCHIVE_MOVED, AppState};
+use crate::store::ArchivedEntry;
+use crate::thread::{Thread, ThreadParent};
 
 const NOT_ASKED: &str = "This connection didn't ask for the archive.";
 
@@ -62,49 +63,112 @@ pub(super) fn list(
 ) -> Response {
     let granted = granted(conn, cx);
     let state = app_state::get(cx);
-    // The "No project" group goes by its key, never by a folder: an
-    // entry's `project` is empty then.
-    let in_project = |a: &crate::store::ArchivedEntry, p: &str| {
-        if p == proto::PROJECTLESS_KEY {
-            a.projectless
-        } else {
-            !a.projectless && a.project == Path::new(p)
-        }
-    };
-    // A connection that doesn't know of chats with no project gets no
-    // parent that is one (see `super::for_conn`). Their ids are gathered
-    // once, not looked up per entry.
-    let hidden: HashSet<&str> = if granted.projectless {
-        HashSet::new()
-    } else {
-        let s = state.read(cx);
-        let live = s.projectless.threads.iter().map(|t| t.read(cx).id.as_str());
-        let archived = s.archived.iter().filter(|a| a.projectless).map(|a| a.id.as_str());
-        live.chain(archived).collect()
-    };
-    let shown = |a: &crate::store::ArchivedEntry| {
-        let mut summary = convert::archived(a);
-        if summary.parent.as_deref().is_some_and(|p| hidden.contains(p)) {
-            summary.parent = None;
-        }
-        summary
-    };
+    let hidden = hidden_parents(granted, state.read(cx), cx);
     let mut matches = state
         .read(cx)
         .archived
         .iter()
         .filter(|a| !entry_kept_from(granted, a))
         .filter(|a| query.is_none_or(|q| convert::archived_matches(a, q)))
-        .filter(|a| project.is_none_or(|p| in_project(a, p)))
+        .filter(|a| project.is_none_or(|p| goes_back_to(a, p)))
         .skip(offset.map_or(0, |o| o as usize));
     match limit {
-        None => Response::Archived { threads: matches.map(shown).collect(), has_more: false },
+        None => page(matches.map(|a| shown(a, &hidden)).collect(), false),
         Some(limit) => {
             let limit = limit.min(proto::MAX_ARCHIVED_PAGE) as usize;
-            let threads = matches.by_ref().take(limit).map(shown).collect();
-            Response::Archived { threads, has_more: matches.next().is_some() }
+            let threads = matches.by_ref().take(limit).map(|a| shown(a, &hidden)).collect();
+            page(threads, matches.next().is_some())
         }
     }
+}
+
+/// [`proto::Request::Archived`] by `families`: the conversations archived
+/// from `project`, or `under` one of its live threads, with a thread whose
+/// title or first message matches `query`.
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "a GPUI read, no lock: what's listed borrows from it to the end"
+)]
+pub(super) fn families(
+    conn: u64,
+    project: &str,
+    query: Option<&str>,
+    under: Option<&str>,
+    limit: Option<u32>,
+    offset: Option<u32>,
+    cx: &App,
+) -> Response {
+    let granted = granted(conn, cx);
+    let state = app_state::get(cx).read(cx);
+    let hidden = hidden_parents(granted, state, cx);
+    let group = if project == proto::PROJECTLESS_KEY {
+        Some(&state.projectless)
+    } else {
+        state.projects.iter().find(|p| p.path == Path::new(project))
+    };
+    let live = group.iter().flat_map(|p| &p.threads).map(|t| t.read(cx).id.as_str()).collect();
+    let query = query.filter(|q| !q.trim().is_empty());
+    let (entries, nodes): (Vec<&ArchivedEntry>, Vec<proto::ArchivedNode<'_>>) = state
+        .archived
+        .iter()
+        .filter(|a| !entry_kept_from(granted, a) && goes_back_to(a, project))
+        .map(|a| {
+            let parent = match &a.parent {
+                Some(ThreadParent::Thread(id)) => Some(id.as_str()),
+                _ => None,
+            };
+            let matches = query.is_none_or(|q| convert::archived_says(a, q));
+            (a, proto::ArchivedNode { id: &a.id, parent, matches })
+        })
+        .unzip();
+    let asked = proto::FamiliesAsked { searching: query.is_some(), under, limit, offset };
+    let found = proto::archived_families(&nodes, &live, asked);
+    Response::Archived {
+        threads: found.threads.iter().map(|ix| shown(entries[*ix], &hidden)).collect(),
+        has_more: found.has_more,
+        total: Some(found.total),
+        under: found.under,
+    }
+}
+
+/// A page of single threads, as before pages by `families`.
+fn page(threads: Vec<proto::ThreadSummary>, has_more: bool) -> Response {
+    Response::Archived { threads, has_more, total: None, under: Vec::new() }
+}
+
+/// Whether `entry` is restored to `project`. The "No project" group goes by
+/// its key, never by a folder: an entry's `project` is empty then.
+fn goes_back_to(entry: &ArchivedEntry, project: &str) -> bool {
+    if project == proto::PROJECTLESS_KEY {
+        entry.projectless
+    } else {
+        !entry.projectless && entry.project == Path::new(project)
+    }
+}
+
+/// The parents a connection granted `granted` isn't told of: one that
+/// doesn't know of chats with no project gets no parent that is one (see
+/// `super::for_conn`). Gathered once, not looked up per entry.
+fn hidden_parents<'a>(
+    granted: rich::Granted,
+    state: &'a AppState,
+    cx: &'a App,
+) -> HashSet<&'a str> {
+    if granted.projectless {
+        return HashSet::new();
+    }
+    let live = state.projectless.threads.iter().map(|t| t.read(cx).id.as_str());
+    let archived = state.archived.iter().filter(|a| a.projectless).map(|a| a.id.as_str());
+    live.chain(archived).collect()
+}
+
+/// `entry` as listed, without a parent that's `hidden`.
+fn shown(entry: &ArchivedEntry, hidden: &HashSet<&str>) -> proto::ThreadSummary {
+    let mut summary = convert::archived(entry);
+    if summary.parent.as_deref().is_some_and(|p| hidden.contains(p)) {
+        summary.parent = None;
+    }
+    summary
 }
 
 /// Which items of an archived transcript to read.
@@ -136,7 +200,7 @@ pub(super) async fn read(
     let id = thread.clone();
     let (transcript, images) = on_own_thread(move || {
         let _slot = READS.take();
-        page(&id, bytes, slice, granted)
+        transcript_page(&id, bytes, slice, granted)
     })
     .await?;
     cx.update(|cx| {
@@ -150,7 +214,7 @@ pub(super) async fn read(
 /// `slice` of archived thread `id`'s transcript (read from `bytes`, its copy
 /// not yet in the database, else from the database), and the image refs it
 /// hands out. Blocks: not on the main thread.
-fn page(
+fn transcript_page(
     id: &str,
     bytes: Option<Vec<u8>>,
     slice: Slice,

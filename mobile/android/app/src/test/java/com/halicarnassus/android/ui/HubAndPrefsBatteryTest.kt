@@ -106,8 +106,8 @@ class HubAndPrefsBatteryTest {
             )
         }
         assertEquals(
-            nowRows(p0, all, query = "", today = 50L),
-            nowRows(tree0, query = "", today = 50L),
+            nowRows(p0, all, today = 50L),
+            nowRows(tree0, today = 50L),
         )
     }
 
@@ -257,7 +257,7 @@ class HubAndPrefsBatteryTest {
         assertEquals(1, mac2AppOrders.size)
 
         // Updating project A's view and order must NOT emit on project B or mac-2 slices.
-        prefs.setView("mac-1", "/repo/a", ThreadsView.ARCHIVED)
+        prefs.setView("mac-1", "/repo/a", ThreadsView.NOW)
         prefs.setOrder("mac-1", "/repo/a", listOf("panel:b", "panel:a", THREADS_TAB), defaultOrder)
         yield()
         assertEquals(1, projectBOrders.size)
