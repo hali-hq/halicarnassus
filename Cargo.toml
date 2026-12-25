@@ -60,7 +60,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 turso_parser = "=0.9.0-pre.9"
 # The parsed statement types `turso_parser` returns (split out of it in 0.9.0-pre.9).
-turso_ast = "=0.9.0-pre.9"
+turso_ast = "=0.9.0-pre.10"
 turso = { version = "=0.9.0-pre.9", default-features = false, features = ["pure-rust-crypto"] }
 url = "2"
 # Decoding a `file:` URL that names another computer's file (`ui::markdown::file_url_path`).
